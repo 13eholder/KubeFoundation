@@ -1,0 +1,14 @@
+[workspace]
+members = ["kubefoundation-proto", "kubefoundation-core", "kubefoundation"]
+default-members = ["kubefoundation"]
+resolver = "3"
+
+[workspace.package]
+edition = "2024"
+
+[workspace.dependencies]
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+foundationdb = { version = "0.11", default-features = false, features = ["fdb-7_3", "embedded-fdb-include"] }
+thiserror = "2"
+anyhow = "1"
+bytes = "1"
