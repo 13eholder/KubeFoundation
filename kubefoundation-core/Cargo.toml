@@ -9,3 +9,7 @@ bytes.workspace = true
 serde.workspace = true
 tonic.workspace = true
 kubefoundation-proto.workspace = true
+foundationdb.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true
