@@ -6,9 +6,23 @@ resolver = "3"
 [workspace.package]
 edition = "2024"
 
+
 [workspace.dependencies]
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
-foundationdb = { version = "0.11", default-features = false, features = ["fdb-7_3", "embedded-fdb-include"] }
+foundationdb = { version = "0.11", default-features = false, features = [
+    "fdb-7_3",
+    "embedded-fdb-include",
+] }
 thiserror = "2"
 anyhow = "1"
-bytes = "1"
+bytes = { version = "1", features = ["serde"] }
+prost = "0.14"
+tonic = "0.14"
+tonic-prost = "0.14"
+serde = { version = "1", features = ["derive"] }
+tonic-build = "0.14"
+tonic-prost-build = "0.14"
+protoc-bin-vendored = "3"
+
+# LOCAL
+kubefoundation-proto = { path = "kubefoundation-proto" }
