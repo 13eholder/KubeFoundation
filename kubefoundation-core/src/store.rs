@@ -5,6 +5,7 @@ mod range;
 mod txn;
 
 #[cfg(all(test, feature = "fdb-tests"))]
+#[path = "../tests/integrate/fdb.rs"]
 mod fdb_tests;
 
 use std::sync::Arc;

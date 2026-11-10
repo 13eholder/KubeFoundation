@@ -96,7 +96,7 @@ fn pods_query(count_only: bool, limit: i64) -> RangeQuery {
 }
 
 #[tokio::test]
-async fn bootstrap_assigns_unique_member_ids_concurrently() {
+async fn test_bootstrap_concurrent() {
     let dir = format!("members-{}", random_tag());
     let (a, b, c) = join!(shared_store(&dir), shared_store(&dir), shared_store(&dir));
     let mut ids = [a.member_id(), b.member_id(), c.member_id()];
@@ -109,7 +109,7 @@ async fn bootstrap_assigns_unique_member_ids_concurrently() {
 }
 
 #[tokio::test]
-async fn put_get_update_delete_roundtrip() {
+async fn test_kv_roundtrip() {
     let store = unique_store("roundtrip").await;
     let key = b"/registry/pods/web-0";
 
@@ -155,7 +155,7 @@ async fn put_get_update_delete_roundtrip() {
 }
 
 #[tokio::test]
-async fn stale_mod_compare_fails_and_else_returns_value() {
+async fn test_stale_mod_compare() {
     let store = unique_store("else").await;
     let key = b"/registry/pods/stale";
     store.cas_txn(put_txn(key, b"current", 0)).await.unwrap();
@@ -172,7 +172,7 @@ async fn stale_mod_compare_fails_and_else_returns_value() {
 }
 
 #[tokio::test]
-async fn tombstone_recreate_resets_version() {
+async fn test_tombstone_recreate() {
     let store = unique_store("recreate").await;
     let key = b"/registry/pods/phoenix";
     let r1 = store
@@ -191,12 +191,16 @@ async fn tombstone_recreate_resets_version() {
 }
 
 #[tokio::test]
-async fn counter_add_byte_order_and_fast_path() {
+async fn test_counter_shards() {
     let store = unique_store("counter").await;
-    let k1 = b"/registry/pods/a";
-    let k2 = b"/registry/pods/b";
-    let r1 = store.cas_txn(put_txn(k1, b"x", 0)).await.unwrap().revision;
-    store.cas_txn(put_txn(k2, b"y", 0)).await.unwrap();
+    store
+        .cas_txn(put_txn(b"/registry/pods/a", b"x", 0))
+        .await
+        .unwrap();
+    store
+        .cas_txn(put_txn(b"/registry/pods/b", b"y", 0))
+        .await
+        .unwrap();
     store
         .cas_txn(put_txn(b"/registry/other/c", b"z", 0))
         .await
@@ -219,7 +223,21 @@ async fn counter_add_byte_order_and_fast_path() {
     }
     assert!(shards == 1 || shards == 2);
     assert_eq!(sum, 2);
-    drop(tx);
+}
+
+#[tokio::test]
+async fn test_fast_path_count() {
+    let store = unique_store("fast-path").await;
+    let k1 = b"/registry/pods/a";
+    let r1 = store.cas_txn(put_txn(k1, b"x", 0)).await.unwrap().revision;
+    store
+        .cas_txn(put_txn(b"/registry/pods/b", b"y", 0))
+        .await
+        .unwrap();
+    store
+        .cas_txn(put_txn(b"/registry/other/c", b"z", 0))
+        .await
+        .unwrap();
 
     let res = store.range(pods_query(true, 0)).await.unwrap();
     assert_eq!(res.count, 2);
@@ -244,7 +262,7 @@ async fn counter_add_byte_order_and_fast_path() {
 }
 
 #[tokio::test]
-async fn concurrent_cas_only_one_wins() {
+async fn test_concurrent_cas() {
     let dir = format!("race-{}", random_tag());
     let (s1, s2) = join!(shared_store(&dir), shared_store(&dir));
     let key = b"/registry/pods/contended";
@@ -262,7 +280,7 @@ async fn concurrent_cas_only_one_wins() {
 }
 
 #[tokio::test]
-async fn pagination_limit_and_continue_chain() {
+async fn test_pagination() {
     let store = unique_store("paging").await;
     for i in 0..5 {
         let key = format!("/registry/pods/p{i:04}");
@@ -302,7 +320,7 @@ async fn pagination_limit_and_continue_chain() {
 }
 
 #[tokio::test]
-async fn large_value_beyond_streaming_batch_roundtrip() {
+async fn test_large_value() {
     let store = unique_store("large").await;
     let key = b"/registry/pods/big-object";
     let mut value = Vec::with_capacity(64 * 1024);
@@ -329,7 +347,7 @@ async fn large_value_beyond_streaming_batch_roundtrip() {
 }
 
 #[tokio::test]
-async fn deep_history_beyond_streaming_batch() {
+async fn test_deep_history() {
     let store = unique_store("deep-history").await;
     let key = b"/registry/pods/churn";
     let mut revs = vec![];
@@ -355,7 +373,7 @@ async fn deep_history_beyond_streaming_batch() {
 }
 
 #[tokio::test]
-async fn historical_read_and_count() {
+async fn test_historical_read() {
     let store = unique_store("history").await;
     let key = b"/registry/pods/old";
     let rev1 = store
@@ -386,7 +404,7 @@ async fn historical_read_and_count() {
 }
 
 #[tokio::test]
-async fn compact_boundaries() {
+async fn test_compact() {
     let store = unique_store("compact").await;
     let rev1 = store
         .cas_txn(put_txn(b"/registry/pods/x", b"v", 0))
@@ -430,7 +448,7 @@ async fn compact_boundaries() {
 }
 
 #[tokio::test]
-async fn resolve_unknown_branches() {
+async fn test_resolve_unknown() {
     let dir = format!("resolve-{}", random_tag());
     let store = shared_store(&dir).await;
     let key = b"/registry/pods/unknown";
@@ -505,7 +523,7 @@ async fn resolve_unknown_branches() {
 }
 
 #[tokio::test]
-async fn value_chunking_across_boundaries() {
+async fn test_value_chunking() {
     let store = unique_store("chunks").await;
     let key = b"/registry/pods/big";
     let mut value = Vec::with_capacity(3000);
@@ -524,7 +542,7 @@ async fn value_chunking_across_boundaries() {
 }
 
 #[tokio::test]
-async fn oversized_value_rejected() {
+async fn test_oversized_value() {
     let store = unique_store("oversize").await;
     let key = b"/registry/pods/huge";
     let value = vec![0u8; MAX_VALUE_BYTES + 1];
@@ -536,7 +554,7 @@ async fn oversized_value_rejected() {
 }
 
 #[tokio::test]
-async fn two_instances_see_each_others_writes() {
+async fn test_two_instances() {
     let dir = format!("cross-{}", random_tag());
     let (s1, s2) = join!(shared_store(&dir), shared_store(&dir));
     let key = b"/registry/pods/shared";
