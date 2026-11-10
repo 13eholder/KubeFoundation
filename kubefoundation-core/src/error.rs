@@ -1,0 +1,65 @@
+use tonic::Status;
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("etcdserver: mvcc: required revision has been compacted")]
+    Compacted,
+    #[error("etcdserver: required revision is a future revision")]
+    FutureRevision,
+    #[error("etcdserver: request is too large")]
+    RequestTooLarge,
+    #[error("etcdserver: request timed out, possibly due to connection lost")]
+    CommitUnknown,
+    #[error("etcdserver: request timed out")]
+    Timeout,
+    #[error("etcdserver: response is too large")]
+    ResponseTooLarge,
+    #[error("etcdserver: unsupported request: {0}")]
+    Unsupported(&'static str),
+    #[error("etcdserver: invalid request: {0}")]
+    Invalid(&'static str),
+    #[error("etcdserver: data loss or corruption detected: {0}")]
+    DataLoss(String),
+    #[error("etcdserver: internal error: {0}")]
+    Internal(String),
+    #[error(transparent)]
+    Fdb(#[from] foundationdb::FdbError),
+}
+
+impl Error {
+    pub fn data_loss(context: &str, key: &[u8]) -> Self {
+        Error::DataLoss(format!(
+            "{context}: key digest {:08x}",
+            crate::layout::fnv1a32(key)
+        ))
+    }
+
+    pub fn to_status(&self) -> Status {
+        match self {
+            Error::Compacted | Error::FutureRevision => Status::out_of_range(self.to_string()),
+            Error::RequestTooLarge | Error::Invalid(_) => {
+                Status::invalid_argument(self.to_string())
+            }
+            Error::CommitUnknown | Error::Timeout => Status::unavailable(self.to_string()),
+            Error::ResponseTooLarge => Status::resource_exhausted(self.to_string()),
+            Error::Unsupported(_) => Status::unimplemented(self.to_string()),
+            Error::DataLoss(_) => Status::new(tonic::Code::DataLoss, self.to_string()),
+            Error::Internal(_) => Status::internal(self.to_string()),
+            Error::Fdb(e) => {
+                if e.is_maybe_committed() {
+                    Error::CommitUnknown.to_status()
+                } else if e.is_retryable() {
+                    Error::Timeout.to_status()
+                } else {
+                    Status::internal(format!("etcdserver: internal error: fdb {}", e.code()))
+                }
+            }
+        }
+    }
+}
+
+impl From<Error> for Status {
+    fn from(e: Error) -> Status {
+        e.to_status()
+    }
+}
