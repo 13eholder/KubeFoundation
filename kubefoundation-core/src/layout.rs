@@ -1,5 +1,6 @@
 use bytes::Bytes;
 use foundationdb::tuple::{Subspace, Versionstamp};
+use serde::{Deserialize, Serialize};
 
 use crate::error::Error;
 
@@ -10,17 +11,19 @@ pub const SUB_COUNTER: i64 = 4;
 pub const SUB_M: i64 = 5;
 pub const COUNTER_KIND: i64 = 4;
 
-pub const FORMAT: u8 = 2;
 pub const L_RECORD_LEN: usize = 56;
-pub const V_HEADER_LEN: usize = 48;
-pub const C_HEADER_LEN: usize = 17;
+pub const V_HEADER_LEN: usize = 47;
+pub const C_HEADER_LEN: usize = 20;
 pub const REQ_ID_LEN: usize = 16;
 
-pub const FLAG_L_TOMBSTONE: u8 = 0x01;
-pub const FLAG_L_CREATE_SELF: u8 = 0x02;
-pub const FLAG_V_CREATE_SELF: u8 = 0x01;
-pub const FLAG_C_PREV_TOMBSTONE: u8 = 0x01;
 pub const L_MUTATION_PARAM_LEN: usize = 60;
+
+const L_VERSIONSTAMP_OFFSET: u32 = 2;
+const CODEC: bincode::config::Configuration<
+    bincode::config::LittleEndian,
+    bincode::config::Fixint,
+    bincode::config::NoLimit,
+> = bincode::config::standard().with_fixed_int_encoding();
 pub const OP_PUT: u8 = 1;
 pub const OP_DELETE: u8 = 2;
 
@@ -184,7 +187,7 @@ impl Layout {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LRecord {
     pub tombstone: bool,
     pub create_self: bool,
@@ -197,28 +200,17 @@ pub struct LRecord {
 }
 
 impl LRecord {
-    fn flags(&self) -> u8 {
-        (u8::from(self.tombstone) * FLAG_L_TOMBSTONE)
-            | (u8::from(self.create_self) * FLAG_L_CREATE_SELF)
-    }
-
     pub fn encode(&self) -> [u8; L_RECORD_LEN] {
         let mut b = [0u8; L_RECORD_LEN];
-        b[0] = FORMAT;
-        b[1] = self.flags();
-        b[2..12].copy_from_slice(&self.mod_commit);
-        b[12..20].copy_from_slice(&self.create_rev.to_le_bytes());
-        b[20..28].copy_from_slice(&self.version.to_le_bytes());
-        b[28..36].copy_from_slice(&self.lease.to_le_bytes());
-        b[36..52].copy_from_slice(&self.req_id);
-        b[52..56].copy_from_slice(&self.raw_len.to_le_bytes());
+        bincode::serde::encode_into_slice(self, &mut b, CODEC).expect("L record fits L_RECORD_LEN");
         b
     }
 
     pub fn encode_versionstamped_param(&self) -> Vec<u8> {
-        let mut b = self.encode().to_vec();
-        b[2..12].fill(0xFF);
-        b.extend_from_slice(&2u32.to_le_bytes());
+        let mut rec = self.clone();
+        rec.mod_commit = [0xFF; 10];
+        let mut b = rec.encode().to_vec();
+        b.extend_from_slice(&L_VERSIONSTAMP_OFFSET.to_le_bytes());
         b
     }
 
@@ -226,20 +218,11 @@ impl LRecord {
         if bytes.len() != L_RECORD_LEN {
             return Err(Error::data_loss("bad L record length", &[]));
         }
-        if bytes[0] != FORMAT || bytes[1] & !(FLAG_L_TOMBSTONE | FLAG_L_CREATE_SELF) != 0 {
-            return Err(Error::data_loss("bad L record header", &[]));
+        let (rec, used): (Self, usize) = bincode::serde::decode_from_slice(bytes, CODEC)
+            .map_err(|_| Error::data_loss("bad L record", &[]))?;
+        if used != L_RECORD_LEN {
+            return Err(Error::data_loss("bad L record length", &[]));
         }
-        let mut rec = Self {
-            tombstone: bytes[1] & FLAG_L_TOMBSTONE != 0,
-            create_self: bytes[1] & FLAG_L_CREATE_SELF != 0,
-            mod_commit: [0; 10],
-            create_rev: i64::from_le_bytes(bytes[12..20].try_into().unwrap()),
-            version: i64::from_le_bytes(bytes[20..28].try_into().unwrap()),
-            lease: i64::from_le_bytes(bytes[28..36].try_into().unwrap()),
-            req_id: bytes[36..52].try_into().unwrap(),
-            raw_len: u32::from_le_bytes(bytes[52..56].try_into().unwrap()),
-        };
-        rec.mod_commit.copy_from_slice(&bytes[2..12]);
         if rec.mod_commit == [0xFF; 10] {
             return Err(Error::data_loss("L record not versionstamped", &[]));
         }
@@ -268,7 +251,7 @@ impl LRecord {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VHeader {
     pub chunks: u16,
     pub raw_len: u32,
@@ -280,20 +263,9 @@ pub struct VHeader {
 }
 
 impl VHeader {
-    fn flags(&self) -> u8 {
-        u8::from(self.create_self) * FLAG_V_CREATE_SELF
-    }
-
     pub fn encode(&self) -> [u8; V_HEADER_LEN] {
         let mut b = [0u8; V_HEADER_LEN];
-        b[0] = FORMAT;
-        b[1..3].copy_from_slice(&self.chunks.to_le_bytes());
-        b[3..7].copy_from_slice(&self.raw_len.to_le_bytes());
-        b[7] = self.flags();
-        b[8..16].copy_from_slice(&self.create_rev.to_le_bytes());
-        b[16..24].copy_from_slice(&self.version.to_le_bytes());
-        b[24..32].copy_from_slice(&self.lease.to_le_bytes());
-        b[32..48].copy_from_slice(&self.req_id);
+        bincode::serde::encode_into_slice(self, &mut b, CODEC).expect("V header fits V_HEADER_LEN");
         b
     }
 
@@ -301,18 +273,11 @@ impl VHeader {
         if bytes.len() < V_HEADER_LEN {
             return Err(Error::data_loss("short V header", &[]));
         }
-        if bytes[0] != FORMAT || bytes[7] & !FLAG_V_CREATE_SELF != 0 {
+        let (rec, used): (Self, usize) = bincode::serde::decode_from_slice(bytes, CODEC)
+            .map_err(|_| Error::data_loss("bad V header", &[]))?;
+        if used != V_HEADER_LEN {
             return Err(Error::data_loss("bad V header", &[]));
         }
-        let rec = Self {
-            chunks: u16::from_le_bytes(bytes[1..3].try_into().unwrap()),
-            raw_len: u32::from_le_bytes(bytes[3..7].try_into().unwrap()),
-            create_self: bytes[7] & FLAG_V_CREATE_SELF != 0,
-            create_rev: i64::from_le_bytes(bytes[8..16].try_into().unwrap()),
-            version: i64::from_le_bytes(bytes[16..24].try_into().unwrap()),
-            lease: i64::from_le_bytes(bytes[24..32].try_into().unwrap()),
-            req_id: bytes[32..48].try_into().unwrap(),
-        };
         if rec.lease != 0 || rec.create_rev < 0 {
             return Err(Error::data_loss("bad V header fields", &[]));
         }
@@ -349,7 +314,7 @@ impl VHeader {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CRecord {
     pub op: u8,
     pub prev_tombstone: bool,
@@ -359,35 +324,18 @@ pub struct CRecord {
 
 impl CRecord {
     pub fn encode(&self) -> Vec<u8> {
-        let mut b = Vec::with_capacity(C_HEADER_LEN + self.key.len());
-        b.push(FORMAT);
-        b.push(self.op);
-        b.push(u8::from(self.prev_tombstone) * FLAG_C_PREV_TOMBSTONE);
-        b.extend_from_slice(&self.prev_commit);
-        b.extend_from_slice(&(self.key.len() as u32).to_le_bytes());
-        b.extend_from_slice(&self.key);
-        b
+        bincode::serde::encode_to_vec(self, CODEC).expect("C record encode")
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self, Error> {
-        if bytes.len() < C_HEADER_LEN || bytes[0] != FORMAT {
+        let (rec, used): (Self, usize) = bincode::serde::decode_from_slice(bytes, CODEC)
+            .map_err(|_| Error::data_loss("bad C record", &[]))?;
+        if used != bytes.len() {
             return Err(Error::data_loss("bad C record", &[]));
         }
-        if bytes[1] != OP_PUT && bytes[1] != OP_DELETE {
+        if rec.op != OP_PUT && rec.op != OP_DELETE {
             return Err(Error::data_loss("bad C op", &[]));
         }
-        if bytes[2] & !FLAG_C_PREV_TOMBSTONE != 0 {
-            return Err(Error::data_loss("bad C flags", &[]));
-        }
-        let key_len = u32::from_le_bytes(bytes[13..17].try_into().unwrap()) as usize;
-        if bytes.len() != C_HEADER_LEN + key_len {
-            return Err(Error::data_loss("bad C key length", &[]));
-        }
-        Ok(Self {
-            op: bytes[1],
-            prev_tombstone: bytes[2] & FLAG_C_PREV_TOMBSTONE != 0,
-            prev_commit: bytes[3..13].try_into().unwrap(),
-            key: Bytes::copy_from_slice(&bytes[C_HEADER_LEN..]),
-        })
+        Ok(rec)
     }
 }

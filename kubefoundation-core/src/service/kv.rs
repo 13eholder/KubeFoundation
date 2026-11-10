@@ -15,9 +15,10 @@ use prost::Message;
 use tonic::codegen::async_trait;
 use tonic::{Request, Response, Status};
 
+use crate::command::{CasTxn, Compare, Mutation, RangeQuery};
 use crate::error::Error;
 use crate::layout::continue_key;
-use crate::store::{CasTxn, Compare, MAX_TXN_REQUEST_BYTES, Mutation, RangeQuery, Store};
+use crate::store::{MAX_TXN_REQUEST_BYTES, Store};
 use crate::value::MAX_VALUE_BYTES;
 
 const RAFT_TERM: u64 = 1;

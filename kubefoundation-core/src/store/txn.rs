@@ -1,7 +1,7 @@
 use bytes::Bytes;
 use foundationdb::{RangeOption, Transaction};
-use kubefoundation_proto::mvccpb;
 
+use crate::command::{CasTxn, Compare, KeyValue, Mutation, TxnOutcome};
 use crate::error::Error;
 use crate::fdb::{Attempt, Resolution};
 use crate::layout::{LRecord, Layout, M_COMPACT_REV, V_HEADER_LEN, VHeader};
@@ -10,34 +10,6 @@ use crate::store::mutate::{check_write_bytes, stage_delete, stage_put};
 use crate::store::range::read_value_at;
 use crate::store::{Store, new_req_id, read_m};
 use crate::value;
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Compare {
-    Mod(i64),
-    Version(i64),
-}
-
-#[derive(Debug, Clone)]
-pub enum Mutation {
-    Put { value: Bytes },
-    Delete,
-}
-
-#[derive(Debug, Clone)]
-pub struct CasTxn {
-    pub key: Bytes,
-    pub compare: Compare,
-    pub then: Mutation,
-    pub get_on_failure: bool,
-}
-
-#[derive(Debug, Clone)]
-pub struct TxnOutcome {
-    pub succeeded: bool,
-    pub revision: i64,
-    pub deleted: i64,
-    pub else_kv: Option<mvccpb::KeyValue>,
-}
 
 pub(super) async fn resolve_unknown(
     tx: &Transaction,
@@ -147,7 +119,7 @@ impl Store {
                                 let plan = value::plan(rec.raw_len as usize)?;
                                 let value =
                                     read_value_at(tx, &layout, &key, rec.mod_commit, plan).await?;
-                                Some(mvccpb::KeyValue {
+                                Some(KeyValue {
                                     key: key.clone(),
                                     value,
                                     mod_revision: mod_rev,

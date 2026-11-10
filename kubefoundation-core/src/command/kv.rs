@@ -1,0 +1,50 @@
+use bytes::Bytes;
+use kubefoundation_proto::mvccpb;
+
+pub type KeyValue = mvccpb::KeyValue;
+
+#[derive(Debug, Clone)]
+pub struct RangeQuery {
+    pub start: Bytes,
+    pub end: Option<Bytes>,
+    pub revision: i64,
+    pub limit: i64,
+    pub keys_only: bool,
+    pub count_only: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct RangeResult {
+    pub kvs: Vec<KeyValue>,
+    pub more: bool,
+    pub count: i64,
+    pub revision: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Compare {
+    Mod(i64),
+    Version(i64),
+}
+
+#[derive(Debug, Clone)]
+pub enum Mutation {
+    Put { value: Bytes },
+    Delete,
+}
+
+#[derive(Debug, Clone)]
+pub struct CasTxn {
+    pub key: Bytes,
+    pub compare: Compare,
+    pub then: Mutation,
+    pub get_on_failure: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct TxnOutcome {
+    pub succeeded: bool,
+    pub revision: i64,
+    pub deleted: i64,
+    pub else_kv: Option<KeyValue>,
+}

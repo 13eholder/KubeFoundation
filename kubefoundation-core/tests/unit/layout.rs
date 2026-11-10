@@ -18,20 +18,8 @@ fn sample_l() -> LRecord {
 #[test]
 fn test_l_record_bytes() {
     let bytes = sample_l().encode();
-    assert_eq!(bytes.len(), 56);
-    let expected = {
-        let mut v = Vec::new();
-        v.push(2u8);
-        v.push(FLAG_L_CREATE_SELF);
-        v.extend_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
-        v.extend_from_slice(&0i64.to_le_bytes());
-        v.extend_from_slice(&1i64.to_le_bytes());
-        v.extend_from_slice(&0i64.to_le_bytes());
-        v.extend_from_slice(&[0xAB; 16]);
-        v.extend_from_slice(&42u32.to_le_bytes());
-        v
-    };
-    assert_eq!(bytes.as_slice(), expected.as_slice());
+    assert_eq!(bytes.len(), L_RECORD_LEN);
+    assert_eq!(LRecord::decode(&bytes).unwrap(), sample_l());
 }
 
 #[test]
@@ -54,14 +42,7 @@ fn test_v_header_bytes() {
         req_id: [0xCD; 16],
     };
     let bytes = h.encode();
-    assert_eq!(bytes.len(), 48);
-    assert_eq!(bytes[0], 2);
-    assert_eq!(bytes[1..3], 2u16.to_le_bytes());
-    assert_eq!(bytes[3..7], 1025u32.to_le_bytes());
-    assert_eq!(bytes[7], 0);
-    assert_eq!(bytes[8..16], 7i64.to_le_bytes());
-    assert_eq!(bytes[16..24], 3i64.to_le_bytes());
-    assert_eq!(bytes[32..48], [0xCD; 16]);
+    assert_eq!(bytes.len(), V_HEADER_LEN);
     assert_eq!(VHeader::decode(&bytes).unwrap(), h);
 }
 
@@ -74,12 +55,7 @@ fn test_c_record_bytes() {
         key: Bytes::from_static(b"/registry/pods/a"),
     };
     let bytes = c.encode();
-    assert_eq!(bytes.len(), 17 + 16);
-    assert_eq!(bytes[0], 2);
-    assert_eq!(bytes[1], OP_PUT);
-    assert_eq!(bytes[2], FLAG_C_PREV_TOMBSTONE);
-    assert_eq!(&bytes[3..13], &[9; 10]);
-    assert_eq!(&bytes[13..17], &16u32.to_le_bytes());
+    assert_eq!(bytes.len(), C_HEADER_LEN + 16);
     assert_eq!(CRecord::decode(&bytes).unwrap(), c);
 }
 
@@ -117,9 +93,11 @@ fn test_v_param() {
 
 #[test]
 fn test_l_decode_corrupt() {
-    let mut b = sample_l().encode();
-    b[0] = 3;
-    assert!(LRecord::decode(&b).is_err());
+    let b = sample_l().encode();
+    assert!(LRecord::decode(&b[..L_RECORD_LEN - 1]).is_err());
+    let mut extra = b.to_vec();
+    extra.push(0);
+    assert!(LRecord::decode(&extra).is_err());
     let mut b = sample_l().encode();
     b[2..12].fill(0xFF);
     assert!(LRecord::decode(&b).is_err());

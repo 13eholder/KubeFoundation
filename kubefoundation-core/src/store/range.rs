@@ -1,9 +1,9 @@
 use bytes::Bytes;
 use foundationdb::options::StreamingMode;
 use foundationdb::{RangeOption, Transaction};
-use kubefoundation_proto::mvccpb;
 use tokio::sync::Mutex;
 
+use crate::command::{KeyValue, RangeQuery, RangeResult};
 use crate::error::Error;
 use crate::fdb::Step;
 use crate::layout::{LRecord, Layout, M_COMPACT_REV, V_HEADER_LEN, VHeader, continue_key};
@@ -11,24 +11,6 @@ use crate::rev::RevisionCodec;
 use crate::store::counter::{FastPathRange, fast_path_resource};
 use crate::store::{SCAN_BATCH, Store, read_m};
 use crate::value::{self, ChunkAssembly, ValueLayout};
-
-#[derive(Debug, Clone)]
-pub struct RangeQuery {
-    pub start: Bytes,
-    pub end: Option<Bytes>,
-    pub revision: i64,
-    pub limit: i64,
-    pub keys_only: bool,
-    pub count_only: bool,
-}
-
-#[derive(Debug, Clone)]
-pub struct RangeResult {
-    pub kvs: Vec<mvccpb::KeyValue>,
-    pub more: bool,
-    pub count: i64,
-    pub revision: i64,
-}
 
 const KV_OVERHEAD: usize = 64;
 
@@ -175,7 +157,7 @@ struct ScanState {
     r: Option<i64>,
     header_rev: Option<i64>,
     cursor: Vec<u8>,
-    kvs: Vec<mvccpb::KeyValue>,
+    kvs: Vec<KeyValue>,
     count: i64,
     bytes_estimate: usize,
 }
@@ -311,7 +293,7 @@ impl Store {
                         .map(|kv| (kv.key().to_vec(), kv.value().to_vec()))
                         .collect();
                     let more = batch.more();
-                    let mut batch_kvs: Vec<mvccpb::KeyValue> = vec![];
+                    let mut batch_kvs: Vec<KeyValue> = vec![];
                     let mut batch_count = 0i64;
                     let mut batch_bytes = 0usize;
                     let mut last: Option<Vec<u8>> = None;
@@ -334,7 +316,7 @@ impl Store {
                                 if st.bytes_estimate + batch_bytes > max_bytes {
                                     return Err(Error::ResponseTooLarge);
                                 }
-                                batch_kvs.push(mvccpb::KeyValue {
+                                batch_kvs.push(KeyValue {
                                     key,
                                     value,
                                     mod_revision: info.mod_rev,

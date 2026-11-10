@@ -15,9 +15,7 @@ use foundationdb::directory::{Directory, DirectoryLayer, DirectoryOutput};
 use foundationdb::options::StreamingMode;
 use foundationdb::{Database, RangeOption, Transaction};
 pub use mutate::{check_write_bytes, estimate_write_bytes};
-pub use range::{RangeQuery, RangeResult};
 use tokio::sync::Semaphore;
-pub use txn::{CasTxn, Compare, Mutation, TxnOutcome};
 
 use crate::config::Config;
 use crate::error::Error;

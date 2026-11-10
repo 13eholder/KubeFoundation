@@ -3,10 +3,11 @@ use foundationdb::options::StreamingMode;
 use foundationdb::{Database, RangeOption};
 use tokio::join;
 
+use crate::command::{CasTxn, Compare, Mutation, RangeQuery};
 use crate::error::Error;
 use crate::fdb::{Resolution, TxRunner};
-use crate::store::txn::{CasTxn, Compare, Mutation, resolve_unknown};
-use crate::store::{RangeQuery, Store, StoreOptions};
+use crate::store::txn::resolve_unknown;
+use crate::store::{Store, StoreOptions};
 use crate::value::MAX_VALUE_BYTES;
 
 const CLUSTER_FILE: &str = "../var/fdb.cluster";
