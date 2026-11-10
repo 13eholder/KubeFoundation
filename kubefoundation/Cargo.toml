@@ -6,3 +6,14 @@ publish = false
 
 [dependencies]
 tokio.workspace = true
+tonic = { workspace = true, features = ["transport", "router"] }
+foundationdb.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+futures.workspace = true
+kubefoundation-proto.workspace = true
+kubefoundation-core.workspace = true
+
+[[bin]]
+name = "kubefoundation"
+path = "src/main.rs"

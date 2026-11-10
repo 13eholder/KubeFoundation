@@ -8,7 +8,13 @@ edition = "2024"
 
 
 [workspace.dependencies]
-tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+tokio = { version = "1", features = [
+    "macros",
+    "rt-multi-thread",
+    "net",
+    "signal",
+    "sync",
+] }
 foundationdb = { version = "0.11", default-features = false, features = [
     "fdb-7_3",
     "embedded-fdb-include",
@@ -17,12 +23,18 @@ thiserror = "2"
 anyhow = "1"
 bytes = { version = "1", features = ["serde"] }
 prost = "0.14"
-tonic = "0.14"
+tonic = { version = "0.14", default-features = false, features = ["codegen"] }
 tonic-prost = "0.14"
 serde = { version = "1", features = ["derive"] }
+serde_yaml = "0.9"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["json"] }
+getrandom = "0.3"
+futures = "0.3"
 tonic-build = "0.14"
 tonic-prost-build = "0.14"
 protoc-bin-vendored = "3"
 
 # LOCAL
 kubefoundation-proto = { path = "kubefoundation-proto" }
+kubefoundation-core = { path = "kubefoundation-core" }

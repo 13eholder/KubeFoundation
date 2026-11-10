@@ -10,7 +10,7 @@ path = "src/lib.rs"
 
 [dependencies]
 prost.workspace = true
-tonic.workspace = true
+tonic = { workspace = true, features = ["transport"] }
 tonic-prost.workspace = true
 
 [build-dependencies]

@@ -1,5 +1,7 @@
 /target/
+/var/
+
 .vscode/
 .agents/skills/
 .agents/docs/
-/var/
+.omp/
