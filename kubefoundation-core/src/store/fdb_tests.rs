@@ -1,0 +1,551 @@
+use bytes::Bytes;
+use foundationdb::options::StreamingMode;
+use foundationdb::{Database, RangeOption};
+use tokio::join;
+
+use crate::error::Error;
+use crate::fdb::{Resolution, TxRunner};
+use crate::store::txn::{CasTxn, Compare, Mutation, resolve_unknown};
+use crate::store::{RangeQuery, Store, StoreOptions};
+use crate::value::MAX_VALUE_BYTES;
+
+const CLUSTER_FILE: &str = "../var/fdb.cluster";
+
+fn random_tag() -> String {
+    let mut b = [0u8; 4];
+    getrandom::fill(&mut b).expect("getrandom");
+    format!("{:08x}", u32::from_le_bytes(b))
+}
+
+async fn open_db() -> Database {
+    static BOOT: std::sync::OnceLock<foundationdb::api::NetworkAutoStop> =
+        std::sync::OnceLock::new();
+    let _network = BOOT.get_or_init(|| unsafe { foundationdb::boot() });
+    Database::new(Some(CLUSTER_FILE))
+        .expect("var/fdb.cluster unreachable; run scripts/start-fdb.sh")
+}
+
+async fn unique_store(tag: &str) -> Store {
+    let db = open_db().await;
+    Store::bootstrap(
+        TxRunner::new(db),
+        &StoreOptions {
+            directory: vec!["kf-test".into(), format!("{tag}-{}", random_tag())],
+        },
+        64 * 1024 * 1024,
+    )
+    .await
+    .expect("bootstrap")
+}
+
+async fn shared_store(dir: &str) -> Store {
+    let db = open_db().await;
+    Store::bootstrap(
+        TxRunner::new(db),
+        &StoreOptions {
+            directory: vec!["kf-test".into(), dir.to_string()],
+        },
+        64 * 1024 * 1024,
+    )
+    .await
+    .expect("bootstrap")
+}
+
+fn put_txn(key: &[u8], value: &[u8], mod_rev: i64) -> CasTxn {
+    CasTxn {
+        key: Bytes::copy_from_slice(key),
+        compare: Compare::Mod(mod_rev),
+        then: Mutation::Put {
+            value: Bytes::copy_from_slice(value),
+        },
+        get_on_failure: false,
+    }
+}
+
+fn delete_txn(key: &[u8], mod_rev: i64) -> CasTxn {
+    CasTxn {
+        key: Bytes::copy_from_slice(key),
+        compare: Compare::Mod(mod_rev),
+        then: Mutation::Delete,
+        get_on_failure: false,
+    }
+}
+
+fn point_query(key: &[u8]) -> RangeQuery {
+    let mut end = key.to_vec();
+    end.push(0);
+    RangeQuery {
+        start: Bytes::copy_from_slice(key),
+        end: Some(Bytes::from(end)),
+        revision: 0,
+        limit: 0,
+        keys_only: false,
+        count_only: false,
+    }
+}
+
+fn pods_query(count_only: bool, limit: i64) -> RangeQuery {
+    RangeQuery {
+        start: Bytes::from_static(b"/registry/pods/"),
+        end: Some(Bytes::from_static(b"/registry/pods0")),
+        revision: 0,
+        limit,
+        keys_only: false,
+        count_only,
+    }
+}
+
+#[tokio::test]
+async fn bootstrap_assigns_unique_member_ids_concurrently() {
+    let dir = format!("members-{}", random_tag());
+    let (a, b, c) = join!(shared_store(&dir), shared_store(&dir), shared_store(&dir));
+    let mut ids = [a.member_id(), b.member_id(), c.member_id()];
+    ids.sort_unstable();
+    assert!(ids[0] >= 1);
+    assert_ne!(ids[0], ids[1]);
+    assert_ne!(ids[1], ids[2]);
+    assert_eq!(a.cluster_id(), b.cluster_id());
+    assert_eq!(a.codec().base(), c.codec().base());
+}
+
+#[tokio::test]
+async fn put_get_update_delete_roundtrip() {
+    let store = unique_store("roundtrip").await;
+    let key = b"/registry/pods/web-0";
+
+    let out = store.cas_txn(put_txn(key, b"v1", 0)).await.unwrap();
+    assert!(out.succeeded);
+    let rev1 = out.revision;
+    assert!(rev1 > 0);
+
+    let got = store.range(point_query(key)).await.unwrap();
+    assert_eq!(got.count, 1);
+    let kv = &got.kvs[0];
+    assert_eq!(kv.value, Bytes::from_static(b"v1"));
+    assert_eq!(kv.mod_revision, rev1);
+    assert_eq!(kv.create_revision, rev1);
+    assert_eq!(kv.version, 1);
+
+    let out = store
+        .cas_txn(put_txn(key, b"v2-longer-value", rev1))
+        .await
+        .unwrap();
+    assert!(out.succeeded);
+    let rev2 = out.revision;
+    assert!(rev2 > rev1);
+
+    let got = store.range(point_query(key)).await.unwrap();
+    let kv = &got.kvs[0];
+    assert_eq!(kv.value, Bytes::from_static(b"v2-longer-value"));
+    assert_eq!(kv.mod_revision, rev2);
+    assert_eq!(kv.create_revision, rev1);
+    assert_eq!(kv.version, 2);
+
+    let out = store.cas_txn(delete_txn(key, rev2)).await.unwrap();
+    assert!(out.succeeded);
+    assert_eq!(out.deleted, 1);
+    assert!(out.revision > rev2);
+
+    let got = store.range(point_query(key)).await.unwrap();
+    assert_eq!(got.count, 0);
+
+    let out = store.cas_txn(delete_txn(key, 0)).await.unwrap();
+    assert!(out.succeeded);
+    assert_eq!(out.deleted, 0);
+}
+
+#[tokio::test]
+async fn stale_mod_compare_fails_and_else_returns_value() {
+    let store = unique_store("else").await;
+    let key = b"/registry/pods/stale";
+    store.cas_txn(put_txn(key, b"current", 0)).await.unwrap();
+
+    let mut txn = put_txn(key, b"new", 0);
+    txn.get_on_failure = true;
+    let out = store.cas_txn(txn).await.unwrap();
+    assert!(!out.succeeded);
+    assert_eq!(out.deleted, 0);
+    let kv = out.else_kv.expect("else kv");
+    assert_eq!(kv.value, Bytes::from_static(b"current"));
+    assert_eq!(kv.version, 1);
+    assert!(kv.mod_revision <= out.revision);
+}
+
+#[tokio::test]
+async fn tombstone_recreate_resets_version() {
+    let store = unique_store("recreate").await;
+    let key = b"/registry/pods/phoenix";
+    let r1 = store
+        .cas_txn(put_txn(key, b"one", 0))
+        .await
+        .unwrap()
+        .revision;
+    store.cas_txn(delete_txn(key, r1)).await.unwrap();
+    let out = store.cas_txn(put_txn(key, b"two", 0)).await.unwrap();
+    assert!(out.succeeded);
+    let got = store.range(point_query(key)).await.unwrap();
+    let kv = &got.kvs[0];
+    assert_eq!(kv.version, 1);
+    assert_eq!(kv.create_revision, out.revision);
+    assert!(kv.mod_revision > r1);
+}
+
+#[tokio::test]
+async fn counter_add_byte_order_and_fast_path() {
+    let store = unique_store("counter").await;
+    let k1 = b"/registry/pods/a";
+    let k2 = b"/registry/pods/b";
+    let r1 = store.cas_txn(put_txn(k1, b"x", 0)).await.unwrap().revision;
+    store.cas_txn(put_txn(k2, b"y", 0)).await.unwrap();
+    store
+        .cas_txn(put_txn(b"/registry/other/c", b"z", 0))
+        .await
+        .unwrap();
+
+    let db = open_db().await;
+    let tx = db.create_trx().unwrap();
+    let (begin, stop) = store.layout().counter_range("pods");
+    let opt = RangeOption {
+        mode: StreamingMode::WantAll,
+        ..RangeOption::from((begin, stop))
+    };
+    let kvs = tx.get_range(&opt, 1, true).await.unwrap();
+    let mut sum = 0i64;
+    let mut shards = 0;
+    for kv in kvs.iter() {
+        assert_eq!(kv.value().len(), 8);
+        sum += i64::from_le_bytes(kv.value().try_into().unwrap());
+        shards += 1;
+    }
+    assert!(shards == 1 || shards == 2);
+    assert_eq!(sum, 2);
+    drop(tx);
+
+    let res = store.range(pods_query(true, 0)).await.unwrap();
+    assert_eq!(res.count, 2);
+    assert!(res.kvs.is_empty());
+    assert!(!res.more);
+
+    let res = store.range(pods_query(true, 1)).await.unwrap();
+    assert_eq!(res.count, 2);
+
+    store.cas_txn(delete_txn(k1, r1)).await.unwrap();
+    assert_eq!(store.range(pods_query(true, 0)).await.unwrap().count, 1);
+
+    let other = RangeQuery {
+        start: Bytes::from_static(b"/registry/other/"),
+        end: Some(Bytes::from_static(b"/registry/othes")),
+        revision: 0,
+        limit: 0,
+        keys_only: false,
+        count_only: true,
+    };
+    assert_eq!(store.range(other).await.unwrap().count, 1);
+}
+
+#[tokio::test]
+async fn concurrent_cas_only_one_wins() {
+    let dir = format!("race-{}", random_tag());
+    let (s1, s2) = join!(shared_store(&dir), shared_store(&dir));
+    let key = b"/registry/pods/contended";
+    let (a, b) = join!(
+        s1.cas_txn(put_txn(key, b"a", 0)),
+        s2.cas_txn(put_txn(key, b"b", 0))
+    );
+    let wins =
+        usize::from(a.as_ref().unwrap().succeeded) + usize::from(b.as_ref().unwrap().succeeded);
+    assert_eq!(wins, 1);
+    let got = s1.range(point_query(key)).await.unwrap();
+    assert_eq!(got.count, 1);
+    let value = got.kvs[0].value.clone();
+    assert!(value == Bytes::from_static(b"a") || value == Bytes::from_static(b"b"));
+}
+
+#[tokio::test]
+async fn pagination_limit_and_continue_chain() {
+    let store = unique_store("paging").await;
+    for i in 0..5 {
+        let key = format!("/registry/pods/p{i:04}");
+        store
+            .cas_txn(put_txn(key.as_bytes(), b"v", 0))
+            .await
+            .unwrap();
+    }
+    let mut collected: Vec<Bytes> = vec![];
+    let mut revision = 0;
+    let mut remaining = 5i64;
+    let mut cursor = Bytes::from_static(b"/registry/pods/");
+    loop {
+        let mut page = pods_query(false, 2);
+        page.start = cursor.clone();
+        page.revision = revision;
+        let res = store.range(page).await.unwrap();
+        if revision == 0 {
+            revision = res.revision;
+        }
+        assert!(res.revision >= revision);
+        collected.extend(res.kvs.iter().map(|kv| kv.key.clone()));
+        assert_eq!(res.count, remaining);
+        remaining -= res.kvs.len() as i64;
+        if !res.more {
+            break;
+        }
+        let last = res.kvs.last().unwrap().key.clone();
+        let mut next = last.to_vec();
+        next.push(0);
+        cursor = Bytes::from(next);
+    }
+    assert_eq!(collected.len(), 5);
+    let mut sorted = collected.clone();
+    sorted.sort_unstable();
+    assert_eq!(collected, sorted);
+}
+
+#[tokio::test]
+async fn large_value_beyond_streaming_batch_roundtrip() {
+    let store = unique_store("large").await;
+    let key = b"/registry/pods/big-object";
+    let mut value = Vec::with_capacity(64 * 1024);
+    for i in 0..64 * 1024 {
+        value.push((i % 253) as u8);
+    }
+    let out = store.cas_txn(put_txn(key, &value, 0)).await.unwrap();
+    assert!(out.succeeded);
+    let got = store.range(point_query(key)).await.unwrap();
+    assert_eq!(got.count, 1);
+    assert_eq!(got.kvs[0].value.to_vec(), value);
+    assert_eq!(got.kvs[0].version, 1);
+
+    let mut smaller = vec![7u8; 5000];
+    smaller[0] = 9;
+    let out = store
+        .cas_txn(put_txn(key, &smaller, out.revision))
+        .await
+        .unwrap();
+    assert!(out.succeeded);
+    let mut q = point_query(key);
+    q.revision = out.revision;
+    assert_eq!(store.range(q).await.unwrap().kvs[0].value.to_vec(), smaller);
+}
+
+#[tokio::test]
+async fn deep_history_beyond_streaming_batch() {
+    let store = unique_store("deep-history").await;
+    let key = b"/registry/pods/churn";
+    let mut revs = vec![];
+    let mut last_rev = 0i64;
+    for i in 0..8 {
+        let value = format!("generation-{i}").into_bytes();
+        let out = store.cas_txn(put_txn(key, &value, last_rev)).await.unwrap();
+        assert!(out.succeeded);
+        last_rev = out.revision;
+        revs.push((last_rev, value));
+    }
+    for (rev, value) in revs {
+        let mut q = point_query(key);
+        q.revision = rev;
+        let res = store.range(q).await.unwrap();
+        assert_eq!(res.count, 1, "at revision {rev}");
+        assert_eq!(res.kvs[0].value.to_vec(), value, "at revision {rev}");
+        assert!(res.revision >= rev);
+    }
+    let mut q = point_query(key);
+    q.count_only = true;
+    assert_eq!(store.range(q).await.unwrap().count, 1);
+}
+
+#[tokio::test]
+async fn historical_read_and_count() {
+    let store = unique_store("history").await;
+    let key = b"/registry/pods/old";
+    let rev1 = store
+        .cas_txn(put_txn(key, b"first", 0))
+        .await
+        .unwrap()
+        .revision;
+    store.cas_txn(put_txn(key, b"second", rev1)).await.unwrap();
+
+    let mut q = point_query(key);
+    q.revision = rev1;
+    let res = store.range(q).await.unwrap();
+    assert_eq!(res.count, 1);
+    assert_eq!(res.kvs[0].value, Bytes::from_static(b"first"));
+    assert_eq!(res.kvs[0].mod_revision, rev1);
+
+    let head = store.range(point_query(key)).await.unwrap();
+    let rev2 = head.kvs[0].mod_revision;
+    store.cas_txn(delete_txn(key, rev2)).await.unwrap();
+
+    let mut q = point_query(key);
+    q.revision = rev1;
+    assert_eq!(store.range(q).await.unwrap().count, 1);
+
+    let mut q = point_query(key);
+    q.revision = 0;
+    assert_eq!(store.range(q).await.unwrap().count, 0);
+}
+
+#[tokio::test]
+async fn compact_boundaries() {
+    let store = unique_store("compact").await;
+    let rev1 = store
+        .cas_txn(put_txn(b"/registry/pods/x", b"v", 0))
+        .await
+        .unwrap()
+        .revision;
+
+    let current = store
+        .range(point_query(b"/registry/pods/x"))
+        .await
+        .unwrap()
+        .revision;
+    assert!(current >= rev1);
+    assert!(matches!(
+        store.compact(i64::MAX).await.unwrap_err(),
+        Error::FutureRevision
+    ));
+    assert!(matches!(
+        store.compact(0).await.unwrap_err(),
+        Error::Invalid(_)
+    ));
+
+    let head = store.compact(rev1).await.unwrap();
+    assert!(head >= rev1);
+
+    assert!(matches!(
+        store.compact(rev1).await.unwrap_err(),
+        Error::Compacted
+    ));
+
+    let mut q = point_query(b"/registry/pods/x");
+    q.revision = rev1;
+    assert_eq!(store.range(q).await.unwrap().count, 1);
+
+    let mut q = point_query(b"/registry/pods/x");
+    q.revision = rev1 - 1;
+    assert!(matches!(
+        store.range(q).await.unwrap_err(),
+        Error::Compacted
+    ));
+}
+
+#[tokio::test]
+async fn resolve_unknown_branches() {
+    let dir = format!("resolve-{}", random_tag());
+    let store = shared_store(&dir).await;
+    let key = b"/registry/pods/unknown";
+    let key_bytes = Bytes::copy_from_slice(key);
+    let db = open_db().await;
+
+    let tx = db.create_trx().unwrap();
+    let attempt_rv = tx.get_read_version().await.unwrap();
+    drop(tx);
+
+    let req_id = [0xA1u8; 16];
+    let out = store
+        .cas_txn_with_req_id(put_txn(key, b"first", 0), req_id)
+        .await
+        .unwrap();
+    assert!(out.succeeded);
+    let rev1 = out.revision;
+
+    let tx = db.create_trx().unwrap();
+    match resolve_unknown(
+        &tx,
+        store.layout(),
+        store.codec(),
+        &key_bytes,
+        &req_id,
+        attempt_rv,
+    )
+    .await
+    .unwrap()
+    {
+        Resolution::Committed(vs) => assert_eq!(store.codec().from_commit(&vs).unwrap(), rev1),
+        other => panic!("expected committed, got {other:?}"),
+    }
+
+    let overwriter = [0xB2u8; 16];
+    store
+        .cas_txn_with_req_id(put_txn(key, b"second", rev1), overwriter)
+        .await
+        .unwrap();
+
+    let tx = db.create_trx().unwrap();
+    match resolve_unknown(
+        &tx,
+        store.layout(),
+        store.codec(),
+        &key_bytes,
+        &req_id,
+        attempt_rv,
+    )
+    .await
+    .unwrap()
+    {
+        Resolution::Committed(vs) => assert_eq!(store.codec().from_commit(&vs).unwrap(), rev1),
+        other => panic!("expected committed via V scan, got {other:?}"),
+    }
+
+    let tx = db.create_trx().unwrap();
+    match resolve_unknown(
+        &tx,
+        store.layout(),
+        store.codec(),
+        &key_bytes,
+        &[0x99u8; 16],
+        attempt_rv,
+    )
+    .await
+    .unwrap()
+    {
+        Resolution::NotCommitted => {}
+        other => panic!("expected not committed, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn value_chunking_across_boundaries() {
+    let store = unique_store("chunks").await;
+    let key = b"/registry/pods/big";
+    let mut value = Vec::with_capacity(3000);
+    for i in 0..3000 {
+        value.push((i % 251) as u8);
+    }
+    store.cas_txn(put_txn(key, &value, 0)).await.unwrap();
+    let got = store.range(point_query(key)).await.unwrap();
+    assert_eq!(got.kvs[0].value.to_vec(), value);
+
+    let empty_key = b"/registry/pods/empty";
+    store.cas_txn(put_txn(empty_key, b"", 0)).await.unwrap();
+    let got = store.range(point_query(empty_key)).await.unwrap();
+    assert_eq!(got.kvs[0].value, Bytes::new());
+    assert_eq!(got.kvs[0].version, 1);
+}
+
+#[tokio::test]
+async fn oversized_value_rejected() {
+    let store = unique_store("oversize").await;
+    let key = b"/registry/pods/huge";
+    let value = vec![0u8; MAX_VALUE_BYTES + 1];
+    let mut txn = put_txn(key, b"", 0);
+    txn.then = Mutation::Put {
+        value: Bytes::from(value),
+    };
+    assert!(store.cas_txn(txn).await.is_err());
+}
+
+#[tokio::test]
+async fn two_instances_see_each_others_writes() {
+    let dir = format!("cross-{}", random_tag());
+    let (s1, s2) = join!(shared_store(&dir), shared_store(&dir));
+    let key = b"/registry/pods/shared";
+    s1.cas_txn(put_txn(key, b"from-1", 0)).await.unwrap();
+    let got = s2.range(point_query(key)).await.unwrap();
+    assert_eq!(got.kvs[0].value, Bytes::from_static(b"from-1"));
+    let rev = got.kvs[0].mod_revision;
+    let out = s2.cas_txn(put_txn(key, b"from-2", rev)).await.unwrap();
+    assert!(out.succeeded);
+    let got = s1.range(point_query(key)).await.unwrap();
+    assert_eq!(got.kvs[0].value, Bytes::from_static(b"from-2"));
+}
