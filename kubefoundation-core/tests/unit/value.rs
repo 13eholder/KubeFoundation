@@ -2,7 +2,7 @@ use bytes::Bytes;
 use kubefoundation_core::value::{ChunkAssembly, MAX_CHUNKS, MAX_VALUE_BYTES, plan};
 
 #[test]
-fn plan_boundaries() {
+fn test_plan() {
     assert_eq!(plan(0).unwrap().chunks, 1);
     assert_eq!(plan(1).unwrap().chunks, 1);
     assert_eq!(plan(1024).unwrap().chunks, 1);
@@ -12,7 +12,7 @@ fn plan_boundaries() {
 }
 
 #[test]
-fn payload_len_boundaries() {
+fn test_payload_len() {
     let l = plan(0).unwrap();
     assert_eq!(l.payload_len(0), 0);
     let l = plan(1).unwrap();
@@ -26,7 +26,7 @@ fn payload_len_boundaries() {
 }
 
 #[test]
-fn assembly_roundtrip_empty_and_full() {
+fn test_assembly_roundtrip() {
     let mut a = ChunkAssembly::new(plan(0).unwrap());
     a.push(0, Bytes::new()).unwrap();
     assert_eq!(a.finish().unwrap(), Bytes::new());
@@ -42,7 +42,7 @@ fn assembly_roundtrip_empty_and_full() {
 }
 
 #[test]
-fn assembly_rejects_missing_duplicate_and_bad_length() {
+fn test_assembly_invalid() {
     let l = plan(3).unwrap();
     let a = ChunkAssembly::new(l);
     assert!(a.finish().is_err());

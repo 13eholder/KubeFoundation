@@ -13,7 +13,7 @@ fn fp(start: &str, end: Option<&str>) -> Option<String> {
 }
 
 #[test]
-fn resource_of_registry_rules() {
+fn test_resource_of() {
     assert_eq!(resource_of(b"/registry/pods/pod-1"), Some("pods".into()));
     assert_eq!(resource_of(b"/registry/pods/"), Some("pods".into()));
     assert_eq!(resource_of(b"/registry/pods"), None);
@@ -38,7 +38,7 @@ fn resource_of_registry_rules() {
 }
 
 #[test]
-fn fast_path_admission() {
+fn test_fast_path() {
     assert_eq!(
         fp("/registry/pods/", Some("/registry/pods0")),
         Some("pods".into())

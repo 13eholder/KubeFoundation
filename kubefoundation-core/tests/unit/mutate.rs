@@ -3,7 +3,7 @@ use kubefoundation_core::store::{MAX_WRITE_TX_BYTES, check_write_bytes, estimate
 use kubefoundation_core::value::MAX_VALUE_BYTES;
 
 #[test]
-fn write_bytes_estimate_within_budget_for_normal_writes() {
+fn test_write_bytes_budget() {
     let layout = Layout::new(b"pre".to_vec());
     assert!(estimate_write_bytes(&layout, b"/registry/pods/a", 1024).unwrap() < MAX_WRITE_TX_BYTES);
     assert!(
@@ -13,7 +13,7 @@ fn write_bytes_estimate_within_budget_for_normal_writes() {
 }
 
 #[test]
-fn write_bytes_precheck_rejects_huge_key_with_big_value() {
+fn test_write_bytes_over_budget() {
     let layout = Layout::new(b"pre".to_vec());
     let key = vec![b'a'; 8000];
     assert!(estimate_write_bytes(&layout, &key, MAX_VALUE_BYTES).unwrap() > MAX_WRITE_TX_BYTES);

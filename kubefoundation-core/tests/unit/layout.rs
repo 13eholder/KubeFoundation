@@ -16,7 +16,7 @@ fn sample_l() -> LRecord {
 }
 
 #[test]
-fn golden_l_record_bytes() {
+fn test_l_record_bytes() {
     let bytes = sample_l().encode();
     assert_eq!(bytes.len(), 56);
     let expected = {
@@ -35,7 +35,7 @@ fn golden_l_record_bytes() {
 }
 
 #[test]
-fn golden_l_mutation_param_is_60_bytes_with_offset_two() {
+fn test_l_mutation_param() {
     let param = sample_l().encode_versionstamped_param();
     assert_eq!(param.len(), 60);
     assert_eq!(&param[2..12], &[0xFF; 10]);
@@ -43,7 +43,7 @@ fn golden_l_mutation_param_is_60_bytes_with_offset_two() {
 }
 
 #[test]
-fn golden_v_header_bytes() {
+fn test_v_header_bytes() {
     let h = VHeader {
         chunks: 2,
         raw_len: 1025,
@@ -66,7 +66,7 @@ fn golden_v_header_bytes() {
 }
 
 #[test]
-fn golden_c_record_bytes() {
+fn test_c_record_bytes() {
     let c = CRecord {
         op: OP_PUT,
         prev_tombstone: true,
@@ -84,7 +84,7 @@ fn golden_c_record_bytes() {
 }
 
 #[test]
-fn layout_keys_share_prefix_and_order() {
+fn test_layout_keys() {
     let l = Layout::new(b"\x01PRE".to_vec());
     let l1 = l.l_key(b"k");
     assert_eq!(&l1[..4], b"\x01PRE");
@@ -95,7 +95,7 @@ fn layout_keys_share_prefix_and_order() {
 }
 
 #[test]
-fn v_key_roundtrip_with_complete_versionstamp() {
+fn test_v_key_roundtrip() {
     let l = Layout::new(b"PRE".to_vec());
     let vs = Versionstamp::complete([7; 10], 0);
     let key = l.v_key(b"/registry/pods/x", vs.clone(), 0);
@@ -106,20 +106,17 @@ fn v_key_roundtrip_with_complete_versionstamp() {
 }
 
 #[test]
-fn v_param_places_placeholder_and_offset_suffix() {
+fn test_v_param() {
     let l = Layout::new(b"PRE".to_vec());
     let param = l.v_versionstamped_param(b"key", 2);
     let offset = u32::from_le_bytes(param[param.len() - 4..].try_into().unwrap()) as usize;
+    assert_eq!(offset, 11);
     assert_eq!(&param[offset..offset + 10], &[0xFF; 10]);
     assert_eq!(&param[offset + 10..offset + 12], b"\x00\x00");
-    assert_eq!(
-        u32::from_le_bytes(param[param.len() - 4..].try_into().unwrap()) as usize,
-        offset
-    );
 }
 
 #[test]
-fn l_decode_rejects_corruption() {
+fn test_l_decode_corrupt() {
     let mut b = sample_l().encode();
     b[0] = 3;
     assert!(LRecord::decode(&b).is_err());
@@ -141,7 +138,7 @@ fn l_decode_rejects_corruption() {
 }
 
 #[test]
-fn v_header_rejects_corruption() {
+fn test_v_header_corrupt() {
     let mut h = VHeader {
         chunks: 1,
         raw_len: 0,
@@ -169,26 +166,21 @@ fn v_header_rejects_corruption() {
 }
 
 #[test]
-fn fnv1a32_reference_values() {
+fn test_fnv1a32() {
     assert_eq!(fnv1a32(b""), 0x811C_9DC5);
     assert_eq!(fnv1a32(b"a"), 0xE40C_292C);
-    assert_eq!(
-        fnv1a32(b"/registry/pods/pod-1"),
-        fnv1a32(b"/registry/pods/pod-1")
-    );
+    assert_eq!(fnv1a32(b"some-key"), 0x5193_6373);
     assert_ne!(fnv1a32(b"foo"), fnv1a32(b"bar"));
 }
 
 #[test]
-fn shard_uses_high_bits() {
-    let h = fnv1a32(b"some-key");
-    assert_eq!(counter_shard(b"some-key"), ((h >> 16) % 64) as i64);
-    assert!((0..64).contains(&counter_shard(b"some-key")));
-    assert!((0..128).contains(&c_bucket(b"some-key")));
+fn test_shard() {
+    assert_eq!(counter_shard(b"some-key"), 19);
+    assert_eq!(c_bucket(b"some-key"), 115);
 }
 
 #[test]
-fn prefix_end_etcd_semantics() {
+fn test_prefix_end() {
     match prefix_end(b"abc") {
         PrefixEnd::At(e) => assert_eq!(e, Bytes::from_static(b"abd")),
         _ => panic!(),
@@ -208,13 +200,13 @@ fn prefix_end_etcd_semantics() {
 }
 
 #[test]
-fn continue_key_appends_zero() {
+fn test_continue_key() {
     assert_eq!(continue_key(b"ab"), Bytes::from_static(b"ab\x00"));
     assert_eq!(continue_key(b""), Bytes::from_static(b"\x00"));
 }
 
 #[test]
-fn ensure_key_size_enforces_encoded_limit() {
+fn test_key_size_limit() {
     assert!(ensure_key_size(&vec![0u8; MAX_KEY_BYTES]).is_ok());
     assert!(ensure_key_size(&vec![0u8; MAX_KEY_BYTES + 1]).is_err());
 }

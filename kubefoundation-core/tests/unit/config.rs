@@ -9,21 +9,18 @@ fn yaml(body: &str) -> String {
 }
 
 #[test]
-fn loads_all_keys() {
+fn test_config_load() {
     let cfg = Config::load(&yaml(&format!("list:\n  maxResponseBytes: {MIN}\n"))).unwrap();
     assert_eq!(cfg.listen_client.to_string(), "127.0.0.1:12379");
     assert_eq!(cfg.cluster_file, "var/fdb.cluster");
     assert_eq!(cfg.max_response_bytes, MIN);
-}
 
-#[test]
-fn max_response_defaults() {
     let cfg = Config::load(&yaml("")).unwrap();
     assert_eq!(cfg.max_response_bytes, DEFAULT_MAX_RESPONSE_BYTES);
 }
 
 #[test]
-fn unknown_keys_rejected() {
+fn test_unknown_key() {
     assert!(Config::load(&yaml("extra: 1\n")).is_err());
     assert!(
         Config::load(&yaml(
@@ -34,7 +31,7 @@ fn unknown_keys_rejected() {
 }
 
 #[test]
-fn validation_rejects_bad_values() {
+fn test_invalid_values() {
     assert!(Config::load(&yaml(&format!("list:\n  maxResponseBytes: {}\n", MIN - 1))).is_err());
     let text = "listen:\n  client: 127.0.0.1:12379\nfdb:\n  clusterFile: \"\"\nlist: {}\n";
     assert!(Config::load(text).is_err());

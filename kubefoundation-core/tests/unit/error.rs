@@ -6,7 +6,7 @@ fn msg(e: &Error) -> String {
 }
 
 #[test]
-fn error_messages_are_byte_exact() {
+fn test_error_message() {
     assert_eq!(
         msg(&Error::Compacted),
         "etcdserver: mvcc: required revision has been compacted"
@@ -27,7 +27,7 @@ fn error_messages_are_byte_exact() {
 }
 
 #[test]
-fn error_codes_match_table() {
+fn test_error_code() {
     assert_eq!(Error::Compacted.to_status().code(), Code::OutOfRange);
     assert_eq!(Error::FutureRevision.to_status().code(), Code::OutOfRange);
     assert_eq!(
@@ -55,7 +55,7 @@ fn error_codes_match_table() {
 }
 
 #[test]
-fn data_loss_hides_key_bytes() {
+fn test_data_loss_redacts_key() {
     let e = Error::data_loss("bad record", b"/registry/pods/secret-name");
     let status = e.to_status();
     let s = status.message();
