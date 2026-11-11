@@ -1,7 +1,8 @@
 use crate::error::Error;
-use crate::fdb::{Attempt, Resolution};
-use crate::layout::M_COMPACT_REV;
-use crate::store::{Store, read_m, read_m_tracked};
+use crate::fdb::{Attempt, Read, Resolution};
+use crate::layout::Meta;
+use crate::rev::CommitVersion;
+use crate::store::{Store, read_meta_required};
 
 impl Store {
     pub async fn compact(&self, revision: i64) -> Result<i64, Error> {
@@ -16,11 +17,10 @@ impl Store {
                     Box::pin(async move {
                         let layout = &store.layout;
                         let codec = store.codec;
-                        let rv = tx.get_read_version().await.map_err(Error::from)?;
+                        let rv = tx.read_version().await?;
                         let current = codec.read_upper(rv)?;
-                        let compact_cur = read_m_tracked(tx, layout, M_COMPACT_REV)
-                            .await?
-                            .ok_or_else(|| Error::data_loss("missing compact_rev", b""))?;
+                        let compact_cur =
+                            read_meta_required(tx, layout, Meta::CompactRev, Read::Tracked).await?;
                         if revision > current {
                             return Err(Error::FutureRevision);
                         }
@@ -30,7 +30,9 @@ impl Store {
                             }
                             return Err(Error::Compacted);
                         }
-                        tx.set(&layout.m_key(M_COMPACT_REV), &revision.to_le_bytes());
+                        let mut writes = Vec::new();
+                        layout.set_meta(&mut writes, Meta::CompactRev, revision);
+                        tx.stage(&writes);
                         *advanced = true;
                         Ok(Attempt::Commit {
                             attempt_read_version: rv,
@@ -40,11 +42,11 @@ impl Store {
                 },
                 |tx, _rv, (store, revision, _advanced)| {
                     Box::pin(async move {
-                        let compact_now = read_m(tx, &store.layout, M_COMPACT_REV)
-                            .await?
-                            .ok_or_else(|| Error::data_loss("missing compact_rev", b""))?;
+                        let compact_now =
+                            read_meta_required(tx, &store.layout, Meta::CompactRev, Read::Snapshot)
+                                .await?;
                         if compact_now >= *revision {
-                            Ok(Resolution::Committed([0; 10]))
+                            Ok(Resolution::Committed(CommitVersion::ZERO))
                         } else {
                             Ok(Resolution::NotCommitted)
                         }

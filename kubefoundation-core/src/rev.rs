@@ -1,31 +1,31 @@
+use serde::{Deserialize, Serialize};
+
 use crate::error::Error;
 
 pub const COMMIT_VERSION_LEN: usize = 10;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct CommitVersion {
-    pub cv: i64,
-    pub batch: u16,
-}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct CommitVersion([u8; COMMIT_VERSION_LEN]);
 
 impl CommitVersion {
+    pub const ZERO: Self = Self([0; COMMIT_VERSION_LEN]);
+    pub const PLACEHOLDER: Self = Self([0xFF; COMMIT_VERSION_LEN]);
+
     pub fn from_vs10(vs: &[u8; COMMIT_VERSION_LEN]) -> Self {
-        let mut cv = [0u8; 8];
-        cv.copy_from_slice(&vs[0..8]);
-        let batch = u16::from_be_bytes([vs[8], vs[9]]);
-        Self {
-            cv: i64::from_be_bytes(cv),
-            batch,
-        }
+        Self(*vs)
     }
 
-    pub fn from_versionstamp(vs: &foundationdb::tuple::Versionstamp) -> Result<Self, Error> {
-        if vs.user_version() != 0 {
-            return Err(Error::data_loss("versionstamp user_version nonzero", &[]));
-        }
-        let mut vs10 = [0u8; COMMIT_VERSION_LEN];
-        vs10.copy_from_slice(vs.transaction_version());
-        Ok(Self::from_vs10(&vs10))
+    pub fn as_vs10(&self) -> &[u8; COMMIT_VERSION_LEN] {
+        &self.0
+    }
+
+    pub fn cv(&self) -> i64 {
+        i64::from_be_bytes(self.0[..8].try_into().expect("commit version is 8 bytes"))
+    }
+
+    pub fn batch(&self) -> u16 {
+        u16::from_be_bytes(self.0[8..].try_into().expect("batch is 2 bytes"))
     }
 }
 
@@ -51,12 +51,11 @@ impl RevisionCodec {
         i64::try_from(rev).map_err(|_| Error::data_loss("revision space exhausted", &[]))
     }
 
-    pub fn from_commit(&self, vs: &[u8; COMMIT_VERSION_LEN]) -> Result<i64, Error> {
-        let v = CommitVersion::from_vs10(vs);
-        self.shift(v.cv, v.batch)
+    pub fn from_commit(&self, cv: CommitVersion) -> Result<i64, Error> {
+        self.shift(cv.cv(), cv.batch())
     }
 
-    pub fn versionstamp(&self, revision: i64) -> Result<foundationdb::tuple::Versionstamp, Error> {
+    pub fn versionstamp(&self, revision: i64) -> Result<CommitVersion, Error> {
         if revision < 0 {
             return Err(Error::Invalid("revision must not be negative"));
         }
@@ -67,7 +66,7 @@ impl RevisionCodec {
         let mut vs = [0u8; COMMIT_VERSION_LEN];
         vs[..8].copy_from_slice(&cv.to_be_bytes());
         vs[8..].copy_from_slice(&(revision as u16).to_be_bytes());
-        Ok(foundationdb::tuple::Versionstamp::complete(vs, 0))
+        Ok(CommitVersion::from_vs10(&vs))
     }
 
     pub fn read_upper(&self, rv: i64) -> Result<i64, Error> {

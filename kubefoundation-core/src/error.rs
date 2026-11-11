@@ -1,5 +1,7 @@
 use tonic::Status;
 
+pub(crate) const COMMIT_UNKNOWN_CODE: i32 = 1031;
+
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error("etcdserver: mvcc: required revision has been compacted")]
@@ -61,7 +63,7 @@ impl Error {
 impl From<foundationdb::FdbError> for Error {
     fn from(e: foundationdb::FdbError) -> Self {
         match e.code() {
-            1031 => Error::Timeout,
+            COMMIT_UNKNOWN_CODE => Error::Timeout,
             _ => Error::Fdb(e),
         }
     }

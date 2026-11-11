@@ -36,7 +36,6 @@ impl ValueLayout {
 
 pub struct ChunkAssembly {
     layout: ValueLayout,
-    next: usize,
     buffer: BytesMut,
 }
 
@@ -44,25 +43,16 @@ impl ChunkAssembly {
     pub fn new(layout: ValueLayout) -> Self {
         Self {
             layout,
-            next: 0,
             buffer: BytesMut::with_capacity(layout.raw_len),
         }
     }
 
-    pub fn push(&mut self, chunk: usize, payload: &[u8]) -> Result<(), Error> {
-        if chunk != self.next || chunk >= self.layout.chunks {
-            return Err(Error::data_loss("chunk index mismatch", &[]));
-        }
-        if payload.len() != self.layout.payload_len(chunk) {
-            return Err(Error::data_loss("chunk length mismatch", &[]));
-        }
+    pub fn push(&mut self, payload: &[u8]) {
         self.buffer.extend_from_slice(payload);
-        self.next += 1;
-        Ok(())
     }
 
     pub fn finish(self) -> Result<Bytes, Error> {
-        if self.next != self.layout.chunks || self.buffer.len() != self.layout.raw_len {
+        if self.buffer.len() != self.layout.raw_len {
             return Err(Error::data_loss("missing chunk", &[]));
         }
         Ok(self.buffer.freeze())

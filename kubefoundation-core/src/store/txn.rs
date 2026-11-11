@@ -1,75 +1,63 @@
 use bytes::Bytes;
-use foundationdb::{RangeOption, Transaction};
 
 use crate::command::{CasTxn, Compare, KeyValue, Mutation, TxnOutcome};
 use crate::error::Error;
-use crate::fdb::{Attempt, Resolution};
-use crate::layout::{LRecord, Layout, M_COMPACT_REV, V_HEADER_LEN, VHeader};
+use crate::fdb::{Attempt, Read, Resolution, Tx};
+use crate::layout::{LRecord, Layout, Meta, VHeader, continue_key};
 use crate::rev::RevisionCodec;
-use crate::store::mutate::{check_write_bytes, stage_delete, stage_put};
-use crate::store::range::read_value_at;
-use crate::store::{Store, new_req_id, read_m};
-use crate::value;
+use crate::store::range::read_value;
+use crate::store::{MAX_WRITE_TX_BYTES, SCAN_BATCH, Store, new_req_id, read_meta_required};
 
 pub(super) async fn resolve_unknown(
-    tx: &Transaction,
+    tx: &Tx<'_>,
     layout: &Layout,
     codec: RevisionCodec,
     key: &Bytes,
     req_id: &[u8; 16],
     attempt_read_version: i64,
 ) -> Result<Resolution, Error> {
-    let raw = tx
-        .get(&layout.l_key(key), true)
-        .await
-        .map_err(Error::from)?;
+    let raw = tx.get(&layout.l_key(key), Read::Snapshot).await?;
     if let Some(bytes) = raw {
         let rec = LRecord::decode(&bytes)?;
         if rec.req_id == *req_id {
             return Ok(Resolution::Committed(rec.mod_commit));
         }
     }
-    let (begin, stop) = layout.v_after_bound(key, attempt_read_version);
-    let mut end = stop;
+    let (mut begin, stop) = layout.v_after_bound(key, attempt_read_version);
     loop {
-        let opt = RangeOption {
-            mode: foundationdb::options::StreamingMode::WantAll,
-            ..RangeOption::from((begin.clone(), end)).rev()
-        };
-        let kvs = tx.get_range(&opt, 1, true).await.map_err(Error::from)?;
+        let batch = tx
+            .range((begin.clone(), stop.clone()), Some(SCAN_BATCH), false)
+            .await?;
         let mut last_key: Option<Vec<u8>> = None;
-        for kv in kvs.iter() {
-            last_key = Some(kv.key().to_vec());
-            let (_, vs, chunk) = layout.unpack_v_key(kv.key())?;
+        for (k, v) in batch.iter() {
+            last_key = Some(k.to_vec());
+            let (_, cv, chunk) = layout.unpack_v_key(k)?;
             if chunk != 0 {
                 continue;
             }
-            let raw = kv.value();
-            if raw.len() < V_HEADER_LEN {
-                return Err(Error::data_loss("short chunk0", key));
-            }
-            let header = VHeader::decode(raw)?;
+            let (header, _) = VHeader::split_chunk0(v)?;
             if header.req_id == *req_id {
-                let mut vs10 = [0u8; 10];
-                vs10.copy_from_slice(vs.transaction_version());
-                return Ok(Resolution::Committed(vs10));
+                return Ok(Resolution::Committed(cv));
             }
         }
-        match (kvs.more(), last_key) {
-            (true, Some(k)) => {
-                end = k;
-            }
+        match (batch.more(), last_key) {
+            (true, Some(k)) => begin = continue_key(&k).to_vec(),
             _ => break,
         }
     }
-    let compact = read_m(tx, layout, M_COMPACT_REV)
-        .await?
-        .ok_or_else(|| Error::data_loss("missing compact_rev", key))?;
+    let compact = read_meta_required(tx, layout, Meta::CompactRev, Read::Snapshot).await?;
     if compact <= codec.read_upper(attempt_read_version)? {
         Ok(Resolution::NotCommitted)
     } else {
         Err(Error::CommitUnknown)
     }
+}
+
+pub(super) fn check_write_size(writes: &[crate::fdb::Mutation]) -> Result<(), Error> {
+    if writes.iter().map(|w| w.size()).sum::<usize>() > MAX_WRITE_TX_BYTES {
+        return Err(Error::RequestTooLarge);
+    }
+    Ok(())
 }
 
 impl Store {
@@ -90,15 +78,12 @@ impl Store {
                         let key = &txn.key;
                         let layout = &store.layout;
                         let codec = store.codec;
-                        let rv = tx.get_read_version().await.map_err(Error::from)?;
-                        let raw = tx
-                            .get(&layout.l_key(key), false)
-                            .await
-                            .map_err(Error::from)?;
-                        let l = raw.as_ref().map(|b| LRecord::decode(b)).transpose()?;
+                        let rv = tx.read_version().await?;
+                        let raw = tx.get(&layout.l_key(key), Read::Tracked).await?;
+                        let l = raw.as_deref().map(LRecord::decode).transpose()?;
                         let live = l.as_ref().is_some_and(|rec| !rec.tombstone);
                         let cur_mod = match &l {
-                            Some(rec) if !rec.tombstone => codec.from_commit(&rec.mod_commit)?,
+                            Some(rec) if !rec.tombstone => codec.from_commit(rec.mod_commit)?,
                             _ => 0,
                         };
                         let cur_ver = if live { l.as_ref().unwrap().version } else { 0 };
@@ -109,20 +94,16 @@ impl Store {
                         if !matched {
                             let else_kv = if txn.get_on_failure && live {
                                 let rec = l.as_ref().unwrap();
-                                let mod_rev = codec.from_commit(&rec.mod_commit)?;
-                                let plan = value::plan(rec.raw_len as usize)?;
-                                let value =
-                                    read_value_at(tx, layout, key, rec.mod_commit, plan).await?;
+                                let visible = rec.live_view(codec)?.ok_or_else(|| {
+                                    Error::data_loss("live record without view", key)
+                                })?;
+                                let value = read_value(tx, layout, key, &visible, None).await?;
                                 Some(KeyValue {
                                     key: key.clone(),
                                     value,
-                                    mod_revision: mod_rev,
-                                    create_revision: if rec.create_self {
-                                        mod_rev
-                                    } else {
-                                        rec.create_rev
-                                    },
-                                    version: rec.version,
+                                    mod_revision: visible.mod_rev,
+                                    create_revision: visible.create_rev,
+                                    version: visible.version,
                                     lease: 0,
                                 })
                             } else {
@@ -143,13 +124,16 @@ impl Store {
                                 else_kv: None,
                             })),
                             Mutation::Delete => {
-                                stage_delete(tx, layout, key, req_id, l.as_ref().unwrap())?;
+                                let writes =
+                                    layout.stage_delete(key, req_id, l.as_ref().unwrap())?;
+                                check_write_size(&writes)?;
+                                tx.stage(&writes);
                                 Ok(Attempt::Commit {
                                     attempt_read_version: rv,
-                                    finish: Box::new(move |vs| {
+                                    finish: Box::new(move |cv| {
                                         Ok(TxnOutcome {
                                             succeeded: true,
-                                            revision: codec.from_commit(vs)?,
+                                            revision: codec.from_commit(cv)?,
                                             deleted: 1,
                                             else_kv: None,
                                         })
@@ -157,14 +141,16 @@ impl Store {
                                 })
                             }
                             Mutation::Put { value } => {
-                                check_write_bytes(layout, key, value.len())?;
-                                stage_put(tx, layout, key, value, req_id, codec, l.as_ref())?;
+                                let writes =
+                                    layout.stage_put(key, value, req_id, l.as_ref(), codec)?;
+                                check_write_size(&writes)?;
+                                tx.stage(&writes);
                                 Ok(Attempt::Commit {
                                     attempt_read_version: rv,
-                                    finish: Box::new(move |vs| {
+                                    finish: Box::new(move |cv| {
                                         Ok(TxnOutcome {
                                             succeeded: true,
-                                            revision: codec.from_commit(vs)?,
+                                            revision: codec.from_commit(cv)?,
                                             deleted: 0,
                                             else_kv: None,
                                         })

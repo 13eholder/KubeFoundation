@@ -5,7 +5,7 @@ use tokio::join;
 
 use crate::command::{CasTxn, Compare, Mutation, RangeQuery};
 use crate::error::Error;
-use crate::fdb::{Resolution, TxRunner};
+use crate::fdb::{Resolution, Tx, TxRunner};
 use crate::store::txn::resolve_unknown;
 use crate::store::{Store, StoreOptions};
 use crate::value::MAX_VALUE_BYTES;
@@ -499,6 +499,7 @@ async fn test_resolve_unknown() {
     let rev1 = out.revision;
 
     let tx = db.create_trx().unwrap();
+    let tx = Tx::new(&tx);
     match resolve_unknown(
         &tx,
         store.layout(),
@@ -510,7 +511,7 @@ async fn test_resolve_unknown() {
     .await
     .unwrap()
     {
-        Resolution::Committed(vs) => assert_eq!(store.codec().from_commit(&vs).unwrap(), rev1),
+        Resolution::Committed(vs) => assert_eq!(store.codec().from_commit(vs).unwrap(), rev1),
         other => panic!("expected committed, got {other:?}"),
     }
 
@@ -521,6 +522,7 @@ async fn test_resolve_unknown() {
         .unwrap();
 
     let tx = db.create_trx().unwrap();
+    let tx = Tx::new(&tx);
     match resolve_unknown(
         &tx,
         store.layout(),
@@ -532,11 +534,12 @@ async fn test_resolve_unknown() {
     .await
     .unwrap()
     {
-        Resolution::Committed(vs) => assert_eq!(store.codec().from_commit(&vs).unwrap(), rev1),
+        Resolution::Committed(vs) => assert_eq!(store.codec().from_commit(vs).unwrap(), rev1),
         other => panic!("expected committed via V scan, got {other:?}"),
     }
 
     let tx = db.create_trx().unwrap();
+    let tx = Tx::new(&tx);
     match resolve_unknown(
         &tx,
         store.layout(),

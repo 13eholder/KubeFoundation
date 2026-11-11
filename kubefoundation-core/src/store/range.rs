@@ -1,135 +1,111 @@
 use bytes::Bytes;
-use foundationdb::options::StreamingMode;
-use foundationdb::{RangeOption, Transaction};
 use tokio::time::{Instant, timeout_at};
 
 use crate::command::{KeyValue, RangeQuery, RangeResult};
 use crate::error::Error;
-use crate::fdb::{OP_BUDGET, Step};
-use crate::layout::{LRecord, Layout, M_COMPACT_REV, V_HEADER_LEN, VHeader, continue_key};
+use crate::fdb::{OP_BUDGET, Read, Step, Tx};
+use crate::layout::{Layout, Meta, Visible, continue_key};
 use crate::rev::RevisionCodec;
 use crate::store::counter::fast_path_resource;
-use crate::store::{SCAN_BATCH, Store, read_m};
-use crate::value::{self, ChunkAssembly, ValueLayout};
+use crate::store::{SCAN_BATCH, Store, read_meta_required};
+use crate::value::ChunkAssembly;
 
 const KV_OVERHEAD: usize = 64;
 
-struct VisibleAt {
-    mod_rev: i64,
-    create_rev: i64,
-    version: i64,
-    vs: [u8; 10],
-    plan: ValueLayout,
+struct VisibleRead {
+    visible: Visible,
+    chunk0: Option<Bytes>,
 }
 
-pub(super) async fn read_value_at(
-    tx: &Transaction,
+pub(super) async fn read_value(
+    tx: &Tx<'_>,
     layout: &Layout,
     key: &Bytes,
-    vs: [u8; 10],
-    plan: ValueLayout,
+    visible: &Visible,
+    chunk0: Option<Bytes>,
 ) -> Result<Bytes, Error> {
-    let vs_full = foundationdb::tuple::Versionstamp::complete(vs, 0);
-    let (mut cursor, stop) = layout.v_version_range(key, vs_full.clone());
-    let mut assembly = ChunkAssembly::new(plan);
-    loop {
-        let opt = RangeOption {
-            limit: Some(plan.chunks),
-            mode: StreamingMode::WantAll,
-            ..RangeOption::from((cursor.as_slice(), stop.as_slice()))
+    if visible.plan.chunks == 1 {
+        let raw = match chunk0 {
+            Some(raw) => raw,
+            None => tx
+                .get(&layout.v_key(key, visible.commit, 0), Read::Snapshot)
+                .await?
+                .ok_or_else(|| Error::data_loss("missing chunk0", key))?,
         };
-        let kvs = tx.get_range(&opt, 1, true).await.map_err(Error::from)?;
-        if kvs.is_empty() {
+        return Ok(Bytes::copy_from_slice(Layout::chunk0_payload(&raw)?));
+    }
+    let mut assembly = ChunkAssembly::new(visible.plan);
+    let mut start = 0;
+    if let Some(raw) = chunk0 {
+        assembly.push(Layout::chunk0_payload(&raw)?);
+        start = 1;
+    }
+    let (mut cursor, stop) = layout.v_chunks_range(key, visible.commit, start as i64);
+    loop {
+        let batch = tx
+            .range(
+                (cursor, stop.clone()),
+                Some(visible.plan.chunks - start),
+                false,
+            )
+            .await?;
+        if batch.is_empty() {
             break;
         }
-        for kv in kvs.iter() {
-            let (_, parsed_vs, chunk) = layout.unpack_v_key(kv.key())?;
-            if parsed_vs != vs_full {
-                return Err(Error::data_loss("value chunk version mismatch", key));
-            }
-            let chunk = usize::try_from(chunk)
-                .map_err(|_| Error::data_loss("negative chunk index", key))?;
-            let raw = kv.value();
-            let payload = if chunk == 0 {
-                raw.get(V_HEADER_LEN..)
-                    .ok_or_else(|| Error::data_loss("short chunk0", key))?
-            } else {
-                raw
-            };
-            assembly.push(chunk, payload)?;
+        for (k, v) in batch.iter() {
+            layout.push_value_chunk(&mut assembly, k, v)?;
         }
-        if !kvs.more() {
+        if !batch.more() {
             break;
         }
-        cursor = continue_key(kvs.iter().last().unwrap().key()).to_vec();
+        cursor = continue_key(
+            batch
+                .last_key()
+                .ok_or_else(|| Error::data_loss("empty value batch", key))?,
+        )
+        .to_vec();
     }
     assembly.finish()
 }
 
 async fn historical_visible_at(
-    tx: &Transaction,
+    tx: &Tx<'_>,
     layout: &Layout,
     codec: RevisionCodec,
     key: &Bytes,
     r: i64,
-) -> Result<Option<VisibleAt>, Error> {
+) -> Result<Option<VisibleRead>, Error> {
     let (begin, _) = layout.v_range(key);
     let (_, end) = layout.v_version_range(key, codec.versionstamp(r)?);
-    let opt = RangeOption {
-        limit: Some(1),
-        mode: StreamingMode::WantAll,
-        ..RangeOption::from((begin, end)).rev()
-    };
-    let kvs = tx.get_range(&opt, 1, true).await.map_err(Error::from)?;
-    let Some(kv) = kvs.iter().next() else {
+    let batch = tx.range((begin, end), Some(1), true).await?;
+    let Some((k, _)) = batch.iter().next() else {
         return Ok(None);
     };
-    let (_, vs, _) = layout.unpack_v_key(kv.key())?;
+    let (_, cv, _) = layout.unpack_v_key(k)?;
     let raw = tx
-        .get(&layout.v_key(key, vs.clone(), 0), true)
+        .get(&layout.v_key(key, cv, 0), Read::Snapshot)
         .await?
         .ok_or_else(|| Error::data_loss("missing chunk0", key))?;
-    let header = VHeader::decode(&raw)?;
-    if header.version == 0 {
-        return Ok(None);
-    }
-    let mut vs10 = [0u8; 10];
-    vs10.copy_from_slice(vs.transaction_version());
-    let rev = codec.from_commit(&vs10)?;
-    let create_rev = if header.create_self {
-        rev
-    } else {
-        header.create_rev
-    };
-    Ok(Some(VisibleAt {
-        mod_rev: rev,
-        create_rev,
-        version: header.version,
-        vs: vs10,
-        plan: value::plan(header.raw_len as usize)?,
+    let visible = Layout::header_view(&raw, cv, codec)?;
+    Ok(visible.map(|visible| VisibleRead {
+        visible,
+        chunk0: Some(raw),
     }))
 }
 
 async fn visible_at(
-    tx: &Transaction,
+    tx: &Tx<'_>,
     layout: &Layout,
     codec: RevisionCodec,
     key: &Bytes,
-    l: &LRecord,
+    l: &crate::layout::LRecord,
     r: i64,
-) -> Result<Option<VisibleAt>, Error> {
-    let l_rev = codec.from_commit(&l.mod_commit)?;
+) -> Result<Option<VisibleRead>, Error> {
+    let l_rev = codec.from_commit(l.mod_commit)?;
     if l_rev <= r {
-        if l.tombstone {
-            return Ok(None);
-        }
-        let create_rev = if l.create_self { l_rev } else { l.create_rev };
-        Ok(Some(VisibleAt {
-            mod_rev: l_rev,
-            create_rev,
-            version: l.version,
-            vs: l.mod_commit,
-            plan: value::plan(l.raw_len as usize)?,
+        Ok(l.live_view(codec)?.map(|visible| VisibleRead {
+            visible,
+            chunk0: None,
         }))
     } else {
         historical_visible_at(tx, layout, codec, key, r).await
@@ -165,28 +141,17 @@ impl Store {
                 deadline,
                 |tx, (store, resource, bounds)| {
                     Box::pin(async move {
-                        let rv = tx.get_read_version().await.map_err(Error::from)?;
-                        let opt = RangeOption {
-                            mode: StreamingMode::WantAll,
-                            ..RangeOption::from((bounds.0.as_slice(), bounds.1.as_slice()))
-                        };
-                        let kvs = tx.get_range(&opt, 1, true).await.map_err(Error::from)?;
-                        if kvs.more() {
+                        let rv = tx.read_version().await?;
+                        let batch = tx.range(bounds.clone(), None, false).await?;
+                        if batch.more() {
                             return Err(Error::data_loss(
                                 "counter shard scan truncated",
                                 resource.as_bytes(),
                             ));
                         }
                         let mut sum = 0i64;
-                        for kv in kvs.iter() {
-                            let raw = kv.value();
-                            if raw.len() != 8 {
-                                return Err(Error::data_loss(
-                                    "bad counter value",
-                                    resource.as_bytes(),
-                                ));
-                            }
-                            sum += i64::from_le_bytes(raw.try_into().unwrap());
+                        for (_, value) in batch.iter() {
+                            sum += Layout::decode_counter(value)?;
                         }
                         Ok(Step::Done(RangeResult {
                             kvs: vec![],
@@ -230,7 +195,7 @@ impl Store {
                     Box::pin(async move {
                         let layout = &store.layout;
                         let codec = store.codec;
-                        let rv = tx.get_read_version().await.map_err(Error::from)?;
+                        let rv = tx.read_version().await?;
                         if st.header_rev.is_none() {
                             st.header_rev = Some(codec.read_upper(rv)?);
                         }
@@ -246,9 +211,13 @@ impl Store {
                                 } else {
                                     current
                                 };
-                                let compact = read_m(tx, layout, M_COMPACT_REV)
-                                    .await?
-                                    .ok_or_else(|| Error::data_loss("missing compact_rev", b""))?;
+                                let compact = read_meta_required(
+                                    tx,
+                                    layout,
+                                    Meta::CompactRev,
+                                    Read::Snapshot,
+                                )
+                                .await?;
                                 if query.revision > 0 && resolved < compact {
                                     return Err(Error::Compacted);
                                 }
@@ -256,20 +225,19 @@ impl Store {
                                 resolved
                             }
                         };
-                        let opt = RangeOption {
-                            limit: Some(SCAN_BATCH),
-                            mode: StreamingMode::WantAll,
-                            ..RangeOption::from((st.cursor.as_slice(), stop.as_slice()))
-                        };
-                        let batch = tx.get_range(&opt, 1, true).await.map_err(Error::from)?;
+                        let batch = tx
+                            .range((st.cursor.clone(), stop.clone()), Some(SCAN_BATCH), false)
+                            .await?;
                         let mut batch_kvs: Vec<KeyValue> = vec![];
                         let mut batch_count = 0i64;
                         let mut batch_bytes = 0usize;
                         let mut index = 0;
                         while index < batch.len() {
-                            let l = LRecord::decode(batch[index].value())?;
-                            let key = layout.unpack_l_key(batch[index].key())?;
+                            let (k, v) = batch
+                                .get(index)
+                                .ok_or_else(|| Error::data_loss("bad batch index", b""))?;
                             index += 1;
+                            let (key, l) = layout.decode_l(k, v)?;
                             if let Some(info) =
                                 visible_at(tx, layout, codec, &key, &l, read_r).await?
                             {
@@ -281,7 +249,8 @@ impl Store {
                                     let value = if query.keys_only {
                                         Bytes::new()
                                     } else {
-                                        read_value_at(tx, layout, &key, info.vs, info.plan).await?
+                                        read_value(tx, layout, &key, &info.visible, info.chunk0)
+                                            .await?
                                     };
                                     batch_bytes += key.len() + value.len() + KV_OVERHEAD;
                                     if st.bytes_estimate + batch_bytes > store.max_response_bytes {
@@ -290,19 +259,19 @@ impl Store {
                                     batch_kvs.push(KeyValue {
                                         key,
                                         value,
-                                        mod_revision: info.mod_rev,
-                                        create_revision: info.create_rev,
-                                        version: info.version,
+                                        mod_revision: info.visible.mod_rev,
+                                        create_revision: info.visible.create_rev,
+                                        version: info.visible.version,
                                         lease: 0,
                                     });
                                 }
                             }
                         }
                         if batch.more() {
-                            let last = batch.iter().last().ok_or_else(|| {
+                            let last = batch.last_key().ok_or_else(|| {
                                 Error::data_loss("empty scan batch with more", b"")
                             })?;
-                            st.cursor = continue_key(last.key()).to_vec();
+                            st.cursor = continue_key(last).to_vec();
                         }
                         st.count += batch_count;
                         st.bytes_estimate += batch_bytes;

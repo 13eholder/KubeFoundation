@@ -1,6 +1,5 @@
 mod compact;
 mod counter;
-mod mutate;
 mod range;
 mod txn;
 
@@ -8,20 +7,13 @@ mod txn;
 #[path = "../tests/integrate/fdb.rs"]
 mod fdb_tests;
 
-pub use counter::{fast_path_resource, resource_of};
-use foundationdb::directory::{Directory, DirectoryLayer, DirectoryOutput};
-use foundationdb::options::StreamingMode;
-use foundationdb::{Database, RangeOption, Transaction};
-pub use mutate::{check_write_bytes, estimate_write_bytes};
+pub use counter::fast_path_resource;
 use tokio::sync::Semaphore;
-use tokio::time::Instant;
 
 use crate::config::Config;
 use crate::error::Error;
-use crate::fdb::{Attempt, OP_BUDGET, Resolution, Step, TxRunner};
-use crate::layout::{
-    Layout, M_BASE, M_CLUSTER_ID, M_COMPACT_REV, M_MEMBER_SEQ, M_SCHEMA, SCHEMA_VERSION,
-};
+use crate::fdb::{Attempt, FdbDatabase, Read, Resolution, Tx, TxRunner, open_directory};
+use crate::layout::{Layout, Meta, SCHEMA_VERSION};
 use crate::rev::RevisionCodec;
 
 pub const SCAN_BATCH: usize = 256;
@@ -80,49 +72,33 @@ pub fn new_req_id() -> [u8; 16] {
     id
 }
 
-pub(crate) async fn read_m(
-    tx: &Transaction,
+pub(crate) async fn read_meta(
+    tx: &Tx<'_>,
     layout: &Layout,
-    name: &str,
+    name: Meta,
+    read: Read,
 ) -> Result<Option<i64>, Error> {
-    let raw = tx
-        .get(&layout.m_key(name), true)
-        .await
-        .map_err(Error::from)?;
-    raw.as_deref().map(decode_m).transpose()
+    let raw = tx.get(&layout.m_key(name), read).await?;
+    raw.as_deref().map(Layout::decode_meta).transpose()
 }
 
-pub(crate) async fn read_m_tracked(
-    tx: &Transaction,
+pub(crate) async fn read_meta_required(
+    tx: &Tx<'_>,
     layout: &Layout,
-    name: &str,
-) -> Result<Option<i64>, Error> {
-    let raw = tx
-        .get(&layout.m_key(name), false)
-        .await
-        .map_err(Error::from)?;
-    raw.as_deref().map(decode_m).transpose()
+    name: Meta,
+    read: Read,
+) -> Result<i64, Error> {
+    read_meta(tx, layout, name, read)
+        .await?
+        .ok_or_else(|| Error::data_loss(&format!("missing {}", name.name()), b""))
 }
 
-fn decode_m(bytes: &[u8]) -> Result<i64, Error> {
-    let bytes = bytes
-        .try_into()
-        .map_err(|_| Error::data_loss("bad M value length", b""))?;
-    Ok(i64::from_le_bytes(bytes))
-}
-
-async fn range_nonempty(tx: &Transaction, bounds: (Vec<u8>, Vec<u8>)) -> Result<bool, Error> {
-    let opt = RangeOption {
-        limit: Some(1),
-        mode: StreamingMode::WantAll,
-        ..RangeOption::from((bounds.0, bounds.1))
-    };
-    let values = tx.get_range(&opt, 1, true).await.map_err(Error::from)?;
-    Ok(!values.is_empty())
+async fn range_nonempty(tx: &Tx<'_>, bounds: (Vec<u8>, Vec<u8>)) -> Result<bool, Error> {
+    Ok(!tx.range(bounds, Some(1), false).await?.is_empty())
 }
 
 impl Foundation {
-    pub async fn open(config: &Config, db: Database) -> Result<Self, Error> {
+    pub async fn open(config: &Config, db: FdbDatabase) -> Result<Self, Error> {
         let runner = TxRunner::new(db);
         let store =
             Store::bootstrap(runner, &StoreOptions::default(), config.max_response_bytes).await?;
@@ -139,21 +115,10 @@ impl Store {
     ) -> Result<Self, Error> {
         let info = runner
             .write(
-                options.directory.as_slice(),
+                options.directory.clone(),
                 |tx, dir_path| {
                     Box::pin(async move {
-                        let dir = DirectoryLayer::default()
-                            .create_or_open(tx, dir_path, None, None)
-                            .await
-                            .map_err(|e| Error::Internal(format!("fdb directory open: {e:?}")))?;
-                        let prefix = match dir {
-                            DirectoryOutput::DirectorySubspace(d) => d.bytes().to_vec(),
-                            DirectoryOutput::DirectoryPartition(_) => {
-                                return Err(Error::Internal(
-                                    "directory partition unexpected".into(),
-                                ));
-                            }
-                        };
+                        let prefix = open_directory(tx, dir_path.as_slice()).await?;
                         let layout = Layout::new(prefix);
                         bootstrap_attempt(tx, &layout).await
                     })
@@ -174,16 +139,7 @@ impl Store {
 
     async fn warn_if_version_space_low(&self) {
         let codec = self.codec;
-        let done = self
-            .runner
-            .read((), Instant::now() + OP_BUDGET, |tx, _| {
-                Box::pin(async move {
-                    let rv = tx.get_read_version().await?;
-                    Ok(Step::Done(rv))
-                })
-            })
-            .await;
-        if let Ok(rv) = done
+        if let Ok(rv) = self.runner.read_version().await
             && let Ok(rev) = codec.read_upper(rv)
             && (i64::MAX as u128).saturating_sub(rev as u128) < (i64::MAX as u128) / 20
         {
@@ -212,28 +168,20 @@ impl Store {
     }
 }
 
-async fn bootstrap_attempt(
-    tx: &Transaction,
-    layout: &Layout,
-) -> Result<Attempt<BootstrapInfo>, Error> {
-    let schema = read_m_tracked(tx, layout, M_SCHEMA).await?;
+async fn bootstrap_attempt(tx: &Tx<'_>, layout: &Layout) -> Result<Attempt<BootstrapInfo>, Error> {
+    let schema = read_meta(tx, layout, Meta::Schema, Read::Tracked).await?;
     match schema {
         Some(s) if s == SCHEMA_VERSION => {
-            let base = read_m(tx, layout, M_BASE)
-                .await?
-                .ok_or_else(|| Error::data_loss("missing base", b""))?;
-            let cluster_id = read_m(tx, layout, M_CLUSTER_ID)
-                .await?
-                .ok_or_else(|| Error::data_loss("missing cluster_id", b""))?;
-            if read_m(tx, layout, M_COMPACT_REV).await?.is_none() {
-                return Err(Error::data_loss("missing compact_rev", b""));
-            }
-            let seq = read_m_tracked(tx, layout, M_MEMBER_SEQ)
-                .await?
-                .ok_or_else(|| Error::data_loss("missing member_seq", b""))?;
+            let base = read_meta_required(tx, layout, Meta::Base, Read::Snapshot).await?;
+            let cluster_id =
+                read_meta_required(tx, layout, Meta::ClusterId, Read::Snapshot).await?;
+            read_meta_required(tx, layout, Meta::CompactRev, Read::Snapshot).await?;
+            let seq = read_meta_required(tx, layout, Meta::MemberSeq, Read::Tracked).await?;
             let member_id = seq + 1;
-            tx.set(&layout.m_key(M_MEMBER_SEQ), &member_id.to_le_bytes());
-            let rv = tx.get_read_version().await.map_err(Error::from)?;
+            let mut writes = Vec::new();
+            layout.set_meta(&mut writes, Meta::MemberSeq, member_id);
+            tx.stage(&writes);
+            let rv = tx.read_version().await?;
             let layout_owned = layout.clone();
             Ok(Attempt::Commit {
                 attempt_read_version: rv,
@@ -257,13 +205,15 @@ async fn bootstrap_attempt(
                     return Err(Error::data_loss("data exists without schema", b""));
                 }
             }
-            let rv = tx.get_read_version().await.map_err(Error::from)?;
+            let rv = tx.read_version().await?;
             let cluster_id = random_nonzero_u64()?;
-            tx.set(&layout.m_key(M_SCHEMA), &SCHEMA_VERSION.to_le_bytes());
-            tx.set(&layout.m_key(M_BASE), &rv.to_le_bytes());
-            tx.set(&layout.m_key(M_COMPACT_REV), &0i64.to_le_bytes());
-            tx.set(&layout.m_key(M_CLUSTER_ID), &cluster_id.to_le_bytes());
-            tx.set(&layout.m_key(M_MEMBER_SEQ), &1i64.to_le_bytes());
+            let mut writes = Vec::new();
+            layout.set_meta(&mut writes, Meta::Schema, SCHEMA_VERSION);
+            layout.set_meta(&mut writes, Meta::Base, rv);
+            layout.set_meta(&mut writes, Meta::CompactRev, 0);
+            layout.set_meta(&mut writes, Meta::ClusterId, cluster_id as i64);
+            layout.set_meta(&mut writes, Meta::MemberSeq, 1);
+            tx.stage(&writes);
             let layout_owned = layout.clone();
             Ok(Attempt::Commit {
                 attempt_read_version: rv,

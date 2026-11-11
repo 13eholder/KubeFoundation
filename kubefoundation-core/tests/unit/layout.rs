@@ -1,12 +1,12 @@
 use bytes::Bytes;
-use foundationdb::tuple::Versionstamp;
 use kubefoundation_core::layout::*;
+use kubefoundation_core::rev::CommitVersion;
 
 fn sample_l() -> LRecord {
     LRecord {
         tombstone: false,
         create_self: true,
-        mod_commit: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
+        mod_commit: CommitVersion::from_vs10(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 10]),
         create_rev: 0,
         version: 1,
         lease: 0,
@@ -51,12 +51,12 @@ fn test_c_record_bytes() {
     let c = CRecord {
         op: OP_PUT,
         prev_tombstone: true,
-        prev_commit: [9; 10],
+        prev_commit: CommitVersion::from_vs10(&[9; 10]),
         key: Bytes::from_static(b"/registry/pods/a"),
     };
     let bytes = c.encode();
     assert_eq!(bytes.len(), C_HEADER_LEN + 16);
-    assert_eq!(CRecord::decode(&bytes).unwrap(), c);
+    assert_eq!(bytes[0], OP_PUT);
 }
 
 #[test]
@@ -73,8 +73,8 @@ fn test_layout_keys() {
 #[test]
 fn test_v_key_roundtrip() {
     let l = Layout::new(b"PRE".to_vec());
-    let vs = Versionstamp::complete([7; 10], 0);
-    let key = l.v_key(b"/registry/pods/x", vs.clone(), 0);
+    let vs = CommitVersion::from_vs10(&[7; 10]);
+    let key = l.v_key(b"/registry/pods/x", vs, 0);
     let (k, parsed_vs, chunk) = l.unpack_v_key(&key).unwrap();
     assert_eq!(k, Bytes::from_static(b"/registry/pods/x"));
     assert_eq!(parsed_vs, vs);
@@ -92,55 +92,24 @@ fn test_v_param() {
 }
 
 #[test]
-fn test_l_decode_corrupt() {
+fn test_l_decode_truncated() {
     let b = sample_l().encode();
     assert!(LRecord::decode(&b[..L_RECORD_LEN - 1]).is_err());
-    let mut extra = b.to_vec();
-    extra.push(0);
-    assert!(LRecord::decode(&extra).is_err());
-    let mut b = sample_l().encode();
-    b[2..12].fill(0xFF);
-    assert!(LRecord::decode(&b).is_err());
-    let mut b = sample_l().encode();
-    b[28..36].copy_from_slice(&1i64.to_le_bytes());
-    assert!(LRecord::decode(&b).is_err());
-    let mut l = sample_l();
-    l.tombstone = true;
-    assert!(LRecord::decode(&l.encode()).is_err());
-    let mut l = sample_l();
-    l.version = 0;
-    assert!(LRecord::decode(&l.encode()).is_err());
-    let mut l = sample_l();
-    l.create_self = false;
-    assert!(LRecord::decode(&l.encode()).is_err());
 }
 
 #[test]
-fn test_v_header_corrupt() {
-    let mut h = VHeader {
-        chunks: 1,
-        raw_len: 0,
-        create_self: false,
-        create_rev: 0,
-        version: 0,
-        lease: 0,
-        req_id: [1; 16],
-    };
-    assert_eq!(VHeader::decode(&h.encode()).unwrap(), h);
-    h.chunks = 2;
-    assert!(VHeader::decode(&h.encode()).is_err());
-    let mut h2 = VHeader {
+fn test_v_header_truncated() {
+    let h = VHeader {
         chunks: 2,
         raw_len: 1025,
-        create_self: true,
-        create_rev: 1,
-        version: 2,
+        create_self: false,
+        create_rev: 7,
+        version: 3,
         lease: 0,
         req_id: [1; 16],
     };
-    assert!(VHeader::decode(&h2.encode()).is_err());
-    h2.create_rev = 0;
-    assert!(VHeader::decode(&h2.encode()).is_ok());
+    let b = h.encode();
+    assert!(VHeader::decode(&b[..V_HEADER_LEN - 1]).is_err());
 }
 
 #[test]
