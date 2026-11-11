@@ -617,7 +617,6 @@ name = "kubefoundation"
 version = "0.1.0"
 dependencies = [
  "foundationdb",
- "futures",
  "kubefoundation-core",
  "kubefoundation-proto",
  "tokio",
@@ -633,7 +632,6 @@ dependencies = [
  "bincode",
  "bytes",
  "foundationdb",
- "futures",
  "getrandom 0.3.4",
  "kubefoundation-proto",
  "prost",

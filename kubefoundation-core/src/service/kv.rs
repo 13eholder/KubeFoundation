@@ -107,7 +107,7 @@ pub fn to_query(req: &RangeRequest) -> Result<RangeQuery, Error> {
     })
 }
 
-pub fn to_cas(req: &TxnRequest) -> Result<(CasTxn, bool), Error> {
+pub fn to_cas(req: &TxnRequest) -> Result<CasTxn, Error> {
     if req.encoded_len() > MAX_TXN_REQUEST_BYTES {
         return Err(Error::RequestTooLarge);
     }
@@ -198,15 +198,12 @@ pub fn to_cas(req: &TxnRequest) -> Result<(CasTxn, bool), Error> {
             _ => return Err(unsupported("failure op must be a single point get")),
         }
     }
-    Ok((
-        CasTxn {
-            key: c.key.clone(),
-            compare,
-            then,
-            get_on_failure,
-        },
+    Ok(CasTxn {
+        key: c.key.clone(),
+        compare,
+        then,
         get_on_failure,
-    ))
+    })
 }
 
 fn check_put(p: &PutRequest) -> Result<(), Error> {
@@ -269,7 +266,8 @@ impl Kv for KvService {
 
     async fn txn(&self, request: Request<TxnRequest>) -> Result<Response<TxnResponse>, Status> {
         let inner = request.into_inner();
-        let (cas, get_on_failure) = to_cas(&inner).map_err(Status::from)?;
+        let cas = to_cas(&inner).map_err(Status::from)?;
+        let get_on_failure = cas.get_on_failure;
         let is_put = matches!(cas.then, Mutation::Put { .. });
         let outcome = self.store.cas_txn(cas).await.map_err(Status::from)?;
         let header = self.header(outcome.revision);

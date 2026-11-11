@@ -1,8 +1,8 @@
-use crate::layout::{PrefixEnd, prefix_end};
+use crate::command::RangeQuery;
 
 pub const REGISTRY_PREFIX: &[u8] = b"/registry/";
 
-pub fn resource_of(key: &[u8]) -> Option<String> {
+pub fn resource_of(key: &[u8]) -> Option<&str> {
     let rest = key.strip_prefix(REGISTRY_PREFIX)?;
     let idx = rest.iter().position(|&b| b == b'/')?;
     let (first, tail) = rest.split_at(idx);
@@ -16,40 +16,22 @@ pub fn resource_of(key: &[u8]) -> Option<String> {
         if second.is_empty() || !second.is_ascii() {
             return None;
         }
-        format!(
-            "{}/{}",
-            String::from_utf8_lossy(first),
-            String::from_utf8_lossy(second)
-        )
+        &rest[..idx + 1 + idx2]
     } else {
-        String::from_utf8_lossy(first).into_owned()
+        first
     };
-    Some(resource)
-}
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct FastPathRange {
-    pub start: Vec<u8>,
-    pub end: Option<Vec<u8>>,
+    std::str::from_utf8(resource).ok()
 }
 
-pub fn fast_path_resource(
-    range: &FastPathRange,
-    revision: i64,
-    count_only: bool,
-    limit: i64,
-) -> Option<String> {
-    if revision != 0 || !count_only || limit != 0 {
+pub fn fast_path_resource(query: &RangeQuery) -> Option<&str> {
+    if query.revision != 0 || !query.count_only || query.limit != 0 {
         return None;
     }
-    let start = range.start.as_slice();
-    let end = range.end.as_ref()?;
+    let start = query.start.as_ref();
     let resource = resource_of(start)?;
-    let expected_start = format!("/registry/{resource}/").into_bytes();
-    if start != expected_start {
+    if start.len() != REGISTRY_PREFIX.len() + resource.len() + 1 {
         return None;
     }
-    match prefix_end(&expected_start) {
-        PrefixEnd::At(canonical) if canonical.as_ref() == end.as_slice() => Some(resource),
-        _ => None,
-    }
+    let end = query.end.as_deref()?;
+    (end.strip_suffix(&[b'/' + 1])? == start.strip_suffix(b"/")?).then_some(resource)
 }

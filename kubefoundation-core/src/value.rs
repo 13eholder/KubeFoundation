@@ -36,49 +36,35 @@ impl ValueLayout {
 
 pub struct ChunkAssembly {
     layout: ValueLayout,
-    parts: Vec<Option<Bytes>>,
+    next: usize,
+    buffer: BytesMut,
 }
 
 impl ChunkAssembly {
     pub fn new(layout: ValueLayout) -> Self {
         Self {
             layout,
-            parts: vec![None; layout.chunks],
+            next: 0,
+            buffer: BytesMut::with_capacity(layout.raw_len),
         }
     }
 
-    pub fn push(&mut self, chunk: usize, payload: Bytes) -> Result<(), Error> {
-        if chunk >= self.layout.chunks {
-            return Err(Error::data_loss("chunk index out of range", &[]));
+    pub fn push(&mut self, chunk: usize, payload: &[u8]) -> Result<(), Error> {
+        if chunk != self.next || chunk >= self.layout.chunks {
+            return Err(Error::data_loss("chunk index mismatch", &[]));
         }
-        if self.parts[chunk].is_some() {
-            return Err(Error::data_loss("duplicate chunk", &[]));
+        if payload.len() != self.layout.payload_len(chunk) {
+            return Err(Error::data_loss("chunk length mismatch", &[]));
         }
-        self.parts[chunk] = Some(payload);
+        self.buffer.extend_from_slice(payload);
+        self.next += 1;
         Ok(())
     }
 
-    pub fn is_complete(&self) -> bool {
-        self.parts.iter().all(|p| p.is_some())
-    }
-
-    pub fn finish(mut self) -> Result<Bytes, Error> {
-        for (idx, part) in self.parts.iter().enumerate() {
-            let Some(part) = part else {
-                return Err(Error::data_loss("missing chunk", &[]));
-            };
-            if part.len() != self.layout.payload_len(idx) {
-                return Err(Error::data_loss("chunk length mismatch", &[]));
-            }
+    pub fn finish(self) -> Result<Bytes, Error> {
+        if self.next != self.layout.chunks || self.buffer.len() != self.layout.raw_len {
+            return Err(Error::data_loss("missing chunk", &[]));
         }
-        let total = self.layout.raw_len;
-        if total == 0 {
-            return Ok(Bytes::new());
-        }
-        let mut out = BytesMut::with_capacity(total);
-        for part in self.parts.drain(..).flatten() {
-            out.extend_from_slice(&part);
-        }
-        Ok(out.freeze())
+        Ok(self.buffer.freeze())
     }
 }

@@ -96,19 +96,6 @@ async fn serve(config: &Config, db: foundationdb::Database) -> ExitCode {
     let kv = KvServer::new(service)
         .max_decoding_message_size(kubefoundation_core::service::kv::decode_limit())
         .max_encoding_message_size(config.max_response_bytes);
-    let listener = match tokio::net::TcpListener::bind(config.listen_client).await {
-        Ok(l) => l,
-        Err(e) => {
-            eprintln!("failed to bind {}: {e}", config.listen_client);
-            return ExitCode::FAILURE;
-        }
-    };
-    let incoming = futures::stream::unfold(listener, |l| async move {
-        l.accept()
-            .await
-            .ok()
-            .map(|(stream, _)| (Ok::<_, std::io::Error>(stream), l))
-    });
     let shutdown = async {
         let mut sigterm =
             tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
@@ -124,7 +111,7 @@ async fn serve(config: &Config, db: foundationdb::Database) -> ExitCode {
     };
     match tonic::transport::Server::builder()
         .add_service(kv)
-        .serve_with_incoming_shutdown(incoming, shutdown)
+        .serve_with_shutdown(config.listen_client, shutdown)
         .await
     {
         Ok(()) => {

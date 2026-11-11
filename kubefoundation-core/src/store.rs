@@ -8,18 +8,17 @@ mod txn;
 #[path = "../tests/integrate/fdb.rs"]
 mod fdb_tests;
 
-use std::sync::Arc;
-
-pub use counter::{FastPathRange, fast_path_resource, resource_of};
+pub use counter::{fast_path_resource, resource_of};
 use foundationdb::directory::{Directory, DirectoryLayer, DirectoryOutput};
 use foundationdb::options::StreamingMode;
 use foundationdb::{Database, RangeOption, Transaction};
 pub use mutate::{check_write_bytes, estimate_write_bytes};
 use tokio::sync::Semaphore;
+use tokio::time::Instant;
 
 use crate::config::Config;
 use crate::error::Error;
-use crate::fdb::{Attempt, Resolution, Step, TxRunner};
+use crate::fdb::{Attempt, OP_BUDGET, Resolution, Step, TxRunner};
 use crate::layout::{
     Layout, M_BASE, M_CLUSTER_ID, M_COMPACT_REV, M_MEMBER_SEQ, M_SCHEMA, SCHEMA_VERSION,
 };
@@ -50,7 +49,7 @@ pub struct Store {
     cluster_id: u64,
     member_id: u64,
     max_response_bytes: usize,
-    scan_permits: Arc<Semaphore>,
+    scan_permits: Semaphore,
 }
 
 pub struct Foundation {
@@ -90,16 +89,7 @@ pub(crate) async fn read_m(
         .get(&layout.m_key(name), true)
         .await
         .map_err(Error::from)?;
-    match raw {
-        None => Ok(None),
-        Some(bytes) => {
-            let b = bytes.to_vec();
-            if b.len() != 8 {
-                return Err(Error::data_loss("bad M value length", b""));
-            }
-            Ok(Some(i64::from_le_bytes(b[..8].try_into().unwrap())))
-        }
-    }
+    raw.as_deref().map(decode_m).transpose()
 }
 
 pub(crate) async fn read_m_tracked(
@@ -111,16 +101,14 @@ pub(crate) async fn read_m_tracked(
         .get(&layout.m_key(name), false)
         .await
         .map_err(Error::from)?;
-    match raw {
-        None => Ok(None),
-        Some(bytes) => {
-            let b = bytes.to_vec();
-            if b.len() != 8 {
-                return Err(Error::data_loss("bad M value length", b""));
-            }
-            Ok(Some(i64::from_le_bytes(b[..8].try_into().unwrap())))
-        }
-    }
+    raw.as_deref().map(decode_m).transpose()
+}
+
+fn decode_m(bytes: &[u8]) -> Result<i64, Error> {
+    let bytes = bytes
+        .try_into()
+        .map_err(|_| Error::data_loss("bad M value length", b""))?;
+    Ok(i64::from_le_bytes(bytes))
 }
 
 async fn range_nonempty(tx: &Transaction, bounds: (Vec<u8>, Vec<u8>)) -> Result<bool, Error> {
@@ -149,14 +137,13 @@ impl Store {
         options: &StoreOptions,
         max_response_bytes: usize,
     ) -> Result<Self, Error> {
-        let dir_path = options.directory.clone();
         let info = runner
             .write(
-                |tx| {
-                    let dir_path = dir_path.clone();
+                options.directory.as_slice(),
+                |tx, dir_path| {
                     Box::pin(async move {
                         let dir = DirectoryLayer::default()
-                            .create_or_open(tx, &dir_path, None, None)
+                            .create_or_open(tx, dir_path, None, None)
                             .await
                             .map_err(|e| Error::Internal(format!("fdb directory open: {e:?}")))?;
                         let prefix = match dir {
@@ -171,7 +158,7 @@ impl Store {
                         bootstrap_attempt(tx, &layout).await
                     })
                 },
-                |_tx, _rv| Box::pin(async { Ok(Resolution::NotCommitted) }),
+                |_tx, _rv, _state| Box::pin(async { Ok(Resolution::NotCommitted) }),
             )
             .await?;
         Ok(Self {
@@ -181,7 +168,7 @@ impl Store {
             cluster_id: info.cluster_id,
             member_id: info.member_id.unsigned_abs(),
             max_response_bytes,
-            scan_permits: Arc::new(Semaphore::new(SCAN_CONCURRENCY)),
+            scan_permits: Semaphore::new(SCAN_CONCURRENCY),
         })
     }
 
@@ -189,7 +176,7 @@ impl Store {
         let codec = self.codec;
         let done = self
             .runner
-            .read(|tx| {
+            .read((), Instant::now() + OP_BUDGET, |tx, _| {
                 Box::pin(async move {
                     let rv = tx.get_read_version().await?;
                     Ok(Step::Done(rv))
@@ -222,18 +209,6 @@ impl Store {
 
     pub fn layout(&self) -> &Layout {
         &self.layout
-    }
-
-    pub fn runner(&self) -> &TxRunner {
-        &self.runner
-    }
-
-    pub fn max_response_bytes(&self) -> usize {
-        self.max_response_bytes
-    }
-
-    pub fn scan_permits(&self) -> &Arc<Semaphore> {
-        &self.scan_permits
     }
 }
 

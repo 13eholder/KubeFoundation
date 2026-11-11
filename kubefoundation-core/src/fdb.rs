@@ -1,9 +1,11 @@
 use std::future::Future;
 use std::pin::Pin;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use foundationdb::api::NetworkAutoStop;
+use foundationdb::options::TransactionOption;
 use foundationdb::{Database, FdbError, Transaction};
+use tokio::time::{Instant, timeout_at};
 
 use crate::error::Error;
 
@@ -37,7 +39,7 @@ pub enum Resolution {
 
 enum CommitOutcome<T> {
     Finished(T),
-    Retry,
+    Retry(Transaction),
 }
 pub type FinishFn<T> = Box<dyn FnOnce(&[u8; 10]) -> Result<T, Error> + Send>;
 
@@ -54,108 +56,142 @@ impl TxRunner {
         Self { db }
     }
 
-    pub fn db(&self) -> &Database {
-        &self.db
+    fn transaction(&self, deadline: Instant) -> Result<Transaction, Error> {
+        let remaining = deadline
+            .checked_duration_since(Instant::now())
+            .ok_or(Error::Timeout)?;
+        let tx = self.db.create_trx()?;
+        tx.set_option(TransactionOption::Timeout(
+            remaining.as_millis().clamp(1, i32::MAX as u128) as i32,
+        ))?;
+        Ok(tx)
     }
 
-    pub async fn read<T>(
+    pub async fn read<S, T>(
         &self,
-        mut f: impl for<'a> FnMut(&'a Transaction) -> ReadFuture<'a, T>,
+        mut state: S,
+        deadline: Instant,
+        mut f: impl for<'a> FnMut(&'a Transaction, &'a mut S) -> ReadFuture<'a, T>,
     ) -> Result<T, Error> {
-        let deadline = Instant::now() + OP_BUDGET;
         let mut retries = 0usize;
+        let mut tx = self.transaction(deadline)?;
         loop {
-            if Instant::now() >= deadline {
-                return Err(Error::Timeout);
-            }
-            let tx = self.db.create_trx().map_err(Error::from)?;
-            match f(&tx).await {
+            match timeout_at(deadline, f(&tx, &mut state))
+                .await
+                .map_err(|_| Error::Timeout)?
+            {
                 Ok(Step::Done(t)) => return Ok(t),
-                Ok(Step::Continue) => continue,
+                Ok(Step::Continue) => tx = self.transaction(deadline)?,
                 Err(e) => {
-                    let Error::Fdb(fe) = &e else {
+                    let Error::Fdb(fe) = e else {
                         return Err(e);
                     };
-                    let fe = *fe;
                     retries += 1;
-                    if !fe.is_retryable() || retries >= MAX_ATTEMPTS || Instant::now() >= deadline {
-                        return Err(e);
+                    if !fe.is_retryable() || retries >= MAX_ATTEMPTS {
+                        return Err(Error::Fdb(fe));
                     }
-                    tx.on_error(fe).await.map_err(Error::from)?;
+                    tx = timeout_at(deadline, tx.on_error(fe))
+                        .await
+                        .map_err(|_| Error::Timeout)??;
                 }
             }
         }
     }
 
-    pub async fn write<T>(
+    pub async fn write<S, T>(
         &self,
-        mut attempt: impl for<'a> FnMut(&'a Transaction) -> AttemptFuture<'a, T>,
-        mut resolve: impl for<'a> FnMut(&'a Transaction, i64) -> ResolveFuture<'a>,
+        mut state: S,
+        mut attempt: impl for<'a> FnMut(&'a Transaction, &'a mut S) -> AttemptFuture<'a, T>,
+        mut resolve: impl for<'a> FnMut(&'a Transaction, i64, &'a mut S) -> ResolveFuture<'a>,
     ) -> Result<T, Error> {
         let deadline = Instant::now() + OP_BUDGET;
-        let mut attempts = 0usize;
-        loop {
-            attempts += 1;
-            if attempts > MAX_ATTEMPTS || Instant::now() >= deadline {
-                return Err(Error::Timeout);
-            }
-            let tx = self.db.create_trx().map_err(Error::from)?;
-            match attempt(&tx).await {
+        let mut tx = self.transaction(deadline)?;
+        for attempts in 1..=MAX_ATTEMPTS {
+            match timeout_at(deadline, attempt(&tx, &mut state))
+                .await
+                .map_err(|_| Error::Timeout)?
+            {
                 Ok(Attempt::ReadOnly(t)) => return Ok(t),
                 Ok(Attempt::Commit {
                     attempt_read_version,
                     finish,
                 }) => match self
-                    .commit_once(tx, attempt_read_version, finish, &mut resolve)
+                    .commit_once(
+                        tx,
+                        attempt_read_version,
+                        finish,
+                        deadline,
+                        &mut state,
+                        &mut resolve,
+                    )
                     .await?
                 {
                     CommitOutcome::Finished(t) => return Ok(t),
-                    CommitOutcome::Retry => continue,
+                    CommitOutcome::Retry(next) => tx = next,
                 },
                 Err(e) => {
-                    let Error::Fdb(fe) = &e else {
+                    let Error::Fdb(fe) = e else {
                         return Err(e);
                     };
-                    let fe = *fe;
-                    if !fe.is_retryable() || attempts >= MAX_ATTEMPTS || Instant::now() >= deadline
-                    {
-                        return Err(e);
+                    if !fe.is_retryable() || attempts == MAX_ATTEMPTS {
+                        return Err(Error::Fdb(fe));
                     }
-                    tx.on_error(fe).await.map_err(Error::from)?;
+                    tx = timeout_at(deadline, tx.on_error(fe))
+                        .await
+                        .map_err(|_| Error::Timeout)??;
                 }
             }
         }
+        Err(Error::Timeout)
     }
 
-    async fn commit_once<T>(
+    async fn commit_once<S, T>(
         &self,
         tx: Transaction,
         attempt_read_version: i64,
         finish: FinishFn<T>,
-        resolve: &mut impl for<'a> FnMut(&'a Transaction, i64) -> ResolveFuture<'a>,
+        deadline: Instant,
+        state: &mut S,
+        resolve: &mut impl for<'a> FnMut(&'a Transaction, i64, &'a mut S) -> ResolveFuture<'a>,
     ) -> Result<CommitOutcome<T>, Error> {
         let vs_fut = tx.get_versionstamp();
-        match tx.commit().await {
+        match timeout_at(deadline, tx.commit())
+            .await
+            .map_err(|_| Error::CommitUnknown)?
+        {
             Ok(_) => {
-                let vs = vs_fut.await.map_err(Error::from)?;
-                let bytes = vs.to_vec();
-                let vs10: [u8; 10] = bytes[..10].try_into().expect("versionstamp is 10 bytes");
+                let vs = timeout_at(deadline, vs_fut)
+                    .await
+                    .map_err(|_| Error::CommitUnknown)??;
+                let vs10: [u8; 10] = vs[..10].try_into().expect("versionstamp is 10 bytes");
                 Ok(CommitOutcome::Finished(finish(&vs10)?))
             }
             Err(commit_err) => {
+                if commit_err.code() == 1031 {
+                    return Err(Error::CommitUnknown);
+                }
                 if commit_err.is_maybe_committed() {
-                    match commit_err.on_error().await {
-                        Ok(tx2) => match resolve(&tx2, attempt_read_version).await? {
-                            Resolution::Committed(vs10) => {
-                                Ok(CommitOutcome::Finished(finish(&vs10)?))
-                            }
-                            Resolution::NotCommitted => Ok(CommitOutcome::Retry),
-                        },
-                        Err(_) => Err(Error::CommitUnknown),
+                    let tx2 = timeout_at(deadline, commit_err.on_error())
+                        .await
+                        .map_err(|_| Error::CommitUnknown)?
+                        .map_err(|_| Error::CommitUnknown)?;
+                    let resolution =
+                        timeout_at(deadline, resolve(&tx2, attempt_read_version, state))
+                            .await
+                            .map_err(|_| Error::CommitUnknown)?
+                            .map_err(|e| match e {
+                                Error::Fdb(_) | Error::Timeout => Error::CommitUnknown,
+                                other => other,
+                            })?;
+                    match resolution {
+                        Resolution::Committed(vs10) => Ok(CommitOutcome::Finished(finish(&vs10)?)),
+                        Resolution::NotCommitted => Ok(CommitOutcome::Retry(tx2)),
                     }
                 } else if commit_err.is_retryable() {
-                    commit_err.on_error().await.map_err(Error::from)?;
-                    Ok(CommitOutcome::Retry)
+                    let tx = timeout_at(deadline, commit_err.on_error())
+                        .await
+                        .map_err(|_| Error::Timeout)??;
+                    Ok(CommitOutcome::Retry(tx))
                 } else {
                     Err(Error::from(FdbError::from_code(commit_err.code())))
                 }

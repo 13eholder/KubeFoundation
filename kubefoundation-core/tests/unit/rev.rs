@@ -67,3 +67,21 @@ fn test_from_commit_monotonic() {
     }
     assert!(codec.from_commit(&vs(11, 0xFFFF)).unwrap() < codec.from_commit(&vs(12, 0)).unwrap());
 }
+
+#[test]
+fn test_versionstamp() {
+    let codec = RevisionCodec::new(100);
+    for (revision, commit) in [
+        (0, vs(100, 0)),
+        (0xFFFF, vs(100, 0xFFFF)),
+        (1 << 16, vs(101, 0)),
+        ((1 << 16) | 3, vs(101, 3)),
+        (i64::MAX, vs(100 + ((i64::MAX as u64) >> 16), 0xFFFF)),
+    ] {
+        let stamp = codec.versionstamp(revision).unwrap();
+        assert_eq!(stamp.transaction_version(), &commit);
+        assert_eq!(stamp.user_version(), 0);
+    }
+    assert!(codec.versionstamp(-1).is_err());
+    assert!(RevisionCodec::new(i64::MAX).versionstamp(1 << 16).is_err());
+}

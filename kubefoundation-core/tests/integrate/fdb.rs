@@ -181,7 +181,7 @@ async fn test_tombstone_recreate() {
         .await
         .unwrap()
         .revision;
-    store.cas_txn(delete_txn(key, r1)).await.unwrap();
+    let deleted = store.cas_txn(delete_txn(key, r1)).await.unwrap();
     let out = store.cas_txn(put_txn(key, b"two", 0)).await.unwrap();
     assert!(out.succeeded);
     let got = store.range(point_query(key)).await.unwrap();
@@ -189,6 +189,11 @@ async fn test_tombstone_recreate() {
     assert_eq!(kv.version, 1);
     assert_eq!(kv.create_revision, out.revision);
     assert!(kv.mod_revision > r1);
+    let mut query = point_query(key);
+    query.revision = deleted.revision;
+    let historical = store.range(query).await.unwrap();
+    assert_eq!(historical.count, 0);
+    assert!(historical.kvs.is_empty());
 }
 
 #[tokio::test]
@@ -283,41 +288,66 @@ async fn test_concurrent_cas() {
 #[tokio::test]
 async fn test_pagination() {
     let store = unique_store("paging").await;
-    for i in 0..5 {
+    let mut expected = vec![];
+    for i in 0..1001 {
         let key = format!("/registry/pods/p{i:04}");
-        store
-            .cas_txn(put_txn(key.as_bytes(), b"v", 0))
+        let value = format!("original-{i}");
+        let out = store
+            .cas_txn(put_txn(key.as_bytes(), value.as_bytes(), 0))
             .await
             .unwrap();
+        expected.push((Bytes::from(key), Bytes::from(value), out.revision));
     }
-    let mut collected: Vec<Bytes> = vec![];
+    let mut collected = vec![];
     let mut revision = 0;
-    let mut remaining = 5i64;
+    let mut remaining = 1001i64;
     let mut cursor = Bytes::from_static(b"/registry/pods/");
     loop {
-        let mut page = pods_query(false, 2);
-        page.start = cursor.clone();
+        let mut page = pods_query(false, 500);
+        page.start = cursor;
         page.revision = revision;
         let res = store.range(page).await.unwrap();
+        assert_eq!(res.count, remaining);
+        assert_eq!(res.kvs.len() as i64, remaining.min(500));
         if revision == 0 {
             revision = res.revision;
+            store
+                .cas_txn(put_txn(&expected[600].0, b"updated", expected[600].2))
+                .await
+                .unwrap();
+            store
+                .cas_txn(delete_txn(&expected[700].0, expected[700].2))
+                .await
+                .unwrap();
+            store
+                .cas_txn(delete_txn(&expected[800].0, expected[800].2))
+                .await
+                .unwrap();
+            store
+                .cas_txn(put_txn(&expected[800].0, b"recreated", 0))
+                .await
+                .unwrap();
+            store
+                .cas_txn(put_txn(b"/registry/pods/p1001", b"new", 0))
+                .await
+                .unwrap();
         }
         assert!(res.revision >= revision);
-        collected.extend(res.kvs.iter().map(|kv| kv.key.clone()));
-        assert_eq!(res.count, remaining);
         remaining -= res.kvs.len() as i64;
+        collected.extend(res.kvs);
         if !res.more {
             break;
         }
-        let last = res.kvs.last().unwrap().key.clone();
-        let mut next = last.to_vec();
-        next.push(0);
-        cursor = Bytes::from(next);
+        cursor = crate::layout::continue_key(&collected.last().unwrap().key);
     }
-    assert_eq!(collected.len(), 5);
-    let mut sorted = collected.clone();
-    sorted.sort_unstable();
-    assert_eq!(collected, sorted);
+    assert_eq!(collected.len(), expected.len());
+    for (kv, (key, value, rev)) in collected.iter().zip(expected) {
+        assert_eq!(kv.key, key);
+        assert_eq!(kv.value, value);
+        assert_eq!(kv.mod_revision, rev);
+        assert_eq!(kv.create_revision, rev);
+        assert_eq!(kv.version, 1);
+    }
 }
 
 #[tokio::test]
@@ -354,7 +384,7 @@ async fn test_deep_history() {
     let mut revs = vec![];
     let mut last_rev = 0i64;
     for i in 0..8 {
-        let value = format!("generation-{i}").into_bytes();
+        let value = vec![i as u8; 3000 + i];
         let out = store.cas_txn(put_txn(key, &value, last_rev)).await.unwrap();
         assert!(out.succeeded);
         last_rev = out.revision;
@@ -527,8 +557,8 @@ async fn test_resolve_unknown() {
 async fn test_value_chunking() {
     let store = unique_store("chunks").await;
     let key = b"/registry/pods/big";
-    let mut value = Vec::with_capacity(3000);
-    for i in 0..3000 {
+    let mut value = Vec::with_capacity(MAX_VALUE_BYTES);
+    for i in 0..MAX_VALUE_BYTES {
         value.push((i % 251) as u8);
     }
     store.cas_txn(put_txn(key, &value, 0)).await.unwrap();

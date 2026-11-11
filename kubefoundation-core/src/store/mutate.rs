@@ -20,7 +20,7 @@ pub fn estimate_write_bytes(layout: &Layout, key: &[u8], value_len: usize) -> Re
     total += layout.c_versionstamped_param(c_bucket(key)).len() + 17 + key.len();
     total += v_param_len * plan.chunks + V_HEADER_LEN + value_len;
     if let Some(resource) = resource_of(key) {
-        total += layout.counter_key(&resource, counter_shard(key)).len() + 8;
+        total += layout.counter_key(resource, counter_shard(key)).len() + 8;
     }
     Ok(total)
 }
@@ -179,7 +179,7 @@ fn stage_counter_add(tx: &Transaction, layout: &Layout, key: &Bytes, delta: i64)
     if let Some(resource) = resource_of(key) {
         let shard = counter_shard(key);
         tx.atomic_op(
-            &layout.counter_key(&resource, shard),
+            &layout.counter_key(resource, shard),
             &delta.to_le_bytes(),
             MutationType::Add,
         );

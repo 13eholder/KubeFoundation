@@ -139,11 +139,11 @@ fn test_range_unsupported() {
 
 #[test]
 fn test_cas_supported() {
-    let (cas, else_get) = to_cas(&cas_request(b"k", 3)).unwrap();
+    let cas = to_cas(&cas_request(b"k", 3)).unwrap();
     assert_eq!(cas.key, Bytes::from_static(b"k"));
     assert!(matches!(cas.compare, Compare::Mod(3)));
     assert!(matches!(&cas.then, Mutation::Put { value } if value == &Bytes::from_static(b"v")));
-    assert!(!else_get);
+    assert!(!cas.get_on_failure);
 
     let req = TxnRequest {
         compare: vec![ProtoCompare {
@@ -165,11 +165,10 @@ fn test_cas_supported() {
             })),
         }],
     };
-    let (cas, else_get) = to_cas(&req).unwrap();
+    let cas = to_cas(&req).unwrap();
     assert!(matches!(cas.compare, Compare::Version(0)));
     assert!(matches!(cas.then, Mutation::Delete));
     assert!(cas.get_on_failure);
-    assert!(else_get);
 }
 
 #[test]

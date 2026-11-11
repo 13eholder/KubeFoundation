@@ -56,6 +56,20 @@ impl RevisionCodec {
         self.shift(v.cv, v.batch)
     }
 
+    pub fn versionstamp(&self, revision: i64) -> Result<foundationdb::tuple::Versionstamp, Error> {
+        if revision < 0 {
+            return Err(Error::Invalid("revision must not be negative"));
+        }
+        let cv = self
+            .base
+            .checked_add(revision >> 16)
+            .ok_or_else(|| Error::data_loss("commit version overflow", &[]))?;
+        let mut vs = [0u8; COMMIT_VERSION_LEN];
+        vs[..8].copy_from_slice(&cv.to_be_bytes());
+        vs[8..].copy_from_slice(&(revision as u16).to_be_bytes());
+        Ok(foundationdb::tuple::Versionstamp::complete(vs, 0))
+    }
+
     pub fn read_upper(&self, rv: i64) -> Result<i64, Error> {
         if rv < self.base {
             return Err(Error::data_loss("read version below base", &[]));

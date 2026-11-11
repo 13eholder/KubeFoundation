@@ -28,13 +28,13 @@ fn test_payload_len() {
 #[test]
 fn test_assembly_roundtrip() {
     let mut a = ChunkAssembly::new(plan(0).unwrap());
-    a.push(0, Bytes::new()).unwrap();
+    a.push(0, &[]).unwrap();
     assert_eq!(a.finish().unwrap(), Bytes::new());
 
     let l = plan(2048).unwrap();
     let mut a = ChunkAssembly::new(l);
-    a.push(0, Bytes::from(vec![1u8; 1024])).unwrap();
-    a.push(1, Bytes::from(vec![2u8; 1024])).unwrap();
+    a.push(0, &[1u8; 1024]).unwrap();
+    a.push(1, &[2u8; 1024]).unwrap();
     let v = a.finish().unwrap();
     assert_eq!(v.len(), 2048);
     assert_eq!(&v[0..4], &[1, 1, 1, 1]);
@@ -47,11 +47,14 @@ fn test_assembly_invalid() {
     let a = ChunkAssembly::new(l);
     assert!(a.finish().is_err());
     let mut a = ChunkAssembly::new(l);
-    a.push(0, Bytes::from(vec![0u8; 3])).unwrap();
-    a.push(0, Bytes::from(vec![0u8; 3])).unwrap_err();
+    a.push(0, &[0u8; 3]).unwrap();
+    assert!(a.push(0, &[0u8; 3]).is_err());
 
     let mut a = ChunkAssembly::new(plan(1025).unwrap());
-    a.push(0, Bytes::from(vec![0u8; 10])).unwrap();
-    a.push(1, Bytes::from(vec![0u8; 1])).unwrap();
+    assert!(a.push(1, &[0u8; 1]).is_err());
+    assert!(a.push(0, &[0u8; 10]).is_err());
+    a.push(0, &[0u8; 1024]).unwrap();
+    assert!(a.push(1, &[0u8; 2]).is_err());
+    assert!(a.push(2, &[0u8; 1]).is_err());
     assert!(a.finish().is_err());
 }

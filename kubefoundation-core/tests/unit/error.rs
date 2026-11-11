@@ -36,6 +36,10 @@ fn test_error_code() {
     );
     assert_eq!(Error::CommitUnknown.to_status().code(), Code::Unavailable);
     assert_eq!(Error::Timeout.to_status().code(), Code::Unavailable);
+    let timeout = Error::from(foundationdb::FdbError::from_code(1031));
+    assert!(matches!(timeout, Error::Timeout));
+    assert_eq!(timeout.to_status().code(), Code::Unavailable);
+    assert_eq!(msg(&timeout), "etcdserver: request timed out");
     assert_eq!(
         Error::Unsupported("x").to_status().code(),
         Code::Unimplemented

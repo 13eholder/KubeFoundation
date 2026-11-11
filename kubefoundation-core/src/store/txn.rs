@@ -82,23 +82,17 @@ impl Store {
         txn: CasTxn,
         req_id: [u8; 16],
     ) -> Result<TxnOutcome, Error> {
-        let key = txn.key;
-        let compare = txn.compare;
-        let then = txn.then;
-        let get_on_failure = txn.get_on_failure;
-        let layout = self.layout.clone();
-        let codec = self.codec;
         self.runner
             .write(
-                |tx| {
-                    let layout = layout.clone();
-                    let key = key.clone();
-                    let compare = compare.clone();
-                    let then = then.clone();
+                (self, txn, req_id),
+                |tx, (store, txn, req_id)| {
                     Box::pin(async move {
+                        let key = &txn.key;
+                        let layout = &store.layout;
+                        let codec = store.codec;
                         let rv = tx.get_read_version().await.map_err(Error::from)?;
                         let raw = tx
-                            .get(&layout.l_key(&key), false)
+                            .get(&layout.l_key(key), false)
                             .await
                             .map_err(Error::from)?;
                         let l = raw.as_ref().map(|b| LRecord::decode(b)).transpose()?;
@@ -108,17 +102,17 @@ impl Store {
                             _ => 0,
                         };
                         let cur_ver = if live { l.as_ref().unwrap().version } else { 0 };
-                        let matched = match &compare {
+                        let matched = match &txn.compare {
                             Compare::Mod(v) => cur_mod == *v,
                             Compare::Version(v) => cur_ver == *v,
                         };
                         if !matched {
-                            let else_kv = if get_on_failure && live {
+                            let else_kv = if txn.get_on_failure && live {
                                 let rec = l.as_ref().unwrap();
                                 let mod_rev = codec.from_commit(&rec.mod_commit)?;
                                 let plan = value::plan(rec.raw_len as usize)?;
                                 let value =
-                                    read_value_at(tx, &layout, &key, rec.mod_commit, plan).await?;
+                                    read_value_at(tx, layout, key, rec.mod_commit, plan).await?;
                                 Some(KeyValue {
                                     key: key.clone(),
                                     value,
@@ -141,7 +135,7 @@ impl Store {
                                 else_kv,
                             }));
                         }
-                        match &then {
+                        match &txn.then {
                             Mutation::Delete if !live => Ok(Attempt::ReadOnly(TxnOutcome {
                                 succeeded: true,
                                 revision: codec.read_upper(rv)?,
@@ -149,7 +143,7 @@ impl Store {
                                 else_kv: None,
                             })),
                             Mutation::Delete => {
-                                stage_delete(tx, &layout, &key, &req_id, l.as_ref().unwrap())?;
+                                stage_delete(tx, layout, key, req_id, l.as_ref().unwrap())?;
                                 Ok(Attempt::Commit {
                                     attempt_read_version: rv,
                                     finish: Box::new(move |vs| {
@@ -163,8 +157,8 @@ impl Store {
                                 })
                             }
                             Mutation::Put { value } => {
-                                check_write_bytes(&layout, &key, value.len())?;
-                                stage_put(tx, &layout, &key, value, &req_id, codec, l.as_ref())?;
+                                check_write_bytes(layout, key, value.len())?;
+                                stage_put(tx, layout, key, value, req_id, codec, l.as_ref())?;
                                 Ok(Attempt::Commit {
                                     attempt_read_version: rv,
                                     finish: Box::new(move |vs| {
@@ -180,11 +174,17 @@ impl Store {
                         }
                     })
                 },
-                |tx, attempt_rv| {
-                    let layout = layout.clone();
-                    let key = key.clone();
+                |tx, attempt_rv, (store, txn, req_id)| {
                     Box::pin(async move {
-                        resolve_unknown(tx, &layout, codec, &key, &req_id, attempt_rv).await
+                        resolve_unknown(
+                            tx,
+                            &store.layout,
+                            store.codec,
+                            &txn.key,
+                            req_id,
+                            attempt_rv,
+                        )
+                        .await
                     })
                 },
             )

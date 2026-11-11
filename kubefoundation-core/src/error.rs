@@ -23,7 +23,7 @@ pub enum Error {
     #[error("etcdserver: internal error: {0}")]
     Internal(String),
     #[error(transparent)]
-    Fdb(#[from] foundationdb::FdbError),
+    Fdb(foundationdb::FdbError),
 }
 
 impl Error {
@@ -54,6 +54,15 @@ impl Error {
                     Status::internal(format!("etcdserver: internal error: fdb {}", e.code()))
                 }
             }
+        }
+    }
+}
+
+impl From<foundationdb::FdbError> for Error {
+    fn from(e: foundationdb::FdbError) -> Self {
+        match e.code() {
+            1031 => Error::Timeout,
+            _ => Error::Fdb(e),
         }
     }
 }
