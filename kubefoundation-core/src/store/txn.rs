@@ -6,7 +6,7 @@ use crate::fdb::{Attempt, Read, Resolution, Tx};
 use crate::layout::{LRecord, Layout, Meta, VHeader, continue_key};
 use crate::rev::RevisionCodec;
 use crate::store::range::read_value;
-use crate::store::{MAX_WRITE_TX_BYTES, SCAN_BATCH, Store, new_req_id, read_meta_required};
+use crate::store::{SCAN_BATCH, Store, new_req_id, read_meta_required};
 
 pub(super) async fn resolve_unknown(
     tx: &Tx<'_>,
@@ -46,18 +46,11 @@ pub(super) async fn resolve_unknown(
         }
     }
     let compact = read_meta_required(tx, layout, Meta::CompactRev, Read::Snapshot).await?;
-    if compact <= codec.read_upper(attempt_read_version)? {
+    if compact <= codec.read_upper(attempt_read_version) {
         Ok(Resolution::NotCommitted)
     } else {
         Err(Error::CommitUnknown)
     }
-}
-
-pub(super) fn check_write_size(writes: &[crate::fdb::Mutation]) -> Result<(), Error> {
-    if writes.iter().map(|w| w.size()).sum::<usize>() > MAX_WRITE_TX_BYTES {
-        return Err(Error::RequestTooLarge);
-    }
-    Ok(())
 }
 
 impl Store {
@@ -70,20 +63,22 @@ impl Store {
         txn: CasTxn,
         req_id: [u8; 16],
     ) -> Result<TxnOutcome, Error> {
-        self.runner
+        let l_key = self.layout.l_key(&txn.key);
+        let ((rv, succeeded, else_value), commit_version) = self
+            .runner
             .write(
-                (self, txn, req_id),
-                |tx, (store, txn, req_id)| {
+                (self, &txn, req_id, l_key),
+                |tx, (store, txn, req_id, l_key)| {
                     Box::pin(async move {
                         let key = &txn.key;
                         let layout = &store.layout;
                         let codec = store.codec;
                         let rv = tx.read_version().await?;
-                        let raw = tx.get(&layout.l_key(key), Read::Tracked).await?;
+                        let raw = tx.get(l_key, Read::Tracked).await?;
                         let l = raw.as_deref().map(LRecord::decode).transpose()?;
                         let live = l.as_ref().is_some_and(|rec| !rec.tombstone);
                         let cur_mod = match &l {
-                            Some(rec) if !rec.tombstone => codec.from_commit(rec.mod_commit)?,
+                            Some(rec) if !rec.tombstone => codec.from_commit(rec.mod_commit),
                             _ => 0,
                         };
                         let cur_ver = if live { l.as_ref().unwrap().version } else { 0 };
@@ -92,75 +87,37 @@ impl Store {
                             Compare::Version(v) => cur_ver == *v,
                         };
                         if !matched {
-                            let else_kv = if txn.get_on_failure && live {
+                            let else_value = if txn.get_on_failure && live {
                                 let rec = l.as_ref().unwrap();
                                 let visible = rec.live_view(codec)?.ok_or_else(|| {
                                     Error::data_loss("live record without view", key)
                                 })?;
                                 let value = read_value(tx, layout, key, &visible, None).await?;
-                                Some(KeyValue {
-                                    key: key.clone(),
-                                    value,
-                                    mod_revision: visible.mod_rev,
-                                    create_revision: visible.create_rev,
-                                    version: visible.version,
-                                    lease: 0,
-                                })
+                                Some((visible, value))
                             } else {
                                 None
                             };
-                            return Ok(Attempt::ReadOnly(TxnOutcome {
-                                succeeded: false,
-                                revision: codec.read_upper(rv)?,
-                                deleted: 0,
-                                else_kv,
-                            }));
+                            return Ok(Attempt::ReadOnly((rv, false, else_value)));
                         }
-                        match &txn.then {
-                            Mutation::Delete if !live => Ok(Attempt::ReadOnly(TxnOutcome {
-                                succeeded: true,
-                                revision: codec.read_upper(rv)?,
-                                deleted: 0,
-                                else_kv: None,
-                            })),
+                        let writes = match &txn.then {
+                            Mutation::Delete if !live => {
+                                return Ok(Attempt::ReadOnly((rv, true, None)));
+                            }
                             Mutation::Delete => {
-                                let writes =
-                                    layout.stage_delete(key, req_id, l.as_ref().unwrap())?;
-                                check_write_size(&writes)?;
-                                tx.stage(&writes);
-                                Ok(Attempt::Commit {
-                                    attempt_read_version: rv,
-                                    finish: Box::new(move |cv| {
-                                        Ok(TxnOutcome {
-                                            succeeded: true,
-                                            revision: codec.from_commit(cv)?,
-                                            deleted: 1,
-                                            else_kv: None,
-                                        })
-                                    }),
-                                })
+                                layout.stage_delete(key, req_id, l.as_ref().unwrap())?
                             }
                             Mutation::Put { value } => {
-                                let writes =
-                                    layout.stage_put(key, value, req_id, l.as_ref(), codec)?;
-                                check_write_size(&writes)?;
-                                tx.stage(&writes);
-                                Ok(Attempt::Commit {
-                                    attempt_read_version: rv,
-                                    finish: Box::new(move |cv| {
-                                        Ok(TxnOutcome {
-                                            succeeded: true,
-                                            revision: codec.from_commit(cv)?,
-                                            deleted: 0,
-                                            else_kv: None,
-                                        })
-                                    }),
-                                })
+                                layout.stage_put(key, value, req_id, l.as_ref(), codec)?
                             }
-                        }
+                        };
+                        tx.stage(&writes);
+                        Ok(Attempt::Commit {
+                            attempt_read_version: rv,
+                            result: (rv, true, None),
+                        })
                     })
                 },
-                |tx, attempt_rv, (store, txn, req_id)| {
+                |tx, attempt_rv, (store, txn, req_id, _l_key)| {
                     Box::pin(async move {
                         resolve_unknown(
                             tx,
@@ -174,6 +131,24 @@ impl Store {
                     })
                 },
             )
-            .await
+            .await?;
+        let revision = match commit_version {
+            Some(cv) => self.codec.from_commit(cv),
+            None => self.codec.read_upper(rv),
+        };
+        let else_kv = else_value.map(|(visible, value)| KeyValue {
+            key: txn.key,
+            value,
+            mod_revision: visible.mod_rev,
+            create_revision: visible.create_rev,
+            version: visible.version,
+            lease: 0,
+        });
+        Ok(TxnOutcome {
+            succeeded,
+            revision,
+            deleted: i64::from(commit_version.is_some() && matches!(txn.then, Mutation::Delete)),
+            else_kv,
+        })
     }
 }

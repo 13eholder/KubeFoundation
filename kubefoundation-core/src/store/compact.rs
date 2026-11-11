@@ -9,16 +9,20 @@ impl Store {
         if revision <= 0 {
             return Err(Error::Invalid("revision must be positive"));
         }
-        self.runner
+        let mut writes = Vec::new();
+        self.layout
+            .set_meta(&mut writes, Meta::CompactRev, revision);
+        let (current, _) = self
+            .runner
             .write(
-                (self, revision, false),
-                |tx, (store, revision, advanced)| {
+                (self, revision, false, writes),
+                |tx, (store, revision, advanced, writes)| {
                     let revision = *revision;
                     Box::pin(async move {
                         let layout = &store.layout;
                         let codec = store.codec;
                         let rv = tx.read_version().await?;
-                        let current = codec.read_upper(rv)?;
+                        let current = codec.read_upper(rv);
                         let compact_cur =
                             read_meta_required(tx, layout, Meta::CompactRev, Read::Tracked).await?;
                         if revision > current {
@@ -30,17 +34,15 @@ impl Store {
                             }
                             return Err(Error::Compacted);
                         }
-                        let mut writes = Vec::new();
-                        layout.set_meta(&mut writes, Meta::CompactRev, revision);
-                        tx.stage(&writes);
+                        tx.stage(writes);
                         *advanced = true;
                         Ok(Attempt::Commit {
                             attempt_read_version: rv,
-                            finish: Box::new(move |_| Ok(current)),
+                            result: current,
                         })
                     })
                 },
-                |tx, _rv, (store, revision, _advanced)| {
+                |tx, _rv, (store, revision, _advanced, _writes)| {
                     Box::pin(async move {
                         let compact_now =
                             read_meta_required(tx, &store.layout, Meta::CompactRev, Read::Snapshot)
@@ -53,6 +55,7 @@ impl Store {
                     })
                 },
             )
-            .await
+            .await?;
+        Ok(current)
     }
 }

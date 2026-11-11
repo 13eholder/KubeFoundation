@@ -1,5 +1,5 @@
 use bytes::Bytes;
-use kubefoundation_core::value::{ChunkAssembly, MAX_CHUNKS, MAX_VALUE_BYTES, plan};
+use kubefoundation_core::value::{ChunkAssembly, plan};
 
 #[test]
 fn test_plan() {
@@ -7,8 +7,6 @@ fn test_plan() {
     assert_eq!(plan(1).unwrap().chunks, 1);
     assert_eq!(plan(1024).unwrap().chunks, 1);
     assert_eq!(plan(1025).unwrap().chunks, 2);
-    assert_eq!(plan(MAX_VALUE_BYTES).unwrap().chunks, MAX_CHUNKS);
-    assert!(plan(MAX_VALUE_BYTES + 1).is_err());
 }
 
 #[test]
@@ -20,9 +18,6 @@ fn test_payload_len() {
     let l = plan(1025).unwrap();
     assert_eq!(l.payload_len(0), 1024);
     assert_eq!(l.payload_len(1), 1);
-    let l = plan(MAX_VALUE_BYTES).unwrap();
-    assert_eq!(l.payload_len(0), 1024);
-    assert_eq!(l.payload_len(MAX_CHUNKS - 1), 1024);
 }
 
 #[test]

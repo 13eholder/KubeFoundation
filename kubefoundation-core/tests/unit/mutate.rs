@@ -2,32 +2,6 @@ use bytes::Bytes;
 use kubefoundation_core::fdb::Mutation;
 use kubefoundation_core::layout::{LRecord, Layout, V_HEADER_LEN, VHeader};
 use kubefoundation_core::rev::{CommitVersion, RevisionCodec};
-use kubefoundation_core::store::MAX_WRITE_TX_BYTES;
-use kubefoundation_core::value::MAX_VALUE_BYTES;
-
-fn staged_size(layout: &Layout, key: &[u8], value_len: usize) -> usize {
-    let key = Bytes::copy_from_slice(key);
-    let value = Bytes::from(vec![0u8; value_len]);
-    let mutations = layout
-        .stage_put(&key, &value, &[0; 16], None, RevisionCodec::new(0))
-        .unwrap();
-    mutations.iter().map(Mutation::size).sum()
-}
-
-#[test]
-fn test_write_bytes_budget() {
-    let layout = Layout::new(b"pre".to_vec());
-    assert!(staged_size(&layout, b"/registry/pods/a", 1024) < MAX_WRITE_TX_BYTES);
-    assert!(staged_size(&layout, b"/registry/pods/a", MAX_VALUE_BYTES) < MAX_WRITE_TX_BYTES);
-}
-
-#[test]
-fn test_write_bytes_over_budget() {
-    let layout = Layout::new(b"pre".to_vec());
-    let key = vec![b'a'; 8000];
-    assert!(staged_size(&layout, &key, MAX_VALUE_BYTES) > MAX_WRITE_TX_BYTES);
-    assert!(staged_size(&layout, b"small", 128) < MAX_WRITE_TX_BYTES);
-}
 
 #[test]
 fn test_stage_put() {

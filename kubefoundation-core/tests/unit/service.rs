@@ -2,7 +2,6 @@ use bytes::Bytes;
 use kubefoundation_core::command::{Compare, Mutation};
 use kubefoundation_core::error::Error;
 use kubefoundation_core::service::kv::{to_cas, to_query};
-use kubefoundation_core::value::MAX_VALUE_BYTES;
 use kubefoundation_proto::etcdserverpb::compare::{CompareResult, CompareTarget, TargetUnion};
 use kubefoundation_proto::etcdserverpb::request_op::Request as OpRequest;
 use kubefoundation_proto::etcdserverpb::{
@@ -319,12 +318,4 @@ fn test_cas_unsupported() {
         req.failure = vec![failure];
         assert!(to_cas(&req).is_err());
     }
-
-    let mut req = cas_request(b"k", 0);
-    req.success[0].request = Some(OpRequest::RequestPut(PutRequest {
-        key: Bytes::from_static(b"k"),
-        value: Bytes::from(vec![0u8; MAX_VALUE_BYTES + 1]),
-        ..PutRequest::default()
-    }));
-    assert!(matches!(to_cas(&req).unwrap_err(), Error::RequestTooLarge));
 }

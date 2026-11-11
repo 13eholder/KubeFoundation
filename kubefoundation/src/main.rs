@@ -93,9 +93,7 @@ async fn serve(config: &Config, db: foundationdb::Database) -> ExitCode {
         "kubefoundation started"
     );
     let service = KvService::new(Arc::new(foundation.store));
-    let kv = KvServer::new(service)
-        .max_decoding_message_size(kubefoundation_core::service::kv::decode_limit())
-        .max_encoding_message_size(config.max_response_bytes);
+    let kv = KvServer::new(service);
     let shutdown = async {
         let mut sigterm =
             tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();

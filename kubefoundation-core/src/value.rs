@@ -3,8 +3,6 @@ use bytes::{Bytes, BytesMut};
 use crate::error::Error;
 
 pub const CHUNK_SIZE: usize = 1024;
-pub const MAX_VALUE_BYTES: usize = 1_572_864;
-pub const MAX_CHUNKS: usize = 1536;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ValueLayout {
@@ -13,11 +11,7 @@ pub struct ValueLayout {
 }
 
 pub fn plan(raw_len: usize) -> Result<ValueLayout, Error> {
-    if raw_len > MAX_VALUE_BYTES {
-        return Err(Error::RequestTooLarge);
-    }
     let chunks = raw_len.div_ceil(CHUNK_SIZE).max(1);
-    debug_assert!(chunks <= MAX_CHUNKS);
     Ok(ValueLayout { raw_len, chunks })
 }
 

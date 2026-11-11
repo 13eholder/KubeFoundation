@@ -18,20 +18,10 @@ use crate::rev::RevisionCodec;
 
 pub const SCAN_BATCH: usize = 256;
 pub const SCAN_CONCURRENCY: usize = 8;
-pub const MAX_WRITE_TX_BYTES: usize = 8_388_608;
-pub const MAX_TXN_REQUEST_BYTES: usize = 1_572_864;
 
 #[derive(Debug, Clone)]
 pub struct StoreOptions {
     pub directory: Vec<String>,
-}
-
-impl Default for StoreOptions {
-    fn default() -> Self {
-        Self {
-            directory: vec!["kubefoundation".to_string()],
-        }
-    }
 }
 
 pub struct Store {
@@ -40,7 +30,6 @@ pub struct Store {
     codec: RevisionCodec,
     cluster_id: u64,
     member_id: u64,
-    max_response_bytes: usize,
     scan_permits: Semaphore,
 }
 
@@ -97,23 +86,26 @@ async fn range_nonempty(tx: &Tx<'_>, bounds: (Vec<u8>, Vec<u8>)) -> Result<bool,
     Ok(!tx.range(bounds, Some(1), false).await?.is_empty())
 }
 
+impl Default for StoreOptions {
+    fn default() -> Self {
+        Self {
+            directory: vec!["kubefoundation".to_string()],
+        }
+    }
+}
+
 impl Foundation {
-    pub async fn open(config: &Config, db: FdbDatabase) -> Result<Self, Error> {
+    pub async fn open(_config: &Config, db: FdbDatabase) -> Result<Self, Error> {
         let runner = TxRunner::new(db);
-        let store =
-            Store::bootstrap(runner, &StoreOptions::default(), config.max_response_bytes).await?;
+        let store = Store::bootstrap(runner, &StoreOptions::default()).await?;
         store.warn_if_version_space_low().await;
         Ok(Self { store })
     }
 }
 
 impl Store {
-    pub async fn bootstrap(
-        runner: TxRunner,
-        options: &StoreOptions,
-        max_response_bytes: usize,
-    ) -> Result<Self, Error> {
-        let info = runner
+    pub async fn bootstrap(runner: TxRunner, options: &StoreOptions) -> Result<Self, Error> {
+        let (info, _) = runner
             .write(
                 options.directory.clone(),
                 |tx, dir_path| {
@@ -132,17 +124,16 @@ impl Store {
             layout: info.layout,
             cluster_id: info.cluster_id,
             member_id: info.member_id.unsigned_abs(),
-            max_response_bytes,
             scan_permits: Semaphore::new(SCAN_CONCURRENCY),
         })
     }
 
     async fn warn_if_version_space_low(&self) {
-        let codec = self.codec;
-        if let Ok(rv) = self.runner.read_version().await
-            && let Ok(rev) = codec.read_upper(rv)
-            && (i64::MAX as u128).saturating_sub(rev as u128) < (i64::MAX as u128) / 20
-        {
+        let Ok(rv) = self.runner.read_version().await else {
+            return;
+        };
+        let rev = self.codec.read_upper(rv);
+        if (i64::MAX as u128).saturating_sub(rev as u128) < (i64::MAX as u128) / 20 {
             tracing::warn!(
                 member_id = self.member_id,
                 remaining = i64::MAX - rev,
@@ -182,17 +173,14 @@ async fn bootstrap_attempt(tx: &Tx<'_>, layout: &Layout) -> Result<Attempt<Boots
             layout.set_meta(&mut writes, Meta::MemberSeq, member_id);
             tx.stage(&writes);
             let rv = tx.read_version().await?;
-            let layout_owned = layout.clone();
             Ok(Attempt::Commit {
                 attempt_read_version: rv,
-                finish: Box::new(move |_| {
-                    Ok(BootstrapInfo {
-                        layout: layout_owned,
-                        cluster_id: cluster_id as u64,
-                        member_id,
-                        base,
-                    })
-                }),
+                result: BootstrapInfo {
+                    layout: layout.clone(),
+                    cluster_id: cluster_id as u64,
+                    member_id,
+                    base,
+                },
             })
         }
         None => {
@@ -214,17 +202,14 @@ async fn bootstrap_attempt(tx: &Tx<'_>, layout: &Layout) -> Result<Attempt<Boots
             layout.set_meta(&mut writes, Meta::ClusterId, cluster_id as i64);
             layout.set_meta(&mut writes, Meta::MemberSeq, 1);
             tx.stage(&writes);
-            let layout_owned = layout.clone();
             Ok(Attempt::Commit {
                 attempt_read_version: rv,
-                finish: Box::new(move |_| {
-                    Ok(BootstrapInfo {
-                        layout: layout_owned,
-                        cluster_id,
-                        member_id: 1,
-                        base: rv,
-                    })
-                }),
+                result: BootstrapInfo {
+                    layout: layout.clone(),
+                    cluster_id,
+                    member_id: 1,
+                    base: rv,
+                },
             })
         }
         Some(other) => Err(Error::data_loss(

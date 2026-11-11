@@ -24,41 +24,16 @@ fn test_commit_version() {
 #[test]
 fn test_from_commit() {
     let codec = RevisionCodec::new(100);
-    assert_eq!(codec.from_commit(vs(101, 0)).unwrap(), 1 << 16);
-    assert_eq!(codec.from_commit(vs(101, 3)).unwrap(), (1 << 16) | 3);
-    assert_eq!(
-        codec.from_commit(vs(102, 0xFFFF)).unwrap(),
-        (2 << 16) | 0xFFFF
-    );
-}
-
-#[test]
-fn test_from_commit_base() {
-    let codec = RevisionCodec::new(100);
-    assert!(codec.from_commit(vs(100, 1)).is_err());
-    assert!(codec.from_commit(vs(99, 1)).is_err());
-}
-
-#[test]
-fn test_from_commit_overflow() {
-    let codec = RevisionCodec::new(0);
-    let cv = (i64::MAX as u64) >> 16;
-    assert!(codec.from_commit(vs(cv, 0)).is_ok());
-    assert!(codec.from_commit(vs(cv + 1, 0)).is_err());
+    assert_eq!(codec.from_commit(vs(101, 0)), 1 << 16);
+    assert_eq!(codec.from_commit(vs(101, 3)), (1 << 16) | 3);
+    assert_eq!(codec.from_commit(vs(102, 0xFFFF)), (2 << 16) | 0xFFFF);
 }
 
 #[test]
 fn test_read_upper() {
     let codec = RevisionCodec::new(100);
-    assert_eq!(codec.read_upper(101).unwrap(), (1 << 16) | 0xFFFF);
-    assert_eq!(codec.read_upper(100).unwrap(), 0xFFFF);
-}
-
-#[test]
-fn test_read_upper_invalid() {
-    let codec = RevisionCodec::new(100);
-    assert!(codec.read_upper(99).is_err());
-    assert!(RevisionCodec::new(0).read_upper(i64::MAX).is_err());
+    assert_eq!(codec.read_upper(101), (1 << 16) | 0xFFFF);
+    assert_eq!(codec.read_upper(100), 0xFFFF);
 }
 
 #[test]
@@ -67,12 +42,12 @@ fn test_from_commit_monotonic() {
     let mut prev = 0;
     for cv in [11u64, 12] {
         for batch in [0u16, 1, 0xFFFF] {
-            let r = codec.from_commit(vs(cv, batch)).unwrap();
+            let r = codec.from_commit(vs(cv, batch));
             assert!(r > prev, "cv={cv} batch={batch}");
             prev = r;
         }
     }
-    assert!(codec.from_commit(vs(11, 0xFFFF)).unwrap() < codec.from_commit(vs(12, 0)).unwrap());
+    assert!(codec.from_commit(vs(11, 0xFFFF)) < codec.from_commit(vs(12, 0)));
 }
 
 #[test]
@@ -85,9 +60,7 @@ fn test_versionstamp() {
         ((1 << 16) | 3, vs10(101, 3)),
         (i64::MAX, vs10(100 + ((i64::MAX as u64) >> 16), 0xFFFF)),
     ] {
-        let stamp = codec.versionstamp(revision).unwrap();
+        let stamp = codec.versionstamp(revision);
         assert_eq!(stamp.as_vs10(), &commit);
     }
-    assert!(codec.versionstamp(-1).is_err());
-    assert!(RevisionCodec::new(i64::MAX).versionstamp(1 << 16).is_err());
 }

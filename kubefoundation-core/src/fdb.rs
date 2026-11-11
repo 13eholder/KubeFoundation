@@ -14,8 +14,8 @@ use crate::rev::CommitVersion;
 
 pub use foundationdb::Database as FdbDatabase;
 
-pub const MAX_ATTEMPTS: usize = 6;
-pub const OP_BUDGET: Duration = Duration::from_secs(5);
+pub const MAX_RETRY: usize = 6;
+pub const TXN_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub fn start(cluster_file: &str) -> Result<(NetworkAutoStop, Database), FdbError> {
     let network = unsafe { foundationdb::boot() };
@@ -29,16 +29,11 @@ pub enum Read {
     Snapshot,
 }
 
-pub enum Step<T> {
-    Continue,
-    Done(T),
-}
-
 pub enum Attempt<T> {
     ReadOnly(T),
     Commit {
         attempt_read_version: i64,
-        finish: FinishFn<T>,
+        result: T,
     },
 }
 
@@ -48,14 +43,12 @@ pub enum Resolution {
     NotCommitted,
 }
 
-enum CommitOutcome<T> {
-    Finished(T),
+enum CommitOutcome {
+    Finished(CommitVersion),
     Retry(Transaction),
 }
 
-pub type FinishFn<T> = Box<dyn FnOnce(CommitVersion) -> Result<T, Error> + Send>;
-
-type ReadFuture<'a, T> = Pin<Box<dyn Future<Output = Result<Step<T>, Error>> + Send + 'a>>;
+type ReadFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, Error>> + Send + 'a>>;
 type AttemptFuture<'a, T> = Pin<Box<dyn Future<Output = Result<Attempt<T>, Error>> + Send + 'a>>;
 type ResolveFuture<'a> = Pin<Box<dyn Future<Output = Result<Resolution, Error>> + Send + 'a>>;
 
@@ -211,28 +204,30 @@ impl TxRunner {
 
     pub async fn read<S, T>(
         &self,
-        mut state: S,
+        state: S,
         deadline: Instant,
-        mut f: impl for<'a> FnMut(&'a Tx<'a>, &'a mut S) -> ReadFuture<'a, T>,
+        retries: &mut usize,
+        mut f: impl for<'a> FnMut(&'a Tx<'a>, &'a S) -> ReadFuture<'a, T>,
     ) -> Result<T, Error> {
-        let mut retries = 0usize;
         let mut tx = self.transaction(deadline)?;
+
         loop {
-            let step = {
+            let result = {
                 let wrapped = Tx::new(&tx);
-                timeout_at(deadline, f(&wrapped, &mut state))
+                timeout_at(deadline, f(&wrapped, &state))
                     .await
                     .map_err(|_| Error::Timeout)?
             };
-            match step {
-                Ok(Step::Done(t)) => return Ok(t),
-                Ok(Step::Continue) => tx = self.transaction(deadline)?,
+
+            match result {
+                Ok(t) => return Ok(t),
                 Err(e) => {
                     let Error::Fdb(fe) = e else {
                         return Err(e);
                     };
-                    retries += 1;
-                    if !fe.is_retryable() || retries >= MAX_ATTEMPTS {
+
+                    *retries += 1;
+                    if !fe.is_retryable() || *retries >= MAX_RETRY {
                         return Err(Error::Fdb(fe));
                     }
                     tx = timeout_at(deadline, tx.on_error(fe))
@@ -244,8 +239,8 @@ impl TxRunner {
     }
 
     pub async fn read_version(&self) -> Result<i64, Error> {
-        self.read((), Instant::now() + OP_BUDGET, |tx, _| {
-            Box::pin(async move { Ok(Step::Done(tx.read_version().await?)) })
+        self.read((), Instant::now() + TXN_TIMEOUT, &mut 0, |tx, _| {
+            Box::pin(async move { tx.read_version().await })
         })
         .await
     }
@@ -255,10 +250,10 @@ impl TxRunner {
         mut state: S,
         mut attempt: impl for<'a> FnMut(&'a Tx<'a>, &'a mut S) -> AttemptFuture<'a, T>,
         mut resolve: impl for<'a> FnMut(&'a Tx<'a>, i64, &'a mut S) -> ResolveFuture<'a>,
-    ) -> Result<T, Error> {
-        let deadline = Instant::now() + OP_BUDGET;
+    ) -> Result<(T, Option<CommitVersion>), Error> {
+        let deadline = Instant::now() + TXN_TIMEOUT;
         let mut tx = self.transaction(deadline)?;
-        for attempts in 1..=MAX_ATTEMPTS {
+        for attempts in 1..=MAX_RETRY {
             let stepped = {
                 let wrapped = Tx::new(&tx);
                 timeout_at(deadline, attempt(&wrapped, &mut state))
@@ -266,29 +261,22 @@ impl TxRunner {
                     .map_err(|_| Error::Timeout)?
             };
             match stepped {
-                Ok(Attempt::ReadOnly(t)) => return Ok(t),
+                Ok(Attempt::ReadOnly(t)) => return Ok((t, None)),
                 Ok(Attempt::Commit {
                     attempt_read_version,
-                    finish,
+                    result,
                 }) => match self
-                    .commit_once(
-                        tx,
-                        attempt_read_version,
-                        finish,
-                        deadline,
-                        &mut state,
-                        &mut resolve,
-                    )
+                    .commit_once(tx, attempt_read_version, deadline, &mut state, &mut resolve)
                     .await?
                 {
-                    CommitOutcome::Finished(t) => return Ok(t),
+                    CommitOutcome::Finished(cv) => return Ok((result, Some(cv))),
                     CommitOutcome::Retry(next) => tx = next,
                 },
                 Err(e) => {
                     let Error::Fdb(fe) = e else {
                         return Err(e);
                     };
-                    if !fe.is_retryable() || attempts == MAX_ATTEMPTS {
+                    if !fe.is_retryable() || attempts == MAX_RETRY {
                         return Err(Error::Fdb(fe));
                     }
                     tx = timeout_at(deadline, tx.on_error(fe))
@@ -300,15 +288,14 @@ impl TxRunner {
         Err(Error::Timeout)
     }
 
-    async fn commit_once<S, T>(
+    async fn commit_once<S>(
         &self,
         tx: Transaction,
         attempt_read_version: i64,
-        finish: FinishFn<T>,
         deadline: Instant,
         state: &mut S,
         resolve: &mut impl for<'a> FnMut(&'a Tx<'a>, i64, &'a mut S) -> ResolveFuture<'a>,
-    ) -> Result<CommitOutcome<T>, Error> {
+    ) -> Result<CommitOutcome, Error> {
         let vs_fut = tx.get_versionstamp();
         match timeout_at(deadline, tx.commit())
             .await
@@ -319,9 +306,7 @@ impl TxRunner {
                     .await
                     .map_err(|_| Error::CommitUnknown)??;
                 let vs10: [u8; 10] = vs[..10].try_into().map_err(|_| Error::CommitUnknown)?;
-                Ok(CommitOutcome::Finished(finish(CommitVersion::from_vs10(
-                    &vs10,
-                ))?))
+                Ok(CommitOutcome::Finished(CommitVersion::from_vs10(&vs10)))
             }
             Err(commit_err) => {
                 if commit_err.code() == COMMIT_UNKNOWN_CODE {
@@ -343,7 +328,7 @@ impl TxRunner {
                             })?
                     };
                     match resolution {
-                        Resolution::Committed(cv) => Ok(CommitOutcome::Finished(finish(cv)?)),
+                        Resolution::Committed(cv) => Ok(CommitOutcome::Finished(cv)),
                         Resolution::NotCommitted => Ok(CommitOutcome::Retry(tx2)),
                     }
                 } else if commit_err.is_retryable() {

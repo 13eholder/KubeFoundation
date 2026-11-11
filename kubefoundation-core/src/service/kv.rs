@@ -11,15 +11,13 @@ use kubefoundation_proto::etcdserverpb::{
     DeleteRangeResponse, PutRequest, PutResponse, RangeRequest, RangeResponse, ResponseHeader,
     ResponseOp, TxnRequest, TxnResponse,
 };
-use prost::Message;
 use tonic::codegen::async_trait;
 use tonic::{Request, Response, Status};
 
 use crate::command::{CasTxn, Compare, Mutation, RangeQuery};
 use crate::error::Error;
 use crate::layout::continue_key;
-use crate::store::{MAX_TXN_REQUEST_BYTES, Store};
-use crate::value::MAX_VALUE_BYTES;
+use crate::store::Store;
 
 const RAFT_TERM: u64 = 1;
 const GRPC_DECODE_LIMIT: usize = 2 * 1024 * 1024;
@@ -108,9 +106,6 @@ pub fn to_query(req: &RangeRequest) -> Result<RangeQuery, Error> {
 }
 
 pub fn to_cas(req: &TxnRequest) -> Result<CasTxn, Error> {
-    if req.encoded_len() > MAX_TXN_REQUEST_BYTES {
-        return Err(Error::RequestTooLarge);
-    }
     if req.compare.len() != 1 {
         return Err(unsupported("txn requires exactly one compare"));
     }
@@ -215,9 +210,6 @@ fn check_put(p: &PutRequest) -> Result<(), Error> {
     }
     if p.key.is_empty() {
         return Err(invalid("key is not provided"));
-    }
-    if p.value.len() > MAX_VALUE_BYTES {
-        return Err(Error::RequestTooLarge);
     }
     Ok(())
 }

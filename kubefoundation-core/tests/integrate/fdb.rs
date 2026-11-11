@@ -8,7 +8,7 @@ use crate::error::Error;
 use crate::fdb::{Resolution, Tx, TxRunner};
 use crate::store::txn::resolve_unknown;
 use crate::store::{Store, StoreOptions};
-use crate::value::MAX_VALUE_BYTES;
+use crate::value::CHUNK_SIZE;
 
 const CLUSTER_FILE: &str = "../var/fdb.cluster";
 
@@ -33,7 +33,6 @@ async fn unique_store(tag: &str) -> Store {
         &StoreOptions {
             directory: vec!["kf-test".into(), format!("{tag}-{}", random_tag())],
         },
-        64 * 1024 * 1024,
     )
     .await
     .expect("bootstrap")
@@ -46,7 +45,6 @@ async fn shared_store(dir: &str) -> Store {
         &StoreOptions {
             directory: vec!["kf-test".into(), dir.to_string()],
         },
-        64 * 1024 * 1024,
     )
     .await
     .expect("bootstrap")
@@ -298,6 +296,20 @@ async fn test_pagination() {
             .unwrap();
         expected.push((Bytes::from(key), Bytes::from(value), out.revision));
     }
+    let mut keys_query = pods_query(false, 0);
+    keys_query.keys_only = true;
+    let keys = store.range(keys_query).await.unwrap();
+    assert_eq!(keys.count, expected.len() as i64);
+    assert_eq!(keys.kvs.len(), expected.len());
+    assert!(!keys.more);
+    for (kv, (key, _, _)) in keys.kvs.iter().zip(&expected) {
+        assert_eq!(&kv.key, key);
+        assert!(kv.value.is_empty());
+    }
+    let count = store.range(pods_query(true, 1)).await.unwrap();
+    assert_eq!(count.count, expected.len() as i64);
+    assert!(count.kvs.is_empty());
+    assert!(!count.more);
     let mut collected = vec![];
     let mut revision = 0;
     let mut remaining = 1001i64;
@@ -511,7 +523,7 @@ async fn test_resolve_unknown() {
     .await
     .unwrap()
     {
-        Resolution::Committed(vs) => assert_eq!(store.codec().from_commit(vs).unwrap(), rev1),
+        Resolution::Committed(vs) => assert_eq!(store.codec().from_commit(vs), rev1),
         other => panic!("expected committed, got {other:?}"),
     }
 
@@ -534,7 +546,7 @@ async fn test_resolve_unknown() {
     .await
     .unwrap()
     {
-        Resolution::Committed(vs) => assert_eq!(store.codec().from_commit(vs).unwrap(), rev1),
+        Resolution::Committed(vs) => assert_eq!(store.codec().from_commit(vs), rev1),
         other => panic!("expected committed via V scan, got {other:?}"),
     }
 
@@ -560,8 +572,9 @@ async fn test_resolve_unknown() {
 async fn test_value_chunking() {
     let store = unique_store("chunks").await;
     let key = b"/registry/pods/big";
-    let mut value = Vec::with_capacity(MAX_VALUE_BYTES);
-    for i in 0..MAX_VALUE_BYTES {
+    let len = CHUNK_SIZE * 8 + 3;
+    let mut value = Vec::with_capacity(len);
+    for i in 0..len {
         value.push((i % 251) as u8);
     }
     store.cas_txn(put_txn(key, &value, 0)).await.unwrap();
@@ -573,18 +586,6 @@ async fn test_value_chunking() {
     let got = store.range(point_query(empty_key)).await.unwrap();
     assert_eq!(got.kvs[0].value, Bytes::new());
     assert_eq!(got.kvs[0].version, 1);
-}
-
-#[tokio::test]
-async fn test_oversized_value() {
-    let store = unique_store("oversize").await;
-    let key = b"/registry/pods/huge";
-    let value = vec![0u8; MAX_VALUE_BYTES + 1];
-    let mut txn = put_txn(key, b"", 0);
-    txn.then = Mutation::Put {
-        value: Bytes::from(value),
-    };
-    assert!(store.cas_txn(txn).await.is_err());
 }
 
 #[tokio::test]

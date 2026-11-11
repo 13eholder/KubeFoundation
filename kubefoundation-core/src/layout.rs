@@ -315,7 +315,7 @@ impl Layout {
         let create_rev = match old {
             Some(o) if !o.tombstone => {
                 if o.create_self {
-                    codec.from_commit(o.mod_commit)?
+                    codec.from_commit(o.mod_commit)
                 } else {
                     o.create_rev
                 }
@@ -485,7 +485,7 @@ impl LRecord {
         if self.tombstone {
             return Ok(None);
         }
-        let mod_rev = codec.from_commit(self.mod_commit)?;
+        let mod_rev = codec.from_commit(self.mod_commit);
         Ok(Some(Visible {
             commit: self.mod_commit,
             mod_rev,
@@ -550,7 +550,7 @@ impl VHeader {
         if self.version == 0 {
             return Ok(None);
         }
-        let mod_rev = codec.from_commit(commit)?;
+        let mod_rev = codec.from_commit(commit);
         Ok(Some(Visible {
             commit,
             mod_rev,
