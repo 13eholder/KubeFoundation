@@ -51,7 +51,7 @@ Rust 测试函数统一命名为 `test_<场景>_<行为>`（`tests/unit/` 与 `t
 
 ## 位置与布局
 
-- 纯逻辑单元测试位于 `kubefoundation-core/tests/unit/`：单一测试目标（`main.rs` 声明 `mod`，每模块一个文件：`error.rs`、`rev.rs`、`value.rs`、`layout.rs`、`config.rs`、`counter.rs`、`mutate.rs`、`service.rs`）。作为集成测试目标编译，**只经 crate 公共 API 访问**；被测纯函数需要暴露为 `pub`（先例：`store.rs` re-export `estimate_write_bytes` 等，`service::kv::{to_query, to_cas}` 为 pub）。
+- 纯逻辑单元测试位于 `kubefoundation-core/tests/unit/`：单一测试目标（`main.rs` 声明 `mod`，每模块一个文件：`error.rs`、`rev.rs`、`value.rs`、`layout.rs`、`config.rs`、`counter.rs`、`service.rs`）。作为集成测试目标编译，**只经 crate 公共 API 访问**；被测纯函数需要暴露为 `pub`（先例：`store::fast_path_resource`、`service::kv::{to_query, to_cas}`）。写入行为由真实 FDB 测试验证，不保留 mutation 中间数组及其顺序测试。
 - 真实 FDB 测试文件位于 `kubefoundation-core/tests/integrate/fdb.rs`，通过 `store.rs` 内 `#[cfg(all(test, feature = "fdb-tests"))] #[path = "../tests/integrate/fdb.rs"] mod fdb_tests;` 挂入 crate，**in-crate** 编译：可访问私有项（如 `resolve_unknown`）与 `Store` 内部构造，不经公共 API、不扩大公开接口。两类测试不得混放。
 - FDB 测试一律通过 `StoreOptions.directory = ["kf-test", <随机 tag>]` 建独立目录隔离；**禁止清空/复用共享 FDB 数据目录**。
 - 纯逻辑测试不使用 `#[path]` 把测试文件挂回 lib 模块树；FDB in-crate 测试是唯一 `#[path]` 例外（见上）。源文件内不放 `#[cfg(test)] mod tests` 内联测试块。

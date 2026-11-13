@@ -1,13 +1,19 @@
+use std::sync::Arc;
+
 use bytes::Bytes;
 use foundationdb::options::StreamingMode;
 use foundationdb::{Database, RangeOption};
 use tokio::join;
+use tokio::sync::Barrier;
 
 use crate::command::{CasTxn, Compare, Mutation, RangeQuery};
 use crate::error::Error;
-use crate::fdb::{Resolution, Tx, TxRunner};
+use crate::fdb::{FDB, Read, Tx};
+use crate::layout::{CRecord, Meta, OP_DELETE, OP_PUT};
+use crate::rev::CommitVersion;
+use crate::store::compact::resolve_compact;
 use crate::store::txn::resolve_unknown;
-use crate::store::{Store, StoreOptions};
+use crate::store::{BootstrapState, Store, StoreOptions, resolve_bootstrap, write};
 use crate::value::CHUNK_SIZE;
 
 const CLUSTER_FILE: &str = "../var/fdb.cluster";
@@ -29,7 +35,7 @@ async fn open_db() -> Database {
 async fn unique_store(tag: &str) -> Store {
     let db = open_db().await;
     Store::bootstrap(
-        TxRunner::new(db),
+        FDB::new(db),
         &StoreOptions {
             directory: vec!["kf-test".into(), format!("{tag}-{}", random_tag())],
         },
@@ -38,16 +44,19 @@ async fn unique_store(tag: &str) -> Store {
     .expect("bootstrap")
 }
 
-async fn shared_store(dir: &str) -> Store {
+async fn try_shared_store(dir: &str) -> Result<Store, Error> {
     let db = open_db().await;
     Store::bootstrap(
-        TxRunner::new(db),
+        FDB::new(db),
         &StoreOptions {
             directory: vec!["kf-test".into(), dir.to_string()],
         },
     )
     .await
-    .expect("bootstrap")
+}
+
+async fn shared_store(dir: &str) -> Store {
+    try_shared_store(dir).await.expect("bootstrap")
 }
 
 fn put_txn(key: &[u8], value: &[u8], mod_rev: i64) -> CasTxn {
@@ -97,14 +106,69 @@ fn pods_query(count_only: bool, limit: i64) -> RangeQuery {
 #[tokio::test]
 async fn test_bootstrap_concurrent() {
     let dir = format!("members-{}", random_tag());
-    let (a, b, c) = join!(shared_store(&dir), shared_store(&dir), shared_store(&dir));
-    let mut ids = [a.member_id(), b.member_id(), c.member_id()];
+    let (a, b, c) = join!(
+        try_shared_store(&dir),
+        try_shared_store(&dir),
+        try_shared_store(&dir)
+    );
+    let stores: Vec<_> = [a, b, c]
+        .into_iter()
+        .filter_map(|result| match result {
+            Ok(store) => Some(store),
+            Err(Error::Fdb(e)) if e.code() == 1020 => None,
+            Err(e) => panic!("unexpected bootstrap error: {e}"),
+        })
+        .collect();
+    assert!(!stores.is_empty());
+    let mut ids: Vec<_> = stores.iter().map(Store::member_id).collect();
     ids.sort_unstable();
     assert!(ids[0] >= 1);
-    assert_ne!(ids[0], ids[1]);
-    assert_ne!(ids[1], ids[2]);
-    assert_eq!(a.cluster_id(), b.cluster_id());
-    assert_eq!(a.codec().base(), c.codec().base());
+    assert!(ids.windows(2).all(|pair| pair[0] != pair[1]));
+    for store in &stores {
+        assert_eq!(store.cluster_id(), stores[0].cluster_id());
+        assert_eq!(store.codec.base(), stores[0].codec.base());
+    }
+}
+
+async fn marker_id(store: &Store, meta: Meta) -> [u8; 16] {
+    let db = open_db().await;
+    let tx = db.create_trx().unwrap();
+    let marker = tx
+        .get(&store.layout.m_key(meta), false)
+        .await
+        .unwrap()
+        .unwrap();
+    marker[..16].try_into().unwrap()
+}
+
+#[tokio::test]
+async fn test_bootstrap_recovery() {
+    let dir = format!("member-recovery-{}", random_tag());
+    let store = shared_store(&dir).await;
+    let req_id = marker_id(&store, Meta::MemberRequest).await;
+    let mut state = BootstrapState {
+        directory: vec!["kf-test".into(), dir.clone()],
+        req_id,
+        layout: None,
+        first_member_id: Some(store.member_id() as i64),
+    };
+    let db = open_db().await;
+    let tx = db.create_trx().unwrap();
+    let recovered = match resolve_bootstrap(&Tx::new(&tx), &mut state).await {
+        Ok(Some(info)) => info,
+        _ => panic!("bootstrap recovery failed"),
+    };
+    assert_eq!(recovered.member_id as u64, store.member_id());
+    assert_eq!(recovered.cluster_id, store.cluster_id());
+    assert_eq!(recovered.base, store.codec.base());
+
+    let other = shared_store(&dir).await;
+    assert_ne!(other.member_id(), store.member_id());
+    let tx = db.create_trx().unwrap();
+    assert!(matches!(
+        resolve_bootstrap(&Tx::new(&tx), &mut state).await,
+        Err(Error::CommitUnknown)
+    ));
 }
 
 #[tokio::test]
@@ -151,6 +215,37 @@ async fn test_kv_roundtrip() {
     let out = store.cas_txn(delete_txn(key, 0)).await.unwrap();
     assert!(out.succeeded);
     assert_eq!(out.deleted, 0);
+
+    let db = open_db().await;
+    let tx = db.create_trx().unwrap();
+    let rows = tx
+        .get_range(&RangeOption::from(store.layout.c_all_range()), 1, true)
+        .await
+        .unwrap();
+    assert!(!rows.more());
+    let changes: Vec<CRecord> = rows
+        .iter()
+        .map(|row| {
+            bincode::serde::decode_from_slice(
+                row.value(),
+                bincode::config::standard().with_fixed_int_encoding(),
+            )
+            .unwrap()
+            .0
+        })
+        .collect();
+    let expected = [
+        (OP_PUT, CommitVersion::ZERO),
+        (OP_PUT, store.codec.versionstamp(rev1)),
+        (OP_DELETE, store.codec.versionstamp(rev2)),
+    ]
+    .map(|(op, prev_commit)| CRecord {
+        op,
+        prev_tombstone: false,
+        prev_commit,
+        key: Bytes::from_static(key),
+    });
+    assert_eq!(changes, expected);
 }
 
 #[tokio::test]
@@ -212,7 +307,7 @@ async fn test_counter_shards() {
 
     let db = open_db().await;
     let tx = db.create_trx().unwrap();
-    let (begin, stop) = store.layout().counter_range("pods");
+    let (begin, stop) = store.layout.counter_range("pods");
     let opt = RangeOption {
         mode: StreamingMode::WantAll,
         ..RangeOption::from((begin, stop))
@@ -268,19 +363,100 @@ async fn test_fast_path_count() {
 #[tokio::test]
 async fn test_concurrent_cas() {
     let dir = format!("race-{}", random_tag());
-    let (s1, s2) = join!(shared_store(&dir), shared_store(&dir));
+    let s1 = shared_store(&dir).await;
+    let s2 = shared_store(&dir).await;
     let key = b"/registry/pods/contended";
     let (a, b) = join!(
         s1.cas_txn(put_txn(key, b"a", 0)),
         s2.cas_txn(put_txn(key, b"b", 0))
     );
-    let wins =
-        usize::from(a.as_ref().unwrap().succeeded) + usize::from(b.as_ref().unwrap().succeeded);
+    let wins = [&a, &b]
+        .into_iter()
+        .map(|result| match result {
+            Ok(outcome) => usize::from(outcome.succeeded),
+            Err(Error::Fdb(e)) if e.code() == 1020 => 0,
+            Err(e) => panic!("unexpected CAS error: {e}"),
+        })
+        .sum::<usize>();
     assert_eq!(wins, 1);
     let got = s1.range(point_query(key)).await.unwrap();
     assert_eq!(got.count, 1);
     let value = got.kvs[0].value.clone();
     assert!(value == Bytes::from_static(b"a") || value == Bytes::from_static(b"b"));
+}
+
+async fn conflict_write(
+    runner: &FDB,
+    key: Vec<u8>,
+    barrier: Arc<Barrier>,
+    value: &'static [u8],
+) -> Result<((), Option<CommitVersion>), Error> {
+    write(runner, |mut write| async move {
+        let mut waited = false;
+        loop {
+            let tx = write.transaction()?;
+            if write.uncertain().is_some() {
+                return Err(Error::CommitUnknown);
+            }
+            let wrapped = Tx::new(&tx);
+            let result = async {
+                let rv = wrapped.read_version().await?;
+                wrapped.get(&key, Read::Tracked).await?;
+                if !waited {
+                    waited = true;
+                    barrier.wait().await;
+                }
+                tx.set(&key, value);
+                Ok::<_, Error>(rv)
+            }
+            .await;
+            let rv = match result {
+                Ok(rv) => rv,
+                Err(e) => {
+                    write.retry(e)?;
+                    continue;
+                }
+            };
+            if let Some(cv) = write.commit(tx, rv).await? {
+                return Ok(((), Some(cv)));
+            }
+        }
+    })
+    .await
+}
+
+#[tokio::test]
+async fn test_fdb_conflict() {
+    let store = unique_store("conflict").await;
+    let key = store.layout.l_key(b"conflict");
+    let barrier = Arc::new(Barrier::new(2));
+    let (a, b) = join!(
+        conflict_write(&store.runner, key.clone(), barrier.clone(), b"a"),
+        conflict_write(&store.runner, key.clone(), barrier, b"b")
+    );
+    assert_ne!(a.is_ok(), b.is_ok());
+    let error = if let Err(e) = a { e } else { b.unwrap_err() };
+    assert!(matches!(error, Error::Fdb(e) if e.code() == 1020));
+    assert_eq!(error.to_status().code(), tonic::Code::Aborted);
+
+    let db = open_db().await;
+    let tx = db.create_trx().unwrap();
+    let value = tx.get(&key, false).await.unwrap().unwrap();
+    assert!(value.as_ref() == b"a" || value.as_ref() == b"b");
+}
+
+#[tokio::test]
+async fn test_fdb_read_error() {
+    let store = unique_store("fdb-read-error").await;
+    let error = store
+        .runner
+        .read(|tx| async move {
+            let tx = Tx::new(&tx);
+            tx.get(b"\xff\x01invalid", Read::Tracked).await
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), 2004);
 }
 
 #[tokio::test]
@@ -461,6 +637,12 @@ async fn test_compact() {
         .unwrap()
         .revision;
     assert!(current >= rev1);
+    let mut future = point_query(b"/registry/pods/x");
+    future.revision = i64::MAX;
+    assert!(matches!(
+        store.range(future).await.unwrap_err(),
+        Error::FutureRevision
+    ));
     assert!(matches!(
         store.compact(i64::MAX).await.unwrap_err(),
         Error::FutureRevision
@@ -491,6 +673,37 @@ async fn test_compact() {
 }
 
 #[tokio::test]
+async fn test_compact_recovery() {
+    let store = unique_store("compact-recovery").await;
+    let revision = store
+        .cas_txn(put_txn(b"/registry/pods/one", b"v", 0))
+        .await
+        .unwrap()
+        .revision;
+    let head = store.compact(revision).await.unwrap();
+    let req_id = marker_id(&store, Meta::CompactRequest).await;
+    let marker_key = store.layout.m_key(Meta::CompactRequest);
+    let db = open_db().await;
+    let tx = db.create_trx().unwrap();
+    match resolve_compact(&Tx::new(&tx), &store, revision, &req_id, &marker_key).await {
+        Ok(Some(current)) => assert_eq!(current, head),
+        _ => panic!("compact recovery failed"),
+    }
+
+    let later = store
+        .cas_txn(put_txn(b"/registry/pods/two", b"v", 0))
+        .await
+        .unwrap()
+        .revision;
+    store.compact(later).await.unwrap();
+    let tx = db.create_trx().unwrap();
+    assert!(matches!(
+        resolve_compact(&Tx::new(&tx), &store, revision, &req_id, &marker_key).await,
+        Err(Error::CommitUnknown)
+    ));
+}
+
+#[tokio::test]
 async fn test_resolve_unknown() {
     let dir = format!("resolve-{}", random_tag());
     let store = shared_store(&dir).await;
@@ -514,8 +727,8 @@ async fn test_resolve_unknown() {
     let tx = Tx::new(&tx);
     match resolve_unknown(
         &tx,
-        store.layout(),
-        store.codec(),
+        &store.layout,
+        store.codec,
         &key_bytes,
         &req_id,
         attempt_rv,
@@ -523,7 +736,7 @@ async fn test_resolve_unknown() {
     .await
     .unwrap()
     {
-        Resolution::Committed(vs) => assert_eq!(store.codec().from_commit(vs), rev1),
+        Some(vs) => assert_eq!(store.codec.from_commit(vs), rev1),
         other => panic!("expected committed, got {other:?}"),
     }
 
@@ -537,8 +750,8 @@ async fn test_resolve_unknown() {
     let tx = Tx::new(&tx);
     match resolve_unknown(
         &tx,
-        store.layout(),
-        store.codec(),
+        &store.layout,
+        store.codec,
         &key_bytes,
         &req_id,
         attempt_rv,
@@ -546,7 +759,7 @@ async fn test_resolve_unknown() {
     .await
     .unwrap()
     {
-        Resolution::Committed(vs) => assert_eq!(store.codec().from_commit(vs), rev1),
+        Some(vs) => assert_eq!(store.codec.from_commit(vs), rev1),
         other => panic!("expected committed via V scan, got {other:?}"),
     }
 
@@ -554,8 +767,8 @@ async fn test_resolve_unknown() {
     let tx = Tx::new(&tx);
     match resolve_unknown(
         &tx,
-        store.layout(),
-        store.codec(),
+        &store.layout,
+        store.codec,
         &key_bytes,
         &[0x99u8; 16],
         attempt_rv,
@@ -563,7 +776,7 @@ async fn test_resolve_unknown() {
     .await
     .unwrap()
     {
-        Resolution::NotCommitted => {}
+        None => {}
         other => panic!("expected not committed, got {other:?}"),
     }
 }
@@ -591,7 +804,8 @@ async fn test_value_chunking() {
 #[tokio::test]
 async fn test_two_instances() {
     let dir = format!("cross-{}", random_tag());
-    let (s1, s2) = join!(shared_store(&dir), shared_store(&dir));
+    let s1 = shared_store(&dir).await;
+    let s2 = shared_store(&dir).await;
     let key = b"/registry/pods/shared";
     s1.cas_txn(put_txn(key, b"from-1", 0)).await.unwrap();
     let got = s2.range(point_query(key)).await.unwrap();

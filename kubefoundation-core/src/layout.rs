@@ -3,23 +3,20 @@ use foundationdb::tuple::{Subspace, Versionstamp};
 use serde::{Deserialize, Serialize};
 
 use crate::error::Error;
-use crate::fdb::Mutation;
 use crate::rev::{CommitVersion, RevisionCodec};
-use crate::value::{self, CHUNK_SIZE, ChunkAssembly, ValueLayout};
+use crate::value::{self, ChunkAssembly, ValueLayout};
 
-pub const SUB_L: i64 = 1;
-pub const SUB_V: i64 = 2;
-pub const SUB_C: i64 = 3;
+pub const SUB_LATEST: i64 = 1;
+pub const SUB_VALUES: i64 = 2;
+pub const SUB_CHANGE: i64 = 3;
 pub const SUB_COUNTER: i64 = 4;
-pub const SUB_M: i64 = 5;
+pub const SUB_META: i64 = 5;
 pub const COUNTER_KIND: i64 = 4;
 
 pub const L_RECORD_LEN: usize = 56;
 pub const V_HEADER_LEN: usize = 47;
 pub const C_HEADER_LEN: usize = 20;
 pub const REQ_ID_LEN: usize = 16;
-
-pub const L_MUTATION_PARAM_LEN: usize = 60;
 
 const L_VERSIONSTAMP_OFFSET: u32 = 2;
 const CODEC: bincode::config::Configuration<
@@ -45,6 +42,8 @@ pub enum Meta {
     CompactRev,
     ClusterId,
     MemberSeq,
+    MemberRequest,
+    CompactRequest,
 }
 
 impl Meta {
@@ -55,6 +54,8 @@ impl Meta {
             Self::CompactRev => "compact_rev",
             Self::ClusterId => "cluster_id",
             Self::MemberSeq => "member_seq",
+            Self::MemberRequest => "member_request",
+            Self::CompactRequest => "compact_request",
         }
     }
 }
@@ -104,23 +105,6 @@ pub fn ensure_key_size(packed: &[u8]) -> Result<(), Error> {
     Ok(())
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum PrefixEnd {
-    All,
-    At(Bytes),
-}
-
-pub fn prefix_end(prefix: &[u8]) -> PrefixEnd {
-    for i in (0..prefix.len()).rev() {
-        if prefix[i] != 0xFF {
-            let mut end = prefix[..=i].to_vec();
-            end[i] += 1;
-            return PrefixEnd::At(Bytes::from(end));
-        }
-    }
-    PrefixEnd::All
-}
-
 pub fn continue_key(key: &[u8]) -> Bytes {
     let mut next = Vec::with_capacity(key.len() + 1);
     next.extend_from_slice(key);
@@ -141,11 +125,11 @@ impl Layout {
     pub fn new(prefix: Vec<u8>) -> Self {
         let root = Subspace::from_bytes(prefix);
         Self {
-            l: root.subspace(&(SUB_L,)),
-            v: root.subspace(&(SUB_V,)),
-            c: root.subspace(&(SUB_C,)),
+            l: root.subspace(&(SUB_LATEST,)),
+            v: root.subspace(&(SUB_VALUES,)),
+            c: root.subspace(&(SUB_CHANGE,)),
             counter: root.subspace(&(SUB_COUNTER,)),
-            m: root.subspace(&(SUB_M,)),
+            m: root.subspace(&(SUB_META,)),
         }
     }
 
@@ -286,165 +270,6 @@ impl Layout {
             .try_into()
             .map(i64::from_le_bytes)
             .map_err(|_| Error::data_loss("bad counter value", &[]))
-    }
-
-    pub fn set_meta(&self, out: &mut Vec<Mutation>, name: Meta, value: i64) {
-        out.push(Mutation::Set {
-            key: self.m_key(name),
-            value: Self::encode_meta(value).to_vec(),
-        });
-    }
-
-    pub fn stage_put(
-        &self,
-        key: &Bytes,
-        value: &Bytes,
-        req_id: &[u8; REQ_ID_LEN],
-        old: Option<&LRecord>,
-        codec: RevisionCodec,
-    ) -> Result<Vec<Mutation>, Error> {
-        let was_live = old.is_some_and(|o| !o.tombstone);
-        let plan = value::plan(value.len())?;
-        let version = match old {
-            Some(o) if !o.tombstone => o
-                .version
-                .checked_add(1)
-                .ok_or_else(|| Error::data_loss("version overflow", key))?,
-            _ => 1,
-        };
-        let create_rev = match old {
-            Some(o) if !o.tombstone => {
-                if o.create_self {
-                    codec.from_commit(o.mod_commit)
-                } else {
-                    o.create_rev
-                }
-            }
-            _ => 0,
-        };
-        let create_self = !was_live;
-        let header = VHeader {
-            chunks: plan.chunks as u16,
-            raw_len: value.len() as u32,
-            create_self,
-            create_rev,
-            version,
-            lease: 0,
-            req_id: *req_id,
-        };
-        let mut mutations = self.stage_v_chunks(key, &plan, value, &header)?;
-        let l_key = self.l_key(key);
-        ensure_key_size(&l_key)?;
-        let l = LRecord {
-            tombstone: false,
-            create_self,
-            mod_commit: CommitVersion::PLACEHOLDER,
-            create_rev,
-            version,
-            lease: 0,
-            req_id: *req_id,
-            raw_len: value.len() as u32,
-        };
-        mutations.push(Mutation::SetVersionstampedValue {
-            key: l_key,
-            value: l.encode_versionstamped_param(),
-        });
-        let c = CRecord {
-            op: OP_PUT,
-            prev_tombstone: old.is_some_and(|o| o.tombstone),
-            prev_commit: old.map(|o| o.mod_commit).unwrap_or(CommitVersion::ZERO),
-            key: key.clone(),
-        };
-        let c_key = self.c_versionstamped_param(c_bucket(key));
-        ensure_key_size(&c_key)?;
-        mutations.push(Mutation::SetVersionstampedKey {
-            key: c_key,
-            value: c.encode(),
-        });
-        if !was_live {
-            self.counter_add(&mut mutations, key, 1)?;
-        }
-        Ok(mutations)
-    }
-
-    pub fn stage_delete(
-        &self,
-        key: &Bytes,
-        req_id: &[u8; REQ_ID_LEN],
-        old: &LRecord,
-    ) -> Result<Vec<Mutation>, Error> {
-        let plan = value::plan(0)?;
-        let mut header = VHeader::tombstone();
-        header.req_id = *req_id;
-        let mut mutations = self.stage_v_chunks(key, &plan, &Bytes::new(), &header)?;
-        let l_key = self.l_key(key);
-        ensure_key_size(&l_key)?;
-        let l = LRecord {
-            tombstone: true,
-            create_self: false,
-            mod_commit: CommitVersion::PLACEHOLDER,
-            create_rev: 0,
-            version: 0,
-            lease: 0,
-            req_id: *req_id,
-            raw_len: 0,
-        };
-        mutations.push(Mutation::SetVersionstampedValue {
-            key: l_key,
-            value: l.encode_versionstamped_param(),
-        });
-        let c = CRecord {
-            op: OP_DELETE,
-            prev_tombstone: false,
-            prev_commit: old.mod_commit,
-            key: key.clone(),
-        };
-        let c_key = self.c_versionstamped_param(c_bucket(key));
-        ensure_key_size(&c_key)?;
-        mutations.push(Mutation::SetVersionstampedKey {
-            key: c_key,
-            value: c.encode(),
-        });
-        self.counter_add(&mut mutations, key, -1)?;
-        Ok(mutations)
-    }
-
-    fn stage_v_chunks(
-        &self,
-        key: &Bytes,
-        plan: &ValueLayout,
-        value: &Bytes,
-        header: &VHeader,
-    ) -> Result<Vec<Mutation>, Error> {
-        let mut mutations = Vec::with_capacity(plan.chunks);
-        for chunk in 0..plan.chunks {
-            let param = self.v_versionstamped_param(key, chunk as i64);
-            ensure_key_size(&param)?;
-            let start = chunk * CHUNK_SIZE;
-            let payload_range = start..start + plan.payload_len(chunk);
-            let mut data = Vec::with_capacity(V_HEADER_LEN + payload_range.len());
-            if chunk == 0 {
-                data.extend_from_slice(&header.encode());
-            }
-            data.extend_from_slice(&value[payload_range]);
-            mutations.push(Mutation::SetVersionstampedKey {
-                key: param,
-                value: data,
-            });
-        }
-        Ok(mutations)
-    }
-
-    fn counter_add(&self, out: &mut Vec<Mutation>, key: &[u8], delta: i64) -> Result<(), Error> {
-        if let Some(resource) = resource_of(key) {
-            let counter_key = self.counter_key(resource, counter_shard(key));
-            ensure_key_size(&counter_key)?;
-            out.push(Mutation::Add {
-                key: counter_key,
-                delta,
-            });
-        }
-        Ok(())
     }
 }
 

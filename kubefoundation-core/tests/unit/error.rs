@@ -40,6 +40,17 @@ fn test_error_code() {
     assert!(matches!(timeout, Error::Timeout));
     assert_eq!(timeout.to_status().code(), Code::Unavailable);
     assert_eq!(msg(&timeout), "etcdserver: request timed out");
+    let conflict = Error::from(foundationdb::FdbError::from_code(1020));
+    assert_eq!(conflict.to_status().code(), Code::Aborted);
+    assert_eq!(msg(&conflict), "etcdserver: transaction conflicted");
+    for code in [1021, 1039] {
+        let unknown = Error::from(foundationdb::FdbError::from_code(code));
+        assert_eq!(unknown.to_status().code(), Code::Unavailable);
+        assert_eq!(msg(&unknown), msg(&Error::CommitUnknown));
+    }
+    let old = Error::from(foundationdb::FdbError::from_code(1007));
+    assert_eq!(old.to_status().code(), Code::Unavailable);
+    assert_eq!(msg(&old), "etcdserver: fdb error 1007");
     assert_eq!(
         Error::Unsupported("x").to_status().code(),
         Code::Unimplemented

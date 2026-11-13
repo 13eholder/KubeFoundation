@@ -1,6 +1,6 @@
 use tonic::Status;
 
-pub(crate) const COMMIT_UNKNOWN_CODE: i32 = 1031;
+pub(crate) const TRANSACTION_TIMEOUT_CODE: i32 = 1031;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -14,8 +14,6 @@ pub enum Error {
     CommitUnknown,
     #[error("etcdserver: request timed out")]
     Timeout,
-    #[error("etcdserver: response is too large")]
-    ResponseTooLarge,
     #[error("etcdserver: unsupported request: {0}")]
     Unsupported(&'static str),
     #[error("etcdserver: invalid request: {0}")]
@@ -43,15 +41,16 @@ impl Error {
                 Status::invalid_argument(self.to_string())
             }
             Error::CommitUnknown | Error::Timeout => Status::unavailable(self.to_string()),
-            Error::ResponseTooLarge => Status::resource_exhausted(self.to_string()),
             Error::Unsupported(_) => Status::unimplemented(self.to_string()),
             Error::DataLoss(_) => Status::new(tonic::Code::DataLoss, self.to_string()),
             Error::Internal(_) => Status::internal(self.to_string()),
             Error::Fdb(e) => {
-                if e.is_maybe_committed() {
+                if e.code() == 1020 {
+                    Status::aborted("etcdserver: transaction conflicted")
+                } else if e.is_maybe_committed() {
                     Error::CommitUnknown.to_status()
                 } else if e.is_retryable() {
-                    Error::Timeout.to_status()
+                    Status::unavailable(format!("etcdserver: fdb error {}", e.code()))
                 } else {
                     Status::internal(format!("etcdserver: internal error: fdb {}", e.code()))
                 }
@@ -63,7 +62,7 @@ impl Error {
 impl From<foundationdb::FdbError> for Error {
     fn from(e: foundationdb::FdbError) -> Self {
         match e.code() {
-            COMMIT_UNKNOWN_CODE => Error::Timeout,
+            TRANSACTION_TIMEOUT_CODE => Error::Timeout,
             _ => Error::Fdb(e),
         }
     }

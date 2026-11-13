@@ -1,9 +1,11 @@
+use std::time::Duration;
+
 use bytes::Bytes;
-use tokio::time::{Instant, timeout_at};
+use tokio::time::timeout;
 
 use crate::command::{KeyValue, RangeQuery, RangeResult};
 use crate::error::Error;
-use crate::fdb::{Read, TXN_TIMEOUT, Tx};
+use crate::fdb::{Read, Tx};
 use crate::layout::{Layout, Meta, Visible, continue_key};
 use crate::rev::RevisionCodec;
 use crate::store::counter::fast_path_resource;
@@ -30,7 +32,8 @@ pub(super) async fn read_value(
                 .await?
                 .ok_or_else(|| Error::data_loss("missing chunk0", key))?,
         };
-        return Ok(Bytes::copy_from_slice(Layout::chunk0_payload(&raw)?));
+        let offset = raw.len() - Layout::chunk0_payload(&raw)?.len();
+        return Ok(raw.slice(offset..));
     }
     let mut assembly = ChunkAssembly::new(visible.plan);
     let mut start = 0;
@@ -50,15 +53,16 @@ pub(super) async fn read_value(
         if batch.is_empty() {
             break;
         }
-        for (k, v) in batch.iter() {
-            layout.push_value_chunk(&mut assembly, k, v)?;
+        for row in batch.iter() {
+            layout.push_value_chunk(&mut assembly, row.key(), row.value())?;
         }
         if !batch.more() {
             break;
         }
         cursor = continue_key(
             batch
-                .last_key()
+                .last()
+                .map(|row| row.key())
                 .ok_or_else(|| Error::data_loss("empty value batch", key))?,
         )
         .to_vec();
@@ -76,10 +80,10 @@ async fn historical_visible_at(
     let (begin, _) = layout.v_range(key);
     let (_, end) = layout.v_version_range(key, codec.versionstamp(r));
     let batch = tx.range((begin, end), Some(1), true).await?;
-    let Some((k, _)) = batch.iter().next() else {
+    let Some(row) = batch.first() else {
         return Ok(None);
     };
-    let (_, cv, _) = layout.unpack_v_key(k)?;
+    let (_, cv, _) = layout.unpack_v_key(row.key())?;
     let raw = tx
         .get(&layout.v_key(key, cv, 0), Read::Snapshot)
         .await?
@@ -113,39 +117,30 @@ async fn visible_at(
 struct ScanPage {
     read_revision: i64,
     header_revision: i64,
-    values: Vec<(Bytes, Bytes, Visible)>,
+    values: Vec<KeyValue>,
     count: i64,
     next_cursor: Option<Vec<u8>>,
 }
 
 impl Store {
     pub async fn range(&self, query: RangeQuery) -> Result<RangeResult, Error> {
-        let deadline = Instant::now() + TXN_TIMEOUT;
         if let Some(resource) = fast_path_resource(&query) {
-            return self.range_fast_count(resource, deadline).await;
+            return self.range_fast_count(resource).await;
         }
-        self.range_scan(query, deadline).await
+        self.range_scan(query).await
     }
 
-    async fn range_fast_count(
-        &self,
-        resource: &str,
-        deadline: Instant,
-    ) -> Result<RangeResult, Error> {
+    async fn range_fast_count(&self, resource: &str) -> Result<RangeResult, Error> {
+        let bounds = self.layout.counter_range(resource);
+        let bounds = &bounds;
         let (rv, batch) = self
             .runner
-            .read(
-                self.layout.counter_range(resource),
-                deadline,
-                &mut 0,
-                |tx, bounds| {
-                    Box::pin(async move {
-                        let rv = tx.read_version().await?;
-                        let batch = tx.range(bounds.clone(), None, false).await?;
-                        Ok((rv, batch))
-                    })
-                },
-            )
+            .read(|tx| async move {
+                let tx = Tx::new(&tx);
+                let rv = tx.read_version().await?;
+                let batch = tx.range(bounds.clone(), None, false).await?;
+                Ok((rv, batch))
+            })
             .await?;
         if batch.more() {
             return Err(Error::data_loss(
@@ -154,8 +149,8 @@ impl Store {
             ));
         }
         let mut count = 0i64;
-        for (_, value) in batch.iter() {
-            count += Layout::decode_counter(value)?;
+        for row in batch.iter() {
+            count += Layout::decode_counter(row.value())?;
         }
         Ok(RangeResult {
             kvs: vec![],
@@ -165,21 +160,20 @@ impl Store {
         })
     }
 
-    async fn range_scan(&self, query: RangeQuery, deadline: Instant) -> Result<RangeResult, Error> {
+    async fn range_scan(&self, query: RangeQuery) -> Result<RangeResult, Error> {
         let is_point = query.end.as_deref().and_then(|end| end.strip_suffix(&[0]))
             == Some(query.start.as_ref());
         let _permit = if is_point {
             None
         } else {
             Some(
-                timeout_at(deadline, self.scan_permits.acquire())
+                timeout(Duration::from_secs(5), self.scan_permits.acquire())
                     .await
                     .map_err(|_| Error::Timeout)?
                     .map_err(|_| Error::Internal("scan semaphore closed".into()))?,
             )
         };
         let (mut cursor, stop) = self.layout.l_range(&query.start, query.end.as_deref());
-        let mut retries = 0;
         let mut revisions = None;
         let mut kvs = Vec::new();
         let mut count = 0;
@@ -191,102 +185,26 @@ impl Store {
             } else {
                 i64::MAX
             };
-            let page = self
-                .runner
-                .read(
-                    (self, &query, (cursor, &stop), revisions, remaining),
-                    deadline,
-                    &mut retries,
-                    |tx, (store, query, (cursor, stop), revisions, remaining)| {
-                        Box::pin(async move {
-                            let layout = &store.layout;
-                            let codec = store.codec;
-                            let rv = tx.read_version().await?;
-                            let (read_r, header_rev) = match *revisions {
-                                Some(fixed) => fixed,
-                                None => {
-                                    let current = codec.read_upper(rv);
-                                    let resolved = if query.revision > 0 {
-                                        if query.revision > current {
-                                            return Err(Error::FutureRevision);
-                                        }
-                                        query.revision
-                                    } else {
-                                        current
-                                    };
-                                    let compact = read_meta_required(
-                                        tx,
-                                        layout,
-                                        Meta::CompactRev,
-                                        Read::Snapshot,
-                                    )
-                                    .await?;
-                                    if query.revision > 0 && resolved < compact {
-                                        return Err(Error::Compacted);
-                                    }
-                                    (resolved, current)
-                                }
-                            };
-                            let batch = tx
-                                .range((cursor.clone(), stop.to_vec()), Some(SCAN_BATCH), false)
-                                .await?;
-                            let mut values = Vec::new();
-                            let mut batch_count = 0;
-                            let mut index = 0;
-                            while index < batch.len() {
-                                let (k, v) = batch
-                                    .get(index)
-                                    .ok_or_else(|| Error::data_loss("bad batch index", b""))?;
-                                index += 1;
-                                let (key, l) = layout.decode_l(k, v)?;
-                                if let Some(info) =
-                                    visible_at(tx, layout, codec, &key, &l, read_r).await?
-                                {
-                                    batch_count += 1;
-                                    if (values.len() as i64) < *remaining {
-                                        let value = if query.keys_only {
-                                            Bytes::new()
-                                        } else {
-                                            read_value(tx, layout, &key, &info.visible, info.chunk0)
-                                                .await?
-                                        };
-                                        values.push((key, value, info.visible));
-                                    }
-                                }
-                            }
-                            let next_cursor = if batch.more() {
-                                let last = batch.last_key().ok_or_else(|| {
-                                    Error::data_loss("empty scan batch with more", b"")
-                                })?;
-                                Some(continue_key(last).to_vec())
-                            } else {
-                                None
-                            };
-                            Ok(ScanPage {
-                                read_revision: read_r,
-                                header_revision: header_rev,
-                                values,
-                                count: batch_count,
-                                next_cursor,
-                            })
-                        })
-                    },
-                )
-                .await?;
+            let page = {
+                let cursor = cursor.as_slice();
+                let stop = stop.as_slice();
+                let query = &query;
+                self.runner
+                    .read(|tx| async move {
+                        let tx = Tx::new(&tx);
+                        match self
+                            .read_page(&tx, query, (cursor, stop), revisions, remaining)
+                            .await
+                        {
+                            Err(Error::Fdb(e)) => Err(e),
+                            result => Ok(result),
+                        }
+                    })
+                    .await??
+            };
             revisions = Some((page.read_revision, page.header_revision));
             count += page.count;
-            kvs.extend(
-                page.values
-                    .into_iter()
-                    .map(|(key, value, visible)| KeyValue {
-                        key,
-                        value,
-                        mod_revision: visible.mod_rev,
-                        create_revision: visible.create_rev,
-                        version: visible.version,
-                        lease: 0,
-                    }),
-            );
+            kvs.extend(page.values);
             match page.next_cursor {
                 Some(next) => cursor = next,
                 None => {
@@ -299,5 +217,87 @@ impl Store {
                 }
             }
         }
+    }
+
+    async fn read_page(
+        &self,
+        tx: &Tx<'_>,
+        query: &RangeQuery,
+        bounds: (&[u8], &[u8]),
+        revisions: Option<(i64, i64)>,
+        remaining: i64,
+    ) -> Result<ScanPage, Error> {
+        let rv = tx.read_version().await?;
+        let (read_revision, header_revision) = match revisions {
+            Some(fixed) => fixed,
+            None => {
+                let current = self.codec.read_upper(rv);
+                let resolved = if query.revision > 0 {
+                    if query.revision > current {
+                        return Err(Error::FutureRevision);
+                    }
+                    query.revision
+                } else {
+                    current
+                };
+                let compact =
+                    read_meta_required(tx, &self.layout, Meta::CompactRev, Read::Snapshot).await?;
+                if query.revision > 0 && resolved < compact {
+                    return Err(Error::Compacted);
+                }
+                (resolved, current)
+            }
+        };
+        let batch = tx
+            .range(
+                (bounds.0.to_vec(), bounds.1.to_vec()),
+                Some(SCAN_BATCH),
+                false,
+            )
+            .await?;
+        let mut values = Vec::new();
+        let mut count = 0;
+        let mut index = 0;
+        while index < batch.len() {
+            let (key, l) = self
+                .layout
+                .decode_l(batch[index].key(), batch[index].value())?;
+            index += 1;
+            if let Some(info) =
+                visible_at(tx, &self.layout, self.codec, &key, &l, read_revision).await?
+            {
+                count += 1;
+                if (values.len() as i64) < remaining {
+                    let value = if query.keys_only {
+                        Bytes::new()
+                    } else {
+                        read_value(tx, &self.layout, &key, &info.visible, info.chunk0).await?
+                    };
+                    values.push(KeyValue {
+                        key,
+                        value,
+                        mod_revision: info.visible.mod_rev,
+                        create_revision: info.visible.create_rev,
+                        version: info.visible.version,
+                        lease: 0,
+                    });
+                }
+            }
+        }
+        let next_cursor = if batch.more() {
+            let last = batch
+                .last()
+                .ok_or_else(|| Error::data_loss("empty scan batch with more", b""))?;
+            Some(continue_key(last.key()).to_vec())
+        } else {
+            None
+        };
+        Ok(ScanPage {
+            read_revision,
+            header_revision,
+            values,
+            count,
+            next_cursor,
+        })
     }
 }

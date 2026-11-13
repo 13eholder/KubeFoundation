@@ -127,26 +127,6 @@ fn test_shard() {
 }
 
 #[test]
-fn test_prefix_end() {
-    match prefix_end(b"abc") {
-        PrefixEnd::At(e) => assert_eq!(e, Bytes::from_static(b"abd")),
-        _ => panic!(),
-    }
-    match prefix_end(b"a\xff") {
-        PrefixEnd::At(e) => assert_eq!(e, Bytes::from_static(b"b")),
-        _ => panic!(),
-    }
-    match prefix_end(b"\xff\xff") {
-        PrefixEnd::All => {}
-        _ => panic!(),
-    }
-    match prefix_end(b"a\xff\xff") {
-        PrefixEnd::At(e) => assert_eq!(e, Bytes::from_static(b"b")),
-        _ => panic!(),
-    }
-}
-
-#[test]
 fn test_continue_key() {
     assert_eq!(continue_key(b"ab"), Bytes::from_static(b"ab\x00"));
     assert_eq!(continue_key(b""), Bytes::from_static(b"\x00"));
