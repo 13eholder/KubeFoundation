@@ -1,8 +1,9 @@
 use bytes::{Bytes, BytesMut};
+use foundationdb::options::StreamingMode;
+use foundationdb::{RangeOption, Transaction};
 
 use crate::command::{KeyValue, RangeQuery, RangeResult};
 use crate::error::Error;
-use crate::fdb::{Read, Tx};
 use crate::layout::{
     CHUNK_SIZE, KeyValueMeta, LRecord, Layout, Meta, REGISTRY_PREFIX, VHeader, continue_key,
     decode_i64, resource_of,
@@ -25,7 +26,7 @@ pub fn fast_path_resource(query: &RangeQuery) -> Option<&str> {
 }
 
 pub(super) async fn read_value(
-    tx: &Tx,
+    tx: &Transaction,
     layout: &Layout,
     key: &Bytes,
     cv: CommitVersion,
@@ -38,8 +39,9 @@ pub(super) async fn read_value(
 
     if chunks == 1 {
         return tx
-            .get(&layout.pack_v_key(key, cv, 1), Read::Snapshot)
+            .get(&layout.pack_v_key(key, cv, 1), true)
             .await?
+            .map(Bytes::from_owner)
             .ok_or_else(|| Error::data_loss("missing chunk", key));
     }
 
@@ -48,7 +50,15 @@ pub(super) async fn read_value(
     let (mut cursor, stop) = layout.v_chunks_range(key, cv, 1);
     loop {
         let batch = tx
-            .range((cursor, stop.clone()), Some(remaining), false)
+            .get_range(
+                &RangeOption {
+                    limit: Some(remaining),
+                    mode: StreamingMode::WantAll,
+                    ..RangeOption::from((cursor.as_slice(), stop.as_slice()))
+                },
+                1,
+                true,
+            )
             .await?;
 
         if batch.is_empty() {
@@ -81,7 +91,7 @@ pub(super) async fn read_value(
 }
 
 async fn historical_visible_at(
-    tx: &Tx,
+    tx: &Transaction,
     layout: &Layout,
     codec: RevisionCodec,
     key: &Bytes,
@@ -90,14 +100,25 @@ async fn historical_visible_at(
     let (begin, _) = layout.v_range(key);
     let (_, end) = layout.v_version_range(key, codec.versionstamp(r));
 
-    let batch = tx.range((begin, end), Some(1), true).await?;
+    let batch = tx
+        .get_range(
+            &RangeOption {
+                limit: Some(1),
+                reverse: true,
+                mode: StreamingMode::WantAll,
+                ..RangeOption::from((begin, end))
+            },
+            1,
+            true,
+        )
+        .await?;
     let Some(row) = batch.first() else {
         return Ok(None);
     };
 
     let (_, cv, _) = layout.unpack_v_key(row.key())?;
     let raw = tx
-        .get(&layout.pack_v_key(key, cv, 0), Read::Snapshot)
+        .get(&layout.pack_v_key(key, cv, 0), true)
         .await?
         .ok_or_else(|| Error::data_loss("missing chunk0", key))?;
 
@@ -105,7 +126,7 @@ async fn historical_visible_at(
 }
 
 async fn visible_at(
-    tx: &Tx,
+    tx: &Transaction,
     layout: &Layout,
     codec: RevisionCodec,
     key: &Bytes,
@@ -144,8 +165,8 @@ impl Store {
             .read(|tx| {
                 let key = key.clone();
                 async move {
-                    let rv = tx.read_version().await?;
-                    let raw = tx.get(&key, Read::Snapshot).await?;
+                    let rv = tx.get_read_version().await?;
+                    let raw = tx.get(&key, true).await?;
                     Ok((rv, raw))
                 }
             })
@@ -209,13 +230,13 @@ impl Store {
 
     async fn read_page(
         &self,
-        tx: &Tx,
+        tx: &Transaction,
         query: &RangeQuery,
         bounds: (&[u8], &[u8]),
         revisions: Option<(i64, i64)>,
         remaining: i64,
     ) -> Result<ScanPage, Error> {
-        let rv = tx.read_version().await?;
+        let rv = tx.get_read_version().await?;
         let (read_revision, header_revision) = match revisions {
             Some(fixed) => fixed,
             None => {
@@ -229,7 +250,7 @@ impl Store {
                     current
                 };
 
-                let compact = read_meta(tx, &self.layout, Meta::CompactRev, Read::Snapshot).await?;
+                let compact = read_meta(tx, &self.layout, Meta::CompactRev, true).await?;
                 if query.revision > 0 && resolved < compact {
                     return Err(Error::Compacted);
                 }
@@ -238,10 +259,14 @@ impl Store {
         };
 
         let batch = tx
-            .range(
-                (bounds.0.to_vec(), bounds.1.to_vec()),
-                Some(SCAN_BATCH),
-                false,
+            .get_range(
+                &RangeOption {
+                    limit: Some(SCAN_BATCH),
+                    mode: StreamingMode::WantAll,
+                    ..RangeOption::from(bounds)
+                },
+                1,
+                true,
             )
             .await?;
         let mut values = Vec::new();

@@ -1,19 +1,20 @@
 use std::sync::{Arc, OnceLock};
 
 use bytes::Bytes;
-use foundationdb::Database;
 use foundationdb::api::NetworkAutoStop;
+use foundationdb::options::StreamingMode;
+use foundationdb::{Database, RangeOption, Transaction};
 use tokio::join;
 
-use crate::command::{CasTxn, Compare, Mutation, RangeQuery};
+use crate::command::{CasTxn, Compare, Mutation, RangeQuery, TxnOutcome};
 use crate::error::Error;
-use crate::fdb::{FDB, Read};
+use crate::fdb::{self, FDB};
 use crate::layout::{
     CHUNK_SIZE, CRecord, Meta, OP_DELETE, OP_PUT, V_HEADER_LEN, continue_key, decode_i64,
     encode_u64,
 };
 use crate::rev::CommitVersion;
-use crate::store::Store;
+use crate::store::{CommitState, PendingCommit, Store, new_req_id};
 
 const CLUSTER_FILE: &str = "../var/fdb.cluster";
 
@@ -213,7 +214,14 @@ async fn test_kv_roundtrip() {
 
     let tx = store.db.transaction().expect("transaction");
     let rows = tx
-        .range(store.layout.c_range(), None, false)
+        .get_range(
+            &RangeOption {
+                mode: StreamingMode::WantAll,
+                ..RangeOption::from(store.layout.c_range())
+            },
+            1,
+            true,
+        )
         .await
         .expect("change rows");
     assert!(!rows.more());
@@ -318,19 +326,19 @@ async fn test_counter() {
 
     let tx = store.db.transaction().expect("transaction");
     let pods = tx
-        .get(&store.layout.pack_counter_key("pods"), Read::Tracked)
+        .get(&store.layout.pack_counter_key("pods"), false)
         .await
         .unwrap()
         .unwrap();
     assert_eq!(decode_i64(&pods).unwrap(), 2);
     let other = tx
-        .get(&store.layout.pack_counter_key("other"), Read::Tracked)
+        .get(&store.layout.pack_counter_key("other"), false)
         .await
         .unwrap()
         .unwrap();
     assert_eq!(decode_i64(&other).unwrap(), 1);
     assert!(
-        tx.get(&store.layout.pack_counter_key("empty"), Read::Tracked)
+        tx.get(&store.layout.pack_counter_key("empty"), false)
             .await
             .unwrap()
             .is_none()
@@ -617,25 +625,25 @@ async fn test_value_chunking() {
     let cv = store.codec.versionstamp(out.revision);
     let tx = store.db.transaction().expect("transaction");
     let header = tx
-        .get(&store.layout.pack_v_key(key, cv, 0), Read::Tracked)
+        .get(&store.layout.pack_v_key(key, cv, 0), false)
         .await
         .unwrap()
         .unwrap();
     assert_eq!(header.len(), V_HEADER_LEN);
     let first = tx
-        .get(&store.layout.pack_v_key(key, cv, 1), Read::Tracked)
+        .get(&store.layout.pack_v_key(key, cv, 1), false)
         .await
         .unwrap()
         .unwrap();
     assert_eq!(first.len(), CHUNK_SIZE);
     let last = tx
-        .get(&store.layout.pack_v_key(key, cv, 9), Read::Tracked)
+        .get(&store.layout.pack_v_key(key, cv, 9), false)
         .await
         .unwrap()
         .unwrap();
     assert_eq!(last.len(), 3);
     assert!(
-        tx.get(&store.layout.pack_v_key(key, cv, 10), Read::Tracked)
+        tx.get(&store.layout.pack_v_key(key, cv, 10), false)
             .await
             .unwrap()
             .is_none()
@@ -649,13 +657,13 @@ async fn test_value_chunking() {
     let cv = store.codec.versionstamp(out.revision);
     let tx = store.db.transaction().expect("transaction");
     let header = tx
-        .get(&store.layout.pack_v_key(empty_key, cv, 0), Read::Tracked)
+        .get(&store.layout.pack_v_key(empty_key, cv, 0), false)
         .await
         .unwrap()
         .unwrap();
     assert_eq!(header.len(), V_HEADER_LEN);
     assert!(
-        tx.get(&store.layout.pack_v_key(empty_key, cv, 1), Read::Tracked)
+        tx.get(&store.layout.pack_v_key(empty_key, cv, 1), false)
             .await
             .unwrap()
             .is_none()
@@ -683,8 +691,248 @@ async fn test_fdb_read_error() {
     let store = new_store().await;
     let error = store
         .db
-        .read(|tx| async move { tx.get(b"\xff\x01invalid", Read::Tracked).await })
+        .read(|tx| async move { tx.get(b"\xff\x01invalid", false).await })
         .await
-        .unwrap_err();
-    assert_eq!(error.code(), 2004);
+        .err()
+        .expect("invalid FDB key must fail");
+    assert_eq!(error.code(), fdb::KEY_OUTSIDE_LEGAL_RANGE);
+}
+
+async fn prepare_pending(
+    store: &Store,
+    request: &CasTxn,
+) -> (Transaction, [u8; 16], PendingCommit<TxnOutcome>) {
+    let req_id = new_req_id();
+    let tx = store.db.transaction().unwrap();
+    let (read_version, result, wrote) = store.prepare_cas(&tx, request, &req_id).await.unwrap();
+    assert!(wrote);
+    (
+        tx,
+        req_id,
+        PendingCommit {
+            read_version,
+            result,
+            state: CommitState::Unknown,
+        },
+    )
+}
+
+async fn commit_pending(
+    store: &Store,
+    request: &CasTxn,
+) -> ([u8; 16], PendingCommit<TxnOutcome>, CommitVersion) {
+    let (tx, req_id, mut pending) = prepare_pending(store, request).await;
+    let stamp = tx.get_versionstamp();
+    tx.commit().await.unwrap();
+    let stamp = stamp.await.unwrap();
+    let commit = CommitVersion::from_vs10(stamp.as_ref().try_into().unwrap());
+    pending.state = CommitState::Committed;
+    (req_id, pending, commit)
+}
+
+#[tokio::test]
+async fn test_pending_latest() {
+    let store = new_store().await;
+    let key = b"/registry/pods/pending-latest";
+    let value = vec![7; CHUNK_SIZE * 3 + 17];
+    let (req_id, mut pending, commit) = commit_pending(&store, &put_txn(key, &value, 0)).await;
+
+    for state in [CommitState::Committed, CommitState::Unknown] {
+        pending.state = state;
+        let recovered = store
+            .resolve_pending(store.db.transaction().unwrap(), key, &req_id, &pending)
+            .await
+            .unwrap();
+        assert_eq!(recovered, Some(commit));
+    }
+    let got = store.range(point_query(key)).await.unwrap();
+    assert_eq!(got.kvs[0].value.as_ref(), value);
+    assert_eq!(got.kvs[0].mod_revision, store.codec.from_commit(commit));
+    assert_eq!(got.kvs[0].version, 1);
+    assert_eq!(store.range(pods_query(true, 0)).await.unwrap().count, 1);
+    let changes = store
+        .db
+        .transaction()
+        .unwrap()
+        .get_range(
+            &RangeOption {
+                mode: StreamingMode::WantAll,
+                ..RangeOption::from(store.layout.c_range())
+            },
+            1,
+            true,
+        )
+        .await
+        .unwrap();
+    assert_eq!(changes.len(), 1);
+}
+
+#[tokio::test]
+async fn test_pending_history() {
+    let store = new_store().await;
+    let key = b"/registry/pods/pending-history";
+    let (req_id, mut pending, commit) =
+        commit_pending(&store, &put_txn(key, &vec![3; CHUNK_SIZE * 4], 0)).await;
+    let latest = store
+        .cas_txn(put_txn(key, b"newer", store.codec.from_commit(commit)))
+        .await
+        .unwrap();
+    store.compact(latest.revision).await.unwrap();
+    pending.state = CommitState::Unknown;
+    assert_eq!(
+        store
+            .resolve_pending(store.db.transaction().unwrap(), key, &req_id, &pending)
+            .await
+            .unwrap(),
+        Some(commit)
+    );
+    assert_eq!(
+        store
+            .resolve_pending(
+                store.db.transaction().unwrap(),
+                key,
+                &new_req_id(),
+                &pending
+            )
+            .await
+            .unwrap(),
+        None
+    );
+    let got = store.range(point_query(key)).await.unwrap();
+    assert_eq!(got.kvs[0].value, Bytes::from_static(b"newer"));
+    assert_eq!(got.kvs[0].mod_revision, latest.revision);
+    assert_eq!(got.kvs[0].version, 2);
+    assert_eq!(store.range(pods_query(true, 0)).await.unwrap().count, 1);
+}
+
+#[tokio::test]
+async fn test_pending_delete_recreate() {
+    let store = new_store().await;
+    let key = b"/registry/pods/pending-delete";
+    let created = store.cas_txn(put_txn(key, b"old", 0)).await.unwrap();
+    let (req_id, pending, commit) =
+        commit_pending(&store, &delete_txn(key, created.revision)).await;
+    let recreated = store.cas_txn(put_txn(key, b"recreated", 0)).await.unwrap();
+    assert_eq!(
+        store
+            .resolve_pending(store.db.transaction().unwrap(), key, &req_id, &pending)
+            .await
+            .unwrap(),
+        Some(commit)
+    );
+    assert!(pending.result.succeeded);
+    assert_eq!(pending.result.deleted, 1);
+    let got = store.range(point_query(key)).await.unwrap();
+    assert_eq!(got.kvs[0].value, Bytes::from_static(b"recreated"));
+    assert_eq!(got.kvs[0].mod_revision, recreated.revision);
+    assert_eq!(got.kvs[0].create_revision, recreated.revision);
+    assert_eq!(got.kvs[0].version, 1);
+    assert_eq!(store.range(pods_query(true, 0)).await.unwrap().count, 1);
+}
+
+#[tokio::test]
+async fn test_pending_fence() {
+    let store = new_store().await;
+    let key = b"/registry/pods/pending-fence";
+    let (old, req_id, pending) = prepare_pending(&store, &put_txn(key, b"old", 0)).await;
+    assert_eq!(
+        store
+            .resolve_pending(store.db.transaction().unwrap(), key, &req_id, &pending)
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(old.commit().await.unwrap_err().code(), fdb::NOT_COMMITTED);
+    assert_eq!(store.range(point_query(key)).await.unwrap().count, 0);
+    let created = store.cas_txn(put_txn(key, b"new", 0)).await.unwrap();
+    assert!(created.succeeded);
+    assert_eq!(store.range(pods_query(true, 0)).await.unwrap().count, 1);
+    let changes = store
+        .db
+        .transaction()
+        .unwrap()
+        .get_range(
+            &RangeOption {
+                mode: StreamingMode::WantAll,
+                ..RangeOption::from(store.layout.c_range())
+            },
+            1,
+            true,
+        )
+        .await
+        .unwrap();
+    assert_eq!(changes.len(), 1);
+}
+
+#[tokio::test]
+async fn test_pending_fence_conflict() {
+    let store = new_store().await;
+    let key = b"/registry/pods/pending-race";
+    let (old, req_id, pending) = prepare_pending(&store, &put_txn(key, b"value", 0)).await;
+    let recovery = store.db.transaction().unwrap();
+    recovery.get_read_version().await.unwrap();
+    let stamp = old.get_versionstamp();
+    old.commit().await.unwrap();
+    let stamp = stamp.await.unwrap();
+    let commit = CommitVersion::from_vs10(stamp.as_ref().try_into().unwrap());
+    assert_eq!(
+        store
+            .resolve_pending(recovery, key, &req_id, &pending)
+            .await
+            .unwrap(),
+        Some(commit)
+    );
+    let got = store.range(point_query(key)).await.unwrap();
+    assert_eq!(got.kvs[0].value, Bytes::from_static(b"value"));
+    assert_eq!(got.kvs[0].mod_revision, store.codec.from_commit(commit));
+    assert_eq!(store.range(pods_query(true, 0)).await.unwrap().count, 1);
+}
+
+#[tokio::test]
+async fn test_pending_compact() {
+    let store = new_store().await;
+    let revision = store
+        .cas_txn(put_txn(b"/registry/pods/compact-pending", b"value", 0))
+        .await
+        .unwrap()
+        .revision;
+    let old = store.db.transaction().unwrap();
+    let pending = store.prepare_compact(&old, revision).await.unwrap();
+    let recovery = store.db.transaction().unwrap();
+    recovery.get_read_version().await.unwrap();
+    old.commit().await.unwrap();
+    assert!(
+        store
+            .resolve_compact(recovery, revision, &pending)
+            .await
+            .unwrap()
+    );
+    assert!(matches!(
+        store.compact(revision).await.unwrap_err(),
+        Error::Compacted
+    ));
+}
+
+#[tokio::test]
+async fn test_pending_compact_fence() {
+    let store = new_store().await;
+    let revision = store
+        .cas_txn(put_txn(b"/registry/pods/compact-fence", b"value", 0))
+        .await
+        .unwrap()
+        .revision;
+    let old = store.db.transaction().unwrap();
+    let pending = store.prepare_compact(&old, revision).await.unwrap();
+    assert!(
+        !store
+            .resolve_compact(store.db.transaction().unwrap(), revision, &pending)
+            .await
+            .unwrap()
+    );
+    assert_eq!(old.commit().await.unwrap_err().code(), fdb::NOT_COMMITTED);
+    assert!(store.compact(revision).await.unwrap() >= revision);
+    assert!(matches!(
+        store.compact(revision).await.unwrap_err(),
+        Error::Compacted
+    ));
 }
