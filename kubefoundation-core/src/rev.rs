@@ -63,7 +63,7 @@ impl RevisionCodec {
         CommitVersion::from_vs10(&vs)
     }
 
-    pub fn read_upper(&self, rv: i64) -> i64 {
+    pub fn rv_upper(&self, rv: i64) -> i64 {
         if rv == self.base {
             return 0xFFFF;
         }

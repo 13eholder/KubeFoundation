@@ -1,47 +1,69 @@
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 
 use crate::command::{KeyValue, RangeQuery, RangeResult};
 use crate::error::Error;
 use crate::fdb::{Read, Tx};
-use crate::layout::{Layout, Meta, Visible, continue_key};
-use crate::rev::RevisionCodec;
-use crate::store::counter::fast_path_resource;
-use crate::store::{SCAN_BATCH, Store, read_meta_required};
-use crate::value::ChunkAssembly;
+use crate::layout::{
+    CHUNK_SIZE, KeyValueMeta, LRecord, Layout, Meta, REGISTRY_PREFIX, VHeader, continue_key,
+    decode_i64, resource_of,
+};
+use crate::rev::{CommitVersion, RevisionCodec};
+use crate::store::{SCAN_BATCH, Store, read_meta};
+
+/// 判断 key range形状为 [/prefix/resource/xxx,/prefix/resource/xxx0]
+pub fn fast_path_resource(query: &RangeQuery) -> Option<&str> {
+    if query.revision != 0 || !query.count_only || query.limit != 0 {
+        return None;
+    }
+    let start = query.start.as_ref();
+    let resource = resource_of(start)?;
+    if start.len() != REGISTRY_PREFIX.len() + resource.len() + 1 {
+        return None;
+    }
+    let end = query.end.as_deref()?;
+    (end.strip_suffix(&[b'/' + 1])? == start.strip_suffix(b"/")?).then_some(resource)
+}
 
 pub(super) async fn read_value(
     tx: &Tx,
     layout: &Layout,
     key: &Bytes,
-    visible: &Visible,
+    cv: CommitVersion,
+    raw_len: usize,
+    chunks: usize,
 ) -> Result<Bytes, Error> {
-    let chunks = visible.plan.chunks;
     if chunks == 0 {
         return Ok(Bytes::new());
     }
+
     if chunks == 1 {
         return tx
-            .get(&layout.v_key(key, visible.commit, 1), Read::Snapshot)
+            .get(&layout.pack_v_key(key, cv, 1), Read::Snapshot)
             .await?
             .ok_or_else(|| Error::data_loss("missing chunk", key));
     }
-    let mut assembly = ChunkAssembly::new(visible.plan);
+
+    let mut buffer = BytesMut::with_capacity(raw_len);
     let mut remaining = chunks;
-    let (mut cursor, stop) = layout.v_chunks_range(key, visible.commit, 1);
+    let (mut cursor, stop) = layout.v_chunks_range(key, cv, 1);
     loop {
         let batch = tx
             .range((cursor, stop.clone()), Some(remaining), false)
             .await?;
+
         if batch.is_empty() {
             break;
         }
+
         for row in batch.iter() {
-            assembly.push(row.value());
+            buffer.extend_from_slice(row.value());
         }
+
         remaining -= batch.len();
         if remaining == 0 || !batch.more() {
             break;
         }
+
         cursor = continue_key(
             batch
                 .last()
@@ -50,7 +72,12 @@ pub(super) async fn read_value(
         )
         .to_vec();
     }
-    assembly.finish()
+
+    if buffer.len() != raw_len {
+        return Err(Error::data_loss("missing chunk", key));
+    }
+
+    Ok(buffer.freeze())
 }
 
 async fn historical_visible_at(
@@ -59,19 +86,22 @@ async fn historical_visible_at(
     codec: RevisionCodec,
     key: &Bytes,
     r: i64,
-) -> Result<Option<Visible>, Error> {
+) -> Result<Option<KeyValueMeta>, Error> {
     let (begin, _) = layout.v_range(key);
     let (_, end) = layout.v_version_range(key, codec.versionstamp(r));
+
     let batch = tx.range((begin, end), Some(1), true).await?;
     let Some(row) = batch.first() else {
         return Ok(None);
     };
+
     let (_, cv, _) = layout.unpack_v_key(row.key())?;
     let raw = tx
-        .get(&layout.v_key(key, cv, 0), Read::Snapshot)
+        .get(&layout.pack_v_key(key, cv, 0), Read::Snapshot)
         .await?
         .ok_or_else(|| Error::data_loss("missing chunk0", key))?;
-    Layout::header_view(&raw, cv, codec)
+
+    Ok(VHeader::decode(&raw)?.view(cv, codec.from_commit(cv)))
 }
 
 async fn visible_at(
@@ -79,12 +109,12 @@ async fn visible_at(
     layout: &Layout,
     codec: RevisionCodec,
     key: &Bytes,
-    l: &crate::layout::LRecord,
+    l: &LRecord,
     r: i64,
-) -> Result<Option<Visible>, Error> {
+) -> Result<Option<KeyValueMeta>, Error> {
     let l_rev = codec.from_commit(l.mod_commit);
     if l_rev <= r {
-        l.live_view(codec)
+        Ok(l.view(l_rev))
     } else {
         historical_visible_at(tx, layout, codec, key, r).await
     }
@@ -107,31 +137,26 @@ impl Store {
     }
 
     async fn range_fast_count(&self, resource: &str) -> Result<RangeResult, Error> {
-        let bounds = self.layout.counter_range(resource);
-        let bounds = &bounds;
-        let (rv, batch) = self
+        let key = self.layout.pack_counter_key(resource);
+
+        let (rv, raw) = self
             .db
-            .read(|tx| async move {
-                let rv = tx.read_version().await?;
-                let batch = tx.range(bounds.clone(), None, false).await?;
-                Ok((rv, batch))
+            .read(|tx| {
+                let key = key.clone();
+                async move {
+                    let rv = tx.read_version().await?;
+                    let raw = tx.get(&key, Read::Snapshot).await?;
+                    Ok((rv, raw))
+                }
             })
             .await?;
-        if batch.more() {
-            return Err(Error::data_loss(
-                "counter shard scan truncated",
-                resource.as_bytes(),
-            ));
-        }
-        let mut count = 0i64;
-        for row in batch.iter() {
-            count += Layout::decode_counter(row.value())?;
-        }
+
+        let count = raw.as_deref().map(decode_i64).transpose()?.unwrap_or(0);
         Ok(RangeResult {
             kvs: vec![],
             more: false,
             count,
-            revision: self.codec.read_upper(rv),
+            revision: self.codec.rv_upper(rv),
         })
     }
 
@@ -140,6 +165,7 @@ impl Store {
         let mut revisions = None;
         let mut kvs = Vec::new();
         let mut count = 0;
+
         loop {
             let remaining = if query.count_only {
                 0
@@ -193,7 +219,7 @@ impl Store {
         let (read_revision, header_revision) = match revisions {
             Some(fixed) => fixed,
             None => {
-                let current = self.codec.read_upper(rv);
+                let current = self.codec.rv_upper(rv);
                 let resolved = if query.revision > 0 {
                     if query.revision > current {
                         return Err(Error::FutureRevision);
@@ -202,14 +228,15 @@ impl Store {
                 } else {
                     current
                 };
-                let compact =
-                    read_meta_required(tx, &self.layout, Meta::CompactRev, Read::Snapshot).await?;
+
+                let compact = read_meta(tx, &self.layout, Meta::CompactRev, Read::Snapshot).await?;
                 if query.revision > 0 && resolved < compact {
                     return Err(Error::Compacted);
                 }
                 (resolved, current)
             }
         };
+
         let batch = tx
             .range(
                 (bounds.0.to_vec(), bounds.1.to_vec()),
@@ -221,19 +248,27 @@ impl Store {
         let mut count = 0;
         let mut index = 0;
         while index < batch.len() {
-            let (key, l) = self
-                .layout
-                .decode_l(batch[index].key(), batch[index].value())?;
+            let key = self.layout.unpack_l_key(batch[index].key())?;
+            let l = LRecord::decode(batch[index].value())?;
             index += 1;
             if let Some(visible) =
                 visible_at(tx, &self.layout, self.codec, &key, &l, read_revision).await?
             {
                 count += 1;
                 if (values.len() as i64) < remaining {
+                    let chunks = (visible.raw_len as usize).div_ceil(CHUNK_SIZE);
                     let value = if query.keys_only {
                         Bytes::new()
                     } else {
-                        read_value(tx, &self.layout, &key, &visible).await?
+                        read_value(
+                            tx,
+                            &self.layout,
+                            &key,
+                            visible.commit,
+                            visible.raw_len as usize,
+                            chunks,
+                        )
+                        .await?
                     };
                     values.push(KeyValue {
                         key,
@@ -246,6 +281,7 @@ impl Store {
                 }
             }
         }
+
         let next_cursor = if batch.more() {
             let last = batch
                 .last()
@@ -254,6 +290,7 @@ impl Store {
         } else {
             None
         };
+
         Ok(ScanPage {
             read_revision,
             header_revision,

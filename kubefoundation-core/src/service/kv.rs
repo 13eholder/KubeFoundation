@@ -281,7 +281,7 @@ impl Kv for KvService {
                 }]
             }
         } else if get_on_failure {
-            let kvs = outcome.else_kv.map(|kv| vec![kv]).unwrap_or_default();
+            let kvs = outcome.kv.map(|kv| vec![kv]).unwrap_or_default();
             let count = kvs.len() as i64;
             vec![ResponseOp {
                 response: Some(OpResponse::ResponseRange(RangeResponse {

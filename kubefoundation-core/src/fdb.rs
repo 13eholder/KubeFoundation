@@ -7,8 +7,6 @@ use foundationdb::future::{FdbSlice, FdbValues};
 use foundationdb::options::{MutationType, StreamingMode, TransactionOption};
 use foundationdb::{Database, FdbError, RangeOption, Transaction, TransactionCommitted};
 
-use crate::error::Error;
-
 pub(crate) const MAX_ATTEMPTS: usize = 6;
 pub(crate) const TRANSACTION_TIMEOUT_CODE: i32 = 1031;
 const TRANSACTION_TIMEOUT_MS: i32 = 5_000;
@@ -79,69 +77,6 @@ impl Tx {
     }
 }
 
-pub enum Commit {
-    Committed(FdbSlice),
-    Retry,
-    Unknown,
-}
-
-pub struct Attempt {
-    pub attempts: usize,
-    pub unknown: Option<(i64, bool)>,
-}
-
-impl Attempt {
-    pub fn transaction(&mut self, db: &FDB) -> Result<Option<Tx>, FdbError> {
-        loop {
-            if self.attempts == MAX_ATTEMPTS {
-                return Ok(None);
-            }
-            self.attempts += 1;
-            match db.transaction() {
-                Err(e) if e.is_maybe_committed() && self.attempts < MAX_ATTEMPTS => {}
-                other => return other.map(Some),
-            }
-        }
-    }
-
-    pub fn uncertain(&self) -> Option<i64> {
-        self.unknown.map(|(read_version, _)| read_version)
-    }
-
-    pub fn not_found(&mut self) {
-        if self.unknown.is_some_and(|(_, in_flight)| !in_flight) {
-            self.unknown = None;
-        }
-    }
-
-    pub fn retry(&self, error: FdbError) -> bool {
-        error.is_maybe_committed() && self.attempts < MAX_ATTEMPTS
-    }
-
-    pub async fn commit(&mut self, tx: Tx, read_version: i64) -> Result<Commit, FdbError> {
-        let versionstamp = tx.get_versionstamp();
-        match tx.commit().await {
-            Ok(_committed) => Ok(match versionstamp.await {
-                Ok(stamp) => Commit::Committed(stamp),
-                Err(_) => Commit::Unknown,
-            }),
-            Err(e) if e.is_maybe_committed() => {
-                let (previous, in_flight) = self.unknown.unwrap_or((read_version, false));
-                self.unknown = Some((previous.min(read_version), in_flight || e.code() != 1021));
-                Ok(if self.attempts == MAX_ATTEMPTS {
-                    Commit::Unknown
-                } else {
-                    Commit::Retry
-                })
-            }
-            Err(e) if e.code() == TRANSACTION_TIMEOUT_CODE || self.unknown.is_some() => {
-                Ok(Commit::Unknown)
-            }
-            Err(e) => Err(e),
-        }
-    }
-}
-
 pub struct FDB {
     db: Database,
     _net: Arc<NetworkAutoStop>,
@@ -156,23 +91,6 @@ impl FDB {
         let tx = self.db.create_trx()?;
         tx.set_option(TransactionOption::Timeout(TRANSACTION_TIMEOUT_MS))?;
         Ok(Tx::new(tx))
-    }
-
-    pub async fn write<'a, T, Fut>(
-        &'a self,
-        f: impl FnOnce(&'a FDB, Attempt) -> Fut,
-    ) -> Result<T, Error>
-    where
-        Fut: Future<Output = Result<T, Error>> + Send,
-    {
-        f(
-            self,
-            Attempt {
-                attempts: 0,
-                unknown: None,
-            },
-        )
-        .await
     }
 
     pub async fn read<T, Fut>(&self, mut f: impl FnMut(Tx) -> Fut) -> Result<T, FdbError>

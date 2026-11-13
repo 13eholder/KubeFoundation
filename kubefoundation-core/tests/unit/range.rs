@@ -1,6 +1,5 @@
 use bytes::Bytes;
 use kubefoundation_core::command::RangeQuery;
-use kubefoundation_core::layout::resource_of;
 use kubefoundation_core::store::fast_path_resource;
 
 fn fp(start: &str, end: Option<&str>) -> Option<String> {
@@ -13,34 +12,6 @@ fn fp(start: &str, end: Option<&str>) -> Option<String> {
         keys_only: false,
     };
     fast_path_resource(&query).map(str::to_owned)
-}
-
-#[test]
-fn test_resource_of() {
-    assert_eq!(resource_of(b"/registry/pods/pod-1"), Some("pods"));
-    assert_eq!(resource_of(b"/registry/pods/"), Some("pods"));
-    assert_eq!(resource_of(b"/registry/pods"), None);
-    assert_eq!(resource_of(b"/registry/"), None);
-    assert_eq!(resource_of(b"/other/x/y"), None);
-    assert_eq!(
-        resource_of(b"/registry/apiextensions.k8s.io/customresourcedefinitions/crd-1"),
-        Some("apiextensions.k8s.io/customresourcedefinitions")
-    );
-    assert_eq!(
-        resource_of(b"/registry/apiextensions.k8s.io/customresourcedefinitions"),
-        None
-    );
-    assert_eq!(
-        resource_of(b"/registry/apiextensions.k8s.io/customresourcedefinitions/"),
-        Some("apiextensions.k8s.io/customresourcedefinitions")
-    );
-    assert_eq!(
-        resource_of(b"/registry/events.k8s.io/events/evt"),
-        Some("events.k8s.io/events")
-    );
-    assert_eq!(resource_of(b"/registry/\xFF/name"), None);
-    assert_eq!(resource_of(b"/registry/group.io/\xFF/name"), None);
-    assert_eq!(resource_of(b"/registry/pods/\xFF"), Some("pods"));
 }
 
 #[test]

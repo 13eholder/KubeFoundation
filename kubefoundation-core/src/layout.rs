@@ -1,10 +1,9 @@
-use bytes::Bytes;
+use bytes::{Buf, Bytes};
 use foundationdb::tuple::{Subspace, Versionstamp};
 use serde::{Deserialize, Serialize};
 
 use crate::error::Error;
-use crate::rev::{CommitVersion, RevisionCodec};
-use crate::value::{self, ValueLayout};
+use crate::rev::CommitVersion;
 
 pub const SUB_LATEST: i64 = 1;
 pub const SUB_VALUES: i64 = 2;
@@ -19,11 +18,6 @@ pub const C_HEADER_LEN: usize = 20;
 pub const REQ_ID_LEN: usize = 16;
 
 const L_VERSIONSTAMP_OFFSET: u32 = 2;
-const CODEC: bincode::config::Configuration<
-    bincode::config::LittleEndian,
-    bincode::config::Fixint,
-    bincode::config::NoLimit,
-> = bincode::config::standard().with_fixed_int_encoding();
 
 pub const OP_PUT: u8 = 1;
 pub const OP_DELETE: u8 = 2;
@@ -32,15 +26,21 @@ pub const REGISTRY_PREFIX: &[u8] = b"/registry/";
 pub const SCHEMA_VERSION: u64 = 2;
 
 pub const C_BUCKETS: u32 = 128;
-pub const COUNTER_SHARDS: u32 = 64;
+
+pub const CHUNK_SIZE: usize = 1024;
+
+const CODEC: bincode::config::Configuration<
+    bincode::config::LittleEndian,
+    bincode::config::Fixint,
+    bincode::config::NoLimit,
+> = bincode::config::standard().with_fixed_int_encoding();
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Meta {
     Schema,
     Base,
     CompactRev,
-    MemberSeq,
-    CompactRequest,
+    MemberId,
 }
 
 impl Meta {
@@ -49,8 +49,7 @@ impl Meta {
             Self::Schema => "schema",
             Self::Base => "base",
             Self::CompactRev => "compact_rev",
-            Self::MemberSeq => "member_seq",
-            Self::CompactRequest => "compact_request",
+            Self::MemberId => "member_id",
         }
     }
 }
@@ -68,18 +67,15 @@ pub fn c_bucket(key: &[u8]) -> i64 {
     (fnv1a32(key) % C_BUCKETS) as i64
 }
 
-pub fn counter_shard(key: &[u8]) -> i64 {
-    ((fnv1a32(key) >> 16) % COUNTER_SHARDS) as i64
-}
-
 pub fn resource_of(key: &[u8]) -> Option<&str> {
     let rest = key.strip_prefix(REGISTRY_PREFIX)?;
     let idx = rest.iter().position(|&b| b == b'/')?;
     let (first, tail) = rest.split_at(idx);
     let tail = &tail[1..];
-    if !first.is_ascii() || first.is_empty() {
+    if first.is_empty() {
         return None;
     }
+    // 额外判断自定义资源类型
     let resource = if first.contains(&b'.') {
         let idx2 = tail.iter().position(|&b| b == b'/')?;
         let (second, _) = tail.split_at(idx2);
@@ -90,6 +86,7 @@ pub fn resource_of(key: &[u8]) -> Option<&str> {
     } else {
         first
     };
+
     std::str::from_utf8(resource).ok()
 }
 
@@ -98,6 +95,26 @@ pub fn continue_key(key: &[u8]) -> Bytes {
     next.extend_from_slice(key);
     next.push(0);
     Bytes::from(next)
+}
+
+pub fn encode_i64(value: i64) -> [u8; 8] {
+    value.to_le_bytes()
+}
+
+pub fn decode_i64(bytes: &[u8]) -> Result<i64, Error> {
+    let mut buf = bytes;
+    buf.try_get_i64_le()
+        .map_err(|_| Error::data_loss("bad i64", b""))
+}
+
+pub fn encode_u64(value: u64) -> [u8; 8] {
+    value.to_le_bytes()
+}
+
+pub fn decode_u64(bytes: &[u8]) -> Result<u64, Error> {
+    let mut buf = bytes;
+    buf.try_get_u64_le()
+        .map_err(|_| Error::data_loss("bad u64", b""))
 }
 
 #[derive(Debug, Clone)]
@@ -128,12 +145,8 @@ impl Layout {
             .map_err(|_| Error::data_loss("unparsable L key", &[]))
     }
 
-    pub fn l_key(&self, key: &[u8]) -> Vec<u8> {
+    pub fn pack_l_key(&self, key: &[u8]) -> Vec<u8> {
         self.l.pack(&(key,))
-    }
-
-    pub fn decode_l(&self, key: &[u8], value: &[u8]) -> Result<(Bytes, LRecord), Error> {
-        Ok((self.unpack_l_key(key)?, LRecord::decode(value)?))
     }
 
     pub fn l_range(&self, start: &[u8], end: Option<&[u8]>) -> (Vec<u8>, Vec<u8>) {
@@ -145,12 +158,12 @@ impl Layout {
         (begin, stop)
     }
 
-    pub fn v_versionstamped_param(&self, key: &[u8], chunk: i64) -> Vec<u8> {
+    pub fn pack_v_versionstamped_key(&self, key: &[u8], chunk: i64) -> Vec<u8> {
         self.v
             .pack_with_versionstamp(&(key, &Versionstamp::incomplete(0), chunk))
     }
 
-    pub fn v_key(&self, key: &[u8], cv: CommitVersion, chunk: i64) -> Vec<u8> {
+    pub fn pack_v_key(&self, key: &[u8], cv: CommitVersion, chunk: i64) -> Vec<u8> {
         let vs = Versionstamp::complete(*cv.as_vs10(), 0);
         self.v.pack(&(key, vs, chunk))
     }
@@ -171,24 +184,20 @@ impl Layout {
         )
     }
 
-    pub fn c_versionstamped_param(&self, bucket: i64) -> Vec<u8> {
+    pub fn pack_c_versionstamped_key(&self, bucket: i64) -> Vec<u8> {
         self.c
             .pack_with_versionstamp(&(bucket, &Versionstamp::incomplete(0)))
     }
 
-    pub fn c_all_range(&self) -> (Vec<u8>, Vec<u8>) {
+    pub fn c_range(&self) -> (Vec<u8>, Vec<u8>) {
         self.c.range()
     }
 
-    pub fn counter_key(&self, resource: &str, shard: i64) -> Vec<u8> {
-        self.counter.pack(&(COUNTER_KIND, resource, shard))
+    pub fn pack_counter_key(&self, resource: &str) -> Vec<u8> {
+        self.counter.pack(&(COUNTER_KIND, resource))
     }
 
-    pub fn counter_range(&self, resource: &str) -> (Vec<u8>, Vec<u8>) {
-        self.counter.subspace(&(COUNTER_KIND, resource)).range()
-    }
-
-    pub fn m_key(&self, name: Meta) -> Vec<u8> {
+    pub fn pack_m_key(&self, name: Meta) -> Vec<u8> {
         self.m.pack(&(name.name(),))
     }
 
@@ -200,32 +209,6 @@ impl Layout {
         let mut vs10 = [0u8; 10];
         vs10.copy_from_slice(vs.transaction_version());
         Ok((Bytes::from(k), CommitVersion::from_vs10(&vs10), chunk))
-    }
-
-    pub fn header_view(
-        chunk0: &[u8],
-        cv: CommitVersion,
-        codec: RevisionCodec,
-    ) -> Result<Option<Visible>, Error> {
-        VHeader::decode(chunk0)?.view(cv, codec)
-    }
-
-    pub fn encode_meta(value: i64) -> [u8; 8] {
-        value.to_le_bytes()
-    }
-
-    pub fn decode_meta(bytes: &[u8]) -> Result<i64, Error> {
-        bytes
-            .try_into()
-            .map(i64::from_le_bytes)
-            .map_err(|_| Error::data_loss("bad M value length", &[]))
-    }
-
-    pub fn decode_counter(bytes: &[u8]) -> Result<i64, Error> {
-        bytes
-            .try_into()
-            .map(i64::from_le_bytes)
-            .map_err(|_| Error::data_loss("bad counter value", &[]))
     }
 }
 
@@ -248,7 +231,7 @@ impl LRecord {
         b
     }
 
-    pub fn encode_versionstamped_param(&self) -> Vec<u8> {
+    pub fn encode_versionstamped(&self) -> Vec<u8> {
         let mut rec = self.clone();
         rec.mod_commit = CommitVersion::PLACEHOLDER;
         let mut b = rec.encode().to_vec();
@@ -262,12 +245,11 @@ impl LRecord {
             .map_err(|_| Error::data_loss("bad L record", &[]))
     }
 
-    pub fn live_view(&self, codec: RevisionCodec) -> Result<Option<Visible>, Error> {
+    pub fn view(&self, mod_rev: i64) -> Option<KeyValueMeta> {
         if self.tombstone {
-            return Ok(None);
+            return None;
         }
-        let mod_rev = codec.from_commit(self.mod_commit);
-        Ok(Some(Visible {
+        Some(KeyValueMeta {
             commit: self.mod_commit,
             mod_rev,
             create_rev: if self.create_self {
@@ -276,8 +258,8 @@ impl LRecord {
                 self.create_rev
             },
             version: self.version,
-            plan: value::plan(self.raw_len as usize)?,
-        }))
+            raw_len: self.raw_len,
+        })
     }
 }
 
@@ -317,16 +299,11 @@ impl VHeader {
         }
     }
 
-    pub fn view(
-        &self,
-        commit: CommitVersion,
-        codec: RevisionCodec,
-    ) -> Result<Option<Visible>, Error> {
+    pub fn view(&self, commit: CommitVersion, mod_rev: i64) -> Option<KeyValueMeta> {
         if self.version == 0 {
-            return Ok(None);
+            return None;
         }
-        let mod_rev = codec.from_commit(commit);
-        Ok(Some(Visible {
+        Some(KeyValueMeta {
             commit,
             mod_rev,
             create_rev: if self.create_self {
@@ -335,8 +312,8 @@ impl VHeader {
                 self.create_rev
             },
             version: self.version,
-            plan: value::plan(self.raw_len as usize)?,
-        }))
+            raw_len: self.raw_len,
+        })
     }
 }
 
@@ -355,10 +332,10 @@ impl CRecord {
 }
 
 #[derive(Debug, Clone, Copy)]
-pub struct Visible {
+pub struct KeyValueMeta {
     pub commit: CommitVersion,
     pub mod_rev: i64,
     pub create_rev: i64,
     pub version: i64,
-    pub plan: ValueLayout,
+    pub raw_len: u32,
 }

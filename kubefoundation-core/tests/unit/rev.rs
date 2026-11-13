@@ -32,8 +32,8 @@ fn test_from_commit() {
 #[test]
 fn test_read_upper() {
     let codec = RevisionCodec::new(100);
-    assert_eq!(codec.read_upper(101), (1 << 16) | 0xFFFF);
-    assert_eq!(codec.read_upper(100), 0xFFFF);
+    assert_eq!(codec.rv_upper(101), (1 << 16) | 0xFFFF);
+    assert_eq!(codec.rv_upper(100), 0xFFFF);
 }
 
 #[test]

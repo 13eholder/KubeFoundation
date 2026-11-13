@@ -46,5 +46,5 @@ pub struct TxnOutcome {
     pub succeeded: bool,
     pub revision: i64,
     pub deleted: i64,
-    pub else_kv: Option<KeyValue>,
+    pub kv: Option<KeyValue>,
 }

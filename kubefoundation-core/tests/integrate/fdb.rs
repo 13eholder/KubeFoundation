@@ -8,11 +8,12 @@ use tokio::join;
 use crate::command::{CasTxn, Compare, Mutation, RangeQuery};
 use crate::error::Error;
 use crate::fdb::{FDB, Read};
-use crate::layout::{CRecord, Layout, Meta, OP_DELETE, OP_PUT, V_HEADER_LEN, continue_key};
+use crate::layout::{
+    CHUNK_SIZE, CRecord, Meta, OP_DELETE, OP_PUT, V_HEADER_LEN, continue_key, decode_i64,
+    encode_u64,
+};
 use crate::rev::CommitVersion;
 use crate::store::Store;
-use crate::store::compact::resolve_compact;
-use crate::value::CHUNK_SIZE;
 
 const CLUSTER_FILE: &str = "../var/fdb.cluster";
 
@@ -99,16 +100,6 @@ fn pods_query(count_only: bool, limit: i64) -> RangeQuery {
     }
 }
 
-async fn marker_id(store: &Store, meta: Meta) -> [u8; 16] {
-    let tx = store.db.transaction().expect("transaction");
-    let marker = tx
-        .get(&store.layout.m_key(meta), Read::Tracked)
-        .await
-        .expect("marker read")
-        .expect("marker present");
-    marker[..16].try_into().expect("request id")
-}
-
 #[tokio::test]
 async fn test_bootstrap_concurrent() {
     let cluster_id = random_cluster();
@@ -145,7 +136,7 @@ async fn test_bootstrap_schema_mismatch() {
     let cluster_id = random_cluster();
     let store = shared_store(cluster_id).await;
     let tx = store.db.transaction().expect("transaction");
-    tx.set(&store.layout.m_key(Meta::Schema), &0u64.to_le_bytes());
+    tx.set(&store.layout.pack_m_key(Meta::Schema), &encode_u64(0));
     tx.commit().await.expect("schema overwrite");
     let error = Store::bootstrap(fdb(), cluster_id)
         .await
@@ -222,7 +213,7 @@ async fn test_kv_roundtrip() {
 
     let tx = store.db.transaction().expect("transaction");
     let rows = tx
-        .range(store.layout.c_all_range(), None, false)
+        .range(store.layout.c_range(), None, false)
         .await
         .expect("change rows");
     assert!(!rows.more());
@@ -262,7 +253,7 @@ async fn test_stale_mod_compare() {
     let out = store.cas_txn(txn).await.unwrap();
     assert!(!out.succeeded);
     assert_eq!(out.deleted, 0);
-    let kv = out.else_kv.expect("else kv");
+    let kv = out.kv.expect("else kv");
     assert_eq!(kv.value, Bytes::from_static(b"current"));
     assert_eq!(kv.version, 1);
     assert!(kv.mod_revision <= out.revision);
@@ -282,7 +273,7 @@ async fn test_version_compare() {
 
     let out = store.cas_txn(version_txn(key, b"c", 1)).await.unwrap();
     assert!(!out.succeeded);
-    assert_eq!(out.else_kv.unwrap().value, Bytes::from_static(b"b"));
+    assert_eq!(out.kv.unwrap().value, Bytes::from_static(b"b"));
 
     let got = store.range(point_query(key)).await.unwrap();
     assert_eq!(got.kvs[0].value, Bytes::from_static(b"b"));
@@ -314,7 +305,7 @@ async fn test_tombstone_recreate() {
 }
 
 #[tokio::test]
-async fn test_counter_shards() {
+async fn test_counter() {
     let store = new_store().await;
     let keys: [&[u8]; 3] = [
         b"/registry/pods/a",
@@ -325,35 +316,25 @@ async fn test_counter_shards() {
         store.cas_txn(put_txn(key, b"x", 0)).await.unwrap();
     }
 
-    let pods = store.layout.counter_range("pods");
-    let rows = store
-        .db
-        .read(|tx| {
-            let bounds = pods.clone();
-            async move { tx.range(bounds, None, false).await }
-        })
+    let tx = store.db.transaction().expect("transaction");
+    let pods = tx
+        .get(&store.layout.pack_counter_key("pods"), Read::Tracked)
         .await
+        .unwrap()
         .unwrap();
-    let total: i64 = rows
-        .iter()
-        .map(|row| Layout::decode_counter(row.value()).unwrap())
-        .sum();
-    assert_eq!(total, 2);
-
-    let other = store.layout.counter_range("other");
-    let rows = store
-        .db
-        .read(|tx| {
-            let bounds = other.clone();
-            async move { tx.range(bounds, None, false).await }
-        })
+    assert_eq!(decode_i64(&pods).unwrap(), 2);
+    let other = tx
+        .get(&store.layout.pack_counter_key("other"), Read::Tracked)
         .await
+        .unwrap()
         .unwrap();
-    let total: i64 = rows
-        .iter()
-        .map(|row| Layout::decode_counter(row.value()).unwrap())
-        .sum();
-    assert_eq!(total, 1);
+    assert_eq!(decode_i64(&other).unwrap(), 1);
+    assert!(
+        tx.get(&store.layout.pack_counter_key("empty"), Read::Tracked)
+            .await
+            .unwrap()
+            .is_none()
+    );
 }
 
 #[tokio::test]
@@ -621,36 +602,6 @@ async fn test_compact() {
 }
 
 #[tokio::test]
-async fn test_compact_recovery() {
-    let store = new_store().await;
-    let revision = store
-        .cas_txn(put_txn(b"/registry/pods/one", b"v", 0))
-        .await
-        .unwrap()
-        .revision;
-    let head = store.compact(revision).await.unwrap();
-    let req_id = marker_id(&store, Meta::CompactRequest).await;
-    let marker_key = store.layout.m_key(Meta::CompactRequest);
-    let tx = store.db.transaction().expect("transaction");
-    match resolve_compact(&tx, &store, revision, &req_id, &marker_key).await {
-        Ok(Some(current)) => assert_eq!(current, head),
-        _ => panic!("compact recovery failed"),
-    }
-
-    let later = store
-        .cas_txn(put_txn(b"/registry/pods/two", b"v", 0))
-        .await
-        .unwrap()
-        .revision;
-    store.compact(later).await.unwrap();
-    let tx = store.db.transaction().expect("transaction");
-    assert!(matches!(
-        resolve_compact(&tx, &store, revision, &req_id, &marker_key).await,
-        Err(Error::CommitUnknown)
-    ));
-}
-
-#[tokio::test]
 async fn test_value_chunking() {
     let store = new_store().await;
     let key = b"/registry/pods/big";
@@ -666,25 +617,25 @@ async fn test_value_chunking() {
     let cv = store.codec.versionstamp(out.revision);
     let tx = store.db.transaction().expect("transaction");
     let header = tx
-        .get(&store.layout.v_key(key, cv, 0), Read::Tracked)
+        .get(&store.layout.pack_v_key(key, cv, 0), Read::Tracked)
         .await
         .unwrap()
         .unwrap();
     assert_eq!(header.len(), V_HEADER_LEN);
     let first = tx
-        .get(&store.layout.v_key(key, cv, 1), Read::Tracked)
+        .get(&store.layout.pack_v_key(key, cv, 1), Read::Tracked)
         .await
         .unwrap()
         .unwrap();
     assert_eq!(first.len(), CHUNK_SIZE);
     let last = tx
-        .get(&store.layout.v_key(key, cv, 9), Read::Tracked)
+        .get(&store.layout.pack_v_key(key, cv, 9), Read::Tracked)
         .await
         .unwrap()
         .unwrap();
     assert_eq!(last.len(), 3);
     assert!(
-        tx.get(&store.layout.v_key(key, cv, 10), Read::Tracked)
+        tx.get(&store.layout.pack_v_key(key, cv, 10), Read::Tracked)
             .await
             .unwrap()
             .is_none()
@@ -698,13 +649,13 @@ async fn test_value_chunking() {
     let cv = store.codec.versionstamp(out.revision);
     let tx = store.db.transaction().expect("transaction");
     let header = tx
-        .get(&store.layout.v_key(empty_key, cv, 0), Read::Tracked)
+        .get(&store.layout.pack_v_key(empty_key, cv, 0), Read::Tracked)
         .await
         .unwrap()
         .unwrap();
     assert_eq!(header.len(), V_HEADER_LEN);
     assert!(
-        tx.get(&store.layout.v_key(empty_key, cv, 1), Read::Tracked)
+        tx.get(&store.layout.pack_v_key(empty_key, cv, 1), Read::Tracked)
             .await
             .unwrap()
             .is_none()
