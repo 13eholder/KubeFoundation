@@ -5,8 +5,7 @@ use crate::command::{CasTxn, Compare, KeyValue, Mutation, TxnOutcome};
 use crate::error::Error;
 use crate::fdb::{MAX_ATTEMPTS, Read, TRANSACTION_TIMEOUT_CODE, Tx};
 use crate::layout::{
-    CRecord, LRecord, OP_DELETE, OP_PUT, V_HEADER_LEN, VHeader, c_bucket, counter_shard,
-    resource_of,
+    CRecord, LRecord, OP_DELETE, OP_PUT, VHeader, c_bucket, counter_shard, resource_of,
 };
 use crate::rev::CommitVersion;
 use crate::store::range::read_value;
@@ -44,7 +43,7 @@ impl Store {
                     let visible = record
                         .live_view(self.codec)?
                         .ok_or_else(|| Error::data_loss("live record without view", &txn.key))?;
-                    let value = read_value(&tx, &self.layout, &txn.key, &visible, None).await?;
+                    let value = read_value(&tx, &self.layout, &txn.key, &visible).await?;
                     outcome.else_kv = Some(KeyValue {
                         key: txn.key,
                         value,
@@ -130,7 +129,7 @@ impl Store {
             lease: 0,
             req_id: *req_id,
         };
-        self.write_chunks(tx, key, &plan, value, &header)?;
+        self.write_chunks(tx, key, &plan, value, &header);
         let record = LRecord {
             tombstone: false,
             create_self: !was_live,
@@ -164,7 +163,7 @@ impl Store {
         let plan = value::plan(0)?;
         let mut header = VHeader::tombstone();
         header.req_id = *req_id;
-        self.write_chunks(tx, key, &plan, &[], &header)?;
+        self.write_chunks(tx, key, &plan, &[], &header);
         let record = LRecord {
             tombstone: true,
             create_self: false,
@@ -210,21 +209,15 @@ impl Store {
         plan: &ValueLayout,
         value: &[u8],
         header: &VHeader,
-    ) -> Result<(), Error> {
+    ) {
+        let param = self.layout.v_versionstamped_param(key, 0);
+        tx.atomic_op(&param, &header.encode(), MutationType::SetVersionstampedKey);
         for chunk in 0..plan.chunks {
-            let param = self.layout.v_versionstamped_param(key, chunk as i64);
+            let param = self.layout.v_versionstamped_param(key, chunk as i64 + 1);
             let start = chunk * CHUNK_SIZE;
             let payload = &value[start..start + plan.payload_len(chunk)];
-            if chunk == 0 {
-                let mut data = Vec::with_capacity(V_HEADER_LEN + payload.len());
-                data.extend_from_slice(&header.encode());
-                data.extend_from_slice(payload);
-                tx.atomic_op(&param, &data, MutationType::SetVersionstampedKey);
-            } else {
-                tx.atomic_op(&param, payload, MutationType::SetVersionstampedKey);
-            }
+            tx.atomic_op(&param, payload, MutationType::SetVersionstampedKey);
         }
-        Ok(())
     }
 
     fn counter_add(&self, tx: &Tx, key: &[u8], delta: i64) -> Result<(), Error> {

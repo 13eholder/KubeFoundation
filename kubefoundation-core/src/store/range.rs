@@ -9,51 +9,37 @@ use crate::store::counter::fast_path_resource;
 use crate::store::{SCAN_BATCH, Store, read_meta_required};
 use crate::value::ChunkAssembly;
 
-struct VisibleRead {
-    visible: Visible,
-    chunk0: Option<Bytes>,
-}
-
 pub(super) async fn read_value(
     tx: &Tx,
     layout: &Layout,
     key: &Bytes,
     visible: &Visible,
-    chunk0: Option<Bytes>,
 ) -> Result<Bytes, Error> {
-    if visible.plan.chunks == 1 {
-        let raw = match chunk0 {
-            Some(raw) => raw,
-            None => tx
-                .get(&layout.v_key(key, visible.commit, 0), Read::Snapshot)
-                .await?
-                .ok_or_else(|| Error::data_loss("missing chunk0", key))?,
-        };
-        let offset = raw.len() - Layout::chunk0_payload(&raw)?.len();
-        return Ok(raw.slice(offset..));
+    let chunks = visible.plan.chunks;
+    if chunks == 0 {
+        return Ok(Bytes::new());
+    }
+    if chunks == 1 {
+        return tx
+            .get(&layout.v_key(key, visible.commit, 1), Read::Snapshot)
+            .await?
+            .ok_or_else(|| Error::data_loss("missing chunk", key));
     }
     let mut assembly = ChunkAssembly::new(visible.plan);
-    let mut start = 0;
-    if let Some(raw) = chunk0 {
-        assembly.push(Layout::chunk0_payload(&raw)?);
-        start = 1;
-    }
-    let (mut cursor, stop) = layout.v_chunks_range(key, visible.commit, start as i64);
+    let mut remaining = chunks;
+    let (mut cursor, stop) = layout.v_chunks_range(key, visible.commit, 1);
     loop {
         let batch = tx
-            .range(
-                (cursor, stop.clone()),
-                Some(visible.plan.chunks - start),
-                false,
-            )
+            .range((cursor, stop.clone()), Some(remaining), false)
             .await?;
         if batch.is_empty() {
             break;
         }
         for row in batch.iter() {
-            layout.push_value_chunk(&mut assembly, row.key(), row.value())?;
+            assembly.push(row.value());
         }
-        if !batch.more() {
+        remaining -= batch.len();
+        if remaining == 0 || !batch.more() {
             break;
         }
         cursor = continue_key(
@@ -73,7 +59,7 @@ async fn historical_visible_at(
     codec: RevisionCodec,
     key: &Bytes,
     r: i64,
-) -> Result<Option<VisibleRead>, Error> {
+) -> Result<Option<Visible>, Error> {
     let (begin, _) = layout.v_range(key);
     let (_, end) = layout.v_version_range(key, codec.versionstamp(r));
     let batch = tx.range((begin, end), Some(1), true).await?;
@@ -85,11 +71,7 @@ async fn historical_visible_at(
         .get(&layout.v_key(key, cv, 0), Read::Snapshot)
         .await?
         .ok_or_else(|| Error::data_loss("missing chunk0", key))?;
-    let visible = Layout::header_view(&raw, cv, codec)?;
-    Ok(visible.map(|visible| VisibleRead {
-        visible,
-        chunk0: Some(raw),
-    }))
+    Layout::header_view(&raw, cv, codec)
 }
 
 async fn visible_at(
@@ -99,13 +81,10 @@ async fn visible_at(
     key: &Bytes,
     l: &crate::layout::LRecord,
     r: i64,
-) -> Result<Option<VisibleRead>, Error> {
+) -> Result<Option<Visible>, Error> {
     let l_rev = codec.from_commit(l.mod_commit);
     if l_rev <= r {
-        Ok(l.live_view(codec)?.map(|visible| VisibleRead {
-            visible,
-            chunk0: None,
-        }))
+        l.live_view(codec)
     } else {
         historical_visible_at(tx, layout, codec, key, r).await
     }
@@ -246,7 +225,7 @@ impl Store {
                 .layout
                 .decode_l(batch[index].key(), batch[index].value())?;
             index += 1;
-            if let Some(info) =
+            if let Some(visible) =
                 visible_at(tx, &self.layout, self.codec, &key, &l, read_revision).await?
             {
                 count += 1;
@@ -254,14 +233,14 @@ impl Store {
                     let value = if query.keys_only {
                         Bytes::new()
                     } else {
-                        read_value(tx, &self.layout, &key, &info.visible, info.chunk0).await?
+                        read_value(tx, &self.layout, &key, &visible).await?
                     };
                     values.push(KeyValue {
                         key,
                         value,
-                        mod_revision: info.visible.mod_rev,
-                        create_revision: info.visible.create_rev,
-                        version: info.visible.version,
+                        mod_revision: visible.mod_rev,
+                        create_revision: visible.create_rev,
+                        version: visible.version,
                         lease: 0,
                     });
                 }

@@ -8,7 +8,7 @@ use tokio::join;
 use crate::command::{CasTxn, Compare, Mutation, RangeQuery};
 use crate::error::Error;
 use crate::fdb::{FDB, Read};
-use crate::layout::{CRecord, Layout, Meta, OP_DELETE, OP_PUT, continue_key};
+use crate::layout::{CRecord, Layout, Meta, OP_DELETE, OP_PUT, V_HEADER_LEN, continue_key};
 use crate::rev::CommitVersion;
 use crate::store::Store;
 use crate::store::compact::resolve_compact;
@@ -659,15 +659,56 @@ async fn test_value_chunking() {
     for i in 0..len {
         value.push((i % 251) as u8);
     }
-    store.cas_txn(put_txn(key, &value, 0)).await.unwrap();
+    let out = store.cas_txn(put_txn(key, &value, 0)).await.unwrap();
     let got = store.range(point_query(key)).await.unwrap();
     assert_eq!(got.kvs[0].value.to_vec(), value);
 
+    let cv = store.codec.versionstamp(out.revision);
+    let tx = store.db.transaction().expect("transaction");
+    let header = tx
+        .get(&store.layout.v_key(key, cv, 0), Read::Tracked)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(header.len(), V_HEADER_LEN);
+    let first = tx
+        .get(&store.layout.v_key(key, cv, 1), Read::Tracked)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(first.len(), CHUNK_SIZE);
+    let last = tx
+        .get(&store.layout.v_key(key, cv, 9), Read::Tracked)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(last.len(), 3);
+    assert!(
+        tx.get(&store.layout.v_key(key, cv, 10), Read::Tracked)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
     let empty_key = b"/registry/pods/empty";
-    store.cas_txn(put_txn(empty_key, b"", 0)).await.unwrap();
+    let out = store.cas_txn(put_txn(empty_key, b"", 0)).await.unwrap();
     let got = store.range(point_query(empty_key)).await.unwrap();
     assert_eq!(got.kvs[0].value, Bytes::new());
     assert_eq!(got.kvs[0].version, 1);
+    let cv = store.codec.versionstamp(out.revision);
+    let tx = store.db.transaction().expect("transaction");
+    let header = tx
+        .get(&store.layout.v_key(empty_key, cv, 0), Read::Tracked)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(header.len(), V_HEADER_LEN);
+    assert!(
+        tx.get(&store.layout.v_key(empty_key, cv, 1), Read::Tracked)
+            .await
+            .unwrap()
+            .is_none()
+    );
 }
 
 #[tokio::test]

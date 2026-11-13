@@ -3,7 +3,7 @@ use kubefoundation_core::value::{ChunkAssembly, plan};
 
 #[test]
 fn test_plan() {
-    assert_eq!(plan(0).unwrap().chunks, 1);
+    assert_eq!(plan(0).unwrap().chunks, 0);
     assert_eq!(plan(1).unwrap().chunks, 1);
     assert_eq!(plan(1024).unwrap().chunks, 1);
     assert_eq!(plan(1025).unwrap().chunks, 2);
@@ -11,8 +11,6 @@ fn test_plan() {
 
 #[test]
 fn test_payload_len() {
-    let l = plan(0).unwrap();
-    assert_eq!(l.payload_len(0), 0);
     let l = plan(1).unwrap();
     assert_eq!(l.payload_len(0), 1);
     let l = plan(1025).unwrap();

@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::Error;
 use crate::rev::{CommitVersion, RevisionCodec};
-use crate::value::{self, ChunkAssembly, ValueLayout};
+use crate::value::{self, ValueLayout};
 
 pub const SUB_LATEST: i64 = 1;
 pub const SUB_VALUES: i64 = 2;
@@ -202,33 +202,12 @@ impl Layout {
         Ok((Bytes::from(k), CommitVersion::from_vs10(&vs10), chunk))
     }
 
-    pub fn chunk0_payload(chunk0: &[u8]) -> Result<&[u8], Error> {
-        VHeader::split_chunk0(chunk0).map(|(_, payload)| payload)
-    }
-
     pub fn header_view(
         chunk0: &[u8],
         cv: CommitVersion,
         codec: RevisionCodec,
     ) -> Result<Option<Visible>, Error> {
-        let (header, _) = VHeader::split_chunk0(chunk0)?;
-        header.view(cv, codec)
-    }
-
-    pub fn push_value_chunk(
-        &self,
-        assembly: &mut ChunkAssembly,
-        key: &[u8],
-        value: &[u8],
-    ) -> Result<(), Error> {
-        let (_, _, chunk) = self.unpack_v_key(key)?;
-        let payload = if chunk == 0 {
-            VHeader::split_chunk0(value)?.1
-        } else {
-            value
-        };
-        assembly.push(payload);
-        Ok(())
+        VHeader::decode(chunk0)?.view(cv, codec)
     }
 
     pub fn encode_meta(value: i64) -> [u8; 8] {
@@ -326,15 +305,9 @@ impl VHeader {
             .map_err(|_| Error::data_loss("bad V header", &[]))
     }
 
-    pub fn split_chunk0(bytes: &[u8]) -> Result<(Self, &[u8]), Error> {
-        let (header, used) = bincode::serde::decode_from_slice(bytes, CODEC)
-            .map_err(|_| Error::data_loss("bad V header", &[]))?;
-        Ok((header, &bytes[used..]))
-    }
-
     pub fn tombstone() -> Self {
         Self {
-            chunks: 1,
+            chunks: 0,
             raw_len: 0,
             create_self: false,
             create_rev: 0,

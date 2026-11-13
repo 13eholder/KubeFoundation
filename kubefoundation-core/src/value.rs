@@ -11,8 +11,10 @@ pub struct ValueLayout {
 }
 
 pub fn plan(raw_len: usize) -> Result<ValueLayout, Error> {
-    let chunks = raw_len.div_ceil(CHUNK_SIZE).max(1);
-    Ok(ValueLayout { raw_len, chunks })
+    Ok(ValueLayout {
+        raw_len,
+        chunks: raw_len.div_ceil(CHUNK_SIZE),
+    })
 }
 
 impl ValueLayout {
