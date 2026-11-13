@@ -20,7 +20,6 @@ use crate::layout::continue_key;
 use crate::store::Store;
 
 const RAFT_TERM: u64 = 1;
-const GRPC_DECODE_LIMIT: usize = 2 * 1024 * 1024;
 
 pub struct KvService {
     store: Arc<Store>,
@@ -319,8 +318,4 @@ impl Kv for KvService {
             header: Some(self.header(revision)),
         }))
     }
-}
-
-pub fn decode_limit() -> usize {
-    GRPC_DECODE_LIMIT
 }
