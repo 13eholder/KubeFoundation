@@ -1,6 +1,7 @@
 use bytes::{Bytes, BytesMut};
 use foundationdb::options::StreamingMode;
-use foundationdb::{RangeOption, Transaction};
+use foundationdb::{KeySelector, RangeOption, Transaction};
+use futures::{StreamExt, TryStreamExt, stream};
 
 use crate::command::{KeyValue, RangeQuery, RangeResult};
 use crate::error::Error;
@@ -9,11 +10,11 @@ use crate::layout::{
     decode_i64, resource_of,
 };
 use crate::rev::{CommitVersion, RevisionCodec};
-use crate::store::{SCAN_BATCH, Store, read_meta};
+use crate::store::{SCAN_BATCH, SCAN_CONCURRENCY, Store, read_meta};
 
 /// 判断 key range形状为 [/prefix/resource/xxx,/prefix/resource/xxx0]
 pub fn fast_path_resource(query: &RangeQuery) -> Option<&str> {
-    if query.revision != 0 || !query.count_only || query.limit != 0 {
+    if query.revision != 0 || !query.count_only {
         return None;
     }
     let start = query.start.as_ref();
@@ -38,11 +39,14 @@ pub(super) async fn read_value(
     }
 
     if chunks == 1 {
-        return tx
+        let chunk = tx
             .get(&layout.pack_v_key(key, cv, 1), true)
             .await?
-            .map(Bytes::from_owner)
-            .ok_or_else(|| Error::data_loss("missing chunk", key));
+            .ok_or_else(|| Error::data_loss("missing chunk", key))?;
+        if chunk.len() != raw_len {
+            return Err(Error::data_loss("invalid chunk length", key));
+        }
+        return Ok(Bytes::from_owner(chunk));
     }
 
     let mut buffer = BytesMut::with_capacity(raw_len);
@@ -100,23 +104,12 @@ async fn historical_visible_at(
     let (begin, _) = layout.v_range(key);
     let (_, end) = layout.v_version_range(key, codec.versionstamp(r));
 
-    let batch = tx
-        .get_range(
-            &RangeOption {
-                limit: Some(1),
-                reverse: true,
-                mode: StreamingMode::WantAll,
-                ..RangeOption::from((begin, end))
-            },
-            1,
-            true,
-        )
-        .await?;
-    let Some(row) = batch.first() else {
+    let selected = tx.get_key(&KeySelector::last_less_than(end), true).await?;
+    if selected.as_ref() < begin.as_slice() {
         return Ok(None);
-    };
+    }
 
-    let (_, cv, _) = layout.unpack_v_key(row.key())?;
+    let (_, cv, _) = layout.unpack_v_key(selected.as_ref())?;
     let raw = tx
         .get(&layout.pack_v_key(key, cv, 0), true)
         .await?
@@ -269,41 +262,56 @@ impl Store {
                 true,
             )
             .await?;
+        let visible = stream::iter(0..batch.len())
+            .map(|index| {
+                let batch = &batch;
+                async move {
+                    let key = self.layout.unpack_l_key(batch[index].key())?;
+                    let l = LRecord::decode(batch[index].value())?;
+                    let visible =
+                        visible_at(tx, &self.layout, self.codec, &key, &l, read_revision).await?;
+                    Ok::<_, Error>(visible.map(|visible| (key, visible)))
+                }
+            })
+            .buffered(SCAN_CONCURRENCY)
+            .try_filter_map(|visible| std::future::ready(Ok(visible)));
+        let rows = visible
+            .enumerate()
+            .map(|(index, result)| async move {
+                let (key, visible) = result?;
+                if index as i64 >= remaining {
+                    return Ok::<_, Error>(None);
+                }
+                let value = if query.keys_only {
+                    Bytes::new()
+                } else {
+                    read_value(
+                        tx,
+                        &self.layout,
+                        &key,
+                        visible.commit,
+                        visible.raw_len as usize,
+                        (visible.raw_len as usize).div_ceil(CHUNK_SIZE),
+                    )
+                    .await?
+                };
+                Ok(Some(KeyValue {
+                    key,
+                    value,
+                    mod_revision: visible.mod_rev,
+                    create_revision: visible.create_rev,
+                    version: visible.version,
+                    lease: 0,
+                }))
+            })
+            .buffered(SCAN_CONCURRENCY);
+        let mut rows = std::pin::pin!(rows);
         let mut values = Vec::new();
         let mut count = 0;
-        let mut index = 0;
-        while index < batch.len() {
-            let key = self.layout.unpack_l_key(batch[index].key())?;
-            let l = LRecord::decode(batch[index].value())?;
-            index += 1;
-            if let Some(visible) =
-                visible_at(tx, &self.layout, self.codec, &key, &l, read_revision).await?
-            {
-                count += 1;
-                if (values.len() as i64) < remaining {
-                    let chunks = (visible.raw_len as usize).div_ceil(CHUNK_SIZE);
-                    let value = if query.keys_only {
-                        Bytes::new()
-                    } else {
-                        read_value(
-                            tx,
-                            &self.layout,
-                            &key,
-                            visible.commit,
-                            visible.raw_len as usize,
-                            chunks,
-                        )
-                        .await?
-                    };
-                    values.push(KeyValue {
-                        key,
-                        value,
-                        mod_revision: visible.mod_rev,
-                        create_revision: visible.create_rev,
-                        version: visible.version,
-                        lease: 0,
-                    });
-                }
+        while let Some(value) = rows.try_next().await? {
+            count += 1;
+            if let Some(value) = value {
+                values.push(value);
             }
         }
 

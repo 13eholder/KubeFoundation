@@ -38,5 +38,5 @@ fn test_fast_path() {
     assert!(fast_path_resource(&base).is_none());
     base.count_only = true;
     base.limit = 10;
-    assert!(fast_path_resource(&base).is_none());
+    assert_eq!(fast_path_resource(&base), Some("pods"));
 }

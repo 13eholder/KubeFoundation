@@ -397,6 +397,79 @@ async fn test_concurrent_cas() {
 }
 
 #[tokio::test]
+async fn test_range_limit_tombstones() {
+    let store = new_store().await;
+    let mut expected = Vec::new();
+    for index in 0..32 {
+        let key = format!("/registry/pods/mixed-{index:02}");
+        let len = [0, 1, CHUNK_SIZE, CHUNK_SIZE + 1, CHUNK_SIZE * 3 + 1][index % 5];
+        let value = vec![index as u8; len];
+        let written = store
+            .cas_txn(put_txn(key.as_bytes(), &value, 0))
+            .await
+            .unwrap();
+        if index % 3 == 0 {
+            store
+                .cas_txn(delete_txn(key.as_bytes(), written.revision))
+                .await
+                .unwrap();
+        } else {
+            expected.push((Bytes::from(key), Bytes::from(value), written.revision));
+        }
+    }
+    let mut query = pods_query(false, 7);
+    let current = store.range(query.clone()).await.unwrap();
+    assert_eq!(current.count, expected.len() as i64);
+    assert!(current.more);
+    assert_eq!(current.kvs.len(), 7);
+    for (kv, (key, value, revision)) in current.kvs.iter().zip(&expected) {
+        assert_eq!(&kv.key, key);
+        assert_eq!(&kv.value, value);
+        assert_eq!(kv.mod_revision, *revision);
+    }
+
+    for (key, _, revision) in &expected {
+        store.cas_txn(delete_txn(key, *revision)).await.unwrap();
+        store.cas_txn(put_txn(key, b"new", 0)).await.unwrap();
+    }
+    query.revision = current.revision;
+    let historical = store.range(query.clone()).await.unwrap();
+    assert_eq!(historical.count, current.count);
+    assert!(historical.more);
+    assert_eq!(historical.kvs, current.kvs);
+    query.keys_only = true;
+    let keys = store.range(query).await.unwrap();
+    assert_eq!(keys.count, current.count);
+    assert!(keys.more);
+    assert_eq!(keys.kvs.len(), current.kvs.len());
+    for (key, original) in keys.kvs.iter().zip(&current.kvs) {
+        assert_eq!(key.key, original.key);
+        assert!(key.value.is_empty());
+        assert_eq!(key.mod_revision, original.mod_revision);
+    }
+}
+
+#[tokio::test]
+async fn test_single_chunk_length() {
+    let store = new_store().await;
+    let key = Bytes::from_static(b"/registry/pods/single-chunk");
+    let value = b"value";
+    let written = store.cas_txn(put_txn(&key, value, 0)).await.unwrap();
+    let commit = store.codec.versionstamp(written.revision);
+    let tx = store.db.transaction().unwrap();
+    for expected in [value.len() - 1, value.len() + 1] {
+        assert!(matches!(
+            crate::store::range::read_value(&tx, &store.layout, &key, commit, expected, 1).await,
+            Err(Error::DataLoss(_))
+        ));
+    }
+    assert_eq!(
+        store.range(point_query(&key)).await.unwrap().kvs[0].value,
+        Bytes::from_static(value)
+    );
+}
+
+#[tokio::test]
 async fn test_pagination() {
     let store = new_store().await;
     let mut expected = vec![];

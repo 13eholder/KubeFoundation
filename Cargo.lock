@@ -632,6 +632,7 @@ dependencies = [
  "bincode",
  "bytes",
  "foundationdb",
+ "futures",
  "getrandom 0.3.4",
  "kubefoundation-proto",
  "serde",
