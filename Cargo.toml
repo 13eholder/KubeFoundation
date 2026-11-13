@@ -32,7 +32,6 @@ bincode = { version = "2", features = ["serde"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["json"] }
 getrandom = "0.3"
-tonic-build = "0.14"
 tonic-prost-build = "0.14"
 protoc-bin-vendored = "3"
 

@@ -6,7 +6,6 @@ publish = false
 
 [dependencies]
 bytes.workspace = true
-prost.workspace = true
 serde.workspace = true
 serde_yaml.workspace = true
 bincode.workspace = true
@@ -17,9 +16,6 @@ getrandom.workspace = true
 tokio.workspace = true
 kubefoundation-proto.workspace = true
 foundationdb.workspace = true
-
-[dev-dependencies]
-prost.workspace = true
 
 [features]
 fdb-tests = []
