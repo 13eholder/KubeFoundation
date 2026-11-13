@@ -1,183 +1,99 @@
 use bytes::Bytes;
-use foundationdb::Transaction;
 use foundationdb::options::MutationType;
 
 use crate::command::{CasTxn, Compare, KeyValue, Mutation, TxnOutcome};
 use crate::error::Error;
-use crate::fdb::{Read, Tx};
+use crate::fdb::{MAX_ATTEMPTS, Read, TRANSACTION_TIMEOUT_CODE, Tx};
 use crate::layout::{
-    CRecord, LRecord, Layout, Meta, OP_DELETE, OP_PUT, V_HEADER_LEN, VHeader, c_bucket,
-    continue_key, counter_shard, ensure_key_size, resource_of,
+    CRecord, LRecord, OP_DELETE, OP_PUT, V_HEADER_LEN, VHeader, c_bucket, counter_shard,
+    resource_of,
 };
-use crate::rev::{CommitVersion, RevisionCodec};
+use crate::rev::CommitVersion;
 use crate::store::range::read_value;
-use crate::store::{SCAN_BATCH, Store, new_req_id, read_meta_required, write};
+use crate::store::{Store, new_req_id};
 use crate::value::{self, CHUNK_SIZE, ValueLayout};
-
-pub(super) async fn resolve_unknown(
-    tx: &Tx<'_>,
-    layout: &Layout,
-    codec: RevisionCodec,
-    key: &Bytes,
-    req_id: &[u8; 16],
-    attempt_read_version: i64,
-) -> Result<Option<CommitVersion>, Error> {
-    let raw = tx.get(&layout.l_key(key), Read::Snapshot).await?;
-    if let Some(bytes) = raw {
-        let rec = LRecord::decode(&bytes)?;
-        if rec.req_id == *req_id {
-            return Ok(Some(rec.mod_commit));
-        }
-    }
-    let (mut begin, stop) = layout.v_after_bound(key, attempt_read_version);
-    loop {
-        let batch = tx
-            .range((begin.clone(), stop.clone()), Some(SCAN_BATCH), false)
-            .await?;
-        for row in batch.iter() {
-            let (_, cv, chunk) = layout.unpack_v_key(row.key())?;
-            if chunk != 0 {
-                continue;
-            }
-            let (header, _) = VHeader::split_chunk0(row.value())?;
-            if header.req_id == *req_id {
-                return Ok(Some(cv));
-            }
-        }
-        match (batch.more(), batch.last()) {
-            (true, Some(row)) => begin = continue_key(row.key()).to_vec(),
-            _ => break,
-        }
-    }
-    let compact = read_meta_required(tx, layout, Meta::CompactRev, Read::Snapshot).await?;
-    if compact <= codec.read_upper(attempt_read_version) {
-        Ok(None)
-    } else {
-        Err(Error::CommitUnknown)
-    }
-}
 
 impl Store {
     pub async fn cas_txn(&self, txn: CasTxn) -> Result<TxnOutcome, Error> {
-        self.cas_txn_with_req_id(txn, new_req_id()).await
-    }
-
-    pub async fn cas_txn_with_req_id(
-        &self,
-        txn: CasTxn,
-        req_id: [u8; 16],
-    ) -> Result<TxnOutcome, Error> {
+        let req_id = new_req_id();
         let l_key = self.layout.l_key(&txn.key);
-        let txn_ref = &txn;
-        let ((rv, succeeded, else_value), commit_version) =
-            write(&self.runner, |mut write| async move {
-                loop {
-                    let tx = write.transaction()?;
-                    let wrapped = Tx::new(&tx);
-                    if let Some(attempt_rv) = write.uncertain() {
-                        match resolve_unknown(
-                            &wrapped,
-                            &self.layout,
-                            self.codec,
-                            &txn_ref.key,
-                            &req_id,
-                            attempt_rv,
-                        )
-                        .await
-                        {
-                            Ok(Some(cv)) => return Ok(((attempt_rv, true, None), Some(cv))),
-                            Ok(None) => write.not_found(),
-                            Err(e @ Error::DataLoss(_)) => return Err(e),
-                            Err(e) => {
-                                write.retry(e)?;
-                                continue;
-                            }
-                        }
-                    }
-                    let result = async {
-                        let key = &txn_ref.key;
-                        let layout = &self.layout;
-                        let codec = self.codec;
-                        let rv = wrapped.read_version().await?;
-                        let raw = wrapped.get(&l_key, Read::Tracked).await?;
-                        let l = raw.as_deref().map(LRecord::decode).transpose()?;
-                        let live = l.as_ref().is_some_and(|rec| !rec.tombstone);
-                        let cur_mod = match &l {
-                            Some(rec) if !rec.tombstone => codec.from_commit(rec.mod_commit),
-                            _ => 0,
-                        };
-                        let cur_ver = if live { l.as_ref().unwrap().version } else { 0 };
-                        let matched = match &txn_ref.compare {
-                            Compare::Mod(v) => cur_mod == *v,
-                            Compare::Version(v) => cur_ver == *v,
-                        };
-                        if !matched {
-                            let else_value = if txn_ref.get_on_failure && live {
-                                let rec = l.as_ref().unwrap();
-                                let visible = rec.live_view(codec)?.ok_or_else(|| {
-                                    Error::data_loss("live record without view", key)
-                                })?;
-                                let value =
-                                    read_value(&wrapped, layout, key, &visible, None).await?;
-                                Some((visible, value))
-                            } else {
-                                None
-                            };
-                            return Ok(((rv, false, else_value), false));
-                        }
-                        match &txn_ref.then {
-                            Mutation::Delete if !live => {
-                                return Ok(((rv, true, None), false));
-                            }
-                            Mutation::Delete => {
-                                self.write_delete(&tx, key, &req_id, l.as_ref().unwrap())?
-                            }
-                            Mutation::Put { value } => {
-                                self.write_put(&tx, key, value, &req_id, l.as_ref())?
-                            }
-                        }
-                        Ok::<_, Error>(((rv, true, None), true))
-                    }
-                    .await;
-                    let ((rv, succeeded, else_value), needs_commit) = match result {
-                        Ok(result) => result,
-                        Err(e) => {
-                            write.retry(e)?;
-                            continue;
-                        }
-                    };
-                    if !needs_commit {
-                        return write.complete(((rv, succeeded, else_value), None));
-                    }
-                    if let Some(cv) = write.commit(tx, rv).await? {
-                        return Ok(((rv, succeeded, else_value), Some(cv)));
-                    }
+
+        for _ in 0..MAX_ATTEMPTS {
+            let tx = self.db.transaction()?;
+            let rv = tx.read_version().await?;
+            let raw = tx.get(&l_key, Read::Tracked).await?;
+            let old = raw.as_deref().map(LRecord::decode).transpose()?;
+            let live = old.as_ref().filter(|record| !record.tombstone);
+            let matched = match txn.compare {
+                Compare::Mod(expected) => {
+                    live.map_or(0, |record| self.codec.from_commit(record.mod_commit)) == expected
                 }
-            })
-            .await?;
-        let revision = match commit_version {
-            Some(cv) => self.codec.from_commit(cv),
-            None => self.codec.read_upper(rv),
-        };
-        let else_kv = else_value.map(|(visible, value)| KeyValue {
-            key: txn.key,
-            value,
-            mod_revision: visible.mod_rev,
-            create_revision: visible.create_rev,
-            version: visible.version,
-            lease: 0,
-        });
-        Ok(TxnOutcome {
-            succeeded,
-            revision,
-            deleted: i64::from(commit_version.is_some() && matches!(txn.then, Mutation::Delete)),
-            else_kv,
-        })
+                Compare::Version(expected) => live.map_or(0, |record| record.version) == expected,
+            };
+            let mut outcome = TxnOutcome {
+                succeeded: matched,
+                revision: self.codec.read_upper(rv),
+                deleted: 0,
+                else_kv: None,
+            };
+
+            if !matched {
+                if txn.get_on_failure
+                    && let Some(record) = live
+                {
+                    let visible = record.live_view(self.codec)?.ok_or_else(|| {
+                        Error::data_loss("live record without view", &txn.key)
+                    })?;
+                    let value = read_value(&tx, &self.layout, &txn.key, &visible, None).await?;
+                    outcome.else_kv = Some(KeyValue {
+                        key: txn.key,
+                        value,
+                        mod_revision: visible.mod_rev,
+                        create_revision: visible.create_rev,
+                        version: visible.version,
+                        lease: 0,
+                    });
+                }
+                return Ok(outcome);
+            }
+
+            match &txn.then {
+                Mutation::Delete => {
+                    let Some(record) = live else {
+                        return Ok(outcome);
+                    };
+                    self.write_delete(&tx, &txn.key, &req_id, record)?;
+                    outcome.deleted = 1;
+                }
+                Mutation::Put { value } => {
+                    self.write_put(&tx, &txn.key, value, &req_id, old.as_ref())?;
+                }
+            }
+
+            let versionstamp = tx.get_versionstamp();
+            match tx.commit().await {
+                Ok(_) => {
+                    let stamp = versionstamp.await.map_err(|_| Error::CommitUnknown)?;
+                    let vs10 = stamp.as_ref().try_into().map_err(|_| Error::CommitUnknown)?;
+                    outcome.revision = self.codec.from_commit(CommitVersion::from_vs10(vs10));
+                    return Ok(outcome);
+                }
+                Err(error)
+                    if error.is_maybe_committed() || error.code() == TRANSACTION_TIMEOUT_CODE =>
+                {
+                    return Err(Error::CommitUnknown);
+                }
+                Err(error) if error.is_retryable() => continue,
+                Err(error) => return Err(error.into()),
+            }
+        }
+
+        Err(Error::Timeout)
     }
 
     fn write_put(
         &self,
-        tx: &Transaction,
+        tx: &Tx,
         key: &Bytes,
         value: &Bytes,
         req_id: &[u8; 16],
@@ -237,7 +153,7 @@ impl Store {
 
     fn write_delete(
         &self,
-        tx: &Transaction,
+        tx: &Tx,
         key: &Bytes,
         req_id: &[u8; 16],
         old: &LRecord,
@@ -268,27 +184,25 @@ impl Store {
 
     fn write_records(
         &self,
-        tx: &Transaction,
+        tx: &Tx,
         key: &[u8],
         record: &LRecord,
         change: &CRecord,
     ) -> Result<(), Error> {
         let l_key = self.layout.l_key(key);
-        ensure_key_size(&l_key)?;
         tx.atomic_op(
             &l_key,
             &record.encode_versionstamped_param(),
             MutationType::SetVersionstampedValue,
         );
         let c_key = self.layout.c_versionstamped_param(c_bucket(key));
-        ensure_key_size(&c_key)?;
         tx.atomic_op(&c_key, &change.encode(), MutationType::SetVersionstampedKey);
         Ok(())
     }
 
     fn write_chunks(
         &self,
-        tx: &Transaction,
+        tx: &Tx,
         key: &[u8],
         plan: &ValueLayout,
         value: &[u8],
@@ -296,7 +210,6 @@ impl Store {
     ) -> Result<(), Error> {
         for chunk in 0..plan.chunks {
             let param = self.layout.v_versionstamped_param(key, chunk as i64);
-            ensure_key_size(&param)?;
             let start = chunk * CHUNK_SIZE;
             let payload = &value[start..start + plan.payload_len(chunk)];
             if chunk == 0 {
@@ -311,10 +224,9 @@ impl Store {
         Ok(())
     }
 
-    fn counter_add(&self, tx: &Transaction, key: &[u8], delta: i64) -> Result<(), Error> {
+    fn counter_add(&self, tx: &Tx, key: &[u8], delta: i64) -> Result<(), Error> {
         if let Some(resource) = resource_of(key) {
             let key = self.layout.counter_key(resource, counter_shard(key));
-            ensure_key_size(&key)?;
             tx.atomic_op(&key, &delta.to_le_bytes(), MutationType::Add);
         }
         Ok(())

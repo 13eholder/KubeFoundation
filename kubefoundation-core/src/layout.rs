@@ -29,9 +29,8 @@ pub const OP_PUT: u8 = 1;
 pub const OP_DELETE: u8 = 2;
 
 pub const REGISTRY_PREFIX: &[u8] = b"/registry/";
-pub const SCHEMA_VERSION: i64 = 2;
+pub const SCHEMA_VERSION: u64 = 2;
 
-pub const MAX_KEY_BYTES: usize = 10_000;
 pub const C_BUCKETS: u32 = 128;
 pub const COUNTER_SHARDS: u32 = 64;
 
@@ -40,9 +39,7 @@ pub enum Meta {
     Schema,
     Base,
     CompactRev,
-    ClusterId,
     MemberSeq,
-    MemberRequest,
     CompactRequest,
 }
 
@@ -52,9 +49,7 @@ impl Meta {
             Self::Schema => "schema",
             Self::Base => "base",
             Self::CompactRev => "compact_rev",
-            Self::ClusterId => "cluster_id",
             Self::MemberSeq => "member_seq",
-            Self::MemberRequest => "member_request",
             Self::CompactRequest => "compact_request",
         }
     }
@@ -98,13 +93,6 @@ pub fn resource_of(key: &[u8]) -> Option<&str> {
     std::str::from_utf8(resource).ok()
 }
 
-pub fn ensure_key_size(packed: &[u8]) -> Result<(), Error> {
-    if packed.len() > MAX_KEY_BYTES {
-        return Err(Error::Invalid("key exceeds maximum encoded size"));
-    }
-    Ok(())
-}
-
 pub fn continue_key(key: &[u8]) -> Bytes {
     let mut next = Vec::with_capacity(key.len() + 1);
     next.extend_from_slice(key);
@@ -122,8 +110,8 @@ pub struct Layout {
 }
 
 impl Layout {
-    pub fn new(prefix: Vec<u8>) -> Self {
-        let root = Subspace::from_bytes(prefix);
+    pub fn new(cluster_id: u64) -> Self {
+        let root = Subspace::from(cluster_id);
         Self {
             l: root.subspace(&(SUB_LATEST,)),
             v: root.subspace(&(SUB_VALUES,)),
@@ -160,17 +148,6 @@ impl Layout {
     pub fn v_versionstamped_param(&self, key: &[u8], chunk: i64) -> Vec<u8> {
         self.v
             .pack_with_versionstamp(&(key, &Versionstamp::incomplete(0), chunk))
-    }
-
-    pub fn v_after_bound(&self, key: &[u8], attempt_read_version: i64) -> (Vec<u8>, Vec<u8>) {
-        let mut vs10 = [0u8; 10];
-        vs10[0..8].copy_from_slice(&attempt_read_version.to_be_bytes());
-        vs10[8..10].copy_from_slice(&[0xFF; 2]);
-        let vs = Versionstamp::complete(vs10, 0);
-        (
-            self.v.pack(&(key, vs, i64::MIN)),
-            self.v.subspace(&(key,)).range().1,
-        )
     }
 
     pub fn v_key(&self, key: &[u8], cv: CommitVersion, chunk: i64) -> Vec<u8> {

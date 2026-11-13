@@ -7,6 +7,7 @@ use crate::error::Error;
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ConfigFile {
+    cluster_id: u64,
     listen: ListenFile,
     fdb: FdbFile,
 }
@@ -26,6 +27,7 @@ struct FdbFile {
 
 #[derive(Debug, Clone)]
 pub struct Config {
+    pub cluster_id: u64,
     pub listen_client: SocketAddr,
     pub cluster_file: String,
 }
@@ -33,8 +35,9 @@ pub struct Config {
 impl Config {
     pub fn load(text: &str) -> Result<Self, Error> {
         let file: ConfigFile =
-            serde_yaml::from_str(text).map_err(|e| Error::Invalid(leak_invalid_config(e)))?;
+            toml::from_str(text).map_err(|e| Error::Invalid(invalid_config(e)))?;
         let cfg = Self {
+            cluster_id: file.cluster_id,
             listen_client: file.listen.client,
             cluster_file: file.fdb.cluster_file,
         };
@@ -43,6 +46,9 @@ impl Config {
     }
 
     fn validate(&self) -> Result<(), Error> {
+        if self.cluster_id == 0 {
+            return Err(Error::Invalid("cluster_id must not be zero"));
+        }
         if self.cluster_file.trim().is_empty() {
             return Err(Error::Invalid("fdb.clusterFile must not be empty"));
         }
@@ -50,7 +56,7 @@ impl Config {
     }
 }
 
-fn leak_invalid_config(e: serde_yaml::Error) -> &'static str {
+fn invalid_config(e: toml::de::Error) -> &'static str {
     tracing::warn!("config parse failed without loading: {e}");
     "configuration file is invalid"
 }

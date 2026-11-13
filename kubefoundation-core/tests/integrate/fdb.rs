@@ -13,7 +13,9 @@ use crate::layout::{CRecord, Meta, OP_DELETE, OP_PUT};
 use crate::rev::CommitVersion;
 use crate::store::compact::resolve_compact;
 use crate::store::txn::resolve_unknown;
-use crate::store::{BootstrapState, Store, StoreOptions, resolve_bootstrap, write};
+use crate::store::{
+    BootstrapState, Store, StoreOptions, commit, resolve_bootstrap, retry, transaction,
+};
 use crate::value::CHUNK_SIZE;
 
 const CLUSTER_FILE: &str = "../var/fdb.cluster";
@@ -38,6 +40,7 @@ async fn unique_store(tag: &str) -> Store {
         FDB::new(db),
         &StoreOptions {
             directory: vec!["kf-test".into(), format!("{tag}-{}", random_tag())],
+            cluster_id: 42,
         },
     )
     .await
@@ -50,6 +53,7 @@ async fn try_shared_store(dir: &str) -> Result<Store, Error> {
         FDB::new(db),
         &StoreOptions {
             directory: vec!["kf-test".into(), dir.to_string()],
+            cluster_id: 42,
         },
     )
     .await
@@ -130,6 +134,30 @@ async fn test_bootstrap_concurrent() {
     }
 }
 
+#[tokio::test]
+async fn test_cluster_identity() {
+    let dir = format!("identity-{}", random_tag());
+    let store = shared_store(&dir).await;
+    assert_eq!(store.cluster_id(), 42);
+    for cluster_id in [0, 43] {
+        let error = Store::bootstrap(
+            FDB::new(open_db().await),
+            &StoreOptions {
+                directory: vec!["kf-test".into(), dir.clone()],
+                cluster_id,
+            },
+        )
+        .await
+        .err()
+        .expect("invalid cluster identity must fail");
+        assert!(matches!(error, Error::Invalid(_)));
+    }
+    let reopened = shared_store(&dir).await;
+    assert_eq!(reopened.cluster_id(), 42);
+    assert_eq!(reopened.member_id(), store.member_id() + 1);
+    assert_eq!(reopened.codec.base(), store.codec.base());
+}
+
 async fn marker_id(store: &Store, meta: Meta) -> [u8; 16] {
     let db = open_db().await;
     let tx = db.create_trx().unwrap();
@@ -148,13 +176,14 @@ async fn test_bootstrap_recovery() {
     let req_id = marker_id(&store, Meta::MemberRequest).await;
     let mut state = BootstrapState {
         directory: vec!["kf-test".into(), dir.clone()],
+        cluster_id: 42,
         req_id,
         layout: None,
         first_member_id: Some(store.member_id() as i64),
     };
     let db = open_db().await;
-    let tx = db.create_trx().unwrap();
-    let recovered = match resolve_bootstrap(&Tx::new(&tx), &mut state).await {
+    let tx = Tx::new(db.create_trx().unwrap());
+    let recovered = match resolve_bootstrap(&tx, &mut state).await {
         Ok(Some(info)) => info,
         _ => panic!("bootstrap recovery failed"),
     };
@@ -164,9 +193,9 @@ async fn test_bootstrap_recovery() {
 
     let other = shared_store(&dir).await;
     assert_ne!(other.member_id(), store.member_id());
-    let tx = db.create_trx().unwrap();
+    let tx = Tx::new(db.create_trx().unwrap());
     assert!(matches!(
-        resolve_bootstrap(&Tx::new(&tx), &mut state).await,
+        resolve_bootstrap(&tx, &mut state).await,
         Err(Error::CommitUnknown)
     ));
 }
@@ -391,38 +420,38 @@ async fn conflict_write(
     barrier: Arc<Barrier>,
     value: &'static [u8],
 ) -> Result<((), Option<CommitVersion>), Error> {
-    write(runner, |mut write| async move {
-        let mut waited = false;
-        loop {
-            let tx = write.transaction()?;
-            if write.uncertain().is_some() {
-                return Err(Error::CommitUnknown);
-            }
-            let wrapped = Tx::new(&tx);
-            let result = async {
-                let rv = wrapped.read_version().await?;
-                wrapped.get(&key, Read::Tracked).await?;
-                if !waited {
-                    waited = true;
-                    barrier.wait().await;
+    runner
+        .write(|db, mut attempt| async move {
+            let mut waited = false;
+            loop {
+                let tx = transaction(db, &mut attempt)?;
+                if attempt.uncertain().is_some() {
+                    return Err(Error::CommitUnknown);
                 }
-                tx.set(&key, value);
-                Ok::<_, Error>(rv)
-            }
-            .await;
-            let rv = match result {
-                Ok(rv) => rv,
-                Err(e) => {
-                    write.retry(e)?;
-                    continue;
+                let result = async {
+                    let rv = tx.read_version().await?;
+                    tx.get(&key, Read::Tracked).await?;
+                    if !waited {
+                        waited = true;
+                        barrier.wait().await;
+                    }
+                    tx.set(&key, value);
+                    Ok::<_, Error>(rv)
                 }
-            };
-            if let Some(cv) = write.commit(tx, rv).await? {
-                return Ok(((), Some(cv)));
+                .await;
+                let rv = match result {
+                    Ok(rv) => rv,
+                    Err(e) => {
+                        retry(&attempt, e)?;
+                        continue;
+                    }
+                };
+                if let Some(cv) = commit(&mut attempt, tx, rv).await? {
+                    return Ok(((), Some(cv)));
+                }
             }
-        }
-    })
-    .await
+        })
+        .await
 }
 
 #[tokio::test]
@@ -450,10 +479,7 @@ async fn test_fdb_read_error() {
     let store = unique_store("fdb-read-error").await;
     let error = store
         .runner
-        .read(|tx| async move {
-            let tx = Tx::new(&tx);
-            tx.get(b"\xff\x01invalid", Read::Tracked).await
-        })
+        .read(|tx| async move { tx.get(b"\xff\x01invalid", Read::Tracked).await })
         .await
         .unwrap_err();
     assert_eq!(error.code(), 2004);
@@ -684,8 +710,8 @@ async fn test_compact_recovery() {
     let req_id = marker_id(&store, Meta::CompactRequest).await;
     let marker_key = store.layout.m_key(Meta::CompactRequest);
     let db = open_db().await;
-    let tx = db.create_trx().unwrap();
-    match resolve_compact(&Tx::new(&tx), &store, revision, &req_id, &marker_key).await {
+    let tx = Tx::new(db.create_trx().unwrap());
+    match resolve_compact(&tx, &store, revision, &req_id, &marker_key).await {
         Ok(Some(current)) => assert_eq!(current, head),
         _ => panic!("compact recovery failed"),
     }
@@ -696,9 +722,9 @@ async fn test_compact_recovery() {
         .unwrap()
         .revision;
     store.compact(later).await.unwrap();
-    let tx = db.create_trx().unwrap();
+    let tx = Tx::new(db.create_trx().unwrap());
     assert!(matches!(
-        resolve_compact(&Tx::new(&tx), &store, revision, &req_id, &marker_key).await,
+        resolve_compact(&tx, &store, revision, &req_id, &marker_key).await,
         Err(Error::CommitUnknown)
     ));
 }
@@ -723,8 +749,7 @@ async fn test_resolve_unknown() {
     assert!(out.succeeded);
     let rev1 = out.revision;
 
-    let tx = db.create_trx().unwrap();
-    let tx = Tx::new(&tx);
+    let tx = Tx::new(db.create_trx().unwrap());
     match resolve_unknown(
         &tx,
         &store.layout,
@@ -746,8 +771,7 @@ async fn test_resolve_unknown() {
         .await
         .unwrap();
 
-    let tx = db.create_trx().unwrap();
-    let tx = Tx::new(&tx);
+    let tx = Tx::new(db.create_trx().unwrap());
     match resolve_unknown(
         &tx,
         &store.layout,
@@ -763,8 +787,7 @@ async fn test_resolve_unknown() {
         other => panic!("expected committed via V scan, got {other:?}"),
     }
 
-    let tx = db.create_trx().unwrap();
-    let tx = Tx::new(&tx);
+    let tx = Tx::new(db.create_trx().unwrap());
     match resolve_unknown(
         &tx,
         &store.layout,

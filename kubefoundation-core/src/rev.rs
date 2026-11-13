@@ -2,6 +2,9 @@ use serde::{Deserialize, Serialize};
 
 pub const COMMIT_VERSION_LEN: usize = 10;
 
+/// FoundationDB内置的时间戳和批量事务得到的复合时间戳
+/// 0..8 表示foundation commit version
+/// 8..10 表示foundation commit batch
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct CommitVersion([u8; COMMIT_VERSION_LEN]);
@@ -27,6 +30,9 @@ impl CommitVersion {
     }
 }
 
+/// 实现CommitVersion和etcd Revision的相互转换
+/// 转换公式为 (CommitVersion.cv-base) << 16 | CommitVersion.batch
+/// base为系统第一次启动时获取的读时间戳
 #[derive(Debug, Clone, Copy)]
 pub struct RevisionCodec {
     base: i64,

@@ -27,7 +27,7 @@ prost = "0.14"
 tonic = { version = "0.14", default-features = false, features = ["codegen"] }
 tonic-prost = "0.14"
 serde = { version = "1", features = ["derive"] }
-serde_yaml = "0.9"
+toml = "1.1"
 bincode = { version = "2", features = ["serde"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["json"] }

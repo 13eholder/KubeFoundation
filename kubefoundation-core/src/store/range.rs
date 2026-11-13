@@ -18,7 +18,7 @@ struct VisibleRead {
 }
 
 pub(super) async fn read_value(
-    tx: &Tx<'_>,
+    tx: &Tx,
     layout: &Layout,
     key: &Bytes,
     visible: &Visible,
@@ -71,7 +71,7 @@ pub(super) async fn read_value(
 }
 
 async fn historical_visible_at(
-    tx: &Tx<'_>,
+    tx: &Tx,
     layout: &Layout,
     codec: RevisionCodec,
     key: &Bytes,
@@ -96,7 +96,7 @@ async fn historical_visible_at(
 }
 
 async fn visible_at(
-    tx: &Tx<'_>,
+    tx: &Tx,
     layout: &Layout,
     codec: RevisionCodec,
     key: &Bytes,
@@ -134,9 +134,8 @@ impl Store {
         let bounds = self.layout.counter_range(resource);
         let bounds = &bounds;
         let (rv, batch) = self
-            .runner
+            .db
             .read(|tx| async move {
-                let tx = Tx::new(&tx);
                 let rv = tx.read_version().await?;
                 let batch = tx.range(bounds.clone(), None, false).await?;
                 Ok((rv, batch))
@@ -161,18 +160,6 @@ impl Store {
     }
 
     async fn range_scan(&self, query: RangeQuery) -> Result<RangeResult, Error> {
-        let is_point = query.end.as_deref().and_then(|end| end.strip_suffix(&[0]))
-            == Some(query.start.as_ref());
-        let _permit = if is_point {
-            None
-        } else {
-            Some(
-                timeout(Duration::from_secs(5), self.scan_permits.acquire())
-                    .await
-                    .map_err(|_| Error::Timeout)?
-                    .map_err(|_| Error::Internal("scan semaphore closed".into()))?,
-            )
-        };
         let (mut cursor, stop) = self.layout.l_range(&query.start, query.end.as_deref());
         let mut revisions = None;
         let mut kvs = Vec::new();
@@ -189,9 +176,8 @@ impl Store {
                 let cursor = cursor.as_slice();
                 let stop = stop.as_slice();
                 let query = &query;
-                self.runner
+                self.db
                     .read(|tx| async move {
-                        let tx = Tx::new(&tx);
                         match self
                             .read_page(&tx, query, (cursor, stop), revisions, remaining)
                             .await
@@ -221,7 +207,7 @@ impl Store {
 
     async fn read_page(
         &self,
-        tx: &Tx<'_>,
+        tx: &Tx,
         query: &RangeQuery,
         bounds: (&[u8], &[u8]),
         revisions: Option<(i64, i64)>,

@@ -131,9 +131,3 @@ fn test_continue_key() {
     assert_eq!(continue_key(b"ab"), Bytes::from_static(b"ab\x00"));
     assert_eq!(continue_key(b""), Bytes::from_static(b"\x00"));
 }
-
-#[test]
-fn test_key_size_limit() {
-    assert!(ensure_key_size(&vec![0u8; MAX_KEY_BYTES]).is_ok());
-    assert!(ensure_key_size(&vec![0u8; MAX_KEY_BYTES + 1]).is_err());
-}

@@ -1,6 +1,6 @@
 use tonic::Status;
 
-pub(crate) const TRANSACTION_TIMEOUT_CODE: i32 = 1031;
+use crate::fdb::TRANSACTION_TIMEOUT_CODE;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
