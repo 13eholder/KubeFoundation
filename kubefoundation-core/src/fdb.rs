@@ -1,4 +1,5 @@
 use std::future::Future;
+use std::sync::Arc;
 
 use bytes::Bytes;
 use foundationdb::api::NetworkAutoStop;
@@ -143,12 +144,12 @@ impl Attempt {
 
 pub struct FDB {
     db: Database,
-    net: NetworkAutoStop,
+    _net: Arc<NetworkAutoStop>,
 }
 
 impl FDB {
-    pub fn new(db: Database, net: NetworkAutoStop) -> Self {
-        Self { db, net }
+    pub fn new(db: Database, net: Arc<NetworkAutoStop>) -> Self {
+        Self { db, _net: net }
     }
 
     pub(crate) fn transaction(&self) -> Result<Tx, FdbError> {

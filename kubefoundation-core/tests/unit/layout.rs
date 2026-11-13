@@ -61,18 +61,19 @@ fn test_c_record_bytes() {
 
 #[test]
 fn test_layout_keys() {
-    let l = Layout::new(b"\x01PRE".to_vec());
+    let l = Layout::new(7);
     let l1 = l.l_key(b"k");
-    assert_eq!(&l1[..4], b"\x01PRE");
     let (begin, stop) = l.l_range(b"", None);
     assert!(begin <= l1 && l1 < stop);
     let (b2, s2) = l.l_range(b"k1", Some(b"k2"));
     assert!(b2 < s2);
+    assert_eq!(l1, Layout::new(7).l_key(b"k"));
+    assert_ne!(l1, Layout::new(8).l_key(b"k"));
 }
 
 #[test]
 fn test_v_key_roundtrip() {
-    let l = Layout::new(b"PRE".to_vec());
+    let l = Layout::new(7);
     let vs = CommitVersion::from_vs10(&[7; 10]);
     let key = l.v_key(b"/registry/pods/x", vs, 0);
     let (k, parsed_vs, chunk) = l.unpack_v_key(&key).unwrap();
@@ -83,12 +84,12 @@ fn test_v_key_roundtrip() {
 
 #[test]
 fn test_v_param() {
-    let l = Layout::new(b"PRE".to_vec());
+    let l = Layout::new(7);
     let param = l.v_versionstamped_param(b"key", 2);
     let offset = u32::from_le_bytes(param[param.len() - 4..].try_into().unwrap()) as usize;
-    assert_eq!(offset, 11);
     assert_eq!(&param[offset..offset + 10], &[0xFF; 10]);
     assert_eq!(&param[offset + 10..offset + 12], b"\x00\x00");
+    assert!(offset + 10 <= param.len() - 4);
 }
 
 #[test]

@@ -101,7 +101,7 @@ pub(crate) async fn read_meta_required(
 impl Store {
     pub async fn open(config: Config) -> Result<Self, Error> {
         let (net, db) = fdb::start(&config.cluster_file)?;
-        let fdb = FDB::new(db, net);
+        let fdb = FDB::new(db, net.into());
 
         Self::bootstrap(fdb, config.cluster_id).await
     }
@@ -119,51 +119,50 @@ impl Store {
 
                     let tx = db.transaction()?;
                     let base = tx.get(&layout.m_key(Meta::Base), Read::Tracked).await?;
-                    if base.is_none() {
-                        // bootstrap
-                        let base = tx.read_version().await?;
-                        tx.set(&layout.m_key(Meta::Base), &base.to_le_bytes());
-                        tx.set(&layout.m_key(Meta::Schema), &SCHEMA_VERSION.to_le_bytes());
-                        tx.set(&layout.m_key(Meta::MemberSeq), &1u64.to_le_bytes());
-                        tx.set(&layout.m_key(Meta::CompactRev), &0i64.to_le_bytes());
+                    match base {
+                        None => {
+                            // bootstrap
+                            let base = tx.read_version().await?;
+                            tx.set(&layout.m_key(Meta::Base), &base.to_le_bytes());
+                            tx.set(&layout.m_key(Meta::Schema), &SCHEMA_VERSION.to_le_bytes());
+                            tx.set(&layout.m_key(Meta::MemberSeq), &1i64.to_le_bytes());
+                            tx.set(&layout.m_key(Meta::CompactRev), &0i64.to_le_bytes());
 
-                        match tx.commit().await {
-                            Ok(_) => return Ok((base, 1u64)),
-                            Err(e) if e.is_retryable() => continue,
-                            Err(e) => return Err(Error::from(e)),
+                            match tx.commit().await {
+                                Ok(_) => return Ok((base, 1u64)),
+                                Err(e) if e.is_retryable() || e.is_maybe_committed() => continue,
+                                Err(e) => return Err(Error::from(e)),
+                            }
                         }
-                    } else {
-                        // recover
-                        let schema = tx
-                            .get(&layout.m_key(Meta::Schema), Read::Tracked)
-                            .await?
-                            .unwrap()
-                            .get_u64_le();
+                        Some(mut base) => {
+                            // recover
+                            let schema =
+                                read_meta_required(&tx, &layout, Meta::Schema, Read::Tracked)
+                                    .await?;
 
-                        if schema != SCHEMA_VERSION {
-                            tracing::error!(
-                                "schema mismatch, expect {}, actual {}",
-                                SCHEMA_VERSION,
-                                schema
+                            if schema != SCHEMA_VERSION as i64 {
+                                tracing::error!(
+                                    "schema mismatch, expect {}, actual {}",
+                                    SCHEMA_VERSION,
+                                    schema
+                                );
+                                return Err(Error::Internal("schema mismatch".into()));
+                            }
+
+                            let member_id =
+                                read_meta_required(&tx, &layout, Meta::MemberSeq, Read::Tracked)
+                                    .await?;
+
+                            tx.set(
+                                &layout.m_key(Meta::MemberSeq),
+                                &(member_id + 1).to_le_bytes(),
                             );
-                            return Err(Error::Internal(format!("schema mistach")));
-                        }
 
-                        let member_id = tx
-                            .get(&layout.m_key(Meta::MemberSeq), Read::Tracked)
-                            .await?
-                            .unwrap()
-                            .get_u64_le();
-
-                        tx.set(
-                            &layout.m_key(Meta::MemberSeq),
-                            &(member_id + 1).to_le_bytes(),
-                        );
-
-                        match tx.commit().await {
-                            Ok(_) => return Ok((base.unwrap().get_i64_le(), member_id + 1)),
-                            Err(e) if e.is_retryable() || e.is_maybe_committed() => continue,
-                            Err(e) => return Err(Error::from(e)),
+                            match tx.commit().await {
+                                Ok(_) => return Ok((base.get_i64_le(), (member_id + 1) as u64)),
+                                Err(e) if e.is_retryable() || e.is_maybe_committed() => continue,
+                                Err(e) => return Err(Error::from(e)),
+                            }
                         }
                     }
                 }

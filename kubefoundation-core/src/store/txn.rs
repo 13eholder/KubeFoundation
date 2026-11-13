@@ -41,9 +41,9 @@ impl Store {
                 if txn.get_on_failure
                     && let Some(record) = live
                 {
-                    let visible = record.live_view(self.codec)?.ok_or_else(|| {
-                        Error::data_loss("live record without view", &txn.key)
-                    })?;
+                    let visible = record
+                        .live_view(self.codec)?
+                        .ok_or_else(|| Error::data_loss("live record without view", &txn.key))?;
                     let value = read_value(&tx, &self.layout, &txn.key, &visible, None).await?;
                     outcome.else_kv = Some(KeyValue {
                         key: txn.key,
@@ -74,7 +74,10 @@ impl Store {
             match tx.commit().await {
                 Ok(_) => {
                     let stamp = versionstamp.await.map_err(|_| Error::CommitUnknown)?;
-                    let vs10 = stamp.as_ref().try_into().map_err(|_| Error::CommitUnknown)?;
+                    let vs10 = stamp
+                        .as_ref()
+                        .try_into()
+                        .map_err(|_| Error::CommitUnknown)?;
                     outcome.revision = self.codec.from_commit(CommitVersion::from_vs10(vs10));
                     return Ok(outcome);
                 }

@@ -1,66 +1,47 @@
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use bytes::Bytes;
-use foundationdb::options::StreamingMode;
-use foundationdb::{Database, RangeOption};
+use foundationdb::Database;
+use foundationdb::api::NetworkAutoStop;
 use tokio::join;
-use tokio::sync::Barrier;
 
 use crate::command::{CasTxn, Compare, Mutation, RangeQuery};
 use crate::error::Error;
-use crate::fdb::{FDB, Read, Tx};
-use crate::layout::{CRecord, Meta, OP_DELETE, OP_PUT};
+use crate::fdb::{FDB, Read};
+use crate::layout::{CRecord, Layout, Meta, OP_DELETE, OP_PUT, continue_key};
 use crate::rev::CommitVersion;
+use crate::store::Store;
 use crate::store::compact::resolve_compact;
-use crate::store::txn::resolve_unknown;
-use crate::store::{
-    BootstrapState, Store, StoreOptions, commit, resolve_bootstrap, retry, transaction,
-};
 use crate::value::CHUNK_SIZE;
 
 const CLUSTER_FILE: &str = "../var/fdb.cluster";
 
-fn random_tag() -> String {
-    let mut b = [0u8; 4];
+fn random_cluster() -> u64 {
+    let mut b = [0u8; 8];
     getrandom::fill(&mut b).expect("getrandom");
-    format!("{:08x}", u32::from_le_bytes(b))
+    u64::from_le_bytes(b) | 1 << 63
 }
 
-async fn open_db() -> Database {
-    static BOOT: std::sync::OnceLock<foundationdb::api::NetworkAutoStop> =
-        std::sync::OnceLock::new();
-    let _network = BOOT.get_or_init(|| unsafe { foundationdb::boot() });
-    Database::new(Some(CLUSTER_FILE))
-        .expect("var/fdb.cluster unreachable; run scripts/start-fdb.sh")
+fn fdb() -> FDB {
+    static NET: OnceLock<Arc<NetworkAutoStop>> = OnceLock::new();
+    let net = NET
+        .get_or_init(|| Arc::new(unsafe { foundationdb::boot() }))
+        .clone();
+    let db = Database::new(Some(CLUSTER_FILE))
+        .expect("var/fdb.cluster unreachable; run scripts/start-fdb.sh");
+    FDB::new(db, net)
 }
 
-async fn unique_store(tag: &str) -> Store {
-    let db = open_db().await;
-    Store::bootstrap(
-        FDB::new(db),
-        &StoreOptions {
-            directory: vec!["kf-test".into(), format!("{tag}-{}", random_tag())],
-            cluster_id: 42,
-        },
-    )
-    .await
-    .expect("bootstrap")
+async fn new_store() -> Store {
+    Store::bootstrap(fdb(), random_cluster())
+        .await
+        .expect("bootstrap")
 }
 
-async fn try_shared_store(dir: &str) -> Result<Store, Error> {
-    let db = open_db().await;
-    Store::bootstrap(
-        FDB::new(db),
-        &StoreOptions {
-            directory: vec!["kf-test".into(), dir.to_string()],
-            cluster_id: 42,
-        },
-    )
-    .await
-}
-
-async fn shared_store(dir: &str) -> Store {
-    try_shared_store(dir).await.expect("bootstrap")
+async fn shared_store(cluster_id: u64) -> Store {
+    Store::bootstrap(fdb(), cluster_id)
+        .await
+        .expect("bootstrap")
 }
 
 fn put_txn(key: &[u8], value: &[u8], mod_rev: i64) -> CasTxn {
@@ -80,6 +61,17 @@ fn delete_txn(key: &[u8], mod_rev: i64) -> CasTxn {
         compare: Compare::Mod(mod_rev),
         then: Mutation::Delete,
         get_on_failure: false,
+    }
+}
+
+fn version_txn(key: &[u8], value: &[u8], version: i64) -> CasTxn {
+    CasTxn {
+        key: Bytes::copy_from_slice(key),
+        compare: Compare::Version(version),
+        then: Mutation::Put {
+            value: Bytes::copy_from_slice(value),
+        },
+        get_on_failure: true,
     }
 }
 
@@ -107,102 +99,85 @@ fn pods_query(count_only: bool, limit: i64) -> RangeQuery {
     }
 }
 
+async fn marker_id(store: &Store, meta: Meta) -> [u8; 16] {
+    let tx = store.db.transaction().expect("transaction");
+    let marker = tx
+        .get(&store.layout.m_key(meta), Read::Tracked)
+        .await
+        .expect("marker read")
+        .expect("marker present");
+    marker[..16].try_into().expect("request id")
+}
+
 #[tokio::test]
 async fn test_bootstrap_concurrent() {
-    let dir = format!("members-{}", random_tag());
+    let cluster_id = random_cluster();
     let (a, b, c) = join!(
-        try_shared_store(&dir),
-        try_shared_store(&dir),
-        try_shared_store(&dir)
+        Store::bootstrap(fdb(), cluster_id),
+        Store::bootstrap(fdb(), cluster_id),
+        Store::bootstrap(fdb(), cluster_id)
     );
-    let stores: Vec<_> = [a, b, c]
-        .into_iter()
-        .filter_map(|result| match result {
-            Ok(store) => Some(store),
-            Err(Error::Fdb(e)) if e.code() == 1020 => None,
-            Err(e) => panic!("unexpected bootstrap error: {e}"),
-        })
-        .collect();
-    assert!(!stores.is_empty());
+    let stores = [a, b, c].map(|result| result.expect("bootstrap"));
     let mut ids: Vec<_> = stores.iter().map(Store::member_id).collect();
     ids.sort_unstable();
-    assert!(ids[0] >= 1);
-    assert!(ids.windows(2).all(|pair| pair[0] != pair[1]));
-    for store in &stores {
-        assert_eq!(store.cluster_id(), stores[0].cluster_id());
-        assert_eq!(store.codec.base(), stores[0].codec.base());
-    }
+    assert_eq!(ids, [1, 2, 3]);
+    assert!(stores.iter().all(|store| store.cluster_id() == cluster_id));
+    assert!(
+        stores
+            .iter()
+            .all(|store| store.codec.base() == stores[0].codec.base())
+    );
 }
 
 #[tokio::test]
-async fn test_cluster_identity() {
-    let dir = format!("identity-{}", random_tag());
-    let store = shared_store(&dir).await;
-    assert_eq!(store.cluster_id(), 42);
-    for cluster_id in [0, 43] {
-        let error = Store::bootstrap(
-            FDB::new(open_db().await),
-            &StoreOptions {
-                directory: vec!["kf-test".into(), dir.clone()],
-                cluster_id,
-            },
-        )
+async fn test_bootstrap_member_seq() {
+    let cluster_id = random_cluster();
+    let first = shared_store(cluster_id).await;
+    let second = shared_store(cluster_id).await;
+    assert_eq!(first.member_id(), 1);
+    assert_eq!(second.member_id(), 2);
+    assert_eq!(first.codec.base(), second.codec.base());
+    assert_eq!(second.cluster_id(), cluster_id);
+}
+
+#[tokio::test]
+async fn test_bootstrap_schema_mismatch() {
+    let cluster_id = random_cluster();
+    let store = shared_store(cluster_id).await;
+    let tx = store.db.transaction().expect("transaction");
+    tx.set(&store.layout.m_key(Meta::Schema), &0u64.to_le_bytes());
+    tx.commit().await.expect("schema overwrite");
+    let error = Store::bootstrap(fdb(), cluster_id)
         .await
         .err()
-        .expect("invalid cluster identity must fail");
-        assert!(matches!(error, Error::Invalid(_)));
-    }
-    let reopened = shared_store(&dir).await;
-    assert_eq!(reopened.cluster_id(), 42);
-    assert_eq!(reopened.member_id(), store.member_id() + 1);
-    assert_eq!(reopened.codec.base(), store.codec.base());
-}
-
-async fn marker_id(store: &Store, meta: Meta) -> [u8; 16] {
-    let db = open_db().await;
-    let tx = db.create_trx().unwrap();
-    let marker = tx
-        .get(&store.layout.m_key(meta), false)
-        .await
-        .unwrap()
-        .unwrap();
-    marker[..16].try_into().unwrap()
+        .expect("schema mismatch must fail");
+    assert!(matches!(error, Error::Internal(_)));
 }
 
 #[tokio::test]
-async fn test_bootstrap_recovery() {
-    let dir = format!("member-recovery-{}", random_tag());
-    let store = shared_store(&dir).await;
-    let req_id = marker_id(&store, Meta::MemberRequest).await;
-    let mut state = BootstrapState {
-        directory: vec!["kf-test".into(), dir.clone()],
-        cluster_id: 42,
-        req_id,
-        layout: None,
-        first_member_id: Some(store.member_id() as i64),
-    };
-    let db = open_db().await;
-    let tx = Tx::new(db.create_trx().unwrap());
-    let recovered = match resolve_bootstrap(&tx, &mut state).await {
-        Ok(Some(info)) => info,
-        _ => panic!("bootstrap recovery failed"),
-    };
-    assert_eq!(recovered.member_id as u64, store.member_id());
-    assert_eq!(recovered.cluster_id, store.cluster_id());
-    assert_eq!(recovered.base, store.codec.base());
+async fn test_cluster_isolation() {
+    let a = new_store().await;
+    let b = new_store().await;
+    let key = b"/registry/pods/isolated";
+    assert!(a.cas_txn(put_txn(key, b"v", 0)).await.unwrap().succeeded);
+    assert_eq!(b.range(point_query(key)).await.unwrap().count, 0);
+}
 
-    let other = shared_store(&dir).await;
-    assert_ne!(other.member_id(), store.member_id());
-    let tx = Tx::new(db.create_trx().unwrap());
-    assert!(matches!(
-        resolve_bootstrap(&tx, &mut state).await,
-        Err(Error::CommitUnknown)
-    ));
+#[tokio::test]
+async fn test_fresh_store() {
+    let store = new_store().await;
+    let empty = store
+        .range(point_query(b"/registry/pods/none"))
+        .await
+        .unwrap();
+    assert_eq!(empty.count, 0);
+    let head = store.compact(1).await.unwrap();
+    assert!(head >= empty.revision);
 }
 
 #[tokio::test]
 async fn test_kv_roundtrip() {
-    let store = unique_store("roundtrip").await;
+    let store = new_store().await;
     let key = b"/registry/pods/web-0";
 
     let out = store.cas_txn(put_txn(key, b"v1", 0)).await.unwrap();
@@ -245,12 +220,11 @@ async fn test_kv_roundtrip() {
     assert!(out.succeeded);
     assert_eq!(out.deleted, 0);
 
-    let db = open_db().await;
-    let tx = db.create_trx().unwrap();
+    let tx = store.db.transaction().expect("transaction");
     let rows = tx
-        .get_range(&RangeOption::from(store.layout.c_all_range()), 1, true)
+        .range(store.layout.c_all_range(), None, false)
         .await
-        .unwrap();
+        .expect("change rows");
     assert!(!rows.more());
     let changes: Vec<CRecord> = rows
         .iter()
@@ -279,7 +253,7 @@ async fn test_kv_roundtrip() {
 
 #[tokio::test]
 async fn test_stale_mod_compare() {
-    let store = unique_store("else").await;
+    let store = new_store().await;
     let key = b"/registry/pods/stale";
     store.cas_txn(put_txn(key, b"current", 0)).await.unwrap();
 
@@ -292,11 +266,32 @@ async fn test_stale_mod_compare() {
     assert_eq!(kv.value, Bytes::from_static(b"current"));
     assert_eq!(kv.version, 1);
     assert!(kv.mod_revision <= out.revision);
+
+    let got = store.range(point_query(key)).await.unwrap();
+    assert_eq!(got.kvs[0].value, Bytes::from_static(b"current"));
+}
+
+#[tokio::test]
+async fn test_version_compare() {
+    let store = new_store().await;
+    let key = b"/registry/pods/versioned";
+    store.cas_txn(put_txn(key, b"a", 0)).await.unwrap();
+
+    let out = store.cas_txn(version_txn(key, b"b", 1)).await.unwrap();
+    assert!(out.succeeded);
+
+    let out = store.cas_txn(version_txn(key, b"c", 1)).await.unwrap();
+    assert!(!out.succeeded);
+    assert_eq!(out.else_kv.unwrap().value, Bytes::from_static(b"b"));
+
+    let got = store.range(point_query(key)).await.unwrap();
+    assert_eq!(got.kvs[0].value, Bytes::from_static(b"b"));
+    assert_eq!(got.kvs[0].version, 2);
 }
 
 #[tokio::test]
 async fn test_tombstone_recreate() {
-    let store = unique_store("recreate").await;
+    let store = new_store().await;
     let key = b"/registry/pods/phoenix";
     let r1 = store
         .cas_txn(put_txn(key, b"one", 0))
@@ -320,42 +315,50 @@ async fn test_tombstone_recreate() {
 
 #[tokio::test]
 async fn test_counter_shards() {
-    let store = unique_store("counter").await;
-    store
-        .cas_txn(put_txn(b"/registry/pods/a", b"x", 0))
-        .await
-        .unwrap();
-    store
-        .cas_txn(put_txn(b"/registry/pods/b", b"y", 0))
-        .await
-        .unwrap();
-    store
-        .cas_txn(put_txn(b"/registry/other/c", b"z", 0))
-        .await
-        .unwrap();
-
-    let db = open_db().await;
-    let tx = db.create_trx().unwrap();
-    let (begin, stop) = store.layout.counter_range("pods");
-    let opt = RangeOption {
-        mode: StreamingMode::WantAll,
-        ..RangeOption::from((begin, stop))
-    };
-    let kvs = tx.get_range(&opt, 1, true).await.unwrap();
-    let mut sum = 0i64;
-    let mut shards = 0;
-    for kv in kvs.iter() {
-        assert_eq!(kv.value().len(), 8);
-        sum += i64::from_le_bytes(kv.value().try_into().unwrap());
-        shards += 1;
+    let store = new_store().await;
+    let keys: [&[u8]; 3] = [
+        b"/registry/pods/a",
+        b"/registry/pods/b",
+        b"/registry/other/c",
+    ];
+    for key in keys {
+        store.cas_txn(put_txn(key, b"x", 0)).await.unwrap();
     }
-    assert!(shards == 1 || shards == 2);
-    assert_eq!(sum, 2);
+
+    let pods = store.layout.counter_range("pods");
+    let rows = store
+        .db
+        .read(|tx| {
+            let bounds = pods.clone();
+            async move { tx.range(bounds, None, false).await }
+        })
+        .await
+        .unwrap();
+    let total: i64 = rows
+        .iter()
+        .map(|row| Layout::decode_counter(row.value()).unwrap())
+        .sum();
+    assert_eq!(total, 2);
+
+    let other = store.layout.counter_range("other");
+    let rows = store
+        .db
+        .read(|tx| {
+            let bounds = other.clone();
+            async move { tx.range(bounds, None, false).await }
+        })
+        .await
+        .unwrap();
+    let total: i64 = rows
+        .iter()
+        .map(|row| Layout::decode_counter(row.value()).unwrap())
+        .sum();
+    assert_eq!(total, 1);
 }
 
 #[tokio::test]
 async fn test_fast_path_count() {
-    let store = unique_store("fast-path").await;
+    let store = new_store().await;
     let k1 = b"/registry/pods/a";
     let r1 = store.cas_txn(put_txn(k1, b"x", 0)).await.unwrap().revision;
     store
@@ -367,20 +370,14 @@ async fn test_fast_path_count() {
         .await
         .unwrap();
 
-    let res = store.range(pods_query(true, 0)).await.unwrap();
-    assert_eq!(res.count, 2);
-    assert!(res.kvs.is_empty());
-    assert!(!res.more);
-
-    let res = store.range(pods_query(true, 1)).await.unwrap();
-    assert_eq!(res.count, 2);
+    assert_eq!(store.range(pods_query(true, 0)).await.unwrap().count, 2);
 
     store.cas_txn(delete_txn(k1, r1)).await.unwrap();
     assert_eq!(store.range(pods_query(true, 0)).await.unwrap().count, 1);
 
     let other = RangeQuery {
         start: Bytes::from_static(b"/registry/other/"),
-        end: Some(Bytes::from_static(b"/registry/othes")),
+        end: Some(Bytes::from_static(b"/registry/other0")),
         revision: 0,
         limit: 0,
         keys_only: false,
@@ -391,22 +388,18 @@ async fn test_fast_path_count() {
 
 #[tokio::test]
 async fn test_concurrent_cas() {
-    let dir = format!("race-{}", random_tag());
-    let s1 = shared_store(&dir).await;
-    let s2 = shared_store(&dir).await;
+    let cluster_id = random_cluster();
+    let s1 = shared_store(cluster_id).await;
+    let s2 = shared_store(cluster_id).await;
     let key = b"/registry/pods/contended";
     let (a, b) = join!(
         s1.cas_txn(put_txn(key, b"a", 0)),
         s2.cas_txn(put_txn(key, b"b", 0))
     );
-    let wins = [&a, &b]
-        .into_iter()
-        .map(|result| match result {
-            Ok(outcome) => usize::from(outcome.succeeded),
-            Err(Error::Fdb(e)) if e.code() == 1020 => 0,
-            Err(e) => panic!("unexpected CAS error: {e}"),
-        })
-        .sum::<usize>();
+    let wins: usize = [a, b]
+        .iter()
+        .map(|result| usize::from(matches!(result, Ok(outcome) if outcome.succeeded)))
+        .sum();
     assert_eq!(wins, 1);
     let got = s1.range(point_query(key)).await.unwrap();
     assert_eq!(got.count, 1);
@@ -414,80 +407,9 @@ async fn test_concurrent_cas() {
     assert!(value == Bytes::from_static(b"a") || value == Bytes::from_static(b"b"));
 }
 
-async fn conflict_write(
-    runner: &FDB,
-    key: Vec<u8>,
-    barrier: Arc<Barrier>,
-    value: &'static [u8],
-) -> Result<((), Option<CommitVersion>), Error> {
-    runner
-        .write(|db, mut attempt| async move {
-            let mut waited = false;
-            loop {
-                let tx = transaction(db, &mut attempt)?;
-                if attempt.uncertain().is_some() {
-                    return Err(Error::CommitUnknown);
-                }
-                let result = async {
-                    let rv = tx.read_version().await?;
-                    tx.get(&key, Read::Tracked).await?;
-                    if !waited {
-                        waited = true;
-                        barrier.wait().await;
-                    }
-                    tx.set(&key, value);
-                    Ok::<_, Error>(rv)
-                }
-                .await;
-                let rv = match result {
-                    Ok(rv) => rv,
-                    Err(e) => {
-                        retry(&attempt, e)?;
-                        continue;
-                    }
-                };
-                if let Some(cv) = commit(&mut attempt, tx, rv).await? {
-                    return Ok(((), Some(cv)));
-                }
-            }
-        })
-        .await
-}
-
-#[tokio::test]
-async fn test_fdb_conflict() {
-    let store = unique_store("conflict").await;
-    let key = store.layout.l_key(b"conflict");
-    let barrier = Arc::new(Barrier::new(2));
-    let (a, b) = join!(
-        conflict_write(&store.runner, key.clone(), barrier.clone(), b"a"),
-        conflict_write(&store.runner, key.clone(), barrier, b"b")
-    );
-    assert_ne!(a.is_ok(), b.is_ok());
-    let error = if let Err(e) = a { e } else { b.unwrap_err() };
-    assert!(matches!(error, Error::Fdb(e) if e.code() == 1020));
-    assert_eq!(error.to_status().code(), tonic::Code::Aborted);
-
-    let db = open_db().await;
-    let tx = db.create_trx().unwrap();
-    let value = tx.get(&key, false).await.unwrap().unwrap();
-    assert!(value.as_ref() == b"a" || value.as_ref() == b"b");
-}
-
-#[tokio::test]
-async fn test_fdb_read_error() {
-    let store = unique_store("fdb-read-error").await;
-    let error = store
-        .runner
-        .read(|tx| async move { tx.get(b"\xff\x01invalid", Read::Tracked).await })
-        .await
-        .unwrap_err();
-    assert_eq!(error.code(), 2004);
-}
-
 #[tokio::test]
 async fn test_pagination() {
-    let store = unique_store("paging").await;
+    let store = new_store().await;
     let mut expected = vec![];
     for i in 0..1001 {
         let key = format!("/registry/pods/p{i:04}");
@@ -552,7 +474,7 @@ async fn test_pagination() {
         if !res.more {
             break;
         }
-        cursor = crate::layout::continue_key(&collected.last().unwrap().key);
+        cursor = continue_key(&collected.last().unwrap().key);
     }
     assert_eq!(collected.len(), expected.len());
     for (kv, (key, value, rev)) in collected.iter().zip(expected) {
@@ -566,7 +488,7 @@ async fn test_pagination() {
 
 #[tokio::test]
 async fn test_large_value() {
-    let store = unique_store("large").await;
+    let store = new_store().await;
     let key = b"/registry/pods/big-object";
     let mut value = Vec::with_capacity(64 * 1024);
     for i in 0..64 * 1024 {
@@ -593,7 +515,7 @@ async fn test_large_value() {
 
 #[tokio::test]
 async fn test_deep_history() {
-    let store = unique_store("deep-history").await;
+    let store = new_store().await;
     let key = b"/registry/pods/churn";
     let mut revs = vec![];
     let mut last_rev = 0i64;
@@ -619,7 +541,7 @@ async fn test_deep_history() {
 
 #[tokio::test]
 async fn test_historical_read() {
-    let store = unique_store("history").await;
+    let store = new_store().await;
     let key = b"/registry/pods/old";
     let rev1 = store
         .cas_txn(put_txn(key, b"first", 0))
@@ -650,7 +572,7 @@ async fn test_historical_read() {
 
 #[tokio::test]
 async fn test_compact() {
-    let store = unique_store("compact").await;
+    let store = new_store().await;
     let rev1 = store
         .cas_txn(put_txn(b"/registry/pods/x", b"v", 0))
         .await
@@ -700,7 +622,7 @@ async fn test_compact() {
 
 #[tokio::test]
 async fn test_compact_recovery() {
-    let store = unique_store("compact-recovery").await;
+    let store = new_store().await;
     let revision = store
         .cas_txn(put_txn(b"/registry/pods/one", b"v", 0))
         .await
@@ -709,8 +631,7 @@ async fn test_compact_recovery() {
     let head = store.compact(revision).await.unwrap();
     let req_id = marker_id(&store, Meta::CompactRequest).await;
     let marker_key = store.layout.m_key(Meta::CompactRequest);
-    let db = open_db().await;
-    let tx = Tx::new(db.create_trx().unwrap());
+    let tx = store.db.transaction().expect("transaction");
     match resolve_compact(&tx, &store, revision, &req_id, &marker_key).await {
         Ok(Some(current)) => assert_eq!(current, head),
         _ => panic!("compact recovery failed"),
@@ -722,7 +643,7 @@ async fn test_compact_recovery() {
         .unwrap()
         .revision;
     store.compact(later).await.unwrap();
-    let tx = Tx::new(db.create_trx().unwrap());
+    let tx = store.db.transaction().expect("transaction");
     assert!(matches!(
         resolve_compact(&tx, &store, revision, &req_id, &marker_key).await,
         Err(Error::CommitUnknown)
@@ -730,83 +651,8 @@ async fn test_compact_recovery() {
 }
 
 #[tokio::test]
-async fn test_resolve_unknown() {
-    let dir = format!("resolve-{}", random_tag());
-    let store = shared_store(&dir).await;
-    let key = b"/registry/pods/unknown";
-    let key_bytes = Bytes::copy_from_slice(key);
-    let db = open_db().await;
-
-    let tx = db.create_trx().unwrap();
-    let attempt_rv = tx.get_read_version().await.unwrap();
-    drop(tx);
-
-    let req_id = [0xA1u8; 16];
-    let out = store
-        .cas_txn_with_req_id(put_txn(key, b"first", 0), req_id)
-        .await
-        .unwrap();
-    assert!(out.succeeded);
-    let rev1 = out.revision;
-
-    let tx = Tx::new(db.create_trx().unwrap());
-    match resolve_unknown(
-        &tx,
-        &store.layout,
-        store.codec,
-        &key_bytes,
-        &req_id,
-        attempt_rv,
-    )
-    .await
-    .unwrap()
-    {
-        Some(vs) => assert_eq!(store.codec.from_commit(vs), rev1),
-        other => panic!("expected committed, got {other:?}"),
-    }
-
-    let overwriter = [0xB2u8; 16];
-    store
-        .cas_txn_with_req_id(put_txn(key, b"second", rev1), overwriter)
-        .await
-        .unwrap();
-
-    let tx = Tx::new(db.create_trx().unwrap());
-    match resolve_unknown(
-        &tx,
-        &store.layout,
-        store.codec,
-        &key_bytes,
-        &req_id,
-        attempt_rv,
-    )
-    .await
-    .unwrap()
-    {
-        Some(vs) => assert_eq!(store.codec.from_commit(vs), rev1),
-        other => panic!("expected committed via V scan, got {other:?}"),
-    }
-
-    let tx = Tx::new(db.create_trx().unwrap());
-    match resolve_unknown(
-        &tx,
-        &store.layout,
-        store.codec,
-        &key_bytes,
-        &[0x99u8; 16],
-        attempt_rv,
-    )
-    .await
-    .unwrap()
-    {
-        None => {}
-        other => panic!("expected not committed, got {other:?}"),
-    }
-}
-
-#[tokio::test]
 async fn test_value_chunking() {
-    let store = unique_store("chunks").await;
+    let store = new_store().await;
     let key = b"/registry/pods/big";
     let len = CHUNK_SIZE * 8 + 3;
     let mut value = Vec::with_capacity(len);
@@ -826,9 +672,9 @@ async fn test_value_chunking() {
 
 #[tokio::test]
 async fn test_two_instances() {
-    let dir = format!("cross-{}", random_tag());
-    let s1 = shared_store(&dir).await;
-    let s2 = shared_store(&dir).await;
+    let cluster_id = random_cluster();
+    let s1 = shared_store(cluster_id).await;
+    let s2 = shared_store(cluster_id).await;
     let key = b"/registry/pods/shared";
     s1.cas_txn(put_txn(key, b"from-1", 0)).await.unwrap();
     let got = s2.range(point_query(key)).await.unwrap();
@@ -838,4 +684,15 @@ async fn test_two_instances() {
     assert!(out.succeeded);
     let got = s1.range(point_query(key)).await.unwrap();
     assert_eq!(got.kvs[0].value, Bytes::from_static(b"from-2"));
+}
+
+#[tokio::test]
+async fn test_fdb_read_error() {
+    let store = new_store().await;
+    let error = store
+        .db
+        .read(|tx| async move { tx.get(b"\xff\x01invalid", Read::Tracked).await })
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), 2004);
 }

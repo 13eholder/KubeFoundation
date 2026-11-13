@@ -1,7 +1,4 @@
-use std::time::Duration;
-
 use bytes::Bytes;
-use tokio::time::timeout;
 
 use crate::command::{KeyValue, RangeQuery, RangeResult};
 use crate::error::Error;
