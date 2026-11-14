@@ -3,12 +3,18 @@ use std::sync::Arc;
 use tokio::sync::watch;
 use tokio::task::{JoinError, JoinHandle};
 
-use crate::{Config, Error, Fdb, KvService, LeaseService, Store, run_lessor, start_fdb};
+use crate::watcher::Watcher;
+use crate::{
+    Config, Error, Fdb, KvService, LeaseService, MaintenanceService, Store, WatchService,
+    run_lessor, start_fdb,
+};
 
 pub struct Backend {
     store: Arc<Store>,
     stop: watch::Sender<bool>,
     lessor: Option<JoinHandle<Result<(), Error>>>,
+    watcher: Arc<Watcher>,
+    tailer: Option<JoinHandle<Result<(), Error>>>,
 }
 
 impl Backend {
@@ -20,11 +26,21 @@ impl Backend {
     pub(crate) async fn bootstrap(db: Fdb, cluster_id: u64) -> Result<Self, Error> {
         let store = Arc::new(Store::bootstrap(db, cluster_id).await?);
         let (stop, receiver) = watch::channel(false);
+        let watcher = Arc::new(Watcher::new(Arc::clone(&store), receiver.clone()).await?);
+        let runtime = Arc::clone(&watcher);
+        let stopped = stop.clone();
+        let tailer = tokio::spawn(async move {
+            let result = runtime.run().await;
+            stopped.send_replace(true);
+            result
+        });
         let lessor = tokio::spawn(run_lessor(Arc::clone(&store), receiver));
         Ok(Self {
             store,
             stop,
             lessor: Some(lessor),
+            watcher,
+            tailer: Some(tailer),
         })
     }
 
@@ -36,21 +52,41 @@ impl Backend {
         LeaseService::new(Arc::clone(&self.store))
     }
 
+    pub fn watch_service(&self) -> WatchService {
+        WatchService::new(Arc::clone(&self.watcher))
+    }
+
+    pub fn maintenance_service(&self) -> MaintenanceService {
+        MaintenanceService::new(Arc::clone(&self.store))
+    }
+
+    pub fn request_shutdown(&self) {
+        self.stop.send_replace(true);
+    }
+
     pub async fn wait(&mut self) -> Result<(), Error> {
-        let result = self.lessor.as_mut().expect("lessor already joined").await;
-        self.lessor.take();
+        let result = tokio::select! {
+            result = self.lessor.as_mut().expect("lessor already joined") => {
+                self.lessor.take();
+                result
+            },
+            result = self.tailer.as_mut().expect("tailer already joined") => {
+                self.tailer.take();
+                result
+            },
+        };
+        self.request_shutdown();
         join_result(result)?;
-        Err(Error::Internal("lessor exited unexpectedly".into()))
+        Err(Error::Internal(
+            "background task exited unexpectedly".into(),
+        ))
     }
 
     pub async fn shutdown(mut self) -> Result<(), Error> {
-        self.stop.send_replace(true);
-        if let Some(task) = self.lessor.as_mut() {
-            let result = task.await;
-            self.lessor.take();
-            join_result(result)?;
-        }
-        Ok(())
+        self.request_shutdown();
+        let (lessor, tailer) =
+            tokio::join!(join_task(self.lessor.take()), join_task(self.tailer.take()),);
+        lessor.and(tailer)
     }
 }
 
@@ -60,6 +96,16 @@ impl Drop for Backend {
         if let Some(task) = self.lessor.take() {
             task.abort();
         }
+        if let Some(task) = self.tailer.take() {
+            task.abort();
+        }
+    }
+}
+
+async fn join_task(task: Option<JoinHandle<Result<(), Error>>>) -> Result<(), Error> {
+    match task {
+        Some(task) => join_result(task.await),
+        None => Ok(()),
     }
 }
 
@@ -67,6 +113,6 @@ fn join_result(result: Result<Result<(), Error>, JoinError>) -> Result<(), Error
     match result {
         Ok(result) => result,
         Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
-        Err(error) => Err(Error::Internal(format!("lessor task failed: {error}"))),
+        Err(error) => Err(Error::Internal(format!("background task failed: {error}"))),
     }
 }

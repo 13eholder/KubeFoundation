@@ -3,6 +3,8 @@ use std::process::ExitCode;
 use kubefoundation_core::{Backend, Config};
 use kubefoundation_proto::etcdserverpb::kv_server::KvServer;
 use kubefoundation_proto::etcdserverpb::lease_server::LeaseServer;
+use kubefoundation_proto::etcdserverpb::maintenance_server::MaintenanceServer;
+use kubefoundation_proto::etcdserverpb::watch_server::WatchServer;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -88,6 +90,8 @@ async fn serve(config: Config) -> Result<(), String> {
     let server = tonic::transport::Server::builder()
         .add_service(KvServer::new(backend.kv_service()))
         .add_service(LeaseServer::new(backend.lease_service()))
+        .add_service(WatchServer::new(backend.watch_service()))
+        .add_service(MaintenanceServer::new(backend.maintenance_service()))
         .serve_with_shutdown(listen, async {
             let _ = stopped.await;
         });
@@ -96,6 +100,7 @@ async fn serve(config: Config) -> Result<(), String> {
         tokio::select! {
             result = &mut server => result.map_err(|e| format!("server error: {e}")),
             result = backend.wait() => {
+                backend.request_shutdown();
                 let _ = stop.send(());
                 let server_result = server.await.map_err(|e| format!("server error: {e}"));
                 result
@@ -103,6 +108,7 @@ async fn serve(config: Config) -> Result<(), String> {
                     .and(server_result)
             },
             _ = shutdown => {
+                backend.request_shutdown();
                 let _ = stop.send(());
                 server.await.map_err(|e| format!("server error: {e}"))
             },

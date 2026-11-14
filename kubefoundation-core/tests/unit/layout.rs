@@ -60,6 +60,14 @@ fn test_c_record_bytes() {
     let bytes = c.encode();
     assert_eq!(bytes.len(), C_HEADER_LEN + 16);
     assert_eq!(bytes[0], OP_PUT);
+    assert_eq!(CRecord::decode(&bytes).unwrap(), c);
+    assert!(CRecord::decode(&bytes[..bytes.len() - 1]).is_err());
+    let mut trailing = bytes.clone();
+    trailing.push(0);
+    assert!(CRecord::decode(&trailing).is_err());
+    let mut unknown = bytes;
+    unknown[0] = 3;
+    assert!(CRecord::decode(&unknown).is_err());
 }
 
 #[test]

@@ -28,7 +28,7 @@ impl KvService {
     }
 
     fn header(&self, revision: i64) -> ResponseHeader {
-        header(&self.store, revision)
+        header(self.store.cluster_id(), self.store.member_id(), revision)
     }
 }
 

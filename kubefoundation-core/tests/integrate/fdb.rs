@@ -1,3 +1,6 @@
+#[path = "watch.rs"]
+mod watch_tests;
+
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -1689,4 +1692,35 @@ async fn test_pending_lease_fence_conflict() {
         store.range(point_query(key)).await.unwrap().kvs[0].lease,
         id
     );
+}
+
+#[tokio::test]
+async fn test_maintenance_status_after_shutdown() {
+    use kubefoundation_proto::etcdserverpb::StatusRequest;
+    use kubefoundation_proto::etcdserverpb::maintenance_server::Maintenance;
+
+    let cluster = random_cluster();
+    let backend = Backend::bootstrap(fdb(), cluster).await.unwrap();
+    let service = backend.maintenance_service();
+    let before = service
+        .status(Request::new(StatusRequest {}))
+        .await
+        .unwrap()
+        .into_inner();
+    backend.shutdown().await.unwrap();
+
+    let store = shared_store(cluster).await;
+    let written = store
+        .cas_txn(put_txn(b"/status/after-stop", b"available", 0))
+        .await
+        .unwrap();
+    let after = service
+        .status(Request::new(StatusRequest {}))
+        .await
+        .unwrap()
+        .into_inner();
+    let header = after.header.unwrap();
+    assert_eq!(header.cluster_id, cluster);
+    assert!(header.revision >= written.revision);
+    assert!(header.revision > before.header.unwrap().revision);
 }

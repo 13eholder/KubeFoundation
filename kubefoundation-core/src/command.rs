@@ -1,3 +1,6 @@
 mod kv;
 
-pub use kv::{CasTxn, Compare, KeyValue, Mutation, RangeQuery, RangeResult, TxnOutcome};
+pub use kv::{
+    CasTxn, Compare, Event, EventType, KeyValue, Mutation, RangeQuery, RangeResult, TxnOutcome,
+    WatchCreateRequest,
+};

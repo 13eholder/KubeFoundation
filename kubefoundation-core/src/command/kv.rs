@@ -1,7 +1,10 @@
 use bytes::Bytes;
-use kubefoundation_proto::mvccpb;
+use kubefoundation_proto::{etcdserverpb, mvccpb};
 
 pub type KeyValue = mvccpb::KeyValue;
+pub type Event = mvccpb::Event;
+pub type EventType = mvccpb::event::EventType;
+pub type WatchCreateRequest = etcdserverpb::WatchCreateRequest;
 
 #[derive(Debug, Clone)]
 pub struct RangeQuery {

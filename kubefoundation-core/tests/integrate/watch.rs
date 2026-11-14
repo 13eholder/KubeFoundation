@@ -1,0 +1,604 @@
+use std::sync::Arc;
+use std::time::Duration;
+
+use bytes::Bytes;
+use kubefoundation_proto::etcdserverpb::maintenance_client::MaintenanceClient;
+use kubefoundation_proto::etcdserverpb::maintenance_server::MaintenanceServer;
+use kubefoundation_proto::etcdserverpb::watch_client::WatchClient;
+use kubefoundation_proto::etcdserverpb::watch_request::RequestUnion;
+use kubefoundation_proto::etcdserverpb::watch_server::WatchServer;
+use kubefoundation_proto::etcdserverpb::{
+    StatusRequest, WatchCancelRequest, WatchProgressRequest, WatchRequest, WatchResponse,
+};
+use tokio::sync::{mpsc, oneshot, watch};
+use tokio::task::JoinHandle;
+use tonic::{Code, Request, Streaming};
+
+use crate::watcher::Watcher;
+use crate::{Backend, EventType, Store, WatchCreateRequest};
+
+use super::{
+    delete_txn, fdb, leased_put, new_store, pods_query, put_txn, random_cluster, shared_store,
+};
+
+struct Server {
+    backend: Option<Backend>,
+    task: JoinHandle<Result<(), tonic::transport::Error>>,
+    stop: Option<oneshot::Sender<()>>,
+    store: Arc<Store>,
+    endpoint: String,
+}
+
+impl Server {
+    async fn start() -> Self {
+        let cluster = random_cluster();
+        let store = Arc::new(shared_store(cluster).await);
+        let backend = Backend::bootstrap(fdb(), cluster).await.unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let incoming = futures::stream::unfold(listener, |listener| async {
+            let accepted = listener.accept().await.map(|(stream, _)| stream);
+            Some((accepted, listener))
+        });
+        let server = tonic::transport::Server::builder()
+            .add_service(WatchServer::new(backend.watch_service()))
+            .add_service(MaintenanceServer::new(backend.maintenance_service()));
+        let (stop, stopped) = oneshot::channel();
+        let task = tokio::spawn(server.serve_with_incoming_shutdown(incoming, async {
+            let _ = stopped.await;
+        }));
+        Self {
+            backend: Some(backend),
+            task,
+            stop: Some(stop),
+            store,
+            endpoint,
+        }
+    }
+
+    async fn stream(&self) -> (mpsc::Sender<WatchRequest>, Streaming<WatchResponse>) {
+        let mut client = WatchClient::connect(self.endpoint.clone()).await.unwrap();
+        let (sender, receiver) = mpsc::channel(8);
+        let input = futures::stream::unfold(receiver, |mut receiver| async {
+            receiver.recv().await.map(|message| (message, receiver))
+        });
+        let mut request = Request::new(input);
+        request
+            .metadata_mut()
+            .insert("hasleader", "true".parse().unwrap());
+        let output = client.watch(request).await.unwrap().into_inner();
+        (sender, output)
+    }
+
+    async fn finish(mut self) {
+        self.backend.as_ref().unwrap().request_shutdown();
+        let _ = self.stop.take().unwrap().send(());
+        tokio::time::timeout(Duration::from_secs(5), &mut self.task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        self.backend.take().unwrap().shutdown().await.unwrap();
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        if let Some(backend) = &self.backend {
+            backend.request_shutdown();
+        }
+        if let Some(stop) = self.stop.take() {
+            let _ = stop.send(());
+        }
+        self.task.abort();
+    }
+}
+
+fn create(key: &[u8], end: &[u8], revision: i64) -> WatchRequest {
+    WatchRequest {
+        request_union: Some(RequestUnion::CreateRequest(WatchCreateRequest {
+            key: Bytes::copy_from_slice(key),
+            range_end: Bytes::copy_from_slice(end),
+            start_revision: revision,
+            prev_kv: true,
+            ..Default::default()
+        })),
+    }
+}
+
+async fn receive(stream: &mut Streaming<WatchResponse>) -> WatchResponse {
+    tokio::time::timeout(Duration::from_secs(15), stream.message())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap()
+}
+
+async fn progress(sender: &mpsc::Sender<WatchRequest>) {
+    sender
+        .send(WatchRequest {
+            request_union: Some(RequestUnion::ProgressRequest(WatchProgressRequest {})),
+        })
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn test_watch_log_order() {
+    let store = new_store().await;
+    let initial = store.watch_head().await.unwrap().0;
+    let mut expected = Vec::new();
+    let mut revision = 0;
+    for i in 0..40 {
+        revision = store
+            .cas_txn(put_txn(b"/registry/pods/hot", &[i], revision))
+            .await
+            .unwrap()
+            .revision;
+        expected.push(revision);
+        if i % 3 == 0 {
+            let key = format!("/registry/pods/other-{i}");
+            expected.push(
+                store
+                    .cas_txn(put_txn(key.as_bytes(), b"other", 0))
+                    .await
+                    .unwrap()
+                    .revision,
+            );
+        }
+    }
+    let target = store.watch_head().await.unwrap().0;
+    let mut next = initial + 1;
+    let mut revisions = Vec::new();
+    while next <= target {
+        let page = store.watch_page(next, target, None).await.unwrap();
+        assert!(page.revision >= next);
+        for event in page.events {
+            let kv = event.kv.unwrap();
+            assert!(kv.mod_revision <= page.revision);
+            revisions.push(kv.mod_revision);
+        }
+        next = page.revision + 1;
+    }
+    assert_eq!(revisions, expected);
+    let page = store
+        .watch_page(initial + 1, target, Some((b"/registry/pods/hot", b"")))
+        .await
+        .unwrap();
+    assert_eq!(page.events.len(), 16);
+    assert!(
+        page.events
+            .iter()
+            .all(|e| e.kv.as_ref().unwrap().key == b"/registry/pods/hot"[..])
+    );
+}
+
+#[tokio::test]
+async fn test_watch_event_versions() {
+    let store = new_store().await;
+    let key = b"/registry/pods/events";
+    let lease = store.grant_lease(60).await.unwrap().0;
+    let first = store
+        .cas_txn(leased_put(key, b"", 0, lease))
+        .await
+        .unwrap()
+        .revision;
+    let value = vec![7; 8193];
+    let second = store
+        .cas_txn(put_txn(key, &value, first))
+        .await
+        .unwrap()
+        .revision;
+    assert!(
+        !store
+            .cas_txn(put_txn(key, b"wrong", first))
+            .await
+            .unwrap()
+            .succeeded
+    );
+    let deleted = store
+        .cas_txn(delete_txn(key, second))
+        .await
+        .unwrap()
+        .revision;
+    store.cas_txn(delete_txn(key, 0)).await.unwrap();
+    let recreated = store
+        .cas_txn(put_txn(key, b"new", 0))
+        .await
+        .unwrap()
+        .revision;
+    let page = store
+        .watch_page(first, store.watch_head().await.unwrap().0, None)
+        .await
+        .unwrap();
+    assert_eq!(page.events.len(), 4);
+    let initial = page.events[0].kv.as_ref().unwrap();
+    assert_eq!(
+        (
+            initial.create_revision,
+            initial.mod_revision,
+            initial.version,
+            initial.lease
+        ),
+        (first, first, 1, lease)
+    );
+    assert!(initial.value.is_empty());
+    assert!(page.events[0].prev_kv.is_none());
+    assert_eq!(page.events[1].prev_kv.as_ref(), Some(initial));
+    assert_eq!(page.events[1].kv.as_ref().unwrap().value.as_ref(), value);
+    let deletion = &page.events[2];
+    assert_eq!(deletion.r#type, EventType::Delete as i32);
+    let kv = deletion.kv.as_ref().unwrap();
+    assert_eq!(
+        (kv.mod_revision, kv.version, kv.lease, kv.create_revision),
+        (deleted, 0, 0, 0)
+    );
+    assert!(kv.value.is_empty());
+    assert_eq!(deletion.prev_kv.as_ref().unwrap().mod_revision, second);
+    let new = &page.events[3];
+    assert!(new.prev_kv.is_none());
+    assert_eq!(
+        (
+            new.kv.as_ref().unwrap().create_revision,
+            new.kv.as_ref().unwrap().version
+        ),
+        (recreated, 1)
+    );
+}
+
+#[tokio::test]
+async fn test_watch_list_handoff_progress() {
+    let server = Server::start().await;
+    let key = b"/registry/pods/handoff";
+    let first = server
+        .store
+        .cas_txn(put_txn(key, b"initial", 0))
+        .await
+        .unwrap()
+        .revision;
+    let listed = server.store.range(pods_query(false, 0)).await.unwrap();
+    let mut expected = Vec::new();
+    let mut latest = first;
+    for i in 0..24u8 {
+        latest = server
+            .store
+            .cas_txn(put_txn(key, &[i], latest))
+            .await
+            .unwrap()
+            .revision;
+        expected.push(latest);
+    }
+    let (sender, mut output) = server.stream().await;
+    sender
+        .send(create(
+            b"/registry/pods/",
+            b"/registry/pods0",
+            listed.revision + 1,
+        ))
+        .await
+        .unwrap();
+    let created = receive(&mut output).await;
+    assert!(created.created);
+    let store = Arc::clone(&server.store);
+    let writer = tokio::spawn(async move {
+        let mut revisions = Vec::new();
+        for i in 24..48u8 {
+            latest = store
+                .cas_txn(put_txn(key, &[i], latest))
+                .await
+                .unwrap()
+                .revision;
+            revisions.push(latest);
+        }
+        revisions
+    });
+    let mut actual = Vec::new();
+    while actual.len() < 48 {
+        let response = receive(&mut output).await;
+        assert!(!response.canceled);
+        for event in response.events {
+            let kv = event.kv.unwrap();
+            assert_eq!(
+                event.prev_kv.unwrap().mod_revision,
+                actual.last().copied().unwrap_or(first)
+            );
+            actual.push(kv.mod_revision);
+        }
+    }
+    expected.extend(writer.await.unwrap());
+    assert_eq!(actual, expected);
+    let unrelated = server
+        .store
+        .cas_txn(put_txn(b"/unrelated", b"outside", 0))
+        .await
+        .unwrap()
+        .revision;
+    progress(&sender).await;
+    let barrier = receive(&mut output).await;
+    assert_eq!(barrier.watch_id, -1);
+    assert!(barrier.events.is_empty());
+    assert!(barrier.header.unwrap().revision >= unrelated);
+    let resume = expected.last().copied().unwrap() + 1;
+    drop(output);
+    drop(sender);
+    let new = server
+        .store
+        .cas_txn(put_txn(key, b"resume", *expected.last().unwrap()))
+        .await
+        .unwrap()
+        .revision;
+    let (sender, mut output) = server.stream().await;
+    sender.send(create(key, b"", resume)).await.unwrap();
+    assert!(receive(&mut output).await.created);
+    let event = receive(&mut output).await.events.remove(0);
+    assert_eq!(event.kv.unwrap().mod_revision, new);
+    assert_eq!(
+        event.prev_kv.unwrap().mod_revision,
+        *expected.last().unwrap()
+    );
+    server.finish().await;
+    let error = tokio::time::timeout(Duration::from_secs(5), output.message())
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(error.code(), Code::Unavailable);
+}
+
+#[tokio::test]
+async fn test_watch_compact_boundary() {
+    let server = Server::start().await;
+    let key = b"/registry/pods/compact-watch";
+    let revision = server
+        .store
+        .cas_txn(put_txn(key, b"kept", 0))
+        .await
+        .unwrap()
+        .revision;
+    server.store.compact(revision).await.unwrap();
+    let (sender, mut output) = server.stream().await;
+    sender.send(create(key, b"", revision - 1)).await.unwrap();
+    assert!(receive(&mut output).await.created);
+    let canceled = receive(&mut output).await;
+    assert!(canceled.canceled);
+    assert_eq!(canceled.compact_revision, revision);
+    sender.send(create(key, b"", revision)).await.unwrap();
+    let created = receive(&mut output).await;
+    assert!(created.created);
+    let event = receive(&mut output).await;
+    assert_eq!(event.watch_id, created.watch_id);
+    assert_eq!(event.events[0].kv.as_ref().unwrap().mod_revision, revision);
+    sender
+        .send(WatchRequest {
+            request_union: Some(RequestUnion::CancelRequest(WatchCancelRequest {
+                watch_id: created.watch_id,
+            })),
+        })
+        .await
+        .unwrap();
+    assert!(receive(&mut output).await.canceled);
+    sender.send(create(key, b"", revision + 1)).await.unwrap();
+    assert!(receive(&mut output).await.created);
+    progress(&sender).await;
+    let barrier = receive(&mut output).await;
+    assert!(barrier.events.is_empty());
+    assert_eq!(barrier.watch_id, -1);
+    assert!(barrier.header.unwrap().revision > revision);
+    server.finish().await;
+}
+
+#[tokio::test]
+async fn test_watch_multi_cancel_future() {
+    let server = Server::start().await;
+    let (sender, mut output) = server.stream().await;
+    sender.send(create(b"a", b"", 0)).await.unwrap();
+    let a = receive(&mut output).await.watch_id;
+    sender.send(create(b"b", b"\0", 0)).await.unwrap();
+    let b = receive(&mut output).await.watch_id;
+    assert_ne!(a, b);
+    sender
+        .send(WatchRequest {
+            request_union: Some(RequestUnion::CancelRequest(WatchCancelRequest {
+                watch_id: a,
+            })),
+        })
+        .await
+        .unwrap();
+    let canceled = receive(&mut output).await;
+    assert!(canceled.canceled);
+    assert_eq!(canceled.watch_id, a);
+    server
+        .store
+        .cas_txn(put_txn(b"a", b"ignored", 0))
+        .await
+        .unwrap();
+    let written = server
+        .store
+        .cas_txn(put_txn(b"c", b"kept", 0))
+        .await
+        .unwrap()
+        .revision;
+    let event = receive(&mut output).await;
+    assert_eq!(event.watch_id, b);
+    assert_eq!(event.events[0].kv.as_ref().unwrap().mod_revision, written);
+    progress(&sender).await;
+    assert_eq!(receive(&mut output).await.watch_id, -1);
+    sender.send(create(b"future", b"", i64::MAX)).await.unwrap();
+    let future = receive(&mut output).await;
+    assert!(future.created && !future.canceled);
+    sender
+        .send(WatchRequest {
+            request_union: Some(RequestUnion::CancelRequest(WatchCancelRequest {
+                watch_id: future.watch_id,
+            })),
+        })
+        .await
+        .unwrap();
+    assert!(receive(&mut output).await.canceled);
+    server.finish().await;
+}
+
+#[tokio::test]
+async fn test_watch_invalid_create() {
+    let server = Server::start().await;
+    let (sender, mut output) = server.stream().await;
+    let base = WatchCreateRequest {
+        key: Bytes::from_static(b"key"),
+        ..Default::default()
+    };
+    for request in [
+        WatchCreateRequest::default(),
+        WatchCreateRequest {
+            start_revision: -1,
+            ..base.clone()
+        },
+        WatchCreateRequest {
+            watch_id: -1,
+            ..base.clone()
+        },
+        WatchCreateRequest {
+            watch_id: 5,
+            ..base.clone()
+        },
+        WatchCreateRequest {
+            fragment: true,
+            ..base.clone()
+        },
+        WatchCreateRequest {
+            filters: vec![0],
+            ..base.clone()
+        },
+        WatchCreateRequest {
+            filters: vec![99],
+            ..base
+        },
+    ] {
+        sender
+            .send(WatchRequest {
+                request_union: Some(RequestUnion::CreateRequest(request)),
+            })
+            .await
+            .unwrap();
+        let response = receive(&mut output).await;
+        assert!(response.created && response.canceled);
+        assert!(!response.cancel_reason.is_empty());
+    }
+    sender.send(create(b"key", b"", 0)).await.unwrap();
+    assert!(receive(&mut output).await.created);
+    server.finish().await;
+}
+
+#[tokio::test]
+async fn test_watch_ttl_status() {
+    let server = Server::start().await;
+    let mut status = MaintenanceClient::connect(server.endpoint.clone())
+        .await
+        .unwrap();
+    let response = status.status(StatusRequest {}).await.unwrap().into_inner();
+    assert_eq!(response.version, "3.6.5");
+    assert!(response.header.unwrap().revision > 0);
+    assert_eq!(
+        (response.leader, response.raft_term, response.raft_index),
+        (0, 0, 0)
+    );
+    let key = b"/registry/pods/ttl-watch";
+    let (sender, mut output) = server.stream().await;
+    sender.send(create(key, b"", 0)).await.unwrap();
+    assert!(receive(&mut output).await.created);
+    let lease = server.store.grant_lease(5).await.unwrap().0;
+    let written = server
+        .store
+        .cas_txn(leased_put(key, b"expires", 0, lease))
+        .await
+        .unwrap()
+        .revision;
+    let put = receive(&mut output).await.events.remove(0);
+    assert_eq!(put.kv.as_ref().unwrap().lease, lease);
+    let delete = receive(&mut output).await.events.remove(0);
+    assert_eq!(delete.r#type, EventType::Delete as i32);
+    assert_eq!(delete.prev_kv, put.kv);
+    assert!(delete.kv.unwrap().mod_revision > written);
+    server.finish().await;
+}
+
+#[tokio::test]
+async fn test_watch_slow_history_consumer() {
+    let store = Arc::new(new_store().await);
+    let key = b"/registry/pods/slow";
+    let mut first = 0;
+    let mut revision = 0;
+    for i in 0..40 {
+        revision = store
+            .cas_txn(put_txn(key, &[i], revision))
+            .await
+            .unwrap()
+            .revision;
+        if first == 0 {
+            first = revision;
+        }
+    }
+    let (_stop, stopped) = watch::channel(false);
+    let watcher = Arc::new(Watcher::new(Arc::clone(&store), stopped).await.unwrap());
+    let request = WatchCreateRequest {
+        key: Bytes::copy_from_slice(key),
+        prev_kv: true,
+        ..Default::default()
+    };
+    let (sender, mut receiver) = mpsc::channel(1);
+    let error = watcher
+        .pump(1, request.clone(), first, watcher.subscribe(), sender)
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), Code::Unavailable);
+    let first_page = receiver.recv().await.unwrap();
+    assert_eq!(
+        first_page.events[0].kv.as_ref().unwrap().mod_revision,
+        first
+    );
+    let (sender, mut receiver) = mpsc::channel(8);
+    let runtime = Arc::clone(&watcher);
+    let task = tokio::spawn(async move {
+        runtime
+            .pump(2, request, first, runtime.subscribe(), sender)
+            .await
+    });
+    let mut seen = Vec::new();
+    while seen.len() < 40 {
+        let page = tokio::time::timeout(Duration::from_secs(5), receiver.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        seen.extend(
+            page.events
+                .iter()
+                .map(|e| e.kv.as_ref().unwrap().mod_revision),
+        );
+    }
+    assert_eq!(seen[0], first);
+    assert_eq!(*seen.last().unwrap(), revision);
+    assert!(seen.windows(2).all(|pair| pair[0] < pair[1]));
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+}
+
+#[tokio::test]
+async fn test_watch_periodic_progress() {
+    let server = Server::start().await;
+    let (sender, mut output) = server.stream().await;
+    sender
+        .send(WatchRequest {
+            request_union: Some(RequestUnion::CreateRequest(WatchCreateRequest {
+                key: Bytes::from_static(b"idle"),
+                progress_notify: true,
+                ..Default::default()
+            })),
+        })
+        .await
+        .unwrap();
+    let created = receive(&mut output).await;
+    let heartbeat = receive(&mut output).await;
+    assert_eq!(heartbeat.watch_id, created.watch_id);
+    assert!(heartbeat.events.is_empty());
+    assert!(!heartbeat.created && !heartbeat.canceled);
+    assert!(heartbeat.header.unwrap().revision >= created.header.unwrap().revision);
+    server.finish().await;
+}

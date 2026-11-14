@@ -46,6 +46,7 @@ impl Store {
                             .expect("committed versionstamp must contain 10 bytes");
                         pending.result.revision =
                             self.codec.from_commit(CommitVersion::from_vs10(vs10));
+                        self.changes.notify_one();
                         return Ok(pending.result);
                     }
                     tx = committed.reset();
@@ -65,6 +66,7 @@ impl Store {
                 .await?
             {
                 pending.result.revision = self.codec.from_commit(commit);
+                self.changes.notify_one();
                 return Ok(pending.result);
             }
             if attempt == MAX_ATTEMPTS {

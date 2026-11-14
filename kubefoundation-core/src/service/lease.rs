@@ -34,7 +34,7 @@ impl Lease for LeaseService {
         }
         let (id, ttl) = self.store.grant_lease(request.ttl).await?;
         Ok(Response::new(LeaseGrantResponse {
-            header: Some(header(&self.store, id)),
+            header: Some(header(self.store.cluster_id(), self.store.member_id(), id)),
             id,
             ttl,
             error: String::new(),

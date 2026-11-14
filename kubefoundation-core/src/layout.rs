@@ -25,7 +25,7 @@ pub(crate) const OP_DELETE: u8 = 2;
 pub(crate) const REGISTRY_PREFIX: &[u8] = b"/registry/";
 pub(crate) const SCHEMA_VERSION: u64 = 4;
 
-const C_BUCKETS: u32 = 128;
+pub(crate) const C_BUCKETS: u32 = 128;
 
 pub(crate) const CHUNK_SIZE: usize = 1024;
 
@@ -193,6 +193,38 @@ impl Layout {
 
     pub fn c_range(&self) -> (Vec<u8>, Vec<u8>) {
         self.c.range()
+    }
+
+    pub(crate) fn c_bucket_range(
+        &self,
+        bucket: i64,
+        start: CommitVersion,
+        end: CommitVersion,
+    ) -> (Vec<u8>, Vec<u8>) {
+        let begin = Versionstamp::complete(*start.as_vs10(), 0);
+        let end = Versionstamp::complete(*end.as_vs10(), 0);
+        (
+            self.c.pack(&(bucket, begin)),
+            self.c.subspace(&(bucket, end)).range().1,
+        )
+    }
+
+    pub(crate) fn unpack_c_key(&self, key: &[u8]) -> Result<(i64, CommitVersion), Error> {
+        let (bucket, vs) = self
+            .c
+            .unpack::<(i64, Versionstamp)>(key)
+            .map_err(|_| Error::data_loss("bad C key", key))?;
+        if !(0..C_BUCKETS as i64).contains(&bucket) || vs.user_version() != 0 {
+            return Err(Error::data_loss("bad C bucket or sequence", key));
+        }
+        Ok((
+            bucket,
+            CommitVersion::from_vs10(
+                vs.transaction_version()
+                    .try_into()
+                    .expect("versionstamp is 10 bytes"),
+            ),
+        ))
     }
 
     pub fn pack_counter_key(&self, resource: &str) -> Vec<u8> {
@@ -418,6 +450,16 @@ pub struct CRecord {
 impl CRecord {
     pub fn encode(&self) -> Vec<u8> {
         bincode::serde::encode_to_vec(self, VALUE_CODEC).expect("C record encode")
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, Error> {
+        let (record, used): (Self, usize) = bincode::serde::decode_from_slice(bytes, VALUE_CODEC)
+            .map_err(|_| Error::data_loss("bad C record", &[]))?;
+        if used != bytes.len() || !matches!(record.op, OP_PUT | OP_DELETE) || record.key.is_empty()
+        {
+            return Err(Error::data_loss("bad C record", &record.key));
+        }
+        Ok(record)
     }
 }
 

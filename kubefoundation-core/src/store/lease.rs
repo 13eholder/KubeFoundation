@@ -270,6 +270,7 @@ impl Store {
                 };
                 match tx.commit().await {
                     Ok(_) => {
+                        self.changes.notify_one();
                         if done {
                             return Ok(());
                         }

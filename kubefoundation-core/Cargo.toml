@@ -20,3 +20,6 @@ foundationdb.workspace = true
 
 [features]
 fdb-tests = []
+
+[dev-dependencies]
+tonic = { workspace = true, features = ["transport", "router"] }

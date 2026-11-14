@@ -2,6 +2,7 @@ mod compact;
 mod lease;
 mod range;
 mod txn;
+mod watch;
 
 #[cfg(all(test, feature = "fdb-tests"))]
 #[path = "../tests/integrate/fdb.rs"]
@@ -10,8 +11,11 @@ mod fdb_tests;
 pub(crate) use lease::now_ms;
 pub use range::fast_path_resource;
 use range::read_value;
+pub(crate) use watch::{WatchPage, matches_key};
 
+use foundationdb::tuple::Subspace;
 use foundationdb::{FdbError, Transaction, TransactionCommitError};
+use tokio::sync::Notify;
 
 use crate::{
     Error, Fdb, Layout, MAX_ATTEMPTS, Meta, RevisionCodec, SCHEMA_VERSION, decode_i64, encode_i64,
@@ -27,6 +31,7 @@ pub(crate) struct Store {
     db: Fdb,
     layout: Layout,
     codec: RevisionCodec,
+    pub(crate) changes: Notify,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -67,6 +72,7 @@ impl Store {
                         db,
                         layout,
                         codec: RevisionCodec::new(base),
+                        changes: Notify::new(),
                     });
                 }
                 Err(error) => tx = retry_commit(error, attempt).await?,
@@ -103,6 +109,23 @@ impl Store {
                 Ok((decode_i64(&base)?, member_id as u64))
             }
         }
+    }
+
+    pub(crate) async fn storage_status(&self) -> Result<(i64, i64), Error> {
+        let (begin, end) = Subspace::from(self.cluster_id).range();
+        self.db
+            .read(|tx| {
+                let (begin, end) = (&begin, &end);
+                async move {
+                    let (rv, size) = futures::try_join!(
+                        tx.get_read_version(),
+                        tx.get_estimated_range_size_bytes(begin, end),
+                    )?;
+                    Ok((self.codec.rv_upper(rv), size))
+                }
+            })
+            .await
+            .map_err(Error::from)
     }
 
     pub(crate) fn member_id(&self) -> u64 {
