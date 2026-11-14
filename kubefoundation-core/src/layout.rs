@@ -2,33 +2,32 @@ use bytes::{Buf, Bytes};
 use foundationdb::tuple::{Subspace, Versionstamp};
 use serde::{Deserialize, Serialize};
 
-use crate::error::Error;
-use crate::rev::CommitVersion;
+use crate::{CommitVersion, Error};
 
-pub const SUB_LATEST: i64 = 1;
-pub const SUB_VALUES: i64 = 2;
-pub const SUB_CHANGE: i64 = 3;
-pub const SUB_COUNTER: i64 = 4;
-pub const SUB_META: i64 = 5;
-pub const SUB_LEASE: i64 = 6;
-pub const COUNTER_KIND: i64 = 4;
+const SUB_LATEST: i64 = 1;
+const SUB_VALUES: i64 = 2;
+const SUB_CHANGE: i64 = 3;
+const SUB_COUNTER: i64 = 4;
+const SUB_META: i64 = 5;
+const SUB_LEASE: i64 = 6;
+const COUNTER_KIND: i64 = 4;
 
 pub const L_RECORD_LEN: usize = 56;
 pub const V_HEADER_LEN: usize = 47;
 pub const C_HEADER_LEN: usize = 20;
-pub const REQ_ID_LEN: usize = 16;
+const REQ_ID_LEN: usize = 16;
 
 const L_VERSIONSTAMP_OFFSET: u32 = 2;
 
 pub const OP_PUT: u8 = 1;
-pub const OP_DELETE: u8 = 2;
+pub(crate) const OP_DELETE: u8 = 2;
 
-pub const REGISTRY_PREFIX: &[u8] = b"/registry/";
-pub const SCHEMA_VERSION: u64 = 4;
+pub(crate) const REGISTRY_PREFIX: &[u8] = b"/registry/";
+pub(crate) const SCHEMA_VERSION: u64 = 4;
 
-pub const C_BUCKETS: u32 = 128;
+const C_BUCKETS: u32 = 128;
 
-pub const CHUNK_SIZE: usize = 1024;
+pub(crate) const CHUNK_SIZE: usize = 1024;
 
 const VALUE_CODEC: bincode::config::Configuration<
     bincode::config::LittleEndian,
@@ -37,7 +36,7 @@ const VALUE_CODEC: bincode::config::Configuration<
 > = bincode::config::standard().with_fixed_int_encoding();
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Meta {
+pub(crate) enum Meta {
     Schema,
     Base,
     CompactRev,
@@ -45,7 +44,7 @@ pub enum Meta {
 }
 
 impl Meta {
-    pub fn name(self) -> &'static str {
+    pub(crate) fn name(self) -> &'static str {
         match self {
             Self::Schema => "schema",
             Self::Base => "base",
@@ -200,7 +199,7 @@ impl Layout {
         self.counter.pack(&(COUNTER_KIND, resource))
     }
 
-    pub fn pack_m_key(&self, name: Meta) -> Vec<u8> {
+    pub(crate) fn pack_m_key(&self, name: Meta) -> Vec<u8> {
         self.m.pack(&(name.name(),))
     }
 

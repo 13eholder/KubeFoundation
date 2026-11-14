@@ -1,6 +1,6 @@
 use tonic::Status;
 
-use crate::fdb;
+use crate::{NOT_COMMITTED, TRANSACTION_TIMED_OUT, fnv1a32};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -30,10 +30,7 @@ pub enum Error {
 
 impl Error {
     pub fn data_loss(context: &str, key: &[u8]) -> Self {
-        Error::DataLoss(format!(
-            "{context}: key digest {:08x}",
-            crate::layout::fnv1a32(key)
-        ))
+        Error::DataLoss(format!("{context}: key digest {:08x}", fnv1a32(key)))
     }
 
     pub fn to_status(&self) -> Status {
@@ -50,7 +47,7 @@ impl Error {
             Error::DataLoss(_) => Status::new(tonic::Code::DataLoss, self.to_string()),
             Error::Internal(_) => Status::internal(self.to_string()),
             Error::Fdb(e) => {
-                if e.code() == fdb::NOT_COMMITTED {
+                if e.code() == NOT_COMMITTED {
                     Status::aborted("etcdserver: transaction conflicted")
                 } else if e.is_retryable() {
                     Status::unavailable(format!("etcdserver: fdb error {}", e.code()))
@@ -65,7 +62,7 @@ impl Error {
 impl From<foundationdb::FdbError> for Error {
     fn from(e: foundationdb::FdbError) -> Self {
         match e.code() {
-            fdb::TRANSACTION_TIMED_OUT => Error::Timeout,
+            TRANSACTION_TIMED_OUT => Error::Timeout,
             _ => Error::Fdb(e),
         }
     }

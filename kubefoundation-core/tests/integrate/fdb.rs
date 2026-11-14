@@ -12,19 +12,14 @@ use kubefoundation_proto::etcdserverpb::lease_server::Lease;
 use kubefoundation_proto::etcdserverpb::{LeaseGrantRequest, RangeRequest};
 use tonic::{Code, Request};
 
-use crate::Backend;
-use crate::command::{CasTxn, Compare, Mutation, RangeQuery, TxnOutcome};
-use crate::error::Error;
-use crate::fdb::{self, FDB};
-use crate::layout::LeaseRecord;
-use crate::layout::{
-    CHUNK_SIZE, CRecord, Meta, OP_DELETE, OP_PUT, V_HEADER_LEN, continue_key, decode_i64,
-    encode_u64,
+use crate::{
+    Backend, CHUNK_SIZE, CRecord, CasTxn, CommitVersion, Compare, Error, Fdb,
+    KEY_OUTSIDE_LEGAL_RANGE, LeaseRecord, LeaseService, Meta, Mutation, NOT_COMMITTED, OP_DELETE,
+    OP_PUT, RangeQuery, Store, TxnOutcome, V_HEADER_LEN, continue_key, decode_i64, encode_u64,
+    now_ms,
 };
-use crate::rev::CommitVersion;
-use crate::service::lease::LeaseService;
-use crate::store::lease::now_ms;
-use crate::store::{CommitState, PendingCommit, Store, new_req_id};
+
+use super::{CommitState, PendingCommit, new_req_id, read_value};
 
 const CLUSTER_FILE: &str = "../var/fdb.cluster";
 
@@ -34,14 +29,14 @@ fn random_cluster() -> u64 {
     u64::from_le_bytes(b) | 1 << 63
 }
 
-fn fdb() -> FDB {
+fn fdb() -> Fdb {
     static NET: OnceLock<Arc<NetworkAutoStop>> = OnceLock::new();
     let net = NET
         .get_or_init(|| Arc::new(unsafe { foundationdb::boot() }))
         .clone();
     let db = Database::new(Some(CLUSTER_FILE))
         .expect("var/fdb.cluster unreachable; run scripts/start-fdb.sh");
-    FDB::new(db, net)
+    Fdb::new(db, net)
 }
 
 async fn new_store() -> Store {
@@ -471,7 +466,7 @@ async fn test_single_chunk_length() {
     let tx = store.db.transaction().unwrap();
     for expected in [value.len() - 1, value.len() + 1] {
         assert!(matches!(
-            crate::store::range::read_value(&tx, &store.layout, &key, commit, expected, 1).await,
+            read_value(&tx, &store.layout, &key, commit, expected, 1).await,
             Err(Error::DataLoss(_))
         ));
     }
@@ -780,7 +775,7 @@ async fn test_fdb_read_error() {
         .await
         .err()
         .expect("invalid FDB key must fail");
-    assert_eq!(error.code(), fdb::KEY_OUTSIDE_LEGAL_RANGE);
+    assert_eq!(error.code(), KEY_OUTSIDE_LEGAL_RANGE);
 }
 
 async fn prepare_pending(
@@ -927,7 +922,7 @@ async fn test_pending_fence() {
             .unwrap(),
         None
     );
-    assert_eq!(old.commit().await.unwrap_err().code(), fdb::NOT_COMMITTED);
+    assert_eq!(old.commit().await.unwrap_err().code(), NOT_COMMITTED);
     assert_eq!(store.range(point_query(key)).await.unwrap().count, 0);
     let created = store.cas_txn(put_txn(key, b"new", 0)).await.unwrap();
     assert!(created.succeeded);
@@ -1014,7 +1009,7 @@ async fn test_pending_compact_fence() {
             .await
             .unwrap()
     );
-    assert_eq!(old.commit().await.unwrap_err().code(), fdb::NOT_COMMITTED);
+    assert_eq!(old.commit().await.unwrap_err().code(), NOT_COMMITTED);
     assert!(store.compact(revision).await.unwrap() >= revision);
     assert!(matches!(
         store.compact(revision).await.unwrap_err(),
@@ -1257,10 +1252,7 @@ async fn test_lease_expiry_conflicts() {
             .unwrap()
     );
     marker.commit().await.unwrap();
-    assert_eq!(
-        old_put.commit().await.unwrap_err().code(),
-        fdb::NOT_COMMITTED
-    );
+    assert_eq!(old_put.commit().await.unwrap_err().code(), NOT_COMMITTED);
     assert!(matches!(
         store.cas_txn(leased_put(a, b"late", ra.revision, id)).await,
         Err(Error::LeaseNotFound)
@@ -1282,10 +1274,7 @@ async fn test_lease_expiry_conflicts() {
         .cas_txn(leased_put(a, b"new-a", ra.revision, replacement))
         .await
         .unwrap();
-    assert_eq!(
-        old_delete.commit().await.unwrap_err().code(),
-        fdb::NOT_COMMITTED
-    );
+    assert_eq!(old_delete.commit().await.unwrap_err().code(), NOT_COMMITTED);
     let old_delete = store.db.transaction().unwrap();
     assert!(
         !store
@@ -1301,10 +1290,7 @@ async fn test_lease_expiry_conflicts() {
     );
     store.cas_txn(delete_txn(b, rb.revision)).await.unwrap();
     store.cas_txn(put_txn(b, b"reborn", 0)).await.unwrap();
-    assert_eq!(
-        old_delete.commit().await.unwrap_err().code(),
-        fdb::NOT_COMMITTED
-    );
+    assert_eq!(old_delete.commit().await.unwrap_err().code(), NOT_COMMITTED);
     store
         .reap_lease(record.expire_at_ms, commit, cutoff)
         .await
@@ -1617,7 +1603,7 @@ async fn test_pending_lease_fence() {
             .unwrap(),
         None
     );
-    assert_eq!(old.commit().await.unwrap_err().code(), fdb::NOT_COMMITTED);
+    assert_eq!(old.commit().await.unwrap_err().code(), NOT_COMMITTED);
     let unrelated_stamp = unrelated.get_versionstamp();
     unrelated.commit().await.unwrap();
     let unrelated_commit =
@@ -1682,7 +1668,7 @@ async fn test_pending_lease_fence_conflict() {
         .add_conflict_range(&fence, &continue_key(&fence), ConflictRangeType::Write)
         .unwrap();
     let error = probe.commit().await.unwrap_err();
-    assert_eq!(error.code(), fdb::NOT_COMMITTED);
+    assert_eq!(error.code(), NOT_COMMITTED);
     assert_eq!(
         store
             .resolve_grant(error.on_error().await.unwrap(), &req_id, &pending)

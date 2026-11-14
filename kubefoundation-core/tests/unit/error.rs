@@ -1,4 +1,4 @@
-use kubefoundation_core::{error::Error, fdb};
+use kubefoundation_core::{Error, NOT_COMMITTED, TRANSACTION_TIMED_OUT, TRANSACTION_TOO_OLD};
 use tonic::Code;
 
 fn msg(e: &Error) -> String {
@@ -41,16 +41,14 @@ fn test_error_code() {
     assert_eq!(Error::Timeout.to_status().code(), Code::Unavailable);
     assert_eq!(Error::LeaseNotFound.to_status().code(), Code::NotFound);
     assert_eq!(Error::LeaseTtlTooLarge.to_status().code(), Code::OutOfRange);
-    let timeout = Error::from(foundationdb::FdbError::from_code(
-        fdb::TRANSACTION_TIMED_OUT,
-    ));
+    let timeout = Error::from(foundationdb::FdbError::from_code(TRANSACTION_TIMED_OUT));
     assert!(matches!(timeout, Error::Timeout));
     assert_eq!(timeout.to_status().code(), Code::Unavailable);
     assert_eq!(msg(&timeout), "etcdserver: request timed out");
-    let conflict = Error::from(foundationdb::FdbError::from_code(fdb::NOT_COMMITTED));
+    let conflict = Error::from(foundationdb::FdbError::from_code(NOT_COMMITTED));
     assert_eq!(conflict.to_status().code(), Code::Aborted);
     assert_eq!(msg(&conflict), "etcdserver: transaction conflicted");
-    let old = Error::from(foundationdb::FdbError::from_code(fdb::TRANSACTION_TOO_OLD));
+    let old = Error::from(foundationdb::FdbError::from_code(TRANSACTION_TOO_OLD));
     assert_eq!(old.to_status().code(), Code::Unavailable);
     assert_eq!(msg(&old), "etcdserver: fdb error 1007");
     assert_eq!(

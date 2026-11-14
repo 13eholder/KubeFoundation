@@ -1,15 +1,14 @@
 use foundationdb::Transaction;
 use foundationdb::options::ConflictRangeType;
 
-use crate::error::Error;
-use crate::fdb::MAX_ATTEMPTS;
-use crate::layout::{Meta, continue_key, encode_i64};
-use crate::store::{
+use crate::{Error, MAX_ATTEMPTS, Meta, continue_key, encode_i64};
+
+use super::{
     CommitState, PendingCommit, Store, read_meta, retry_commit, retry_recovery, retry_write,
 };
 
 impl Store {
-    pub async fn compact(&self, revision: i64) -> Result<i64, Error> {
+    pub(crate) async fn compact(&self, revision: i64) -> Result<i64, Error> {
         if revision <= 0 {
             return Err(Error::Invalid("revision must be positive"));
         }

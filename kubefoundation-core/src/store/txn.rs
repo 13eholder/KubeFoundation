@@ -2,21 +2,19 @@ use bytes::Bytes;
 use foundationdb::options::{ConflictRangeType, MutationType, StreamingMode};
 use foundationdb::{RangeOption, Transaction};
 
-use crate::command::{CasTxn, Compare, KeyValue, Mutation, TxnOutcome};
-use crate::error::Error;
-use crate::fdb::MAX_ATTEMPTS;
-use crate::layout::{
-    CHUNK_SIZE, CRecord, LRecord, OP_DELETE, OP_PUT, VHeader, c_bucket, continue_key, encode_i64,
+use crate::{
+    CHUNK_SIZE, CRecord, CasTxn, CommitVersion, Compare, Error, KeyValue, LRecord, MAX_ATTEMPTS,
+    Mutation, OP_DELETE, OP_PUT, TxnOutcome, VHeader, c_bucket, continue_key, encode_i64,
     resource_of,
 };
-use crate::rev::CommitVersion;
-use crate::store::range::read_value;
-use crate::store::{
-    CommitState, PendingCommit, Store, new_req_id, retry_commit, retry_recovery, retry_write,
+
+use super::{
+    CommitState, PendingCommit, Store, new_req_id, read_value, retry_commit, retry_recovery,
+    retry_write,
 };
 
 impl Store {
-    pub async fn cas_txn(&self, txn: CasTxn) -> Result<TxnOutcome, Error> {
+    pub(crate) async fn cas_txn(&self, txn: CasTxn) -> Result<TxnOutcome, Error> {
         let req_id = new_req_id();
         let mut tx = self.db.transaction()?;
 

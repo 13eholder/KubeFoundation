@@ -1,6 +1,5 @@
 use bytes::Bytes;
-use kubefoundation_core::command::RangeQuery;
-use kubefoundation_core::store::fast_path_resource;
+use kubefoundation_core::{RangeQuery, fast_path_resource};
 
 fn fp(start: &str, end: Option<&str>) -> Option<String> {
     let query = RangeQuery {

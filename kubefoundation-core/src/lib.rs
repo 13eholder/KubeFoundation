@@ -1,13 +1,31 @@
+#![deny(unreachable_pub)]
+
 mod backend;
+mod command;
+mod config;
+mod error;
+mod fdb;
+mod layout;
 mod lessor;
+mod rev;
+mod service;
+mod store;
 
 pub use backend::Backend;
+pub use command::{CasTxn, Compare, KeyValue, Mutation, RangeQuery, RangeResult, TxnOutcome};
+pub use config::Config;
+pub use error::Error;
+pub use fdb::{KEY_OUTSIDE_LEGAL_RANGE, NOT_COMMITTED, TRANSACTION_TIMED_OUT, TRANSACTION_TOO_OLD};
+pub use layout::{
+    C_HEADER_LEN, CRecord, KeyValueMeta, L_RECORD_LEN, LRecord, Layout, LeaseRecord, OP_PUT,
+    V_HEADER_LEN, VHeader, c_bucket, continue_key, decode_i64, decode_u64, encode_i64, encode_u64,
+    fnv1a32, resource_of,
+};
+pub use rev::{CommitVersion, RevisionCodec};
+pub use service::{KvService, LeaseService, to_cas, to_query};
+pub use store::fast_path_resource;
 
-pub mod command;
-pub mod config;
-pub mod error;
-pub mod fdb;
-pub mod layout;
-pub mod rev;
-pub mod service;
-pub mod store;
+pub(crate) use fdb::{Fdb, MAX_ATTEMPTS, start as start_fdb};
+pub(crate) use layout::{CHUNK_SIZE, Meta, OP_DELETE, REGISTRY_PREFIX, SCHEMA_VERSION};
+pub(crate) use lessor::run as run_lessor;
+pub(crate) use store::{Store, now_ms};

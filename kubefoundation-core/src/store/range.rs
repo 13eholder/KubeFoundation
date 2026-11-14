@@ -3,14 +3,13 @@ use foundationdb::options::StreamingMode;
 use foundationdb::{KeySelector, RangeOption, Transaction};
 use futures::{StreamExt, TryStreamExt, stream};
 
-use crate::command::{KeyValue, RangeQuery, RangeResult};
-use crate::error::Error;
-use crate::layout::{
-    CHUNK_SIZE, KeyValueMeta, LRecord, Layout, Meta, REGISTRY_PREFIX, VHeader, continue_key,
-    decode_i64, resource_of,
+use crate::{
+    CHUNK_SIZE, CommitVersion, Error, KeyValue, KeyValueMeta, LRecord, Layout, Meta,
+    REGISTRY_PREFIX, RangeQuery, RangeResult, RevisionCodec, VHeader, continue_key, decode_i64,
+    resource_of,
 };
-use crate::rev::{CommitVersion, RevisionCodec};
-use crate::store::{SCAN_BATCH, SCAN_CONCURRENCY, Store, read_meta};
+
+use super::{SCAN_BATCH, SCAN_CONCURRENCY, Store, read_meta};
 
 /// 判断 key range形状为 [/prefix/resource/xxx,/prefix/resource/xxx0]
 pub fn fast_path_resource(query: &RangeQuery) -> Option<&str> {
@@ -143,7 +142,7 @@ struct ScanPage {
 }
 
 impl Store {
-    pub async fn range(&self, query: RangeQuery) -> Result<RangeResult, Error> {
+    pub(crate) async fn range(&self, query: RangeQuery) -> Result<RangeResult, Error> {
         if let Some(resource) = fast_path_resource(&query) {
             return self.range_fast_count(resource).await;
         }

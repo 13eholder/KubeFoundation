@@ -1,4 +1,4 @@
-use kubefoundation_core::config::Config;
+use kubefoundation_core::Config;
 
 fn config(identity: &str, extra: &str) -> String {
     format!(

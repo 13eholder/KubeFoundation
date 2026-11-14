@@ -2,7 +2,7 @@ use std::net::SocketAddr;
 
 use serde::Deserialize;
 
-use crate::error::Error;
+use crate::Error;
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]

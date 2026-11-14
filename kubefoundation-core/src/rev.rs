@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-pub const COMMIT_VERSION_LEN: usize = 10;
+const COMMIT_VERSION_LEN: usize = 10;
 
 /// FoundationDB内置的时间戳和批量事务得到的复合时间戳
 /// 0..8 表示foundation commit version

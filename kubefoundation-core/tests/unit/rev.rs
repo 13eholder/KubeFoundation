@@ -1,4 +1,4 @@
-use kubefoundation_core::rev::{CommitVersion, RevisionCodec};
+use kubefoundation_core::{CommitVersion, RevisionCodec};
 
 fn vs(cv: u64, batch: u16) -> CommitVersion {
     let mut b = [0u8; 10];

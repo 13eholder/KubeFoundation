@@ -8,8 +8,7 @@ use kubefoundation_proto::etcdserverpb::{
 };
 use tonic::{Request, Response, Status, Streaming};
 
-use crate::error::Error;
-use crate::store::Store;
+use crate::{Error, Store};
 
 use super::header;
 

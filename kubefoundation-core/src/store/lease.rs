@@ -4,18 +4,16 @@ use bytes::Bytes;
 use foundationdb::options::{ConflictRangeType, MutationType, StreamingMode};
 use foundationdb::{RangeOption, Transaction};
 
-use crate::error::Error;
-use crate::fdb::MAX_ATTEMPTS;
-use crate::layout::{LRecord, LeaseRecord, continue_key};
-use crate::rev::CommitVersion;
-use crate::store::{
+use crate::{CommitVersion, Error, LRecord, LeaseRecord, MAX_ATTEMPTS, continue_key};
+
+use super::{
     CommitState, PendingCommit, SCAN_BATCH, Store, new_req_id, retry_commit, retry_recovery,
     retry_write,
 };
 
 pub(crate) struct LeasePage {
-    pub leases: Vec<(i64, CommitVersion)>,
-    pub next: Option<Bytes>,
+    pub(crate) leases: Vec<(i64, CommitVersion)>,
+    pub(crate) next: Option<Bytes>,
 }
 
 pub(crate) fn now_ms() -> i64 {

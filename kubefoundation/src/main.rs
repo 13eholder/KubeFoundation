@@ -1,7 +1,6 @@
 use std::process::ExitCode;
 
-use kubefoundation_core::Backend;
-use kubefoundation_core::config::Config;
+use kubefoundation_core::{Backend, Config};
 use kubefoundation_proto::etcdserverpb::kv_server::KvServer;
 use kubefoundation_proto::etcdserverpb::lease_server::LeaseServer;
 

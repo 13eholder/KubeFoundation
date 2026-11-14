@@ -1,9 +1,12 @@
-pub mod kv;
-pub mod lease;
+mod kv;
+mod lease;
+
+pub use kv::{KvService, to_cas, to_query};
+pub use lease::LeaseService;
 
 use kubefoundation_proto::etcdserverpb::ResponseHeader;
 
-use crate::store::Store;
+use crate::Store;
 
 fn header(store: &Store, revision: i64) -> ResponseHeader {
     ResponseHeader {

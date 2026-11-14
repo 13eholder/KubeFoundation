@@ -1,5 +1,5 @@
 mod compact;
-pub(crate) mod lease;
+mod lease;
 mod range;
 mod txn;
 
@@ -7,22 +7,24 @@ mod txn;
 #[path = "../tests/integrate/fdb.rs"]
 mod fdb_tests;
 
+pub(crate) use lease::now_ms;
 pub use range::fast_path_resource;
+use range::read_value;
 
 use foundationdb::{FdbError, Transaction, TransactionCommitError};
 
-use crate::error::Error;
-use crate::fdb::{FDB, MAX_ATTEMPTS};
-use crate::layout::{Layout, Meta, SCHEMA_VERSION, decode_i64, encode_i64, encode_u64};
-use crate::rev::RevisionCodec;
+use crate::{
+    Error, Fdb, Layout, MAX_ATTEMPTS, Meta, RevisionCodec, SCHEMA_VERSION, decode_i64, encode_i64,
+    encode_u64,
+};
 
-pub const SCAN_BATCH: usize = 256;
-pub const SCAN_CONCURRENCY: usize = 8;
+const SCAN_BATCH: usize = 256;
+const SCAN_CONCURRENCY: usize = 8;
 
 pub(crate) struct Store {
     cluster_id: u64,
     member_id: u64,
-    db: FDB,
+    db: Fdb,
     layout: Layout,
     codec: RevisionCodec,
 }
@@ -39,14 +41,14 @@ struct PendingCommit<T> {
     state: CommitState,
 }
 
-pub fn new_req_id() -> [u8; 16] {
+fn new_req_id() -> [u8; 16] {
     let mut id = [0u8; 16];
     getrandom::fill(&mut id).expect("getrandom cannot fail in practice");
     id
 }
 
 impl Store {
-    pub(crate) async fn bootstrap(db: FDB, cluster_id: u64) -> Result<Self, Error> {
+    pub(crate) async fn bootstrap(db: Fdb, cluster_id: u64) -> Result<Self, Error> {
         let layout = Layout::new(cluster_id);
         let mut tx = db.transaction()?;
         for attempt in 1..=MAX_ATTEMPTS {
@@ -103,16 +105,16 @@ impl Store {
         }
     }
 
-    pub fn member_id(&self) -> u64 {
+    pub(crate) fn member_id(&self) -> u64 {
         self.member_id
     }
 
-    pub fn cluster_id(&self) -> u64 {
+    pub(crate) fn cluster_id(&self) -> u64 {
         self.cluster_id
     }
 }
 
-pub(crate) async fn read_meta(
+async fn read_meta(
     tx: &Transaction,
     layout: &Layout,
     name: Meta,
