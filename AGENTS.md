@@ -11,7 +11,9 @@
 | 读取条件                                | 链接                                  |
 | --------------------------------------- | ------------------------------------- |
 | 新增或修改任何测试、调整测试命令/门控时 | .agents/context/convention/testing.md |
+| 涉及 FoundationDB 事务、提交恢复、冲突范围、编码、历史读取、租约回收或客户端生命周期时 | [FoundationDB 领域知识](.agents/context/domain/foundationdb.md) |
 
 ## 维护约定
 
 - 测试命令、`fdb-tests` 门控、测试分层位置或禁止项变化时，同步更新 `.agents/context/convention/testing.md`。
+- FDB binding/API、提交恢复、key/value 编码、恢复证据保留或客户端生命周期变化时，同步更新 `.agents/context/domain/foundationdb.md`。
