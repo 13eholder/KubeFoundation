@@ -127,7 +127,7 @@ impl Store {
                     mod_revision: visible.mod_rev,
                     create_revision: visible.create_rev,
                     version: visible.version,
-                    lease: 0,
+                    lease: visible.lease,
                 });
             }
             return Ok((rv, outcome, false));
@@ -141,8 +141,9 @@ impl Store {
                 self.write_delete(tx, &txn.key, req_id, record)?;
                 outcome.deleted = 1;
             }
-            Mutation::Put { value } => {
-                self.write_put(tx, &txn.key, value, req_id, latest.as_ref())?;
+            Mutation::Put { value, lease } => {
+                self.check_lease(tx, *lease).await?;
+                self.write_put(tx, &txn.key, value, *lease, req_id, latest.as_ref())?;
             }
         }
         Ok((rv, outcome, true))
@@ -230,6 +231,7 @@ impl Store {
         tx: &Transaction,
         key: &Bytes,
         value: &Bytes,
+        lease: i64,
         req_id: &[u8; 16],
         old: Option<&LRecord>,
     ) -> Result<(), Error> {
@@ -256,7 +258,7 @@ impl Store {
             create_self: create,
             create_rev,
             version,
-            lease: 0,
+            lease,
             req_id: *req_id,
         };
 
@@ -268,7 +270,7 @@ impl Store {
             mod_commit: CommitVersion::PLACEHOLDER,
             create_rev,
             version,
-            lease: 0,
+            lease,
             req_id: *req_id,
             raw_len: value.len() as u32,
         };
@@ -281,13 +283,31 @@ impl Store {
         };
 
         self.write_records(tx, key, &record, &change)?;
+        let old_lease = old.filter(|o| !o.tombstone).map_or(0, |o| o.lease);
+        if old_lease != lease {
+            if old_lease != 0 {
+                tx.clear(
+                    &self
+                        .layout
+                        .pack_attachment_key(self.codec.versionstamp(old_lease), key),
+                );
+            }
+            if lease != 0 {
+                tx.set(
+                    &self
+                        .layout
+                        .pack_attachment_key(self.codec.versionstamp(lease), key),
+                    &[],
+                );
+            }
+        }
         if create {
             self.counter_add(tx, key, 1)?;
         }
         Ok(())
     }
 
-    fn write_delete(
+    pub(super) fn write_delete(
         &self,
         tx: &Transaction,
         key: &Bytes,
@@ -314,6 +334,13 @@ impl Store {
             key: key.clone(),
         };
         self.write_records(tx, key, &record, &change)?;
+        if old.lease != 0 {
+            tx.clear(
+                &self
+                    .layout
+                    .pack_attachment_key(self.codec.versionstamp(old.lease), key),
+            );
+        }
         self.counter_add(tx, key, -1)
     }
 

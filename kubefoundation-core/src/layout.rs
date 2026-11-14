@@ -10,6 +10,7 @@ pub const SUB_VALUES: i64 = 2;
 pub const SUB_CHANGE: i64 = 3;
 pub const SUB_COUNTER: i64 = 4;
 pub const SUB_META: i64 = 5;
+pub const SUB_LEASE: i64 = 6;
 pub const COUNTER_KIND: i64 = 4;
 
 pub const L_RECORD_LEN: usize = 56;
@@ -23,13 +24,13 @@ pub const OP_PUT: u8 = 1;
 pub const OP_DELETE: u8 = 2;
 
 pub const REGISTRY_PREFIX: &[u8] = b"/registry/";
-pub const SCHEMA_VERSION: u64 = 2;
+pub const SCHEMA_VERSION: u64 = 4;
 
 pub const C_BUCKETS: u32 = 128;
 
 pub const CHUNK_SIZE: usize = 1024;
 
-const CODEC: bincode::config::Configuration<
+const VALUE_CODEC: bincode::config::Configuration<
     bincode::config::LittleEndian,
     bincode::config::Fixint,
     bincode::config::NoLimit,
@@ -124,6 +125,7 @@ pub struct Layout {
     c: Subspace,
     counter: Subspace,
     m: Subspace,
+    lease: Subspace,
 }
 
 impl Layout {
@@ -135,6 +137,7 @@ impl Layout {
             c: root.subspace(&(SUB_CHANGE,)),
             counter: root.subspace(&(SUB_COUNTER,)),
             m: root.subspace(&(SUB_META,)),
+            lease: root.subspace(&(SUB_LEASE,)),
         }
     }
 
@@ -210,6 +213,90 @@ impl Layout {
         vs10.copy_from_slice(vs.transaction_version());
         Ok((Bytes::from(k), CommitVersion::from_vs10(&vs10), chunk))
     }
+
+    pub fn pack_lease_key(&self, commit: CommitVersion) -> Vec<u8> {
+        self.lease
+            .pack(&(1i64, Versionstamp::complete(*commit.as_vs10(), 0)))
+    }
+
+    pub fn pack_lease_versionstamped_key(&self) -> Vec<u8> {
+        self.lease
+            .pack_with_versionstamp(&(1i64, Versionstamp::incomplete(0)))
+    }
+
+    pub fn lease_range(&self) -> (Vec<u8>, Vec<u8>) {
+        self.lease.subspace(&(1i64,)).range()
+    }
+
+    pub fn unpack_lease_key(&self, key: &[u8]) -> Result<CommitVersion, Error> {
+        let (vs,) = self
+            .lease
+            .subspace(&(1i64,))
+            .unpack::<(Versionstamp,)>(key)
+            .map_err(|_| Error::data_loss("bad lease key", key))?;
+        Ok(CommitVersion::from_vs10(
+            vs.transaction_version()
+                .try_into()
+                .expect("versionstamp contains 10 bytes"),
+        ))
+    }
+
+    pub(crate) fn pack_grant_fence_key(&self, req_id: &[u8; REQ_ID_LEN]) -> Vec<u8> {
+        self.lease.pack(&(4i64, req_id.as_slice()))
+    }
+
+    pub fn pack_expiry_key(&self, expire_at_ms: i64, commit: CommitVersion) -> Vec<u8> {
+        self.lease.pack(&(
+            2i64,
+            expire_at_ms,
+            Versionstamp::complete(*commit.as_vs10(), 0),
+        ))
+    }
+
+    pub fn pack_expiry_versionstamped_key(&self, expire_at_ms: i64) -> Vec<u8> {
+        self.lease
+            .pack_with_versionstamp(&(2i64, expire_at_ms, Versionstamp::incomplete(0)))
+    }
+
+    pub fn expiry_range(&self, cutoff: i64) -> (Vec<u8>, Vec<u8>) {
+        (
+            self.lease.subspace(&(2i64,)).range().0,
+            self.lease.subspace(&(2i64, cutoff)).range().1,
+        )
+    }
+
+    pub fn unpack_expiry_key(&self, key: &[u8]) -> Result<(i64, CommitVersion), Error> {
+        let (expire_at_ms, vs) = self
+            .lease
+            .subspace(&(2i64,))
+            .unpack::<(i64, Versionstamp)>(key)
+            .map_err(|_| Error::data_loss("bad expiry key", key))?;
+        let commit = CommitVersion::from_vs10(
+            vs.transaction_version()
+                .try_into()
+                .expect("versionstamp contains 10 bytes"),
+        );
+        Ok((expire_at_ms, commit))
+    }
+
+    pub fn pack_attachment_key(&self, commit: CommitVersion, key: &[u8]) -> Vec<u8> {
+        self.lease
+            .pack(&(3i64, Versionstamp::complete(*commit.as_vs10(), 0), key))
+    }
+
+    pub fn attachment_range(&self, commit: CommitVersion) -> (Vec<u8>, Vec<u8>) {
+        self.lease
+            .subspace(&(3i64, Versionstamp::complete(*commit.as_vs10(), 0)))
+            .range()
+    }
+
+    pub fn unpack_attachment_key(&self, commit: CommitVersion, key: &[u8]) -> Result<Bytes, Error> {
+        self.lease
+            .subspace(&(3i64, Versionstamp::complete(*commit.as_vs10(), 0)))
+            .unpack::<(Vec<u8>,)>(key)
+            .map(|(key,)| Bytes::from(key))
+            .map_err(|_| Error::data_loss("bad attachment key", key))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -227,7 +314,8 @@ pub struct LRecord {
 impl LRecord {
     pub fn encode(&self) -> [u8; L_RECORD_LEN] {
         let mut b = [0u8; L_RECORD_LEN];
-        bincode::serde::encode_into_slice(self, &mut b, CODEC).expect("L record fits L_RECORD_LEN");
+        bincode::serde::encode_into_slice(self, &mut b, VALUE_CODEC)
+            .expect("L record fits L_RECORD_LEN");
         b
     }
 
@@ -240,7 +328,7 @@ impl LRecord {
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self, Error> {
-        bincode::serde::decode_from_slice(bytes, CODEC)
+        bincode::serde::decode_from_slice(bytes, VALUE_CODEC)
             .map(|(rec, _)| rec)
             .map_err(|_| Error::data_loss("bad L record", &[]))
     }
@@ -259,6 +347,7 @@ impl LRecord {
             },
             version: self.version,
             raw_len: self.raw_len,
+            lease: self.lease,
         })
     }
 }
@@ -277,12 +366,13 @@ pub struct VHeader {
 impl VHeader {
     pub fn encode(&self) -> [u8; V_HEADER_LEN] {
         let mut b = [0u8; V_HEADER_LEN];
-        bincode::serde::encode_into_slice(self, &mut b, CODEC).expect("V header fits V_HEADER_LEN");
+        bincode::serde::encode_into_slice(self, &mut b, VALUE_CODEC)
+            .expect("V header fits V_HEADER_LEN");
         b
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self, Error> {
-        bincode::serde::decode_from_slice(bytes, CODEC)
+        bincode::serde::decode_from_slice(bytes, VALUE_CODEC)
             .map(|(rec, _)| rec)
             .map_err(|_| Error::data_loss("bad V header", &[]))
     }
@@ -313,6 +403,7 @@ impl VHeader {
             },
             version: self.version,
             raw_len: self.raw_len,
+            lease: self.lease,
         })
     }
 }
@@ -327,7 +418,7 @@ pub struct CRecord {
 
 impl CRecord {
     pub fn encode(&self) -> Vec<u8> {
-        bincode::serde::encode_to_vec(self, CODEC).expect("C record encode")
+        bincode::serde::encode_to_vec(self, VALUE_CODEC).expect("C record encode")
     }
 }
 
@@ -338,4 +429,30 @@ pub struct KeyValueMeta {
     pub create_rev: i64,
     pub version: i64,
     pub raw_len: u32,
+    pub lease: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LeaseRecord {
+    pub expire_at_ms: i64,
+    pub expiring: bool,
+    pub req_id: [u8; REQ_ID_LEN],
+}
+
+impl LeaseRecord {
+    pub fn encode(&self) -> [u8; 25] {
+        let mut bytes = [0; 25];
+        bincode::serde::encode_into_slice(self, &mut bytes, VALUE_CODEC)
+            .expect("lease record fits 25 bytes");
+        bytes
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, Error> {
+        if bytes.len() != 25 {
+            return Err(Error::data_loss("bad lease record length", &[]));
+        }
+        bincode::serde::decode_from_slice(bytes, VALUE_CODEC)
+            .map(|(record, _)| record)
+            .map_err(|_| Error::data_loss("bad lease record", &[]))
+    }
 }

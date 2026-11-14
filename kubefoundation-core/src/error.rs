@@ -12,6 +12,10 @@ pub enum Error {
     RequestTooLarge,
     #[error("etcdserver: request timed out")]
     Timeout,
+    #[error("etcdserver: requested lease not found")]
+    LeaseNotFound,
+    #[error("etcdserver: too large lease TTL")]
+    LeaseTtlTooLarge,
     #[error("etcdserver: unsupported request: {0}")]
     Unsupported(&'static str),
     #[error("etcdserver: invalid request: {0}")]
@@ -34,7 +38,10 @@ impl Error {
 
     pub fn to_status(&self) -> Status {
         match self {
-            Error::Compacted | Error::FutureRevision => Status::out_of_range(self.to_string()),
+            Error::Compacted | Error::FutureRevision | Error::LeaseTtlTooLarge => {
+                Status::out_of_range(self.to_string())
+            }
+            Error::LeaseNotFound => Status::not_found(self.to_string()),
             Error::RequestTooLarge | Error::Invalid(_) => {
                 Status::invalid_argument(self.to_string())
             }

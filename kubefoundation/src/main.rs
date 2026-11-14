@@ -1,10 +1,9 @@
 use std::process::ExitCode;
-use std::sync::Arc;
 
+use kubefoundation_core::Backend;
 use kubefoundation_core::config::Config;
-use kubefoundation_core::service::kv::KvService;
-use kubefoundation_core::store::Store;
 use kubefoundation_proto::etcdserverpb::kv_server::KvServer;
+use kubefoundation_proto::etcdserverpb::lease_server::LeaseServer;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -65,19 +64,12 @@ fn run(config_path: &str) -> Result<(), String> {
 
 async fn serve(config: Config) -> Result<(), String> {
     let listen = config.listen_client;
-    let store = Store::open(config)
+    let cluster_id = config.cluster_id;
+    let mut backend = Backend::open(config)
         .await
         .map_err(|e| format!("bootstrap failed: {}", e.to_status().message()))?;
 
-    tracing::info!(
-        member_id = store.member_id(),
-        cluster_id = store.cluster_id(),
-        listen = %listen,
-        "kubefoundation started"
-    );
-
-    let service = KvService::new(Arc::new(store));
-    let kv = KvServer::new(service);
+    tracing::info!(cluster_id, listen = %listen, "kubefoundation started");
 
     let shutdown = async {
         let mut sigterm =
@@ -93,12 +85,34 @@ async fn serve(config: Config) -> Result<(), String> {
         }
     };
 
-    tonic::transport::Server::builder()
-        .add_service(kv)
-        .serve_with_shutdown(listen, shutdown)
+    let (stop, stopped) = tokio::sync::oneshot::channel();
+    let server = tonic::transport::Server::builder()
+        .add_service(KvServer::new(backend.kv_service()))
+        .add_service(LeaseServer::new(backend.lease_service()))
+        .serve_with_shutdown(listen, async {
+            let _ = stopped.await;
+        });
+    let result = {
+        tokio::pin!(server);
+        tokio::select! {
+            result = &mut server => result.map_err(|e| format!("server error: {e}")),
+            result = backend.wait() => {
+                let _ = stop.send(());
+                let server_result = server.await.map_err(|e| format!("server error: {e}"));
+                result
+                    .map_err(|e| format!("background error: {}", e.to_status().message()))
+                    .and(server_result)
+            },
+            _ = shutdown => {
+                let _ = stop.send(());
+                server.await.map_err(|e| format!("server error: {e}"))
+            },
+        }
+    };
+    let stopped = backend
+        .shutdown()
         .await
-        .map_err(|e| format!("server error: {e}"))?;
-
+        .map_err(|e| format!("shutdown failed: {}", e.to_status().message()));
     tracing::info!("kubefoundation stopped");
-    Ok(())
+    result.and(stopped)
 }

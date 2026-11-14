@@ -167,3 +167,73 @@ fn test_continue_key() {
     assert_eq!(continue_key(b"ab"), Bytes::from_static(b"ab\x00"));
     assert_eq!(continue_key(b""), Bytes::from_static(b"\x00"));
 }
+
+#[test]
+fn test_lease_record_bytes() {
+    let record = LeaseRecord {
+        expire_at_ms: 0x0102_0304_0506_0708,
+        expiring: false,
+        req_id: [0xab; 16],
+    };
+    let bytes = [
+        8, 7, 6, 5, 4, 3, 2, 1, 0, 0xab, 0xab, 0xab, 0xab, 0xab, 0xab, 0xab, 0xab, 0xab, 0xab,
+        0xab, 0xab, 0xab, 0xab, 0xab, 0xab,
+    ];
+    assert_eq!(record.encode(), bytes);
+    assert_eq!(LeaseRecord::decode(&bytes).unwrap(), record);
+    let expiring = LeaseRecord {
+        expiring: true,
+        ..record
+    };
+    let mut expiring_bytes = bytes;
+    expiring_bytes[8] = 1;
+    assert_eq!(expiring.encode(), expiring_bytes);
+    assert_eq!(LeaseRecord::decode(&expiring.encode()).unwrap(), expiring);
+    assert!(LeaseRecord::decode(&bytes[..24]).is_err());
+    assert!(LeaseRecord::decode(&[0; 26]).is_err());
+    let mut invalid = bytes;
+    invalid[8] = 2;
+    assert!(LeaseRecord::decode(&invalid).is_err());
+}
+
+#[test]
+fn test_expiry_key_order() {
+    let layout = Layout::new(7);
+    let commit = CommitVersion::from_vs10(&[1; 10]);
+    let earlier = layout.pack_expiry_key(255, commit);
+    let later = layout.pack_expiry_key(256, commit);
+    assert!(earlier < later);
+    let (begin, end) = layout.expiry_range(255);
+    assert!(begin <= earlier && earlier < end && end <= later);
+    assert_eq!(layout.unpack_expiry_key(&later).unwrap(), (256, commit));
+    let attachment = layout.pack_attachment_key(commit, b"a\0b");
+    assert_eq!(
+        layout.unpack_attachment_key(commit, &attachment).unwrap(),
+        Bytes::from_static(b"a\0b")
+    );
+    assert_eq!(
+        layout.pack_expiry_versionstamped_key(256),
+        [
+            0x15, 7, 0x15, 6, 0x15, 2, 0x16, 1, 0, 0x33, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+            0xff, 0xff, 0xff, 0, 0, 10, 0, 0, 0,
+        ]
+    );
+}
+
+#[test]
+fn test_lease_value_metadata() {
+    let mut record = sample_l();
+    record.lease = 0x0102_0304_0506_0708;
+    assert_eq!(&record.encode()[28..36], &[8, 7, 6, 5, 4, 3, 2, 1]);
+    assert_eq!(record.view(42).unwrap().lease, record.lease);
+    let header = VHeader {
+        version: 1,
+        lease: record.lease,
+        ..VHeader::tombstone()
+    };
+    assert_eq!(&header.encode()[23..31], &[8, 7, 6, 5, 4, 3, 2, 1]);
+    assert_eq!(
+        header.view(record.mod_commit, 42).unwrap().lease,
+        record.lease
+    );
+}

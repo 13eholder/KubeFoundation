@@ -1,4 +1,5 @@
 mod compact;
+pub(crate) mod lease;
 mod range;
 mod txn;
 
@@ -10,16 +11,15 @@ pub use range::fast_path_resource;
 
 use foundationdb::{FdbError, Transaction, TransactionCommitError};
 
-use crate::config::Config;
 use crate::error::Error;
-use crate::fdb::{self, FDB, MAX_ATTEMPTS};
+use crate::fdb::{FDB, MAX_ATTEMPTS};
 use crate::layout::{Layout, Meta, SCHEMA_VERSION, decode_i64, encode_i64, encode_u64};
 use crate::rev::RevisionCodec;
 
 pub const SCAN_BATCH: usize = 256;
 pub const SCAN_CONCURRENCY: usize = 8;
 
-pub struct Store {
+pub(crate) struct Store {
     cluster_id: u64,
     member_id: u64,
     db: FDB,
@@ -46,14 +46,7 @@ pub fn new_req_id() -> [u8; 16] {
 }
 
 impl Store {
-    pub async fn open(config: Config) -> Result<Self, Error> {
-        let (net, db) = fdb::start(&config.cluster_file)?;
-        let fdb = FDB::new(db, net.into());
-
-        Self::bootstrap(fdb, config.cluster_id).await
-    }
-
-    async fn bootstrap(db: FDB, cluster_id: u64) -> Result<Self, Error> {
+    pub(crate) async fn bootstrap(db: FDB, cluster_id: u64) -> Result<Self, Error> {
         let layout = Layout::new(cluster_id);
         let mut tx = db.transaction()?;
         for attempt in 1..=MAX_ATTEMPTS {

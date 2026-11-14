@@ -301,7 +301,7 @@ impl Store {
                     mod_revision: visible.mod_rev,
                     create_revision: visible.create_rev,
                     version: visible.version,
-                    lease: 0,
+                    lease: visible.lease,
                 }))
             })
             .buffered(SCAN_CONCURRENCY);

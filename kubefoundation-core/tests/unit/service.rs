@@ -141,8 +141,22 @@ fn test_cas_supported() {
     let cas = to_cas(&cas_request(b"k", 3)).unwrap();
     assert_eq!(cas.key, Bytes::from_static(b"k"));
     assert!(matches!(cas.compare, Compare::Mod(3)));
-    assert!(matches!(&cas.then, Mutation::Put { value } if value == &Bytes::from_static(b"v")));
+    assert!(
+        matches!(&cas.then, Mutation::Put { value, lease: 0 } if value == &Bytes::from_static(b"v"))
+    );
     assert!(!cas.get_on_failure);
+
+    let mut req = cas_request(b"k", 0);
+    req.success[0].request = Some(OpRequest::RequestPut(PutRequest {
+        lease: 5,
+        key: Bytes::from_static(b"k"),
+        value: Bytes::from_static(b"v"),
+        ..PutRequest::default()
+    }));
+    assert!(matches!(
+        to_cas(&req).unwrap().then,
+        Mutation::Put { lease: 5, .. }
+    ));
 
     let req = TxnRequest {
         compare: vec![ProtoCompare {
@@ -246,15 +260,6 @@ fn test_cas_unsupported() {
 
     let mut req = cas_request(b"k", 0);
     req.success[0].request = Some(OpRequest::RequestDeleteRange(DeleteRangeRequest::default()));
-    assert!(matches!(to_cas(&req).unwrap_err(), Error::Invalid(_)));
-
-    let mut req = cas_request(b"k", 0);
-    req.success[0].request = Some(OpRequest::RequestPut(PutRequest {
-        lease: 5,
-        key: Bytes::from_static(b"k"),
-        value: Bytes::from_static(b"v"),
-        ..PutRequest::default()
-    }));
     assert!(matches!(to_cas(&req).unwrap_err(), Error::Invalid(_)));
 
     let unsupported_puts: [fn(&mut PutRequest); 3] = [

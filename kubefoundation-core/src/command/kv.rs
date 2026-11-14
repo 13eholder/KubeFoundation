@@ -29,7 +29,7 @@ pub enum Compare {
 
 #[derive(Debug, Clone)]
 pub enum Mutation {
-    Put { value: Bytes },
+    Put { value: Bytes, lease: i64 },
     Delete,
 }
 

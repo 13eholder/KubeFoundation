@@ -19,24 +19,19 @@ use crate::error::Error;
 use crate::layout::continue_key;
 use crate::store::Store;
 
-const RAFT_TERM: u64 = 1;
+use super::header;
 
 pub struct KvService {
     store: Arc<Store>,
 }
 
 impl KvService {
-    pub fn new(store: Arc<Store>) -> Self {
+    pub(crate) fn new(store: Arc<Store>) -> Self {
         Self { store }
     }
 
     fn header(&self, revision: i64) -> ResponseHeader {
-        ResponseHeader {
-            cluster_id: self.store.cluster_id(),
-            member_id: self.store.member_id(),
-            revision,
-            raft_term: RAFT_TERM,
-        }
+        header(&self.store, revision)
     }
 }
 
@@ -138,6 +133,7 @@ pub fn to_cas(req: &TxnRequest) -> Result<CasTxn, Error> {
             }
             Mutation::Put {
                 value: p.value.clone(),
+                lease: p.lease,
             }
         }
         Some(OpRequest::RequestDeleteRange(d)) => {
@@ -201,9 +197,6 @@ pub fn to_cas(req: &TxnRequest) -> Result<CasTxn, Error> {
 }
 
 fn check_put(p: &PutRequest) -> Result<(), Error> {
-    if p.lease != 0 {
-        return Err(invalid("lease is not supported"));
-    }
     if p.prev_kv || p.ignore_value || p.ignore_lease {
         return Err(unsupported("put options are not supported"));
     }

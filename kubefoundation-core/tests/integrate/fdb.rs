@@ -1,4 +1,5 @@
 use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
 use bytes::Bytes;
 use foundationdb::api::NetworkAutoStop;
@@ -6,14 +7,23 @@ use foundationdb::options::StreamingMode;
 use foundationdb::{Database, RangeOption, Transaction};
 use tokio::join;
 
+use kubefoundation_proto::etcdserverpb::kv_server::Kv;
+use kubefoundation_proto::etcdserverpb::lease_server::Lease;
+use kubefoundation_proto::etcdserverpb::{LeaseGrantRequest, RangeRequest};
+use tonic::{Code, Request};
+
+use crate::Backend;
 use crate::command::{CasTxn, Compare, Mutation, RangeQuery, TxnOutcome};
 use crate::error::Error;
 use crate::fdb::{self, FDB};
+use crate::layout::LeaseRecord;
 use crate::layout::{
     CHUNK_SIZE, CRecord, Meta, OP_DELETE, OP_PUT, V_HEADER_LEN, continue_key, decode_i64,
     encode_u64,
 };
 use crate::rev::CommitVersion;
+use crate::service::lease::LeaseService;
+use crate::store::lease::now_ms;
 use crate::store::{CommitState, PendingCommit, Store, new_req_id};
 
 const CLUSTER_FILE: &str = "../var/fdb.cluster";
@@ -52,6 +62,7 @@ fn put_txn(key: &[u8], value: &[u8], mod_rev: i64) -> CasTxn {
         compare: Compare::Mod(mod_rev),
         then: Mutation::Put {
             value: Bytes::copy_from_slice(value),
+            lease: 0,
         },
         get_on_failure: false,
     }
@@ -72,6 +83,7 @@ fn version_txn(key: &[u8], value: &[u8], version: i64) -> CasTxn {
         compare: Compare::Version(version),
         then: Mutation::Put {
             value: Bytes::copy_from_slice(value),
+            lease: 0,
         },
         get_on_failure: true,
     }
@@ -137,7 +149,7 @@ async fn test_bootstrap_schema_mismatch() {
     let cluster_id = random_cluster();
     let store = shared_store(cluster_id).await;
     let tx = store.db.transaction().expect("transaction");
-    tx.set(&store.layout.pack_m_key(Meta::Schema), &encode_u64(0));
+    tx.set(&store.layout.pack_m_key(Meta::Schema), &encode_u64(3));
     tx.commit().await.expect("schema overwrite");
     let error = Store::bootstrap(fdb(), cluster_id)
         .await
@@ -1008,4 +1020,687 @@ async fn test_pending_compact_fence() {
         store.compact(revision).await.unwrap_err(),
         Error::Compacted
     ));
+}
+
+fn leased_put(key: &[u8], value: &[u8], revision: i64, lease: i64) -> CasTxn {
+    CasTxn {
+        key: Bytes::copy_from_slice(key),
+        compare: Compare::Mod(revision),
+        then: Mutation::Put {
+            value: Bytes::copy_from_slice(value),
+            lease,
+        },
+        get_on_failure: false,
+    }
+}
+
+async fn lease_record(store: &Store, id: i64) -> Option<LeaseRecord> {
+    store
+        .db
+        .transaction()
+        .unwrap()
+        .get(
+            &store.layout.pack_lease_key(store.codec.versionstamp(id)),
+            true,
+        )
+        .await
+        .unwrap()
+        .map(|raw| LeaseRecord::decode(&raw).unwrap())
+}
+
+async fn lease_pending_reap(store: &Store, id: i64) -> bool {
+    let record = lease_record(store, id)
+        .await
+        .expect("granted lease retained");
+    store
+        .db
+        .transaction()
+        .unwrap()
+        .get(
+            &store
+                .layout
+                .pack_expiry_key(record.expire_at_ms, store.codec.versionstamp(id)),
+            true,
+        )
+        .await
+        .unwrap()
+        .is_some()
+}
+
+async fn attachment_exists(store: &Store, id: i64, key: &[u8]) -> bool {
+    store
+        .db
+        .transaction()
+        .unwrap()
+        .get(
+            &store
+                .layout
+                .pack_attachment_key(store.codec.versionstamp(id), key),
+            true,
+        )
+        .await
+        .unwrap()
+        .is_some()
+}
+
+async fn await_expiry(record: LeaseRecord) {
+    let remaining = record.expire_at_ms.saturating_sub(now_ms()).max(0) as u64;
+    tokio::time::sleep(Duration::from_millis(remaining + 1)).await;
+}
+
+#[tokio::test]
+async fn test_lease_grant() {
+    let store = Arc::new(new_store().await);
+    let service = LeaseService::new(Arc::clone(&store));
+    let response = service
+        .lease_grant(Request::new(LeaseGrantRequest { ttl: -1, id: 0 }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(response.ttl, 5);
+    assert!(response.id > 0);
+    let header = response.header.unwrap();
+    assert_eq!(header.revision, response.id);
+    assert_eq!(header.cluster_id, store.cluster_id());
+    assert_eq!(header.member_id, store.member_id());
+    let record = lease_record(&store, response.id).await.unwrap();
+    assert!(!record.expiring);
+    let tx = store.db.transaction().unwrap();
+    assert!(
+        tx.get(
+            &store
+                .layout
+                .pack_expiry_key(record.expire_at_ms, store.codec.versionstamp(response.id),),
+            true,
+        )
+        .await
+        .unwrap()
+        .is_some()
+    );
+    assert!(
+        store
+            .expired_leases(None, record.expire_at_ms - 1)
+            .await
+            .unwrap()
+            .leases
+            .is_empty()
+    );
+    assert_eq!(
+        store
+            .expired_leases(None, record.expire_at_ms)
+            .await
+            .unwrap()
+            .leases,
+        vec![(record.expire_at_ms, store.codec.versionstamp(response.id))]
+    );
+    assert_eq!(store.range(pods_query(true, 1)).await.unwrap().count, 0);
+    assert!(
+        tx.get_range(&RangeOption::from(store.layout.c_range()), 1, true)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    for (ttl, id, code) in [
+        (5, 1, Code::Unimplemented),
+        (9_000_000_001, 0, Code::OutOfRange),
+        (i64::MAX, 0, Code::OutOfRange),
+    ] {
+        assert_eq!(
+            service
+                .lease_grant(Request::new(LeaseGrantRequest { ttl, id }))
+                .await
+                .unwrap_err()
+                .code(),
+            code
+        );
+    }
+    let (a, b) = join!(store.grant_lease(30), store.grant_lease(30));
+    let (a, b) = (a.unwrap().0, b.unwrap().0);
+    assert_ne!(a, b);
+    assert!(lease_record(&store, a).await.is_some());
+    assert!(lease_record(&store, b).await.is_some());
+    assert_eq!(
+        store.grant_lease(9_000_000_000).await.unwrap().1,
+        9_000_000_000
+    );
+}
+
+#[tokio::test]
+async fn test_lease_attachment() {
+    let store = new_store().await;
+    let a = store.grant_lease(60).await.unwrap().0;
+    let b = store.grant_lease(60).await.unwrap().0;
+    let key = b"/registry/pods/leased";
+    let original = lease_record(&store, a).await.unwrap();
+    let first = store.cas_txn(leased_put(key, b"v1", 0, a)).await.unwrap();
+    assert!(attachment_exists(&store, a, key).await);
+    let second = store
+        .cas_txn(leased_put(key, b"v2", first.revision, a))
+        .await
+        .unwrap();
+    assert_eq!(lease_record(&store, a).await.unwrap(), original);
+    let failed = store
+        .cas_txn(CasTxn {
+            get_on_failure: true,
+            ..leased_put(key, b"never", 0, -1)
+        })
+        .await
+        .unwrap();
+    assert!(!failed.succeeded);
+    assert_eq!(failed.kv.unwrap().lease, a);
+    let third = store
+        .cas_txn(leased_put(key, b"v3", second.revision, b))
+        .await
+        .unwrap();
+    assert!(!attachment_exists(&store, a, key).await);
+    assert!(attachment_exists(&store, b, key).await);
+    let current = store.range(point_query(key)).await.unwrap();
+    assert_eq!(current.kvs[0].lease, b);
+    let historical = store
+        .range(RangeQuery {
+            revision: first.revision,
+            keys_only: true,
+            ..point_query(key)
+        })
+        .await
+        .unwrap();
+    assert_eq!(historical.kvs[0].lease, a);
+    assert!(historical.kvs[0].value.is_empty());
+    let detached = store
+        .cas_txn(leased_put(key, b"v4", third.revision, 0))
+        .await
+        .unwrap();
+    assert!(!attachment_exists(&store, b, key).await);
+    assert_eq!(store.range(point_query(key)).await.unwrap().kvs[0].lease, 0);
+    for id in [-1, 1] {
+        assert!(matches!(
+            store
+                .cas_txn(leased_put(key, b"bad", detached.revision, id))
+                .await,
+            Err(Error::LeaseNotFound)
+        ));
+    }
+    let attached = store
+        .cas_txn(leased_put(key, b"v5", detached.revision, a))
+        .await
+        .unwrap();
+    store
+        .cas_txn(delete_txn(key, attached.revision))
+        .await
+        .unwrap();
+    assert!(!attachment_exists(&store, a, key).await);
+    assert_eq!(store.range(pods_query(true, 0)).await.unwrap().count, 0);
+}
+
+#[tokio::test]
+async fn test_lease_expiry_conflicts() {
+    let store = new_store().await;
+    let id = store.grant_lease(5).await.unwrap().0;
+    let replacement = store.grant_lease(60).await.unwrap().0;
+    let a = b"/registry/pods/a";
+    let b = b"/registry/pods/b";
+    let c = b"/registry/pods/c";
+    let ra = store.cas_txn(leased_put(a, b"old-a", 0, id)).await.unwrap();
+    let rb = store.cas_txn(leased_put(b, b"old-b", 0, id)).await.unwrap();
+    let (request_id, mut pending, committed) =
+        commit_pending(&store, &leased_put(c, b"old-c", 0, id)).await;
+    let record = lease_record(&store, id).await.unwrap();
+    let commit = store.codec.versionstamp(id);
+    await_expiry(record).await;
+    let cutoff = now_ms();
+    let (old_put, _, _) = prepare_pending(&store, &leased_put(a, b"late", ra.revision, id)).await;
+    let marker = store.db.transaction().unwrap();
+    assert!(
+        !store
+            .prepare_reap(&marker, record.expire_at_ms, commit, cutoff, &new_req_id())
+            .await
+            .unwrap()
+    );
+    marker.commit().await.unwrap();
+    assert_eq!(
+        old_put.commit().await.unwrap_err().code(),
+        fdb::NOT_COMMITTED
+    );
+    assert!(matches!(
+        store.cas_txn(leased_put(a, b"late", ra.revision, id)).await,
+        Err(Error::LeaseNotFound)
+    ));
+    let old_delete = store.db.transaction().unwrap();
+    assert!(
+        !store
+            .prepare_reap(
+                &old_delete,
+                record.expire_at_ms,
+                commit,
+                cutoff,
+                &new_req_id()
+            )
+            .await
+            .unwrap()
+    );
+    store
+        .cas_txn(leased_put(a, b"new-a", ra.revision, replacement))
+        .await
+        .unwrap();
+    assert_eq!(
+        old_delete.commit().await.unwrap_err().code(),
+        fdb::NOT_COMMITTED
+    );
+    let old_delete = store.db.transaction().unwrap();
+    assert!(
+        !store
+            .prepare_reap(
+                &old_delete,
+                record.expire_at_ms,
+                commit,
+                cutoff,
+                &new_req_id()
+            )
+            .await
+            .unwrap()
+    );
+    store.cas_txn(delete_txn(b, rb.revision)).await.unwrap();
+    store.cas_txn(put_txn(b, b"reborn", 0)).await.unwrap();
+    assert_eq!(
+        old_delete.commit().await.unwrap_err().code(),
+        fdb::NOT_COMMITTED
+    );
+    store
+        .reap_lease(record.expire_at_ms, commit, cutoff)
+        .await
+        .unwrap();
+    store
+        .reap_lease(record.expire_at_ms, commit, cutoff)
+        .await
+        .unwrap();
+    assert!(lease_record(&store, id).await.unwrap().expiring);
+    assert!(!lease_pending_reap(&store, id).await);
+    assert_eq!(
+        store.range(point_query(a)).await.unwrap().kvs[0].lease,
+        replacement
+    );
+    assert_eq!(
+        store.range(point_query(b)).await.unwrap().kvs[0]
+            .value
+            .as_ref(),
+        b"reborn"
+    );
+    assert_eq!(store.range(point_query(c)).await.unwrap().count, 0);
+    assert_eq!(store.range(pods_query(true, 0)).await.unwrap().count, 2);
+    pending.state = CommitState::Unknown;
+    assert_eq!(
+        store
+            .resolve_pending(store.db.transaction().unwrap(), c, &request_id, &pending)
+            .await
+            .unwrap(),
+        Some(committed)
+    );
+    let history = store
+        .range(RangeQuery {
+            revision: store.codec.from_commit(committed),
+            ..point_query(c)
+        })
+        .await
+        .unwrap();
+    assert_eq!(history.kvs[0].lease, id);
+    assert_eq!(history.kvs[0].value.as_ref(), b"old-c");
+}
+
+#[tokio::test]
+async fn test_backend_restart() {
+    let cluster_id = random_cluster();
+    let store = shared_store(cluster_id).await;
+    let mut backend = Backend::bootstrap(fdb(), cluster_id).await.unwrap();
+    let granted = backend
+        .lease_service()
+        .lease_grant(Request::new(LeaseGrantRequest { ttl: 5, id: 0 }))
+        .await
+        .unwrap()
+        .into_inner();
+    let key = b"/registry/pods/restart";
+    store
+        .cas_txn(leased_put(key, b"survives-stop", 0, granted.id))
+        .await
+        .unwrap();
+    let record = lease_record(&store, granted.id).await.unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(20), backend.wait())
+            .await
+            .is_err()
+    );
+    backend.shutdown().await.unwrap();
+    await_expiry(record).await;
+    assert_eq!(store.range(point_query(key)).await.unwrap().count, 1);
+    let backend = Backend::bootstrap(fdb(), cluster_id).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(15), async {
+        while lease_pending_reap(&store, granted.id).await {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let current = backend
+        .kv_service()
+        .range(Request::new(RangeRequest {
+            key: Bytes::copy_from_slice(key),
+            ..RangeRequest::default()
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(current.count, 0);
+    backend.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn test_lessor_shared_lease() {
+    use futures::{StreamExt, TryStreamExt, stream};
+
+    let cluster_id = random_cluster();
+    let store = shared_store(cluster_id).await;
+    let id = store.grant_lease(5).await.unwrap().0;
+    let record = lease_record(&store, id).await.unwrap();
+    stream::iter(0..1000)
+        .map(|index| {
+            let store = &store;
+            async move {
+                let key = format!("/registry/pods/shared-{index:04}");
+                store.cas_txn(leased_put(key.as_bytes(), b"v", 0, id)).await
+            }
+        })
+        .buffered(8)
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    let empty = store.grant_lease(5).await.unwrap().0;
+    let small = store.grant_lease(5).await.unwrap().0;
+    store
+        .cas_txn(leased_put(b"/registry/pods/small", b"v", 0, small))
+        .await
+        .unwrap();
+    await_expiry(lease_record(&store, small).await.unwrap()).await;
+    let started = std::time::Instant::now();
+    let backend = Backend::bootstrap(fdb(), cluster_id).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while lease_pending_reap(&store, id).await
+            || lease_pending_reap(&store, empty).await
+            || lease_pending_reap(&store, small).await
+        {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .unwrap();
+    eprintln!("1000-key shared lease reclaimed in {:?}", started.elapsed());
+    assert_eq!(store.range(pods_query(true, 1)).await.unwrap().count, 0);
+    assert!(
+        store
+            .expired_leases(None, now_ms())
+            .await
+            .unwrap()
+            .leases
+            .is_empty()
+    );
+    assert!(
+        store
+            .db
+            .transaction()
+            .unwrap()
+            .get(
+                &store
+                    .layout
+                    .pack_expiry_key(record.expire_at_ms, store.codec.versionstamp(id)),
+                true,
+            )
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let (mut begin, end) = store.layout.c_range();
+    let mut puts = std::collections::BTreeMap::new();
+    let mut deletes = std::collections::BTreeMap::new();
+    loop {
+        let tx = store.db.transaction().unwrap();
+        let rows = tx
+            .get_range(
+                &RangeOption {
+                    limit: Some(256),
+                    mode: StreamingMode::WantAll,
+                    ..RangeOption::from((begin.as_slice(), end.as_slice()))
+                },
+                1,
+                true,
+            )
+            .await
+            .unwrap();
+        for row in rows.iter() {
+            let (change, _): (CRecord, _) = bincode::serde::decode_from_slice(
+                row.value(),
+                bincode::config::standard().with_fixed_int_encoding(),
+            )
+            .unwrap();
+            if change.op == OP_PUT {
+                assert!(puts.insert(change.key, ()).is_none());
+            } else {
+                assert_eq!(change.op, OP_DELETE);
+                assert!(deletes.insert(change.key, change.prev_commit).is_none());
+            }
+        }
+        if !rows.more() {
+            break;
+        }
+        begin = continue_key(rows.last().unwrap().key()).to_vec();
+    }
+    assert_eq!(puts.len(), 1001);
+    assert_eq!(deletes.len(), 1001);
+    for (key, previous) in deletes {
+        assert!(puts.contains_key(&key));
+        let value = store
+            .range(RangeQuery {
+                revision: store.codec.from_commit(previous),
+                ..point_query(&key)
+            })
+            .await
+            .unwrap();
+        assert_eq!(value.kvs[0].value.as_ref(), b"v");
+        assert!(value.kvs[0].lease == id || value.kvs[0].lease == small);
+    }
+    backend.shutdown().await.unwrap();
+}
+
+async fn prepare_pending_grant(
+    store: &Store,
+    ttl: i64,
+) -> (Transaction, [u8; 16], PendingCommit<i64>) {
+    let req_id = new_req_id();
+    let tx = store.db.transaction().unwrap();
+    let pending = store.prepare_grant(&tx, ttl, &req_id).await.unwrap();
+    (tx, req_id, pending)
+}
+
+#[tokio::test]
+async fn test_pending_lease_grant() {
+    use futures::{StreamExt, TryStreamExt, stream};
+
+    let store = new_store().await;
+    let (tx, req_id, mut pending) = prepare_pending_grant(&store, 60).await;
+    stream::iter(0..257)
+        .map(|_| store.grant_lease(60))
+        .buffered(8)
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    let stamp = tx.get_versionstamp();
+    tx.commit().await.unwrap();
+    let commit = CommitVersion::from_vs10(stamp.await.unwrap().as_ref().try_into().unwrap());
+    for state in [CommitState::Unknown, CommitState::Committed] {
+        pending.state = state;
+        assert_eq!(
+            store
+                .resolve_grant(store.db.transaction().unwrap(), &req_id, &pending)
+                .await
+                .unwrap(),
+            Some(commit)
+        );
+    }
+    let id = store.codec.from_commit(commit);
+    let record = lease_record(&store, id).await.unwrap();
+    assert_eq!(record.req_id, req_id);
+    assert_eq!(pending.result, 60);
+    assert!(!record.expiring);
+    assert!(lease_pending_reap(&store, id).await);
+    assert!(
+        store
+            .db
+            .transaction()
+            .unwrap()
+            .get(&store.layout.pack_grant_fence_key(&req_id), true)
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn test_pending_lease_expired() {
+    let cluster_id = random_cluster();
+    let store = shared_store(cluster_id).await;
+    let (tx, req_id, mut pending) = prepare_pending_grant(&store, 5).await;
+    let stamp = tx.get_versionstamp();
+    tx.commit().await.unwrap();
+    let commit = CommitVersion::from_vs10(stamp.await.unwrap().as_ref().try_into().unwrap());
+    let id = store.codec.from_commit(commit);
+    let key = b"/registry/pods/expired-grant";
+    store.cas_txn(leased_put(key, b"v", 0, id)).await.unwrap();
+    let record = lease_record(&store, id).await.unwrap();
+    await_expiry(record).await;
+    store
+        .reap_lease(record.expire_at_ms, commit, now_ms())
+        .await
+        .unwrap();
+    assert_eq!(store.range(point_query(key)).await.unwrap().count, 0);
+    assert!(!lease_pending_reap(&store, id).await);
+    let tombstone = lease_record(&store, id).await.unwrap();
+    assert!(tombstone.expiring);
+    assert_eq!(tombstone.req_id, req_id);
+    drop(store);
+    let store = shared_store(cluster_id).await;
+    for state in [CommitState::Unknown, CommitState::Committed] {
+        pending.state = state;
+        assert_eq!(
+            store
+                .resolve_grant(store.db.transaction().unwrap(), &req_id, &pending)
+                .await
+                .unwrap(),
+            Some(commit)
+        );
+    }
+    assert!(matches!(
+        store
+            .cas_txn(leased_put(key, b"cannot-revive", 0, id))
+            .await,
+        Err(Error::LeaseNotFound)
+    ));
+    assert_eq!(pending.result, 5);
+    assert!(!lease_pending_reap(&store, id).await);
+}
+
+#[tokio::test]
+async fn test_pending_lease_fence() {
+    let store = new_store().await;
+    let (old, req_id, pending) = prepare_pending_grant(&store, 60).await;
+    let (unrelated, unrelated_id, unrelated_pending) = prepare_pending_grant(&store, 60).await;
+    assert_eq!(
+        store
+            .resolve_grant(store.db.transaction().unwrap(), &req_id, &pending)
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(old.commit().await.unwrap_err().code(), fdb::NOT_COMMITTED);
+    let unrelated_stamp = unrelated.get_versionstamp();
+    unrelated.commit().await.unwrap();
+    let unrelated_commit =
+        CommitVersion::from_vs10(unrelated_stamp.await.unwrap().as_ref().try_into().unwrap());
+    assert_eq!(
+        store
+            .resolve_grant(
+                store.db.transaction().unwrap(),
+                &unrelated_id,
+                &unrelated_pending,
+            )
+            .await
+            .unwrap(),
+        Some(unrelated_commit)
+    );
+    let retry = store.db.transaction().unwrap();
+    let pending = store
+        .prepare_grant(&retry, pending.result, &req_id)
+        .await
+        .unwrap();
+    let stamp = retry.get_versionstamp();
+    retry.commit().await.unwrap();
+    let commit = CommitVersion::from_vs10(stamp.await.unwrap().as_ref().try_into().unwrap());
+    assert_ne!(commit, unrelated_commit);
+    assert_eq!(
+        store
+            .resolve_grant(store.db.transaction().unwrap(), &req_id, &pending)
+            .await
+            .unwrap(),
+        Some(commit)
+    );
+    let rows = store
+        .db
+        .transaction()
+        .unwrap()
+        .get_range(&RangeOption::from(store.layout.lease_range()), 1, true)
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 2);
+    assert!(!rows.more());
+}
+
+#[tokio::test]
+async fn test_pending_lease_fence_conflict() {
+    use foundationdb::options::ConflictRangeType;
+
+    let store = new_store().await;
+    let (old, req_id, pending) = prepare_pending_grant(&store, 60).await;
+    let probe = store.db.transaction().unwrap();
+    assert_eq!(
+        store
+            .find_grant_commit(&probe, &req_id, pending.read_version)
+            .await
+            .unwrap(),
+        None
+    );
+    let stamp = old.get_versionstamp();
+    old.commit().await.unwrap();
+    let commit = CommitVersion::from_vs10(stamp.await.unwrap().as_ref().try_into().unwrap());
+    let fence = store.layout.pack_grant_fence_key(&req_id);
+    probe
+        .add_conflict_range(&fence, &continue_key(&fence), ConflictRangeType::Write)
+        .unwrap();
+    let error = probe.commit().await.unwrap_err();
+    assert_eq!(error.code(), fdb::NOT_COMMITTED);
+    assert_eq!(
+        store
+            .resolve_grant(error.on_error().await.unwrap(), &req_id, &pending)
+            .await
+            .unwrap(),
+        Some(commit)
+    );
+    let id = store.codec.from_commit(commit);
+    let key = b"/registry/pods/recovered-grant";
+    assert!(
+        store
+            .cas_txn(leased_put(key, b"v", 0, id))
+            .await
+            .unwrap()
+            .succeeded
+    );
+    assert_eq!(
+        store.range(point_query(key)).await.unwrap().kvs[0].lease,
+        id
+    );
 }
