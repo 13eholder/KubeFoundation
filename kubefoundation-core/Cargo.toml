@@ -17,6 +17,7 @@ getrandom.workspace = true
 tokio.workspace = true
 kubefoundation-proto.workspace = true
 foundationdb.workspace = true
+async-stream.workspace = true
 
 [features]
 fdb-tests = []

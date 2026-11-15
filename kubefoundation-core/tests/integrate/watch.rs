@@ -440,50 +440,103 @@ async fn test_watch_multi_cancel_future() {
 #[tokio::test]
 async fn test_watch_invalid_create() {
     let server = Server::start().await;
-    let (sender, mut output) = server.stream().await;
     let base = WatchCreateRequest {
         key: Bytes::from_static(b"key"),
         ..Default::default()
     };
-    for request in [
-        WatchCreateRequest::default(),
-        WatchCreateRequest {
-            start_revision: -1,
-            ..base.clone()
-        },
-        WatchCreateRequest {
-            watch_id: -1,
-            ..base.clone()
-        },
-        WatchCreateRequest {
-            watch_id: 5,
-            ..base.clone()
-        },
-        WatchCreateRequest {
-            fragment: true,
-            ..base.clone()
-        },
-        WatchCreateRequest {
-            filters: vec![0],
-            ..base.clone()
-        },
-        WatchCreateRequest {
-            filters: vec![99],
-            ..base
-        },
+    for (request, code) in [
+        (WatchCreateRequest::default(), Code::InvalidArgument),
+        (
+            WatchCreateRequest {
+                start_revision: -1,
+                ..base.clone()
+            },
+            Code::InvalidArgument,
+        ),
+        (
+            WatchCreateRequest {
+                watch_id: -1,
+                ..base.clone()
+            },
+            Code::Unimplemented,
+        ),
+        (
+            WatchCreateRequest {
+                watch_id: 5,
+                ..base.clone()
+            },
+            Code::Unimplemented,
+        ),
+        (
+            WatchCreateRequest {
+                fragment: true,
+                ..base.clone()
+            },
+            Code::Unimplemented,
+        ),
+        (
+            WatchCreateRequest {
+                filters: vec![0],
+                ..base.clone()
+            },
+            Code::Unimplemented,
+        ),
+        (
+            WatchCreateRequest {
+                filters: vec![99],
+                ..base
+            },
+            Code::Unimplemented,
+        ),
     ] {
+        let (sender, mut output) = server.stream().await;
+        sender.send(create(b"key", b"", 0)).await.unwrap();
+        assert!(receive(&mut output).await.created);
         sender
             .send(WatchRequest {
                 request_union: Some(RequestUnion::CreateRequest(request)),
             })
             .await
             .unwrap();
-        let response = receive(&mut output).await;
-        assert!(response.created && response.canceled);
-        assert!(!response.cancel_reason.is_empty());
+        let error = tokio::time::timeout(Duration::from_secs(5), output.message())
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(error.code(), code);
+        assert!(output.message().await.unwrap().is_none());
     }
+    let (sender, mut output) = server.stream().await;
     sender.send(create(b"key", b"", 0)).await.unwrap();
     assert!(receive(&mut output).await.created);
+    server.finish().await;
+}
+
+#[tokio::test]
+async fn test_watch_input_closed() {
+    let server = Server::start().await;
+    let (sender, mut output) = server.stream().await;
+    sender.send(create(b"key", b"", 0)).await.unwrap();
+    sender
+        .send(WatchRequest {
+            request_union: Some(RequestUnion::CancelRequest(WatchCancelRequest {
+                watch_id: 0,
+            })),
+        })
+        .await
+        .unwrap();
+    drop(sender);
+    let created = receive(&mut output).await;
+    assert!(created.created && !created.canceled);
+    let canceled = receive(&mut output).await;
+    assert!(canceled.canceled);
+    assert_eq!(canceled.watch_id, created.watch_id);
+    assert!(
+        tokio::time::timeout(Duration::from_secs(5), output.message())
+            .await
+            .unwrap()
+            .unwrap()
+            .is_none()
+    );
     server.finish().await;
 }
 

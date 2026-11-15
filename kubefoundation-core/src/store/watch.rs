@@ -5,15 +5,13 @@ use futures::{StreamExt, TryStreamExt, stream};
 
 use crate::layout::C_BUCKETS;
 use crate::{
-    CRecord, CommitVersion, Error, Event, EventType, KeyValue, Meta, OP_DELETE, OP_PUT, VHeader,
-    c_bucket,
+    CRecord, CommitVersion, Error, Event, EventType, KeyValue, Meta, OP_PUT, VHeader, c_bucket,
 };
 
 use super::{SCAN_CONCURRENCY, Store, read_meta, read_value};
 
 const BUCKET_PAGE: usize = 16;
 const PAGE_BYTES: usize = 1024 * 1024;
-pub(crate) const MAX_EVENT_BYTES: usize = 32 * 1024 * 1024;
 
 #[derive(Debug)]
 pub(crate) struct WatchPage {
@@ -87,6 +85,7 @@ impl Store {
             .filter(|(_, end)| end.is_empty())
             .map(|(key, _)| c_bucket(key));
         let buckets = point.map_or(0..C_BUCKETS as i64, |bucket| bucket..bucket + 1);
+
         let scans = stream::iter(buckets)
             .map(|bucket| async move {
                 let (begin, end) = self.layout.c_bucket_range(
@@ -107,25 +106,23 @@ impl Store {
                     .await?;
                 let mut rows = Vec::with_capacity(batch.len());
                 for row in batch.iter() {
-                    let (stored_bucket, commit) = self.layout.unpack_c_key(row.key())?;
-                    let change = CRecord::decode(row.value())?;
-                    if stored_bucket != bucket || c_bucket(&change.key) != bucket {
-                        return Err(Error::data_loss("C bucket mismatch", &change.key));
-                    }
+                    let (_, commit) = self
+                        .layout
+                        .unpack_c_key(row.key())
+                        .expect("stored C key is valid");
+                    let change = CRecord::decode(row.value()).expect("stored C record is valid");
                     rows.push((commit, change));
                 }
                 let frontier = if batch.more() {
-                    self.codec.from_commit(
-                        rows.last()
-                            .ok_or_else(|| Error::data_loss("empty C page with more", &[]))?
-                            .0,
-                    )
+                    self.codec
+                        .from_commit(rows.last().expect("nonempty C page with more").0)
                 } else {
                     target
                 };
                 Ok::<_, Error>((rows, frontier))
             })
             .buffered(SCAN_CONCURRENCY);
+
         let mut scans = std::pin::pin!(scans);
         let mut changes = Vec::new();
         while let Some((rows, frontier)) = scans.try_next().await? {
@@ -133,20 +130,13 @@ impl Store {
             changes.extend(rows);
         }
         changes.sort_unstable_by_key(|(commit, _)| *commit);
+
         let mut bytes = 0;
-        let mut previous = None;
         for (commit, change) in changes {
             let revision = self.codec.from_commit(commit);
             if revision > page.revision {
                 break;
             }
-            if previous == Some(commit) {
-                return Err(Error::data_loss(
-                    "multiple changes in one revision",
-                    &change.key,
-                ));
-            }
-            previous = Some(commit);
             if filter.is_some_and(|(start, end)| !matches_key(&change.key, start, end)) {
                 continue;
             }
@@ -177,7 +167,7 @@ impl Store {
         let revision = self.codec.from_commit(commit);
         let current = async {
             if change.op == OP_PUT {
-                self.watch_value(tx, &change.key, commit).await
+                self.read_watch_value(tx, &change.key, commit).await
             } else {
                 Ok(KeyValue {
                     key: change.key.clone(),
@@ -188,18 +178,9 @@ impl Store {
         };
         let previous = async {
             if change.prev_commit == CommitVersion::ZERO || change.prev_tombstone {
-                if change.op == OP_DELETE {
-                    return Err(Error::data_loss(
-                        "DELETE without previous version",
-                        &change.key,
-                    ));
-                }
                 Ok(None)
             } else {
-                if change.prev_commit >= commit {
-                    return Err(Error::data_loss("invalid C predecessor", &change.key));
-                }
-                self.watch_value(tx, &change.key, change.prev_commit)
+                self.read_watch_value(tx, &change.key, change.prev_commit)
                     .await
                     .map(Some)
             }
@@ -216,7 +197,7 @@ impl Store {
         })
     }
 
-    async fn watch_value(
+    async fn read_watch_value(
         &self,
         tx: &Transaction,
         key: &Bytes,
@@ -225,14 +206,11 @@ impl Store {
         let raw = tx
             .get(&self.layout.pack_v_key(key, commit, 0), true)
             .await?
-            .ok_or_else(|| Error::data_loss("missing Watch V header", key))?;
-        let header = VHeader::decode(&raw)?;
+            .expect("Watch V header exists");
+        let header = VHeader::decode(&raw).expect("stored Watch V header is valid");
         let meta = header
             .view(commit, self.codec.from_commit(commit))
-            .ok_or_else(|| Error::data_loss("Watch value is a tombstone", key))?;
-        if meta.raw_len as usize > MAX_EVENT_BYTES / 2 - key.len() - 256 {
-            return Err(Error::RequestTooLarge);
-        }
+            .expect("Watch value is not a tombstone");
         let value = read_value(
             tx,
             &self.layout,

@@ -1,12 +1,13 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use async_stream::try_stream;
 use futures::stream::BoxStream;
 use kubefoundation_proto::etcdserverpb::watch_request::RequestUnion;
 use kubefoundation_proto::etcdserverpb::watch_server::Watch;
 use kubefoundation_proto::etcdserverpb::{WatchRequest, WatchResponse};
-use tokio::sync::{mpsc, oneshot};
-use tokio::task::{AbortHandle, JoinHandle, JoinSet};
+use tokio::sync::mpsc;
+use tokio::task::{AbortHandle, JoinSet};
 use tonic::{Request, Response, Status, Streaming};
 
 use crate::watcher::{PROGRESS_INTERVAL, WatchEvent, Watcher};
@@ -27,24 +28,12 @@ impl WatchService {
     }
 }
 
-struct ActiveWatch {
-    start: i64,
+struct WatchHandle {
+    /// create watcher时指定的revision
+    start_revision: i64,
     delivered: i64,
     progress_notify: bool,
     task: AbortHandle,
-}
-
-struct StreamState {
-    receiver: mpsc::Receiver<WatchResponse>,
-    terminal_rx: oneshot::Receiver<Status>,
-    task: JoinHandle<()>,
-    finished: bool,
-}
-
-impl Drop for StreamState {
-    fn drop(&mut self) {
-        self.task.abort();
-    }
 }
 
 #[tonic::async_trait]
@@ -64,46 +53,29 @@ impl Watch for WatchService {
             return Err(stopped(require_leader));
         }
 
-        let (sender, receiver) = mpsc::channel(OUTPUT_QUEUE);
-        let (terminal_tx, terminal_rx) = oneshot::channel();
-
+        let (sender, mut receiver) = mpsc::channel(OUTPUT_QUEUE);
         let watcher = Arc::clone(&self.watcher);
-        let task = tokio::spawn(async move {
-            if let Err(error) =
-                run_stream(watcher, request.into_inner(), sender, require_leader).await
-            {
-                let _ = terminal_tx.send(error);
-            }
-        });
 
-        let state = StreamState {
-            receiver,
-            terminal_rx,
-            task,
-            finished: false,
+        let output_stream = try_stream! {
+            let run = run_stream(watcher, request.into_inner(), sender, require_leader);
+            tokio::pin!(run);
+            let mut running = true;
+            loop {
+                let response = tokio::select! {
+                    biased;
+                    result = &mut run, if running => {
+                        running = false;
+                        result.map(|()| None)
+                    },
+                    Some(response) = receiver.recv() => response.map(Some).map_err(Status::from),
+                    else => break,
+                };
+                if let Some(response) = response? {
+                    yield response;
+                }
+            }
         };
-
-        let output = futures::stream::unfold(state, |mut state| async move {
-            if state.finished {
-                return None;
-            }
-            let response = tokio::select! {
-                biased;
-                terminal = &mut state.terminal_rx => {
-                    state.finished = true;
-                    match terminal {
-                        Ok(error) => Err(error),
-                        Err(_) => return None,
-                    }
-                },
-                response = state.receiver.recv() => match response {
-                    Some(response) => Ok(response),
-                    None => return None,
-                },
-            };
-            Some((response, state))
-        });
-        Ok(Response::new(Box::pin(output)))
+        Ok(Response::new(Box::pin(output_stream)))
     }
 }
 
@@ -140,11 +112,11 @@ fn response(watcher: &Watcher, revision: i64) -> WatchResponse {
 async fn run_stream(
     watcher: Arc<Watcher>,
     mut watch_req_stream: Streaming<WatchRequest>,
-    output: mpsc::Sender<WatchResponse>,
+    watch_resp_tx: mpsc::Sender<Result<WatchResponse, Error>>,
     require_leader: bool,
 ) -> Result<(), Status> {
-    let mut active: HashMap<i64, ActiveWatch> = HashMap::new();
-    let mut next_id = 0i64;
+    let mut watch_handles: HashMap<i64, WatchHandle> = HashMap::new();
+    let mut next_watch_id = 0i64;
     let mut tasks = JoinSet::new();
     let (event_tx, mut event_rx) = mpsc::channel::<WatchEvent>(EVENT_QUEUE);
     let mut stop = watcher.stop.clone();
@@ -160,74 +132,69 @@ async fn run_stream(
 
         tokio::select! {
             _ = stop.changed() => return Err(stopped(require_leader)),
+            // control stream
             request = watch_req_stream.message() => {
                 let Some(request) = request? else { return Ok(()) };
                 match request.request_union {
                     Some(RequestUnion::CreateRequest(request)) => {
                         if let Err(error) = validate(&request) {
-                            let mut reply = response(&watcher, watcher.published());
-                            reply.watch_id = request.watch_id;
-                            reply.created = true;
-                            reply.canceled = true;
-                            reply.cancel_reason = error.to_string();
-                            if output.send(reply).await.is_err() {
-                                return Ok(());
-                            }
-                        } else {
-                            let (current, compact) = watcher.head().await?;
-                            let start = if request.start_revision == 0 {
-                                current + 1
-                            } else {
-                                request.start_revision
-                            };
-                            let id = next_id;
-                            next_id += 1;
-
-                            let mut created = response(&watcher, current);
-                            created.watch_id = id;
-                            created.created = true;
-                            if output.send(created).await.is_err() {
-                                return Ok(());
-                            }
-
-                            if start < compact {
-                                let mut canceled = response(&watcher, current);
-                                canceled.watch_id = id;
-                                canceled.canceled = true;
-                                canceled.compact_revision = compact;
-                                if output.send(canceled).await.is_err() {
-                                    return Ok(());
-                                }
-                            } else {
-                                let progress_notify = request.progress_notify;
-                                let subscription = watcher.subscribe();
-                                let delivered = start.min(subscription.0 + 1) - 1;
-                                let task = tasks.spawn({
-                                    let watcher = Arc::clone(&watcher);
-                                    let output = event_tx.clone();
-                                    async move {
-                                        watcher
-                                            .pump(id, request, start, subscription, output)
-                                            .await
-                                    }
-                                });
-                                active.insert(id, ActiveWatch {
-                                    start,
-                                    delivered,
-                                    progress_notify,
-                                    task,
-                                });
-                            }
+                            let _ = watch_resp_tx.send(Err(error)).await;
+                            return Ok(());
                         }
+                        let (current_revision, compact_revision) = watcher.head().await?;
+                        let start_revision = if request.start_revision == 0 {
+                            current_revision + 1
+                        } else {
+                            request.start_revision
+                        };
+                        let watch_id = next_watch_id;
+                        next_watch_id += 1;
+
+                        let mut resp = response(&watcher, current_revision);
+                        resp.watch_id = watch_id;
+                        resp.created = true;
+                        if watch_resp_tx.send(Ok(resp)).await.is_err() {
+                            return Ok(());
+                        }
+
+                        if start_revision < compact_revision {
+                            let mut canceled = response(&watcher, current_revision);
+                            canceled.watch_id = watch_id;
+                            canceled.canceled = true;
+                            canceled.compact_revision = compact_revision;
+                            if watch_resp_tx.send(Ok(canceled)).await.is_err() {
+                                return Ok(());
+                            }
+                            continue;
+                        }
+
+                        let subscription = watcher.subscribe();
+                        let delivered = start_revision.min(subscription.0 + 1) - 1;
+                        let progress_notify = request.progress_notify;
+                        let task = tasks.spawn({
+                            let watcher = Arc::clone(&watcher);
+                            let output = event_tx.clone();
+                            async move {
+                                watcher
+                                    .pump(watch_id, request, start_revision, subscription, output)
+                                    .await
+                            }
+                        });
+                        watch_handles.insert(watch_id, WatchHandle {
+                            start_revision,
+                            delivered,
+                            progress_notify,
+                            task,
+                        });
                     },
                     Some(RequestUnion::CancelRequest(request)) => {
                         let mut canceled = response(&watcher, watcher.published());
                         canceled.watch_id = request.watch_id;
                         canceled.canceled = true;
-                        if let Some(active) = active.remove(&request.watch_id) {
+                        if let Some(active) = watch_handles.remove(&request.watch_id) {
                             active.task.abort();
                         }
-                        if output.send(canceled).await.is_err() {
+                        if watch_resp_tx.send(Ok(canceled)).await.is_err() {
                             return Ok(());
                         }
                     },
@@ -238,16 +205,16 @@ async fn run_stream(
                 }
             },
             Some(delivery) = event_rx.recv() => {
-                if let Some(current) = active.get_mut(&delivery.id) {
+                if let Some(current) = watch_handles.get_mut(&delivery.id) {
                     if delivery.compact_revision != 0 {
                         let mut canceled = response(&watcher, delivery.revision);
                         canceled.watch_id = delivery.id;
                         canceled.canceled = true;
                         canceled.compact_revision = delivery.compact_revision;
-                        if output.send(canceled).await.is_err() {
+                        if watch_resp_tx.send(Ok(canceled)).await.is_err() {
                             return Ok(());
                         }
-                        if let Some(active) = active.remove(&delivery.id) {
+                        if let Some(active) = watch_handles.remove(&delivery.id) {
                             active.task.abort();
                         }
                     } else {
@@ -256,7 +223,7 @@ async fn run_stream(
                             let mut reply = response(&watcher, delivery.revision);
                             reply.watch_id = delivery.id;
                             reply.events = delivery.events;
-                            if output.send(reply).await.is_err() {
+                            if watch_resp_tx.send(Ok(reply)).await.is_err() {
                                 return Ok(());
                             }
                         }
@@ -274,14 +241,14 @@ async fn run_stream(
             },
             _ = ticks.tick() => {
                 let published = watcher.published();
-                for (&id, current) in &active {
+                for (&watch_id, current) in &watch_handles {
                     if current.progress_notify
                         && current.delivered >= published
-                        && current.delivered + 1 >= current.start
+                        && current.delivered + 1 >= current.start_revision
                     {
                         let mut reply = response(&watcher, current.delivered);
-                        reply.watch_id = id;
-                        if output.send(reply).await.is_err() {
+                        reply.watch_id = watch_id;
+                        if watch_resp_tx.send(Ok(reply)).await.is_err() {
                             return Ok(());
                         }
                     }
@@ -289,11 +256,13 @@ async fn run_stream(
             },
         }
         if let Some(target) = pending_progress
-            && active.values().all(|watch| watch.delivered >= target)
+            && watch_handles
+                .values()
+                .all(|watch| watch.delivered >= target)
         {
             let mut reply = response(&watcher, target);
             reply.watch_id = -1;
-            if output.send(reply).await.is_err() {
+            if watch_resp_tx.send(Ok(reply)).await.is_err() {
                 return Ok(());
             }
             pending_progress = None;

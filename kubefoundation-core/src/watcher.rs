@@ -25,7 +25,7 @@ pub(crate) struct WatchEvent {
     pub(crate) events: Vec<Event>,
 }
 
-struct Published {
+struct WatchCache {
     revision: i64,
     sequence: u64,
     pages: VecDeque<Arc<WatchPage>>,
@@ -35,7 +35,7 @@ struct Published {
 pub(crate) struct Watcher {
     pub(crate) store: Arc<Store>,
     pub(crate) stop: watch::Receiver<bool>,
-    published: Mutex<Published>,
+    published: Mutex<WatchCache>,
     changed: Notify,
 }
 
@@ -46,7 +46,7 @@ impl Watcher {
         Ok(Self {
             store,
             stop,
-            published: Mutex::new(Published {
+            published: Mutex::new(WatchCache {
                 revision,
                 sequence: 0,
                 pages: VecDeque::new(),
