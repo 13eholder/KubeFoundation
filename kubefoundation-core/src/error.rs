@@ -1,6 +1,7 @@
 use tonic::Status;
 
-use crate::{NOT_COMMITTED, TRANSACTION_TIMED_OUT, fnv1a32};
+use crate::fdb::{NOT_COMMITTED, TRANSACTION_TIMED_OUT};
+use crate::layout::fnv1a32;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {

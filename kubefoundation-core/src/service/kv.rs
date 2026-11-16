@@ -15,7 +15,9 @@ use tonic::codegen::async_trait;
 use tonic::{Request, Response, Status};
 
 use super::header;
-use crate::{CasTxn, Compare, Error, Mutation, RangeQuery, Store, continue_key};
+use crate::layout::continue_key;
+use crate::store::Store;
+use crate::{CasTxn, Compare, Error, Mutation, RangeQuery};
 
 pub struct KvService {
     store: Arc<Store>,

@@ -9,7 +9,7 @@ use kubefoundation_proto::etcdserverpb::{
 use tonic::{Request, Response, Status};
 
 use super::header;
-use crate::Store;
+use crate::store::Store;
 
 pub struct MaintenanceService {
     store: Arc<Store>,

@@ -4,7 +4,9 @@ use foundationdb::options::ConflictRangeType;
 use super::{
     CommitState, PendingCommit, Store, read_meta, retry_commit, retry_recovery, retry_write,
 };
-use crate::{Error, MAX_ATTEMPTS, Meta, continue_key, encode_i64};
+use crate::Error;
+use crate::fdb::MAX_ATTEMPTS;
+use crate::layout::{Meta, continue_key, encode_i64};
 
 impl Store {
     pub(crate) async fn compact(&self, revision: i64) -> Result<i64, Error> {

@@ -9,7 +9,8 @@ use kubefoundation_proto::etcdserverpb::{
 use tonic::{Request, Response, Status, Streaming};
 
 use super::header;
-use crate::{Error, Store};
+use crate::Error;
+use crate::store::Store;
 
 pub struct LeaseService {
     store: Arc<Store>,

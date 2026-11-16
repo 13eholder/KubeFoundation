@@ -5,9 +5,10 @@ use foundationdb::options::{MutationType, StreamingMode};
 use foundationdb::{RangeOption, Transaction};
 
 use super::{CommitState, PendingCommit, SCAN_BATCH, Store, retry_commit, retry_write};
-use crate::{
-    CommitVersion, Error, LatestRecord, LeaseRecord, MAX_ATTEMPTS, RequestKind, continue_key,
-};
+use crate::Error;
+use crate::fdb::MAX_ATTEMPTS;
+use crate::layout::{LatestRecord, LeaseRecord, RequestKind, continue_key};
+use crate::rev::CommitVersion;
 
 pub(crate) struct LeasePage {
     pub(crate) leases: Vec<(i64, CommitVersion)>,

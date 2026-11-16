@@ -4,11 +4,10 @@ use foundationdb::{RangeOption, Transaction};
 use futures::{StreamExt, TryStreamExt, stream};
 
 use super::{SCAN_CONCURRENCY, Store, read_meta, read_value};
-use crate::layout::CHANGE_BUCKETS;
-use crate::{
-    ChangeRecord, CommitVersion, Error, Event, EventType, KeyValue, Meta, OP_PUT, ValueHeader,
-    change_bucket,
-};
+use crate::Error;
+use crate::command::{Event, EventType, KeyValue};
+use crate::layout::{CHANGE_BUCKETS, ChangeRecord, Meta, OP_PUT, ValueHeader, change_bucket};
+use crate::rev::CommitVersion;
 
 const BUCKET_PAGE: usize = 16;
 const PAGE_BYTES: usize = 1024 * 1024;

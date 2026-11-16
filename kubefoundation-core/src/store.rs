@@ -20,10 +20,13 @@ use range::read_value;
 use tokio::sync::Notify;
 pub(crate) use watch::{WatchPage, matches_key};
 
-use crate::{
-    CommitVersion, Error, Fdb, Layout, MAX_ATTEMPTS, Meta, REQUEST_RECEIPT_LEN, RequestKind,
-    RevisionCodec, SCHEMA_VERSION, continue_key, decode_i64, encode_i64, encode_u64,
+use crate::Error;
+use crate::fdb::{Fdb, MAX_ATTEMPTS};
+use crate::layout::{
+    Layout, Meta, REQUEST_RECEIPT_LEN, RequestKind, SCHEMA_VERSION, continue_key, decode_i64,
+    encode_i64, encode_u64,
 };
+use crate::rev::{CommitVersion, RevisionCodec};
 
 const SCAN_BATCH: usize = 256;
 const SCAN_CONCURRENCY: usize = 8;
@@ -107,7 +110,7 @@ struct PendingCommit<T> {
 
 impl Store {
     pub(crate) async fn bootstrap(db: Fdb, cluster_id: u64) -> Result<Self, Error> {
-        let layout = crate::Layout::new(cluster_id);
+        let layout = Layout::new(cluster_id);
         let mut tx = db.transaction()?;
         for attempt in 1..=MAX_ATTEMPTS {
             let (base, member_id) = match Self::prepare_bootstrap(&tx, &layout).await {
@@ -136,10 +139,7 @@ impl Store {
         unreachable!()
     }
 
-    async fn prepare_bootstrap(
-        tx: &Transaction,
-        layout: &crate::Layout,
-    ) -> Result<(i64, u64), Error> {
+    async fn prepare_bootstrap(tx: &Transaction, layout: &Layout) -> Result<(i64, u64), Error> {
         match tx.get(&layout.pack_meta_key(Meta::Base), false).await? {
             None => {
                 let base = tx.get_read_version().await?;
@@ -283,7 +283,7 @@ impl Store {
 
 async fn read_meta(
     tx: &Transaction,
-    layout: &crate::Layout,
+    layout: &Layout,
     name: Meta,
     snapshot: bool,
 ) -> Result<i64, Error> {

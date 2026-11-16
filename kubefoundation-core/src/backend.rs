@@ -3,11 +3,11 @@ use std::sync::Arc;
 use tokio::sync::watch;
 use tokio::task::{JoinError, JoinHandle};
 
+use crate::fdb::{self, Fdb};
+use crate::lessor;
+use crate::store::Store;
 use crate::watcher::{self, Watcher};
-use crate::{
-    Config, Error, Fdb, KvService, LeaseService, MaintenanceService, Store, WatchService,
-    run_lessor, start_fdb,
-};
+use crate::{Config, Error, KvService, LeaseService, MaintenanceService, WatchService};
 
 pub struct Backend {
     store: Arc<Store>,
@@ -19,7 +19,7 @@ pub struct Backend {
 
 impl Backend {
     pub async fn open(config: Config) -> Result<Self, Error> {
-        let (network, database) = start_fdb(&config.cluster_file)?;
+        let (network, database) = fdb::start(&config.cluster_file)?;
         Self::bootstrap(Fdb::new(database, Arc::new(network)), config.cluster_id).await
     }
 
@@ -36,7 +36,7 @@ impl Backend {
             stopped.send_replace(true);
             result
         });
-        let lessor = tokio::spawn(run_lessor(Arc::clone(&store), receiver));
+        let lessor = tokio::spawn(lessor::run(Arc::clone(&store), receiver));
         Ok(Self {
             store,
             stop,

@@ -4,11 +4,13 @@ use foundationdb::{KeySelector, RangeOption, Transaction};
 use futures::{StreamExt, TryStreamExt, stream};
 
 use super::{SCAN_BATCH, SCAN_CONCURRENCY, Store, read_meta};
-use crate::{
-    CHUNK_SIZE, CommitVersion, Error, KeyValue, KeyValueMeta, LatestRecord, Layout, Meta,
-    REGISTRY_PREFIX, RangeQuery, RangeResult, RevisionCodec, ValueHeader, continue_key, decode_i64,
-    resource_of,
+use crate::command::{KeyValue, RangeResult};
+use crate::layout::{
+    CHUNK_SIZE, KeyValueMeta, LatestRecord, Layout, Meta, REGISTRY_PREFIX, ValueHeader,
+    continue_key, decode_i64, resource_of,
 };
+use crate::rev::{CommitVersion, RevisionCodec};
+use crate::{Error, RangeQuery};
 
 /// 判断 key range形状为 [/prefix/resource/xxx,/prefix/resource/xxx0]
 pub fn fast_path_resource(query: &RangeQuery) -> Option<&str> {

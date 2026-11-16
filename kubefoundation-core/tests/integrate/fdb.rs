@@ -20,12 +20,15 @@ use tokio::join;
 use tonic::{Code, Request};
 
 use super::{CommitState, PendingCommit, SeqGuard, read_value};
-use crate::layout::{LEASE_KEY_RECORD, VALUE_HEADER_LEN};
-use crate::{
-    Backend, CHUNK_SIZE, CasTxn, ChangeRecord, CommitVersion, Compare, Error, Fdb, LeaseRecord,
-    LeaseService, Meta, Mutation, NOT_COMMITTED, OP_DELETE, OP_PUT, RangeQuery, RequestKind, Store,
-    TxnOutcome, continue_key, decode_i64, encode_u64, now_ms,
+use crate::command::TxnOutcome;
+use crate::fdb::{Fdb, NOT_COMMITTED};
+use crate::layout::{
+    CHUNK_SIZE, ChangeRecord, LEASE_KEY_RECORD, LeaseRecord, Meta, OP_DELETE, OP_PUT, RequestKind,
+    VALUE_HEADER_LEN, continue_key, decode_i64, encode_u64,
 };
+use crate::rev::CommitVersion;
+use crate::store::{Store, now_ms};
+use crate::{Backend, CasTxn, Compare, Error, LeaseService, Mutation, RangeQuery};
 
 const CLUSTER_FILE: &str = "../var/fdb.cluster";
 

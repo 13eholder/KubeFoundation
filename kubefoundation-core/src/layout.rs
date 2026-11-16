@@ -2,7 +2,8 @@ use bytes::{Buf, Bytes};
 use foundationdb::tuple::{Subspace, Versionstamp};
 use serde::{Deserialize, Serialize};
 
-use crate::{CommitVersion, Error};
+use crate::Error;
+use crate::rev::CommitVersion;
 
 const SUB_LATEST: i64 = 1;
 const SUB_VALUE: i64 = 2;

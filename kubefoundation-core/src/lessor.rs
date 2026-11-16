@@ -4,7 +4,8 @@ use std::time::Duration;
 use tokio::sync::watch;
 use tokio::time::{MissedTickBehavior, interval};
 
-use crate::{Error, Store, now_ms};
+use crate::Error;
+use crate::store::{Store, now_ms};
 
 pub(crate) async fn run(store: Arc<Store>, mut stop: watch::Receiver<bool>) -> Result<(), Error> {
     tokio::select! {

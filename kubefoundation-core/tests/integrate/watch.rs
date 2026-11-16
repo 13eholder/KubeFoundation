@@ -17,8 +17,10 @@ use tonic::{Code, Request, Streaming};
 use super::{
     delete_txn, fdb, leased_put, new_store, pods_query, put_txn, random_cluster, shared_store,
 };
+use crate::Backend;
+use crate::command::{EventType, WatchCreateRequest};
+use crate::store::Store;
 use crate::watcher::{StreamMsg, Watcher};
-use crate::{Backend, EventType, Store, WatchCreateRequest};
 
 struct Server {
     backend: Option<Backend>,

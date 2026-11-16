@@ -9,8 +9,9 @@ use tokio::sync::mpsc;
 use tonic::{Request, Response, Status, Streaming};
 
 use super::header;
+use crate::Error;
+use crate::command::WatchCreateRequest;
 use crate::watcher::{EVENT_QUEUE, StreamMsg, Watcher};
-use crate::{Error, WatchCreateRequest};
 
 const OUTPUT_QUEUE: usize = 1024;
 

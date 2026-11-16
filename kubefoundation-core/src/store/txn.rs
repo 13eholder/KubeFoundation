@@ -3,11 +3,14 @@ use foundationdb::Transaction;
 use foundationdb::options::MutationType;
 
 use super::{CommitState, PendingCommit, Store, read_value, retry_commit, retry_write};
-use crate::{
-    CHUNK_SIZE, CasTxn, ChangeRecord, CommitVersion, Compare, Error, KeyValue, LatestRecord,
-    MAX_ATTEMPTS, Mutation, OP_DELETE, OP_PUT, RequestKind, TxnOutcome, ValueHeader, change_bucket,
-    encode_i64, resource_of,
+use crate::command::{KeyValue, TxnOutcome};
+use crate::fdb::MAX_ATTEMPTS;
+use crate::layout::{
+    CHUNK_SIZE, ChangeRecord, LatestRecord, OP_DELETE, OP_PUT, RequestKind, ValueHeader,
+    change_bucket, encode_i64, resource_of,
 };
+use crate::rev::CommitVersion;
+use crate::{CasTxn, Compare, Error, Mutation};
 
 impl Store {
     pub(crate) async fn cas_txn(&self, txn: CasTxn) -> Result<TxnOutcome, Error> {

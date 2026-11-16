@@ -7,8 +7,9 @@ use tokio::sync::{Notify, mpsc, watch};
 use tokio::task::AbortHandle;
 use tonic::Status;
 
+use crate::Error;
+use crate::command::{Event, KeyValue, WatchCreateRequest};
 use crate::store::{Store, WatchPage, matches_key};
-use crate::{Error, Event, WatchCreateRequest};
 
 const PROGRESS_INTERVAL: Duration = Duration::from_secs(10);
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
@@ -38,7 +39,7 @@ pub(crate) enum StreamMsg {
 }
 
 fn event_bytes(event: &Event) -> usize {
-    let size = |kv: &crate::KeyValue| kv.key.len() + kv.value.len() + 64;
+    let size = |kv: &KeyValue| kv.key.len() + kv.value.len() + 64;
     event.kv.as_ref().map_or(0, size) + event.prev_kv.as_ref().map_or(0, size) + 32
 }
 
