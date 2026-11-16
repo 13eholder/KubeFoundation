@@ -3,7 +3,7 @@ use std::sync::Arc;
 use tokio::sync::watch;
 use tokio::task::{JoinError, JoinHandle};
 
-use crate::watcher::Watcher;
+use crate::watcher::{self, Watcher};
 use crate::{
     Config, Error, Fdb, KvService, LeaseService, MaintenanceService, Store, WatchService,
     run_lessor, start_fdb,
@@ -26,7 +26,9 @@ impl Backend {
     pub(crate) async fn bootstrap(db: Fdb, cluster_id: u64) -> Result<Self, Error> {
         let store = Arc::new(Store::bootstrap(db, cluster_id).await?);
         let (stop, receiver) = watch::channel(false);
-        let watcher = Arc::new(Watcher::new(Arc::clone(&store), receiver.clone()).await?);
+        let watcher = Arc::new(
+            Watcher::new(Arc::clone(&store), receiver.clone(), watcher::CACHE_BYTES).await?,
+        );
         let runtime = Arc::clone(&watcher);
         let stopped = stop.clone();
         let tailer = tokio::spawn(async move {

@@ -14,7 +14,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tonic::{Code, Request, Streaming};
 
-use crate::watcher::Watcher;
+use crate::watcher::{StreamMsg, Watcher};
 use crate::{Backend, EventType, Store, WatchCreateRequest};
 
 use super::{
@@ -574,63 +574,76 @@ async fn test_watch_ttl_status() {
 }
 
 #[tokio::test]
-async fn test_watch_slow_history_consumer() {
+async fn test_watch_cache_eviction() {
     let store = Arc::new(new_store().await);
-    let key = b"/registry/pods/slow";
-    let mut first = 0;
+    let (_stop, stopped) = watch::channel(false);
+    let watcher = Arc::new(
+        Watcher::new(Arc::clone(&store), stopped, 2048)
+            .await
+            .unwrap(),
+    );
+    let runtime = Arc::clone(&watcher);
+    let tailer = tokio::spawn(async move { runtime.run().await });
+    let mut session = watcher.session(1);
+    session
+        .create(WatchCreateRequest {
+            key: Bytes::from_static(b"/registry/pods/evict"),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let StreamMsg::Created { id, .. } = session.recv().await.unwrap() else {
+        panic!("expected created")
+    };
+    let key = b"/registry/pods/evict";
     let mut revision = 0;
-    for i in 0..40 {
+    for i in 0..4u8 {
         revision = store
-            .cas_txn(put_txn(key, &[i], revision))
+            .cas_txn(put_txn(key, &[i; 64], revision))
             .await
             .unwrap()
             .revision;
-        if first == 0 {
-            first = revision;
-        }
     }
-    let (_stop, stopped) = watch::channel(false);
-    let watcher = Arc::new(Watcher::new(Arc::clone(&store), stopped).await.unwrap());
-    let request = WatchCreateRequest {
-        key: Bytes::copy_from_slice(key),
-        prev_kv: true,
-        ..Default::default()
-    };
-    let (sender, mut receiver) = mpsc::channel(1);
-    let error = watcher
-        .pump(1, request.clone(), first, watcher.subscribe(), sender)
-        .await
-        .unwrap_err();
-    assert_eq!(error.code(), Code::Unavailable);
-    let first_page = receiver.recv().await.unwrap();
-    assert_eq!(
-        first_page.events[0].kv.as_ref().unwrap().mod_revision,
-        first
-    );
-    let (sender, mut receiver) = mpsc::channel(8);
-    let runtime = Arc::clone(&watcher);
-    let task = tokio::spawn(async move {
-        runtime
-            .pump(2, request, first, runtime.subscribe(), sender)
-            .await
-    });
-    let mut seen = Vec::new();
-    while seen.len() < 40 {
-        let page = tokio::time::timeout(Duration::from_secs(5), receiver.recv())
+    let first_revision = revision;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    for i in 4..12u8 {
+        revision = store
+            .cas_txn(put_txn(key, &[i; 64], revision))
             .await
             .unwrap()
-            .unwrap();
-        seen.extend(
-            page.events
-                .iter()
-                .map(|e| e.kv.as_ref().unwrap().mod_revision),
-        );
+            .revision;
     }
-    assert_eq!(seen[0], first);
-    assert_eq!(*seen.last().unwrap(), revision);
-    assert!(seen.windows(2).all(|pair| pair[0] < pair[1]));
-    task.abort();
-    assert!(task.await.unwrap_err().is_cancelled());
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    for i in 12..24u8 {
+        revision = store
+            .cas_txn(put_txn(key, &[i; 64], revision))
+            .await
+            .unwrap()
+            .revision;
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let compacted = loop {
+        match tokio::time::timeout(Duration::from_secs(5), session.recv())
+            .await
+            .unwrap()
+        {
+            Ok(StreamMsg::Canceled {
+                id: canceled,
+                compact_revision,
+                ..
+            }) => {
+                assert_eq!(canceled, id);
+                break compact_revision;
+            }
+            Ok(_) => {}
+            Err(error) => panic!("unexpected session error: {error}"),
+        }
+    };
+    assert!(
+        compacted > first_revision,
+        "{compacted} <= {first_revision}"
+    );
+    tailer.abort();
 }
 
 #[tokio::test]

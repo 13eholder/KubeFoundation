@@ -1,56 +1,160 @@
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use bytes::Bytes;
 use tokio::sync::{Notify, mpsc, watch};
+use tokio::task::AbortHandle;
 use tonic::Status;
 
-use crate::store::{WatchPage, matches_key};
-use crate::{Error, Event, KeyValue, Store, WatchCreateRequest};
+use crate::store::{Store, WatchPage, matches_key};
+use crate::{Error, Event, WatchCreateRequest};
 
-pub(crate) const PROGRESS_INTERVAL: Duration = Duration::from_secs(10);
+const PROGRESS_INTERVAL: Duration = Duration::from_secs(10);
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
-const HISTORY_BYTES: usize = 64 * 1024 * 1024;
-const HISTORY_PAGES: usize = 128;
 
-pub(crate) fn event_bytes(event: &Event) -> usize {
-    let size = |kv: &KeyValue| kv.key.len() + kv.value.len() + 64;
+pub(crate) const CACHE_BYTES: usize = 1 << 30;
+pub(crate) const EVENT_QUEUE: usize = 1024;
+
+pub(crate) enum StreamMsg {
+    Created {
+        id: i64,
+        revision: i64,
+    },
+    Event {
+        id: i64,
+        revision: i64,
+        events: Vec<Event>,
+    },
+    Progress {
+        id: i64,
+        revision: i64,
+    },
+    Canceled {
+        id: i64,
+        revision: i64,
+        compact_revision: i64,
+    },
+}
+
+fn event_bytes(event: &Event) -> usize {
+    let size = |kv: &crate::KeyValue| kv.key.len() + kv.value.len() + 64;
     event.kv.as_ref().map_or(0, size) + event.prev_kv.as_ref().map_or(0, size) + 32
 }
 
-pub(crate) struct WatchEvent {
-    pub(crate) id: i64,
-    pub(crate) revision: i64,
-    pub(crate) compact_revision: i64,
-    pub(crate) events: Vec<Event>,
+struct Entry {
+    revision: i64,
+    event: Arc<Event>,
+}
+/// 固定字节容量的服务端事件缓存
+/// frontier(起始entry index)会不断推进
+struct WatchCache {
+    entries: VecDeque<Entry>,
+    /// 当前最后一个entry对应的seq
+    seq: u64,
+    /// 缓存的有效起始revision
+    head: i64,
+    bytes: usize,
+    budget: usize,
+    compacted: i64,
 }
 
-struct WatchCache {
-    revision: i64,
-    sequence: u64,
-    pages: VecDeque<Arc<WatchPage>>,
-    bytes: usize,
+impl WatchCache {
+    fn frontier(&self) -> u64 {
+        self.seq - self.entries.len() as u64
+    }
+}
+
+struct Syncing {
+    task: AbortHandle,
+    start: i64,
+    delivered: i64,
+    progress_notify: bool,
+}
+
+struct Synced {
+    start: i64,
+    replayed: i64,
+    delivered: i64,
+    cursor: u64,
+    key: Bytes,
+    range_end: Bytes,
+    prev_kv: bool,
+    progress_notify: bool,
+}
+
+enum Handle {
+    Syncing(Syncing),
+    Synced(Synced),
+}
+
+impl Handle {
+    fn delivered(&self) -> i64 {
+        match self {
+            Handle::Syncing(syncing) => syncing.delivered,
+            Handle::Synced(synced) => synced.delivered,
+        }
+    }
+
+    fn start(&self) -> i64 {
+        match self {
+            Handle::Syncing(syncing) => syncing.start,
+            Handle::Synced(synced) => synced.start,
+        }
+    }
+
+    fn progress_notify(&self) -> bool {
+        match self {
+            Handle::Syncing(syncing) => syncing.progress_notify,
+            Handle::Synced(synced) => synced.progress_notify,
+        }
+    }
+}
+
+struct SessionEntry {
+    tx: mpsc::Sender<StreamMsg>,
+    /// watch_id -> watcher meta info
+    handles: HashMap<i64, Handle>,
+    pending_progress: Option<i64>,
+    next_watch_id: i64,
+    forwarder: Option<AbortHandle>,
+    killed: Arc<Mutex<Option<Status>>>,
+}
+
+struct Inner {
+    cache: WatchCache,
+    sessions: HashMap<u64, SessionEntry>,
+    next_session: u64,
 }
 
 pub(crate) struct Watcher {
     pub(crate) store: Arc<Store>,
     pub(crate) stop: watch::Receiver<bool>,
-    published: Mutex<WatchCache>,
+    inner: Mutex<Inner>,
     changed: Notify,
 }
 
 impl Watcher {
-    pub(crate) async fn new(store: Arc<Store>, stop: watch::Receiver<bool>) -> Result<Self, Error> {
-        let (revision, _) = store.watch_head().await?;
-
+    pub(crate) async fn new(
+        store: Arc<Store>,
+        stop: watch::Receiver<bool>,
+        budget: usize,
+    ) -> Result<Self, Error> {
+        let (head, _) = store.watch_head().await?;
         Ok(Self {
             store,
             stop,
-            published: Mutex::new(WatchCache {
-                revision,
-                sequence: 0,
-                pages: VecDeque::new(),
-                bytes: 0,
+            inner: Mutex::new(Inner {
+                cache: WatchCache {
+                    entries: VecDeque::new(),
+                    seq: 0,
+                    head,
+                    bytes: 0,
+                    budget,
+                    compacted: 0,
+                },
+                sessions: HashMap::new(),
+                next_session: 0,
             }),
             changed: Notify::new(),
         })
@@ -62,25 +166,6 @@ impl Watcher {
 
     pub(crate) fn member_id(&self) -> u64 {
         self.store.member_id()
-    }
-
-    pub(crate) async fn head(&self) -> Result<(i64, i64), Error> {
-        self.store.watch_head().await
-    }
-
-    pub(crate) async fn progress(&self) -> Result<i64, Error> {
-        let (revision, _) = self.store.watch_head().await?;
-        self.store.changes.notify_one();
-        Ok(revision)
-    }
-
-    pub(crate) fn subscribe(&self) -> (i64, u64) {
-        let state = self.published.lock().expect("watcher lock poisoned");
-        (state.revision, state.sequence)
-    }
-
-    pub(crate) fn published(&self) -> i64 {
-        self.subscribe().0
     }
 
     pub(crate) async fn run(&self) -> Result<(), Error> {
@@ -96,7 +181,7 @@ impl Watcher {
     }
 
     async fn tail(&self) -> Result<(), Error> {
-        let mut next = self.subscribe().0 + 1;
+        let mut next = self.inner.lock().expect("watcher lock poisoned").cache.head + 1;
         let mut ticks = tokio::time::interval(POLL_INTERVAL);
         ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
@@ -108,125 +193,531 @@ impl Watcher {
             while next <= target {
                 let page = self.store.watch_page(next, target, None).await?;
                 next = page.revision + 1;
-                let size = page.events.iter().map(event_bytes).sum::<usize>() + 128;
-                {
-                    let mut state = self.published.lock().expect("watcher lock poisoned");
-                    state.revision = page.revision;
-                    state.sequence += 1;
-                    state.bytes += size;
-                    state.pages.push_back(Arc::new(page));
-                    while state.bytes > HISTORY_BYTES || state.pages.len() > HISTORY_PAGES {
-                        let old = state.pages.pop_front().expect("history is not empty");
-                        state.bytes -= old.events.iter().map(event_bytes).sum::<usize>() + 128;
-                    }
-                }
-                self.changed.notify_waiters();
+                self.publish(page);
             }
         }
     }
 
-    async fn next_page(&self, sequence: &mut u64) -> Result<Arc<WatchPage>, Status> {
-        loop {
-            let changed = self.changed.notified();
-            tokio::pin!(changed);
-            changed.as_mut().enable();
-            {
-                let state = self.published.lock().expect("watcher lock poisoned");
-                let first = state.sequence - state.pages.len() as u64;
-                if *sequence < first {
-                    return Err(Status::unavailable(
-                        "watch consumer fell behind retained events",
-                    ));
-                }
-                if *sequence < state.sequence {
-                    let page = Arc::clone(&state.pages[(*sequence - first) as usize]);
-                    *sequence += 1;
-                    return Ok(page);
-                }
-            }
-            changed.await;
+    fn publish(&self, page: WatchPage) {
+        let mut inner = self.inner.lock().expect("watcher lock poisoned");
+        let cache = &mut inner.cache;
+        let revision = page.revision;
+        for event in page.events {
+            cache.bytes += event_bytes(&event);
+            cache.seq += 1;
+            cache.entries.push_back(Entry {
+                revision,
+                event: Arc::new(event),
+            });
         }
+        while cache.bytes > cache.budget {
+            let old = cache
+                .entries
+                .pop_front()
+                .expect("cache over budget while empty");
+            cache.bytes -= event_bytes(&old.event);
+            cache.compacted = old.revision;
+        }
+        cache.head = revision;
+        drop(inner);
+        self.changed.notify_waiters();
     }
 
-    pub(crate) async fn pump(
-        &self,
-        id: i64,
-        request: WatchCreateRequest,
-        start: i64,
-        subscription: (i64, u64),
-        output: mpsc::Sender<WatchEvent>,
-    ) -> Result<(), Status> {
-        let (target, mut sequence) = subscription;
-        let mut next = start;
-        while next <= target {
-            let page = self
-                .store
-                .watch_page(next, target, Some((&request.key, &request.range_end)))
-                .await?;
-            if !self.deliver(id, &request, &page, &mut next, &output)? {
-                return Ok(());
-            }
-        }
-        loop {
-            let page = self.next_page(&mut sequence).await?;
-            if !self.deliver(id, &request, &page, &mut next, &output)? {
-                return Ok(());
-            }
-        }
-    }
-
-    fn deliver(
-        &self,
-        id: i64,
-        request: &WatchCreateRequest,
-        page: &WatchPage,
-        next: &mut i64,
-        output: &mpsc::Sender<WatchEvent>,
-    ) -> Result<bool, Status> {
-        let compact = if *next < page.compact_revision {
-            page.compact_revision
-        } else {
-            0
+    pub(crate) fn session(self: &Arc<Self>, capacity: usize) -> Session {
+        let (tx, rx) = mpsc::channel(capacity);
+        let killed = Arc::new(Mutex::new(None));
+        let id = {
+            let mut inner = self.inner.lock().expect("watcher lock poisoned");
+            let id = inner.next_session;
+            inner.next_session += 1;
+            inner.sessions.insert(
+                id,
+                SessionEntry {
+                    tx: tx.clone(),
+                    handles: HashMap::new(),
+                    pending_progress: None,
+                    next_watch_id: 0,
+                    forwarder: None,
+                    killed: Arc::clone(&killed),
+                },
+            );
+            id
         };
-        let events: Vec<_> = if compact != 0 {
-            Vec::new()
+        let task = tokio::spawn(forward(Arc::clone(self), id, tx));
+        let mut inner = self.inner.lock().expect("watcher lock poisoned");
+        if let Some(entry) = inner.sessions.get_mut(&id) {
+            entry.forwarder = Some(task.abort_handle());
         } else {
-            page.events
-                .iter()
-                .filter_map(|event| {
-                    let kv = event.kv.as_ref().expect("stored event contains KV");
-                    if kv.mod_revision < *next
-                        || !matches_key(&kv.key, &request.key, &request.range_end)
-                    {
-                        return None;
-                    }
-                    Some(Event {
-                        r#type: event.r#type,
-                        kv: event.kv.clone(),
-                        prev_kv: if request.prev_kv {
-                            event.prev_kv.clone()
-                        } else {
-                            None
-                        },
-                    })
-                })
-                .collect()
-        };
-        match output.try_send(WatchEvent {
+            task.abort();
+        }
+        drop(inner);
+
+        Session {
+            watcher: Arc::clone(self),
             id,
-            revision: page.revision,
-            compact_revision: compact,
-            events,
-        }) {
-            Ok(()) => {}
-            Err(mpsc::error::TrySendError::Full(_)) => {
-                return Err(Status::unavailable(
-                    "watch consumer exhausted its delivery queue",
-                ));
-            }
-            Err(mpsc::error::TrySendError::Closed(_)) => return Ok(false),
+            rx,
+            killed,
         }
-        *next = (*next).max(page.revision + 1);
-        Ok(compact == 0)
+    }
+}
+
+fn remove_session(inner: &mut Inner, id: u64) {
+    if let Some(entry) = inner.sessions.remove(&id) {
+        if let Some(forwarder) = entry.forwarder {
+            forwarder.abort();
+        }
+        for (_, handle) in entry.handles {
+            if let Handle::Syncing(syncing) = handle {
+                syncing.task.abort();
+            }
+        }
+    }
+}
+
+fn kill_session(inner: &mut Inner, id: u64, status: Status) {
+    if let Some(entry) = inner.sessions.remove(&id) {
+        if let Some(forwarder) = entry.forwarder {
+            forwarder.abort();
+        }
+        for (_, handle) in entry.handles {
+            if let Handle::Syncing(syncing) = handle {
+                syncing.task.abort();
+            }
+        }
+        *entry.killed.lock().expect("watcher lock poisoned") = Some(status);
+    }
+}
+
+fn maybe_progress(entry: &mut SessionEntry) -> Option<StreamMsg> {
+    let target = entry.pending_progress?;
+    if entry.handles.values().all(|h| h.delivered() >= target) {
+        entry.pending_progress = None;
+        Some(StreamMsg::Progress {
+            id: -1,
+            revision: target,
+        })
+    } else {
+        None
+    }
+}
+
+enum Out {
+    Msg(StreamMsg),
+    Events {
+        id: i64,
+        revision: i64,
+        matched: Vec<(Arc<Event>, bool)>,
+    },
+}
+
+async fn forward(watcher: Arc<Watcher>, sid: u64, tx: mpsc::Sender<StreamMsg>) {
+    let mut ticks = tokio::time::interval(POLL_INTERVAL);
+    ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut last_sweep = Instant::now();
+
+    loop {
+        let changed = watcher.changed.notified();
+        tokio::pin!(changed);
+        changed.as_mut().enable();
+        let mut out: Vec<Out> = {
+            let mut inner = watcher.inner.lock().expect("watcher lock poisoned");
+            let Inner {
+                cache, sessions, ..
+            } = &mut *inner;
+            let Some(entry) = sessions.get_mut(&sid) else {
+                return;
+            };
+
+            let frontier = cache.frontier();
+            let mut out = Vec::new();
+            let mut doomed = Vec::new();
+            for (&id, handle) in &mut entry.handles {
+                let Handle::Synced(synced) = handle else {
+                    continue;
+                };
+                if synced.cursor < frontier {
+                    out.push(Out::Msg(StreamMsg::Canceled {
+                        id,
+                        revision: cache.head,
+                        compact_revision: cache.compacted,
+                    }));
+                    doomed.push(id);
+                    continue;
+                }
+                let mut matched = Vec::new();
+                while synced.cursor < cache.seq {
+                    let entry_ref = &cache.entries[(synced.cursor - frontier) as usize];
+                    synced.cursor += 1;
+                    let kv = entry_ref
+                        .event
+                        .kv
+                        .as_ref()
+                        .expect("stored event contains KV");
+                    if kv.mod_revision > synced.replayed
+                        && matches_key(&kv.key, &synced.key, &synced.range_end)
+                    {
+                        matched.push((Arc::clone(&entry_ref.event), !synced.prev_kv));
+                    }
+                }
+                synced.delivered = cache.head;
+                if !matched.is_empty() {
+                    out.push(Out::Events {
+                        id,
+                        revision: synced.delivered,
+                        matched,
+                    });
+                }
+            }
+            for id in doomed {
+                entry.handles.remove(&id);
+            }
+            if let Some(msg) = maybe_progress(entry) {
+                out.push(Out::Msg(msg));
+            }
+            if last_sweep.elapsed() >= PROGRESS_INTERVAL {
+                last_sweep = Instant::now();
+                for (&id, handle) in &entry.handles {
+                    if handle.progress_notify()
+                        && handle.delivered() >= cache.head
+                        && handle.delivered() + 1 >= handle.start()
+                    {
+                        out.push(Out::Msg(StreamMsg::Progress {
+                            id,
+                            revision: handle.delivered(),
+                        }));
+                    }
+                }
+            }
+            out
+        };
+        for msg in out.drain(..) {
+            let msg = match msg {
+                Out::Msg(msg) => msg,
+                Out::Events {
+                    id,
+                    revision,
+                    matched,
+                } => StreamMsg::Event {
+                    id,
+                    revision,
+                    events: matched
+                        .into_iter()
+                        .map(|(event, strip)| {
+                            let mut event = (*event).clone();
+                            if strip {
+                                event.prev_kv = None;
+                            }
+                            event
+                        })
+                        .collect(),
+                },
+            };
+            if tx.send(msg).await.is_err() {
+                let mut inner = watcher.inner.lock().expect("watcher lock poisoned");
+                remove_session(&mut inner, sid);
+                return;
+            }
+        }
+        tokio::select! {
+            _ = changed => {},
+            _ = ticks.tick() => {},
+        }
+    }
+}
+
+async fn sync_task(
+    watcher: Arc<Watcher>,
+    sid: u64,
+    id: i64,
+    request: WatchCreateRequest,
+    start: i64,
+    tx: mpsc::Sender<StreamMsg>,
+) {
+    let mut next = start;
+
+    loop {
+        let target = {
+            let inner = watcher.inner.lock().expect("watcher lock poisoned");
+            inner.cache.head
+        };
+        // 状态转换
+        if next > target {
+            let progress = {
+                let mut inner = watcher.inner.lock().expect("watcher lock poisoned");
+                let Inner {
+                    cache, sessions, ..
+                } = &mut *inner;
+                if next <= cache.head {
+                    drop(inner);
+                    continue;
+                }
+                let Some(entry) = sessions.get_mut(&sid) else {
+                    return;
+                };
+                if let Some(Handle::Syncing(syncing)) = entry.handles.get(&id) {
+                    entry.handles.insert(
+                        id,
+                        Handle::Synced(Synced {
+                            start: syncing.start,
+                            replayed: next - 1,
+                            delivered: next - 1,
+                            cursor: cache.seq,
+                            key: request.key.clone(),
+                            range_end: request.range_end.clone(),
+                            prev_kv: request.prev_kv,
+                            progress_notify: syncing.progress_notify,
+                        }),
+                    );
+                }
+                maybe_progress(entry)
+            };
+            if let Some(msg) = progress {
+                let _ = tx.send(msg).await;
+            }
+            return;
+        }
+        // 追赶进度,读取的数据不进缓存
+        let page = match watcher
+            .store
+            .watch_page(next, target, Some((&request.key, &request.range_end)))
+            .await
+        {
+            Ok(page) => page,
+            Err(error) => {
+                let mut inner = watcher.inner.lock().expect("watcher lock poisoned");
+                kill_session(&mut inner, sid, Status::from(error));
+                return;
+            }
+        };
+
+        if next < page.compact_revision {
+            let _ = tx
+                .send(StreamMsg::Canceled {
+                    id,
+                    revision: page.revision,
+                    compact_revision: page.compact_revision,
+                })
+                .await;
+            let mut inner = watcher.inner.lock().expect("watcher lock poisoned");
+            if let Some(entry) = inner.sessions.get_mut(&sid) {
+                entry.handles.remove(&id);
+            }
+            return;
+        }
+
+        let events: Vec<Event> = page
+            .events
+            .iter()
+            .filter_map(|event| {
+                let kv = event.kv.as_ref().expect("stored event contains KV");
+                if kv.mod_revision < next || !matches_key(&kv.key, &request.key, &request.range_end)
+                {
+                    return None;
+                }
+                let mut event = event.clone();
+                if !request.prev_kv {
+                    event.prev_kv = None;
+                }
+                Some(event)
+            })
+            .collect();
+
+        next = page.revision + 1;
+        if !events.is_empty()
+            && tx
+                .send(StreamMsg::Event {
+                    id,
+                    revision: page.revision,
+                    events,
+                })
+                .await
+                .is_err()
+        {
+            return;
+        }
+
+        let progress = {
+            let mut inner = watcher.inner.lock().expect("watcher lock poisoned");
+            let Some(entry) = inner.sessions.get_mut(&sid) else {
+                return;
+            };
+            if let Some(Handle::Syncing(syncing)) = entry.handles.get_mut(&id) {
+                syncing.delivered = next - 1;
+            }
+            maybe_progress(entry)
+        };
+
+        if let Some(msg) = progress
+            && tx.send(msg).await.is_err()
+        {
+            return;
+        }
+    }
+}
+
+pub(crate) struct Session {
+    watcher: Arc<Watcher>,
+    id: u64,
+    rx: mpsc::Receiver<StreamMsg>,
+    killed: Arc<Mutex<Option<Status>>>,
+}
+
+impl Session {
+    pub(crate) async fn create(&self, request: WatchCreateRequest) -> Result<(), Status> {
+        let (current, compact) = self
+            .watcher
+            .store
+            .watch_head()
+            .await
+            .map_err(Status::from)?;
+        let start = if request.start_revision == 0 {
+            current + 1
+        } else {
+            request.start_revision
+        };
+        let (id, tx) = {
+            let mut inner = self.watcher.inner.lock().expect("watcher lock poisoned");
+            let entry = inner
+                .sessions
+                .get_mut(&self.id)
+                .ok_or_else(|| self.killed_reason())?;
+            let id = entry.next_watch_id;
+            entry.next_watch_id += 1;
+            (id, entry.tx.clone())
+        };
+        tx.send(StreamMsg::Created {
+            id,
+            revision: current,
+        })
+        .await
+        .map_err(|_| self.killed_reason())?;
+
+        if start < compact {
+            tx.send(StreamMsg::Canceled {
+                id,
+                revision: current,
+                compact_revision: compact,
+            })
+            .await
+            .map_err(|_| self.killed_reason())?;
+            return Ok(());
+        }
+        let mut inner = self.watcher.inner.lock().expect("watcher lock poisoned");
+        let Inner {
+            cache, sessions, ..
+        } = &mut *inner;
+        let Some(entry) = sessions.get_mut(&self.id) else {
+            return Err(self.killed_reason());
+        };
+        if start > cache.head {
+            entry.handles.insert(
+                id,
+                Handle::Synced(Synced {
+                    start,
+                    replayed: start - 1,
+                    delivered: cache.head,
+                    cursor: cache.seq,
+                    key: request.key,
+                    range_end: request.range_end,
+                    prev_kv: request.prev_kv,
+                    progress_notify: request.progress_notify,
+                }),
+            );
+        } else {
+            let progress_notify = request.progress_notify;
+            let task = tokio::spawn(sync_task(
+                Arc::clone(&self.watcher),
+                self.id,
+                id,
+                request,
+                start,
+                entry.tx.clone(),
+            ));
+            entry.handles.insert(
+                id,
+                Handle::Syncing(Syncing {
+                    task: task.abort_handle(),
+                    start,
+                    delivered: start - 1,
+                    progress_notify,
+                }),
+            );
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn cancel(&self, watch_id: i64) -> Result<(), Status> {
+        let taken = {
+            let mut inner = self.watcher.inner.lock().expect("watcher lock poisoned");
+            let Inner {
+                cache, sessions, ..
+            } = &mut *inner;
+
+            sessions.get_mut(&self.id).map(|entry| {
+                if let Some(handle) = entry.handles.remove(&watch_id)
+                    && let Handle::Syncing(syncing) = handle
+                {
+                    syncing.task.abort();
+                }
+                (entry.tx.clone(), cache.head)
+            })
+        };
+
+        let Some((tx, revision)) = taken else {
+            return Ok(());
+        };
+        tx.send(StreamMsg::Canceled {
+            id: watch_id,
+            revision,
+            compact_revision: 0,
+        })
+        .await
+        .map_err(|_| self.killed_reason())
+    }
+
+    pub(crate) async fn progress(&self) -> Result<(), Status> {
+        let (target, _) = self
+            .watcher
+            .store
+            .watch_head()
+            .await
+            .map_err(Status::from)?;
+        self.watcher.store.changes.notify_one();
+        let Some((tx, msg)) = ({
+            let mut inner = self.watcher.inner.lock().expect("watcher lock poisoned");
+            inner.sessions.get_mut(&self.id).and_then(|entry| {
+                entry.pending_progress = Some(target);
+                maybe_progress(entry).map(|msg| (entry.tx.clone(), msg))
+            })
+        }) else {
+            return Ok(());
+        };
+        tx.send(msg).await.map_err(|_| self.killed_reason())
+    }
+
+    pub(crate) async fn recv(&mut self) -> Result<StreamMsg, Status> {
+        match self.rx.recv().await {
+            Some(msg) => Ok(msg),
+            None => Err(self.killed_reason()),
+        }
+    }
+
+    pub(crate) fn try_recv(&mut self) -> Option<StreamMsg> {
+        self.rx.try_recv().ok()
+    }
+
+    fn killed_reason(&self) -> Status {
+        self.killed
+            .lock()
+            .expect("watcher lock poisoned")
+            .take()
+            .unwrap_or_else(|| Status::internal("watch session closed"))
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        let mut inner = self.watcher.inner.lock().expect("watcher lock poisoned");
+        remove_session(&mut inner, self.id);
     }
 }
