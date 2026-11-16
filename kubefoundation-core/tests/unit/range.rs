@@ -19,10 +19,25 @@ fn test_fast_path() {
         fp("/registry/pods/", Some("/registry/pods0")),
         Some("pods".into())
     );
+    assert_eq!(
+        fp(
+            "/registry/apiextensions.k8s.io/customresourcedefinitions/",
+            Some("/registry/apiextensions.k8s.io/customresourcedefinitions0")
+        ),
+        Some("apiextensions.k8s.io/customresourcedefinitions".into())
+    );
     assert_eq!(fp("/registry/pods/", Some("/registry/podt")), None);
     assert_eq!(fp("/registry/pods", Some("/registry/podt")), None);
     assert_eq!(fp("/registry/pods/", None), None);
     assert_eq!(fp("/registry/pods/a", Some("/registry/pods0")), None);
+    assert_eq!(fp("/other/pods/", Some("/other/pods0")), None);
+    assert_eq!(
+        fp(
+            "/registry/group.io/\u{00e4}/",
+            Some("/registry/group.io/\u{00e4}0")
+        ),
+        None
+    );
     let mut base = RangeQuery {
         start: Bytes::from_static(b"/registry/pods/"),
         end: Some(Bytes::from_static(b"/registry/pods0")),
