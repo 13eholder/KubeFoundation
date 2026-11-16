@@ -1,10 +1,10 @@
 use bytes::Bytes;
 use kubefoundation_proto::{etcdserverpb, mvccpb};
 
-pub type KeyValue = mvccpb::KeyValue;
-pub type Event = mvccpb::Event;
-pub type EventType = mvccpb::event::EventType;
-pub type WatchCreateRequest = etcdserverpb::WatchCreateRequest;
+pub(crate) type KeyValue = mvccpb::KeyValue;
+pub(crate) type Event = mvccpb::Event;
+pub(crate) type EventType = mvccpb::event::EventType;
+pub(crate) type WatchCreateRequest = etcdserverpb::WatchCreateRequest;
 
 #[derive(Debug, Clone)]
 pub struct RangeQuery {
@@ -17,11 +17,11 @@ pub struct RangeQuery {
 }
 
 #[derive(Debug, Clone)]
-pub struct RangeResult {
-    pub kvs: Vec<KeyValue>,
-    pub more: bool,
-    pub count: i64,
-    pub revision: i64,
+pub(crate) struct RangeResult {
+    pub(crate) kvs: Vec<KeyValue>,
+    pub(crate) more: bool,
+    pub(crate) count: i64,
+    pub(crate) revision: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -45,9 +45,9 @@ pub struct CasTxn {
 }
 
 #[derive(Debug, Clone)]
-pub struct TxnOutcome {
-    pub succeeded: bool,
-    pub revision: i64,
-    pub deleted: i64,
-    pub kv: Option<KeyValue>,
+pub(crate) struct TxnOutcome {
+    pub(crate) succeeded: bool,
+    pub(crate) revision: i64,
+    pub(crate) deleted: i64,
+    pub(crate) kv: Option<KeyValue>,
 }

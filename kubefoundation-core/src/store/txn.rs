@@ -4,8 +4,9 @@ use foundationdb::options::MutationType;
 
 use super::{CommitState, PendingCommit, Store, read_value, retry_commit, retry_write};
 use crate::{
-    CHUNK_SIZE, CRecord, CasTxn, CommitVersion, Compare, Error, KeyValue, LRecord, MAX_ATTEMPTS,
-    Mutation, OP_DELETE, OP_PUT, ReqKind, TxnOutcome, VHeader, c_bucket, encode_i64, resource_of,
+    CHUNK_SIZE, CasTxn, ChangeRecord, CommitVersion, Compare, Error, KeyValue, LatestRecord,
+    MAX_ATTEMPTS, Mutation, OP_DELETE, OP_PUT, RequestKind, TxnOutcome, ValueHeader, change_bucket,
+    encode_i64, resource_of,
 };
 
 impl Store {
@@ -39,7 +40,7 @@ impl Store {
                             .try_into()
                             .expect("committed versionstamp must contain 10 bytes");
                         pending.result.revision =
-                            self.codec.from_commit(CommitVersion::from_vs10(vs10));
+                            self.codec.to_revision(CommitVersion::from_vs10(vs10));
                         self.changes.notify_one();
                         return Ok(pending.result);
                     }
@@ -58,14 +59,14 @@ impl Store {
             if let Some(commit) = self
                 .resolve_receipt(
                     tx,
-                    ReqKind::Cas,
+                    RequestKind::Cas,
                     guard.seq(),
                     pending.state,
                     "committed request missing from req receipts",
                 )
                 .await?
             {
-                pending.result.revision = self.codec.from_commit(commit);
+                pending.result.revision = self.codec.to_revision(commit);
                 self.changes.notify_one();
                 return Ok(pending.result);
             }
@@ -85,15 +86,15 @@ impl Store {
     ) -> Result<(TxnOutcome, bool), Error> {
         let rv = tx.get_read_version().await?;
         let latest = tx
-            .get(&self.layout.pack_l_key(&txn.key), false)
+            .get(&self.layout.pack_latest_key(&txn.key), false)
             .await?
             .as_deref()
-            .map(LRecord::decode)
+            .map(LatestRecord::decode)
             .transpose()?;
         let live = latest.as_ref().filter(|record| !record.tombstone);
         let matched = match txn.compare {
             Compare::Mod(expected) => {
-                live.map_or(0, |record| self.codec.from_commit(record.mod_commit)) == expected
+                live.map_or(0, |record| self.codec.to_revision(record.mod_commit)) == expected
             }
             Compare::Version(expected) => live.map_or(0, |record| record.version) == expected,
         };
@@ -108,7 +109,7 @@ impl Store {
             if txn.get_on_failure
                 && let Some(record) = live
             {
-                let mod_rev = self.codec.from_commit(record.mod_commit);
+                let mod_rev = self.codec.to_revision(record.mod_commit);
                 let visible = record
                     .view(mod_rev)
                     .ok_or_else(|| Error::data_loss("live record without view", &txn.key))?;
@@ -138,13 +139,13 @@ impl Store {
                 let Some(record) = live else {
                     return Ok((outcome, false));
                 };
-                self.prepare_receipt(tx, ReqKind::Cas, seq)?;
+                self.prepare_receipt(tx, RequestKind::Cas, seq)?;
                 self.write_delete(tx, &txn.key, record)?;
                 outcome.deleted = 1;
             }
             Mutation::Put { value, lease } => {
                 self.check_lease(tx, *lease).await?;
-                self.prepare_receipt(tx, ReqKind::Cas, seq)?;
+                self.prepare_receipt(tx, RequestKind::Cas, seq)?;
                 self.write_put(tx, &txn.key, value, *lease, latest.as_ref())?;
             }
         }
@@ -157,7 +158,7 @@ impl Store {
         key: &Bytes,
         value: &Bytes,
         lease: i64,
-        old: Option<&LRecord>,
+        old: Option<&LatestRecord>,
     ) -> Result<(), Error> {
         let create = old.is_none_or(|o| o.tombstone);
         let version = match old {
@@ -168,7 +169,7 @@ impl Store {
         let create_rev = match old {
             Some(o) if !o.tombstone => {
                 if o.create_self {
-                    self.codec.from_commit(o.mod_commit)
+                    self.codec.to_revision(o.mod_commit)
                 } else {
                     o.create_rev
                 }
@@ -176,7 +177,7 @@ impl Store {
             _ => 0,
         };
 
-        let header = VHeader {
+        let header = ValueHeader {
             chunks: value.len().div_ceil(CHUNK_SIZE) as u16,
             raw_len: value.len() as u32,
             create_self: create,
@@ -187,7 +188,7 @@ impl Store {
 
         self.write_chunks(tx, key, value, &header);
 
-        let record = LRecord {
+        let record = LatestRecord {
             tombstone: false,
             create_self: create,
             mod_commit: CommitVersion::PLACEHOLDER,
@@ -197,7 +198,7 @@ impl Store {
             raw_len: value.len() as u32,
         };
 
-        let change = CRecord {
+        let change = ChangeRecord {
             op: OP_PUT,
             prev_tombstone: old.is_some_and(|o| o.tombstone),
             prev_commit: old.map(|o| o.mod_commit).unwrap_or(CommitVersion::ZERO),
@@ -211,14 +212,14 @@ impl Store {
                 tx.clear(
                     &self
                         .layout
-                        .pack_attachment_key(self.codec.versionstamp(old_lease), key),
+                        .pack_lease_attachment_key(self.codec.versionstamp(old_lease), key),
                 );
             }
             if lease != 0 {
                 tx.set(
                     &self
                         .layout
-                        .pack_attachment_key(self.codec.versionstamp(lease), key),
+                        .pack_lease_attachment_key(self.codec.versionstamp(lease), key),
                     &[],
                 );
             }
@@ -233,11 +234,11 @@ impl Store {
         &self,
         tx: &Transaction,
         key: &Bytes,
-        old: &LRecord,
+        old: &LatestRecord,
     ) -> Result<(), Error> {
-        let header = VHeader::tombstone();
+        let header = ValueHeader::tombstone();
         self.write_chunks(tx, key, &[], &header);
-        let record = LRecord {
+        let record = LatestRecord {
             tombstone: true,
             create_self: false,
             mod_commit: CommitVersion::PLACEHOLDER,
@@ -246,7 +247,7 @@ impl Store {
             lease: 0,
             raw_len: 0,
         };
-        let change = CRecord {
+        let change = ChangeRecord {
             op: OP_DELETE,
             prev_tombstone: false,
             prev_commit: old.mod_commit,
@@ -257,7 +258,7 @@ impl Store {
             tx.clear(
                 &self
                     .layout
-                    .pack_attachment_key(self.codec.versionstamp(old.lease), key),
+                    .pack_lease_attachment_key(self.codec.versionstamp(old.lease), key),
             );
         }
         self.counter_add(tx, key, -1)
@@ -267,27 +268,31 @@ impl Store {
         &self,
         tx: &Transaction,
         key: &[u8],
-        record: &LRecord,
-        change: &CRecord,
+        record: &LatestRecord,
+        change: &ChangeRecord,
     ) -> Result<(), Error> {
-        let l_key = self.layout.pack_l_key(key);
+        let l_key = self.layout.pack_latest_key(key);
         tx.atomic_op(
             &l_key,
             &record.encode_versionstamped(),
             MutationType::SetVersionstampedValue,
         );
-        let c_key = self.layout.pack_c_versionstamped_key(c_bucket(key));
+        let c_key = self
+            .layout
+            .pack_change_versionstamped_key(change_bucket(key));
         tx.atomic_op(&c_key, &change.encode(), MutationType::SetVersionstampedKey);
         Ok(())
     }
 
-    fn write_chunks(&self, tx: &Transaction, key: &[u8], value: &[u8], header: &VHeader) {
-        let param = self.layout.pack_v_versionstamped_key(key, 0);
+    fn write_chunks(&self, tx: &Transaction, key: &[u8], value: &[u8], header: &ValueHeader) {
+        let param = self.layout.pack_value_versionstamped_key(key, 0);
         tx.atomic_op(&param, &header.encode(), MutationType::SetVersionstampedKey);
         for chunk in 0..value.len().div_ceil(CHUNK_SIZE) {
             let start = chunk * CHUNK_SIZE;
             let end = (start + CHUNK_SIZE).min(value.len());
-            let param = self.layout.pack_v_versionstamped_key(key, chunk as i64 + 1);
+            let param = self
+                .layout
+                .pack_value_versionstamped_key(key, chunk as i64 + 1);
             tx.atomic_op(
                 &param,
                 &value[start..end],

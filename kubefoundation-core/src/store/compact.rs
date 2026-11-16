@@ -49,7 +49,7 @@ impl Store {
     ) -> Result<PendingCommit<i64>, Error> {
         let read_version = tx.get_read_version().await?;
         let current = self.codec.rv_upper(read_version);
-        let compact = read_meta(tx, &self.layout, Meta::CompactRev, false).await?;
+        let compact = read_meta(tx, &self.layout, Meta::CompactRevision, false).await?;
         if revision > current {
             return Err(Error::FutureRevision);
         }
@@ -57,7 +57,7 @@ impl Store {
             return Err(Error::Compacted);
         }
         tx.set(
-            &self.layout.pack_m_key(Meta::CompactRev),
+            &self.layout.pack_meta_key(Meta::CompactRevision),
             &encode_i64(revision),
         );
         Ok(PendingCommit {
@@ -72,9 +72,9 @@ impl Store {
         revision: i64,
         pending: &PendingCommit<i64>,
     ) -> Result<bool, Error> {
-        let key = self.layout.pack_m_key(Meta::CompactRev);
+        let key = self.layout.pack_meta_key(Meta::CompactRevision);
         loop {
-            match read_meta(&tx, &self.layout, Meta::CompactRev, false).await {
+            match read_meta(&tx, &self.layout, Meta::CompactRevision, false).await {
                 Ok(compact) if compact >= revision => return Ok(true),
                 Ok(_) => {}
                 Err(error) => {

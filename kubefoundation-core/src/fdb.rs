@@ -6,10 +6,8 @@ use foundationdb::{Database, FdbError, Transaction};
 
 pub(crate) const MAX_ATTEMPTS: usize = 6;
 
-pub const TRANSACTION_TOO_OLD: i32 = 1007;
-pub const NOT_COMMITTED: i32 = 1020;
-pub const TRANSACTION_TIMED_OUT: i32 = 1031;
-pub const KEY_OUTSIDE_LEGAL_RANGE: i32 = 2004;
+pub(crate) const NOT_COMMITTED: i32 = 1020;
+pub(crate) const TRANSACTION_TIMED_OUT: i32 = 1031;
 
 pub(crate) fn start(cluster_file: &str) -> Result<(NetworkAutoStop, Database), FdbError> {
     let network = unsafe { foundationdb::boot() };

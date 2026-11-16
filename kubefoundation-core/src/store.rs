@@ -21,8 +21,8 @@ use tokio::sync::Notify;
 pub(crate) use watch::{WatchPage, matches_key};
 
 use crate::{
-    CommitVersion, Error, Fdb, Layout, MAX_ATTEMPTS, Meta, REQ_RECEIPT_LEN, ReqKind, RevisionCodec,
-    SCHEMA_VERSION, continue_key, decode_i64, encode_i64, encode_u64,
+    CommitVersion, Error, Fdb, Layout, MAX_ATTEMPTS, Meta, REQUEST_RECEIPT_LEN, RequestKind,
+    RevisionCodec, SCHEMA_VERSION, continue_key, decode_i64, encode_i64, encode_u64,
 };
 
 const SCAN_BATCH: usize = 256;
@@ -140,16 +140,16 @@ impl Store {
         tx: &Transaction,
         layout: &crate::Layout,
     ) -> Result<(i64, u64), Error> {
-        match tx.get(&layout.pack_m_key(Meta::Base), false).await? {
+        match tx.get(&layout.pack_meta_key(Meta::Base), false).await? {
             None => {
                 let base = tx.get_read_version().await?;
-                tx.set(&layout.pack_m_key(Meta::Base), &encode_i64(base));
+                tx.set(&layout.pack_meta_key(Meta::Base), &encode_i64(base));
                 tx.set(
-                    &layout.pack_m_key(Meta::Schema),
+                    &layout.pack_meta_key(Meta::Schema),
                     &encode_u64(SCHEMA_VERSION),
                 );
-                tx.set(&layout.pack_m_key(Meta::MemberId), &encode_i64(1));
-                tx.set(&layout.pack_m_key(Meta::CompactRev), &encode_i64(0));
+                tx.set(&layout.pack_meta_key(Meta::MemberId), &encode_i64(1));
+                tx.set(&layout.pack_meta_key(Meta::CompactRevision), &encode_i64(0));
                 Ok((base, 1))
             }
             Some(base) => {
@@ -163,7 +163,10 @@ impl Store {
                     return Err(Error::Internal("schema mismatch".into()));
                 }
                 let member_id = read_meta(tx, layout, Meta::MemberId, false).await? + 1;
-                tx.set(&layout.pack_m_key(Meta::MemberId), &encode_i64(member_id));
+                tx.set(
+                    &layout.pack_meta_key(Meta::MemberId),
+                    &encode_i64(member_id),
+                );
                 Ok((decode_i64(&base)?, member_id as u64))
             }
         }
@@ -205,10 +208,10 @@ impl Store {
     ) -> Result<(), Error> {
         let (grant_begin, grant_end) =
             self.layout
-                .req_clear_range(ReqKind::Grant, self.member_id, grant_safe);
+                .req_clear_range(RequestKind::Grant, self.member_id, grant_safe);
         let (cas_begin, cas_end) =
             self.layout
-                .req_clear_range(ReqKind::Cas, self.member_id, cas_safe);
+                .req_clear_range(RequestKind::Cas, self.member_id, cas_safe);
         let mut tx = self.db.transaction()?;
         for attempt in 1..=MAX_ATTEMPTS {
             tx.clear_range(&grant_begin, &grant_end);
@@ -221,11 +224,11 @@ impl Store {
         unreachable!()
     }
 
-    fn prepare_receipt(&self, tx: &Transaction, kind: ReqKind, seq: u64) -> Result<(), Error> {
+    fn prepare_receipt(&self, tx: &Transaction, kind: RequestKind, seq: u64) -> Result<(), Error> {
         let key = self.layout.pack_req_key(kind, self.member_id, seq);
         tx.add_conflict_range(&key, &continue_key(&key), ConflictRangeType::Read)?;
-        let mut param = [0xFFu8; REQ_RECEIPT_LEN + 4];
-        param[REQ_RECEIPT_LEN..].copy_from_slice(&0u32.to_le_bytes());
+        let mut param = [0xFFu8; REQUEST_RECEIPT_LEN + 4];
+        param[REQUEST_RECEIPT_LEN..].copy_from_slice(&0u32.to_le_bytes());
         tx.atomic_op(&key, &param, MutationType::SetVersionstampedValue);
         Ok(())
     }
@@ -233,14 +236,14 @@ impl Store {
     async fn find_receipt(
         &self,
         tx: &Transaction,
-        kind: ReqKind,
+        kind: RequestKind,
         seq: u64,
     ) -> Result<Option<CommitVersion>, Error> {
         let key = self.layout.pack_req_key(kind, self.member_id, seq);
         let Some(raw) = tx.get(&key, false).await? else {
             return Ok(None);
         };
-        let vs10: [u8; REQ_RECEIPT_LEN] = raw
+        let vs10: [u8; REQUEST_RECEIPT_LEN] = raw
             .as_ref()
             .try_into()
             .map_err(|_| Error::data_loss("bad req receipt length", &key))?;
@@ -250,7 +253,7 @@ impl Store {
     async fn resolve_receipt(
         &self,
         mut tx: Transaction,
-        kind: ReqKind,
+        kind: RequestKind,
         seq: u64,
         state: CommitState,
         missing_msg: &str,
@@ -285,7 +288,7 @@ async fn read_meta(
     snapshot: bool,
 ) -> Result<i64, Error> {
     let raw = tx
-        .get(&layout.pack_m_key(name), snapshot)
+        .get(&layout.pack_meta_key(name), snapshot)
         .await?
         .ok_or_else(|| Error::data_loss(&format!("missing {}", name.name()), b""))?;
     decode_i64(&raw)

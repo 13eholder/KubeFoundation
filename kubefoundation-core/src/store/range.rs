@@ -5,8 +5,8 @@ use futures::{StreamExt, TryStreamExt, stream};
 
 use super::{SCAN_BATCH, SCAN_CONCURRENCY, Store, read_meta};
 use crate::{
-    CHUNK_SIZE, CommitVersion, Error, KeyValue, KeyValueMeta, LRecord, Layout, Meta,
-    REGISTRY_PREFIX, RangeQuery, RangeResult, RevisionCodec, VHeader, continue_key, decode_i64,
+    CHUNK_SIZE, CommitVersion, Error, KeyValue, KeyValueMeta, LatestRecord, Layout, Meta,
+    REGISTRY_PREFIX, RangeQuery, RangeResult, RevisionCodec, ValueHeader, continue_key, decode_i64,
     resource_of,
 };
 
@@ -38,7 +38,7 @@ pub(super) async fn read_value(
 
     if chunks == 1 {
         let chunk = tx
-            .get(&layout.pack_v_key(key, cv, 1), true)
+            .get(&layout.pack_value_key(key, cv, 1), true)
             .await?
             .expect("value chunk exists");
         assert_eq!(chunk.len(), raw_len, "invalid chunk length");
@@ -47,7 +47,7 @@ pub(super) async fn read_value(
 
     let mut buffer = BytesMut::with_capacity(raw_len);
     let mut remaining = chunks;
-    let (mut cursor, stop) = layout.v_chunks_range(key, cv, 1);
+    let (mut cursor, stop) = layout.value_chunks_range(key, cv, 1);
     loop {
         let batch = tx
             .get_range(
@@ -89,21 +89,21 @@ async fn historical_visible_at(
     key: &Bytes,
     r: i64,
 ) -> Result<Option<KeyValueMeta>, Error> {
-    let (begin, _) = layout.v_range(key);
-    let (_, end) = layout.v_version_range(key, codec.versionstamp(r));
+    let (begin, _) = layout.value_range(key);
+    let (_, end) = layout.value_version_range(key, codec.versionstamp(r));
 
     let selected = tx.get_key(&KeySelector::last_less_than(end), true).await?;
     if selected.as_ref() < begin.as_slice() {
         return Ok(None);
     }
 
-    let (_, cv, _) = layout.unpack_v_key(selected.as_ref())?;
+    let (_, cv, _) = layout.unpack_value_key(selected.as_ref())?;
     let raw = tx
-        .get(&layout.pack_v_key(key, cv, 0), true)
+        .get(&layout.pack_value_key(key, cv, 0), true)
         .await?
         .ok_or_else(|| Error::data_loss("missing chunk0", key))?;
 
-    Ok(VHeader::decode(&raw)?.view(cv, codec.from_commit(cv)))
+    Ok(ValueHeader::decode(&raw)?.view(cv, codec.to_revision(cv)))
 }
 
 async fn visible_at(
@@ -111,10 +111,10 @@ async fn visible_at(
     layout: &Layout,
     codec: RevisionCodec,
     key: &Bytes,
-    l: &LRecord,
+    l: &LatestRecord,
     r: i64,
 ) -> Result<Option<KeyValueMeta>, Error> {
-    let l_rev = codec.from_commit(l.mod_commit);
+    let l_rev = codec.to_revision(l.mod_commit);
     if l_rev <= r {
         Ok(l.view(l_rev))
     } else {
@@ -163,7 +163,7 @@ impl Store {
     }
 
     async fn range_scan(&self, query: RangeQuery) -> Result<RangeResult, Error> {
-        let (mut cursor, stop) = self.layout.l_range(&query.start, query.end.as_deref());
+        let (mut cursor, stop) = self.layout.latest_range(&query.start, query.end.as_deref());
         let mut revisions = None;
         let mut kvs = Vec::new();
         let mut count = 0;
@@ -231,7 +231,7 @@ impl Store {
                     current
                 };
 
-                let compact = read_meta(tx, &self.layout, Meta::CompactRev, true).await?;
+                let compact = read_meta(tx, &self.layout, Meta::CompactRevision, true).await?;
                 if query.revision > 0 && resolved < compact {
                     return Err(Error::Compacted);
                 }
@@ -254,8 +254,8 @@ impl Store {
             .map(|index| {
                 let batch = &batch;
                 async move {
-                    let key = self.layout.unpack_l_key(batch[index].key())?;
-                    let l = LRecord::decode(batch[index].value())?;
+                    let key = self.layout.unpack_latest_key(batch[index].key())?;
+                    let l = LatestRecord::decode(batch[index].value())?;
                     let visible =
                         visible_at(tx, &self.layout, self.codec, &key, &l, read_revision).await?;
                     Ok::<_, Error>(visible.map(|visible| (key, visible)))

@@ -20,11 +20,11 @@ use tokio::join;
 use tonic::{Code, Request};
 
 use super::{CommitState, PendingCommit, SeqGuard, read_value};
+use crate::layout::{LEASE_KEY_RECORD, VALUE_HEADER_LEN};
 use crate::{
-    Backend, CHUNK_SIZE, CRecord, CasTxn, CommitVersion, Compare, Error, Fdb,
-    KEY_OUTSIDE_LEGAL_RANGE, LeaseRecord, LeaseService, Meta, Mutation, NOT_COMMITTED, OP_DELETE,
-    OP_PUT, RangeQuery, ReqKind, Store, TxnOutcome, V_HEADER_LEN, continue_key, decode_i64,
-    encode_u64, now_ms,
+    Backend, CHUNK_SIZE, CasTxn, ChangeRecord, CommitVersion, Compare, Error, Fdb, LeaseRecord,
+    LeaseService, Meta, Mutation, NOT_COMMITTED, OP_DELETE, OP_PUT, RangeQuery, RequestKind, Store,
+    TxnOutcome, continue_key, decode_i64, encode_u64, now_ms,
 };
 
 const CLUSTER_FILE: &str = "../var/fdb.cluster";
@@ -130,7 +130,7 @@ async fn test_bootstrap_concurrent() {
     assert!(
         stores
             .iter()
-            .all(|store| store.codec.base() == stores[0].codec.base())
+            .all(|store| store.codec.base == stores[0].codec.base)
     );
 }
 
@@ -141,7 +141,7 @@ async fn test_bootstrap_member_seq() {
     let second = shared_store(cluster_id).await;
     assert_eq!(first.member_id(), 1);
     assert_eq!(second.member_id(), 2);
-    assert_eq!(first.codec.base(), second.codec.base());
+    assert_eq!(first.codec.base, second.codec.base);
     assert_eq!(second.cluster_id(), cluster_id);
 }
 
@@ -150,7 +150,7 @@ async fn test_bootstrap_schema_mismatch() {
     let cluster_id = random_cluster();
     let store = shared_store(cluster_id).await;
     let tx = store.db.transaction().expect("transaction");
-    tx.set(&store.layout.pack_m_key(Meta::Schema), &encode_u64(3));
+    tx.set(&store.layout.pack_meta_key(Meta::Schema), &encode_u64(3));
     tx.commit().await.expect("schema overwrite");
     let error = Store::bootstrap(fdb(), cluster_id)
         .await
@@ -230,7 +230,7 @@ async fn test_kv_roundtrip() {
         .get_range(
             &RangeOption {
                 mode: StreamingMode::WantAll,
-                ..RangeOption::from(store.layout.c_range())
+                ..RangeOption::from(store.layout.change.range())
             },
             1,
             true,
@@ -238,7 +238,7 @@ async fn test_kv_roundtrip() {
         .await
         .expect("change rows");
     assert!(!rows.more());
-    let changes: Vec<CRecord> = rows
+    let changes: Vec<ChangeRecord> = rows
         .iter()
         .map(|row| {
             bincode::serde::decode_from_slice(
@@ -254,7 +254,7 @@ async fn test_kv_roundtrip() {
         (OP_PUT, store.codec.versionstamp(rev1)),
         (OP_DELETE, store.codec.versionstamp(rev2)),
     ]
-    .map(|(op, prev_commit)| CRecord {
+    .map(|(op, prev_commit)| ChangeRecord {
         op,
         prev_tombstone: false,
         prev_commit,
@@ -713,25 +713,25 @@ async fn test_value_chunking() {
     let cv = store.codec.versionstamp(out.revision);
     let tx = store.db.transaction().expect("transaction");
     let header = tx
-        .get(&store.layout.pack_v_key(key, cv, 0), false)
+        .get(&store.layout.pack_value_key(key, cv, 0), false)
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(header.len(), V_HEADER_LEN);
+    assert_eq!(header.len(), VALUE_HEADER_LEN);
     let first = tx
-        .get(&store.layout.pack_v_key(key, cv, 1), false)
+        .get(&store.layout.pack_value_key(key, cv, 1), false)
         .await
         .unwrap()
         .unwrap();
     assert_eq!(first.len(), CHUNK_SIZE);
     let last = tx
-        .get(&store.layout.pack_v_key(key, cv, 9), false)
+        .get(&store.layout.pack_value_key(key, cv, 9), false)
         .await
         .unwrap()
         .unwrap();
     assert_eq!(last.len(), 3);
     assert!(
-        tx.get(&store.layout.pack_v_key(key, cv, 10), false)
+        tx.get(&store.layout.pack_value_key(key, cv, 10), false)
             .await
             .unwrap()
             .is_none()
@@ -745,13 +745,13 @@ async fn test_value_chunking() {
     let cv = store.codec.versionstamp(out.revision);
     let tx = store.db.transaction().expect("transaction");
     let header = tx
-        .get(&store.layout.pack_v_key(empty_key, cv, 0), false)
+        .get(&store.layout.pack_value_key(empty_key, cv, 0), false)
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(header.len(), V_HEADER_LEN);
+    assert_eq!(header.len(), VALUE_HEADER_LEN);
     assert!(
-        tx.get(&store.layout.pack_v_key(empty_key, cv, 1), false)
+        tx.get(&store.layout.pack_value_key(empty_key, cv, 1), false)
             .await
             .unwrap()
             .is_none()
@@ -783,7 +783,7 @@ async fn test_fdb_read_error() {
         .await
         .err()
         .expect("invalid FDB key must fail");
-    assert_eq!(error.code(), KEY_OUTSIDE_LEGAL_RANGE);
+    assert_eq!(error.code(), 2004);
 }
 
 async fn prepare_pending<'a>(
@@ -829,7 +829,7 @@ async fn test_pending_latest() {
         let recovered = store
             .resolve_receipt(
                 store.db.transaction().unwrap(),
-                ReqKind::Cas,
+                RequestKind::Cas,
                 guard.seq(),
                 pending.state,
                 "committed request missing from req receipts",
@@ -840,7 +840,7 @@ async fn test_pending_latest() {
     }
     let got = store.range(point_query(key)).await.unwrap();
     assert_eq!(got.kvs[0].value.as_ref(), value);
-    assert_eq!(got.kvs[0].mod_revision, store.codec.from_commit(commit));
+    assert_eq!(got.kvs[0].mod_revision, store.codec.to_revision(commit));
     assert_eq!(got.kvs[0].version, 1);
     assert_eq!(store.range(pods_query(true, 0)).await.unwrap().count, 1);
     let changes = store
@@ -850,7 +850,7 @@ async fn test_pending_latest() {
         .get_range(
             &RangeOption {
                 mode: StreamingMode::WantAll,
-                ..RangeOption::from(store.layout.c_range())
+                ..RangeOption::from(store.layout.change.range())
             },
             1,
             true,
@@ -867,7 +867,7 @@ async fn test_pending_history() {
     let (guard, mut pending, commit) =
         commit_pending(&store, &put_txn(key, &vec![3; CHUNK_SIZE * 4], 0)).await;
     let latest = store
-        .cas_txn(put_txn(key, b"newer", store.codec.from_commit(commit)))
+        .cas_txn(put_txn(key, b"newer", store.codec.to_revision(commit)))
         .await
         .unwrap();
     store.compact(latest.revision).await.unwrap();
@@ -876,7 +876,7 @@ async fn test_pending_history() {
         store
             .resolve_receipt(
                 store.db.transaction().unwrap(),
-                ReqKind::Cas,
+                RequestKind::Cas,
                 guard.seq(),
                 pending.state,
                 "committed request missing from req receipts",
@@ -890,7 +890,7 @@ async fn test_pending_history() {
         store
             .resolve_receipt(
                 store.db.transaction().unwrap(),
-                ReqKind::Cas,
+                RequestKind::Cas,
                 unused.seq(),
                 pending.state,
                 "committed request missing from req receipts",
@@ -917,7 +917,7 @@ async fn test_pending_delete_recreate() {
         store
             .resolve_receipt(
                 store.db.transaction().unwrap(),
-                ReqKind::Cas,
+                RequestKind::Cas,
                 guard.seq(),
                 pending.state,
                 "committed request missing from req receipts",
@@ -945,7 +945,7 @@ async fn test_pending_fence() {
         store
             .resolve_receipt(
                 store.db.transaction().unwrap(),
-                ReqKind::Cas,
+                RequestKind::Cas,
                 guard.seq(),
                 pending.state,
                 "committed request missing from req receipts",
@@ -966,7 +966,7 @@ async fn test_pending_fence() {
         .get_range(
             &RangeOption {
                 mode: StreamingMode::WantAll,
-                ..RangeOption::from(store.layout.c_range())
+                ..RangeOption::from(store.layout.change.range())
             },
             1,
             true,
@@ -991,7 +991,7 @@ async fn test_pending_fence_conflict() {
         store
             .resolve_receipt(
                 recovery,
-                ReqKind::Cas,
+                RequestKind::Cas,
                 guard.seq(),
                 pending.state,
                 "committed request missing from req receipts",
@@ -1002,7 +1002,7 @@ async fn test_pending_fence_conflict() {
     );
     let got = store.range(point_query(key)).await.unwrap();
     assert_eq!(got.kvs[0].value, Bytes::from_static(b"value"));
-    assert_eq!(got.kvs[0].mod_revision, store.codec.from_commit(commit));
+    assert_eq!(got.kvs[0].mod_revision, store.codec.to_revision(commit));
     assert_eq!(store.range(pods_query(true, 0)).await.unwrap().count, 1);
 }
 
@@ -1073,7 +1073,9 @@ async fn lease_record(store: &Store, id: i64) -> Option<LeaseRecord> {
         .transaction()
         .unwrap()
         .get(
-            &store.layout.pack_lease_key(store.codec.versionstamp(id)),
+            &store
+                .layout
+                .pack_lease_record_key(store.codec.versionstamp(id)),
             true,
         )
         .await
@@ -1092,7 +1094,7 @@ async fn lease_pending_reap(store: &Store, id: i64) -> bool {
         .get(
             &store
                 .layout
-                .pack_expiry_key(record.expire_at_ms, store.codec.versionstamp(id)),
+                .pack_lease_expire_key(record.expire_at_ms, store.codec.versionstamp(id)),
             true,
         )
         .await
@@ -1108,7 +1110,7 @@ async fn attachment_exists(store: &Store, id: i64, key: &[u8]) -> bool {
         .get(
             &store
                 .layout
-                .pack_attachment_key(store.codec.versionstamp(id), key),
+                .pack_lease_attachment_key(store.codec.versionstamp(id), key),
             true,
         )
         .await
@@ -1143,7 +1145,7 @@ async fn test_lease_grant() {
         tx.get(
             &store
                 .layout
-                .pack_expiry_key(record.expire_at_ms, store.codec.versionstamp(response.id),),
+                .pack_lease_expire_key(record.expire_at_ms, store.codec.versionstamp(response.id),),
             true,
         )
         .await
@@ -1168,7 +1170,7 @@ async fn test_lease_grant() {
     );
     assert_eq!(store.range(pods_query(true, 1)).await.unwrap().count, 0);
     assert!(
-        tx.get_range(&RangeOption::from(store.layout.c_range()), 1, true)
+        tx.get_range(&RangeOption::from(store.layout.change.range()), 1, true)
             .await
             .unwrap()
             .is_empty()
@@ -1345,7 +1347,7 @@ async fn test_lease_expiry_conflicts() {
         store
             .resolve_receipt(
                 store.db.transaction().unwrap(),
-                ReqKind::Cas,
+                RequestKind::Cas,
                 guard.seq(),
                 pending.state,
                 "committed request missing from req receipts",
@@ -1356,7 +1358,7 @@ async fn test_lease_expiry_conflicts() {
     );
     let history = store
         .range(RangeQuery {
-            revision: store.codec.from_commit(committed),
+            revision: store.codec.to_revision(committed),
             ..point_query(c)
         })
         .await
@@ -1468,14 +1470,14 @@ async fn test_lessor_shared_lease() {
             .get(
                 &store
                     .layout
-                    .pack_expiry_key(record.expire_at_ms, store.codec.versionstamp(id)),
+                    .pack_lease_expire_key(record.expire_at_ms, store.codec.versionstamp(id)),
                 true,
             )
             .await
             .unwrap()
             .is_none()
     );
-    let (mut begin, end) = store.layout.c_range();
+    let (mut begin, end) = store.layout.change.range();
     let mut puts = std::collections::BTreeMap::new();
     let mut deletes = std::collections::BTreeMap::new();
     loop {
@@ -1493,7 +1495,7 @@ async fn test_lessor_shared_lease() {
             .await
             .unwrap();
         for row in rows.iter() {
-            let (change, _): (CRecord, _) = bincode::serde::decode_from_slice(
+            let (change, _): (ChangeRecord, _) = bincode::serde::decode_from_slice(
                 row.value(),
                 bincode::config::standard().with_fixed_int_encoding(),
             )
@@ -1516,7 +1518,7 @@ async fn test_lessor_shared_lease() {
         assert!(puts.contains_key(&key));
         let value = store
             .range(RangeQuery {
-                revision: store.codec.from_commit(previous),
+                revision: store.codec.to_revision(previous),
                 ..point_query(&key)
             })
             .await
@@ -1558,7 +1560,7 @@ async fn test_pending_lease_grant() {
             store
                 .resolve_receipt(
                     store.db.transaction().unwrap(),
-                    ReqKind::Grant,
+                    RequestKind::Grant,
                     guard.seq(),
                     pending.state,
                     "committed grant missing from req receipts",
@@ -1568,7 +1570,7 @@ async fn test_pending_lease_grant() {
             Some(commit)
         );
     }
-    let id = store.codec.from_commit(commit);
+    let id = store.codec.to_revision(commit);
     let record = lease_record(&store, id).await.unwrap();
     assert_eq!(pending.result, 60);
     assert!(!record.expiring);
@@ -1581,7 +1583,7 @@ async fn test_pending_lease_grant() {
             .get(
                 &store
                     .layout
-                    .pack_req_key(ReqKind::Grant, store.member_id(), guard.seq()),
+                    .pack_req_key(RequestKind::Grant, store.member_id(), guard.seq()),
                 true,
             )
             .await
@@ -1599,7 +1601,7 @@ async fn test_pending_lease_expired() {
     let stamp = tx.get_versionstamp();
     tx.commit().await.unwrap();
     let commit = CommitVersion::from_vs10(stamp.await.unwrap().as_ref().try_into().unwrap());
-    let id = store.codec.from_commit(commit);
+    let id = store.codec.to_revision(commit);
     let key = b"/registry/pods/expired-grant";
     store.cas_txn(leased_put(key, b"v", 0, id)).await.unwrap();
     let record = lease_record(&store, id).await.unwrap();
@@ -1617,7 +1619,7 @@ async fn test_pending_lease_expired() {
             store
                 .resolve_receipt(
                     store.db.transaction().unwrap(),
-                    ReqKind::Grant,
+                    RequestKind::Grant,
                     guard.seq(),
                     pending.state,
                     "committed grant missing from req receipts",
@@ -1646,7 +1648,7 @@ async fn test_pending_lease_fence() {
         store
             .resolve_receipt(
                 store.db.transaction().unwrap(),
-                ReqKind::Grant,
+                RequestKind::Grant,
                 guard.seq(),
                 pending.state,
                 "committed grant missing from req receipts",
@@ -1664,7 +1666,7 @@ async fn test_pending_lease_fence() {
         store
             .resolve_receipt(
                 store.db.transaction().unwrap(),
-                ReqKind::Grant,
+                RequestKind::Grant,
                 unrelated_guard.seq(),
                 unrelated_pending.state,
                 "committed grant missing from req receipts",
@@ -1686,7 +1688,7 @@ async fn test_pending_lease_fence() {
         store
             .resolve_receipt(
                 store.db.transaction().unwrap(),
-                ReqKind::Grant,
+                RequestKind::Grant,
                 guard.seq(),
                 pending.state,
                 "committed grant missing from req receipts",
@@ -1699,7 +1701,11 @@ async fn test_pending_lease_fence() {
         .db
         .transaction()
         .unwrap()
-        .get_range(&RangeOption::from(store.layout.lease_range()), 1, true)
+        .get_range(
+            &RangeOption::from(store.layout.lease.subspace(&(LEASE_KEY_RECORD,)).range()),
+            1,
+            true,
+        )
         .await
         .unwrap();
     assert_eq!(rows.len(), 2);
@@ -1715,7 +1721,7 @@ async fn test_pending_lease_fence_conflict() {
     let probe = store.db.transaction().unwrap();
     assert_eq!(
         store
-            .find_receipt(&probe, ReqKind::Grant, guard.seq())
+            .find_receipt(&probe, RequestKind::Grant, guard.seq())
             .await
             .unwrap(),
         None
@@ -1725,7 +1731,7 @@ async fn test_pending_lease_fence_conflict() {
     let commit = CommitVersion::from_vs10(stamp.await.unwrap().as_ref().try_into().unwrap());
     let fence = store
         .layout
-        .pack_req_key(ReqKind::Grant, store.member_id(), guard.seq());
+        .pack_req_key(RequestKind::Grant, store.member_id(), guard.seq());
     probe
         .add_conflict_range(&fence, &continue_key(&fence), ConflictRangeType::Write)
         .unwrap();
@@ -1735,7 +1741,7 @@ async fn test_pending_lease_fence_conflict() {
         store
             .resolve_receipt(
                 error.on_error().await.unwrap(),
-                ReqKind::Grant,
+                RequestKind::Grant,
                 guard.seq(),
                 pending.state,
                 "committed grant missing from req receipts",
@@ -1744,7 +1750,7 @@ async fn test_pending_lease_fence_conflict() {
             .unwrap(),
         Some(commit)
     );
-    let id = store.codec.from_commit(commit);
+    let id = store.codec.to_revision(commit);
     let key = b"/registry/pods/recovered-grant";
     assert!(
         store
@@ -1774,7 +1780,7 @@ async fn test_req_receipt_reclaim() {
         .await
         .unwrap();
 
-    async fn receipt_count(store: &Store, kind: ReqKind, member_id: u64) -> usize {
+    async fn receipt_count(store: &Store, kind: RequestKind, member_id: u64) -> usize {
         let (_, begin) = store.layout.req_clear_range(kind, member_id, 0);
         let (_, end) = store.layout.req_clear_range(kind, member_id + 1, 0);
         store
@@ -1791,30 +1797,30 @@ async fn test_req_receipt_reclaim() {
             .len()
     }
 
-    assert_eq!(receipt_count(&store1, ReqKind::Grant, 1).await, 2);
-    assert_eq!(receipt_count(&store1, ReqKind::Cas, 1).await, 2);
+    assert_eq!(receipt_count(&store1, RequestKind::Grant, 1).await, 2);
+    assert_eq!(receipt_count(&store1, RequestKind::Cas, 1).await, 2);
     assert_eq!(store1.req_safe_seqs(), (0, 0));
     store1.clear_req_receipts(0, 0).await.unwrap();
-    assert_eq!(receipt_count(&store1, ReqKind::Grant, 1).await, 2);
-    assert_eq!(receipt_count(&store1, ReqKind::Cas, 1).await, 2);
+    assert_eq!(receipt_count(&store1, RequestKind::Grant, 1).await, 2);
+    assert_eq!(receipt_count(&store1, RequestKind::Cas, 1).await, 2);
 
     drop(inflight_cas_guard);
     assert_eq!(store1.req_safe_seqs(), (0, 2));
     store1.clear_req_receipts(0, 2).await.unwrap();
-    assert_eq!(receipt_count(&store1, ReqKind::Grant, 1).await, 2);
-    assert_eq!(receipt_count(&store1, ReqKind::Cas, 1).await, 0);
+    assert_eq!(receipt_count(&store1, RequestKind::Grant, 1).await, 2);
+    assert_eq!(receipt_count(&store1, RequestKind::Cas, 1).await, 0);
 
     std::mem::forget(inflight_grant_guard);
     let (orphan_cas_tx, orphan_cas_guard, _) =
         prepare_pending(&store1, &put_txn(b"/registry/pods/orphan-cas", b"v2", 0)).await;
     orphan_cas_tx.commit().await.unwrap();
     std::mem::forget(orphan_cas_guard);
-    assert_eq!(receipt_count(&store1, ReqKind::Cas, 1).await, 1);
+    assert_eq!(receipt_count(&store1, RequestKind::Cas, 1).await, 1);
 
     let backend = Backend::bootstrap(fdb(), cluster_id).await.unwrap();
     tokio::time::timeout(Duration::from_secs(10), async {
-        while receipt_count(&store1, ReqKind::Grant, 1).await > 0
-            || receipt_count(&store1, ReqKind::Cas, 1).await > 0
+        while receipt_count(&store1, RequestKind::Grant, 1).await > 0
+            || receipt_count(&store1, RequestKind::Cas, 1).await > 0
         {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
@@ -1847,8 +1853,8 @@ async fn test_req_receipt_reclaim() {
         .await
         .unwrap();
     tokio::time::timeout(Duration::from_secs(10), async {
-        while receipt_count(&store1, ReqKind::Grant, 2).await > 0
-            || receipt_count(&store1, ReqKind::Cas, 2).await > 0
+        while receipt_count(&store1, RequestKind::Grant, 2).await > 0
+            || receipt_count(&store1, RequestKind::Cas, 2).await > 0
         {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }

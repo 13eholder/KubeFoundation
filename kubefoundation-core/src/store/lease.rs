@@ -5,7 +5,9 @@ use foundationdb::options::{MutationType, StreamingMode};
 use foundationdb::{RangeOption, Transaction};
 
 use super::{CommitState, PendingCommit, SCAN_BATCH, Store, retry_commit, retry_write};
-use crate::{CommitVersion, Error, LRecord, LeaseRecord, MAX_ATTEMPTS, ReqKind, continue_key};
+use crate::{
+    CommitVersion, Error, LatestRecord, LeaseRecord, MAX_ATTEMPTS, RequestKind, continue_key,
+};
 
 pub(crate) struct LeasePage {
     pub(crate) leases: Vec<(i64, CommitVersion)>,
@@ -48,7 +50,7 @@ impl Store {
                                 .try_into()
                                 .expect("committed versionstamp contains 10 bytes"),
                         );
-                        return Ok((self.codec.from_commit(commit), pending.result));
+                        return Ok((self.codec.to_revision(commit), pending.result));
                     }
                     tx = committed.reset();
                 }
@@ -64,14 +66,14 @@ impl Store {
             if let Some(commit) = self
                 .resolve_receipt(
                     tx,
-                    ReqKind::Grant,
+                    RequestKind::Grant,
                     guard.seq(),
                     pending.state,
                     "committed grant missing from req receipts",
                 )
                 .await?
             {
-                return Ok((self.codec.from_commit(commit), pending.result));
+                return Ok((self.codec.to_revision(commit), pending.result));
             }
             if attempt == MAX_ATTEMPTS {
                 return Err(Error::Timeout);
@@ -92,18 +94,20 @@ impl Store {
         let expire_at_ms = now_ms()
             .checked_add(ttl_ms)
             .ok_or(Error::LeaseTtlTooLarge)?;
-        self.prepare_receipt(tx, ReqKind::Grant, seq)?;
+        self.prepare_receipt(tx, RequestKind::Grant, seq)?;
         let record = LeaseRecord {
             expire_at_ms,
             expiring: false,
         };
         tx.atomic_op(
-            &self.layout.pack_lease_versionstamped_key(),
+            &self.layout.pack_lease_record_versionstamped_key(),
             &record.encode(),
             MutationType::SetVersionstampedKey,
         );
         tx.atomic_op(
-            &self.layout.pack_expiry_versionstamped_key(expire_at_ms),
+            &self
+                .layout
+                .pack_lease_expire_versionstamped_key(expire_at_ms),
             &[],
             MutationType::SetVersionstampedKey,
         );
@@ -122,7 +126,9 @@ impl Store {
         }
         let raw = tx
             .get(
-                &self.layout.pack_lease_key(self.codec.versionstamp(id)),
+                &self
+                    .layout
+                    .pack_lease_record_key(self.codec.versionstamp(id)),
                 false,
             )
             .await?
@@ -138,7 +144,7 @@ impl Store {
         cursor: Option<&[u8]>,
         cutoff: i64,
     ) -> Result<LeasePage, Error> {
-        let (begin, end) = self.layout.expiry_range(cutoff);
+        let (begin, end) = self.layout.lease_expire_range(cutoff);
         let begin = cursor.unwrap_or(&begin);
         if begin >= end.as_slice() {
             return Ok(LeasePage {
@@ -173,7 +179,7 @@ impl Store {
         };
         let leases = rows
             .iter()
-            .map(|row| self.layout.unpack_expiry_key(row.key()))
+            .map(|row| self.layout.unpack_lease_expire_key(row.key()))
             .collect::<Result<_, _>>()?;
         Ok(LeasePage { leases, next })
     }
@@ -216,8 +222,8 @@ impl Store {
         commit: CommitVersion,
         cutoff: i64,
     ) -> Result<bool, Error> {
-        let lease_key = self.layout.pack_lease_key(commit);
-        let expiry_key = self.layout.pack_expiry_key(expire_at_ms, commit);
+        let lease_key = self.layout.pack_lease_record_key(commit);
+        let expiry_key = self.layout.pack_lease_expire_key(expire_at_ms, commit);
         let Some(raw) = tx.get(&lease_key, false).await? else {
             tx.clear(&expiry_key);
             return Ok(true);
@@ -235,7 +241,7 @@ impl Store {
             return Ok(false);
         }
         let key = {
-            let bounds = self.layout.attachment_range(commit);
+            let bounds = self.layout.lease_attachment_range(commit);
             let rows = tx
                 .get_range(
                     &RangeOption {
@@ -248,7 +254,7 @@ impl Store {
                 )
                 .await?;
             match rows.first() {
-                Some(row) => Some(self.layout.unpack_attachment_key(commit, row.key())?),
+                Some(row) => Some(self.layout.unpack_lease_attachment_key(commit, row.key())?),
                 None => None,
             }
         };
@@ -259,18 +265,18 @@ impl Store {
         };
 
         let current = tx
-            .get(&self.layout.pack_l_key(&key), false)
+            .get(&self.layout.pack_latest_key(&key), false)
             .await?
             .as_deref()
-            .map(LRecord::decode)
+            .map(LatestRecord::decode)
             .transpose()?;
         if let Some(record) = current
             && !record.tombstone
-            && record.lease == self.codec.from_commit(commit)
+            && record.lease == self.codec.to_revision(commit)
         {
             self.write_delete(tx, &key, &record)?;
         } else {
-            tx.clear(&self.layout.pack_attachment_key(commit, &key));
+            tx.clear(&self.layout.pack_lease_attachment_key(commit, &key));
         }
         Ok(false)
     }

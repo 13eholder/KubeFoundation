@@ -4,9 +4,10 @@ use foundationdb::{RangeOption, Transaction};
 use futures::{StreamExt, TryStreamExt, stream};
 
 use super::{SCAN_CONCURRENCY, Store, read_meta, read_value};
-use crate::layout::C_BUCKETS;
+use crate::layout::CHANGE_BUCKETS;
 use crate::{
-    CRecord, CommitVersion, Error, Event, EventType, KeyValue, Meta, OP_PUT, VHeader, c_bucket,
+    ChangeRecord, CommitVersion, Error, Event, EventType, KeyValue, Meta, OP_PUT, ValueHeader,
+    change_bucket,
 };
 
 const BUCKET_PAGE: usize = 16;
@@ -34,7 +35,7 @@ impl Store {
         self.db
             .read(|tx| async move {
                 let current = self.codec.rv_upper(tx.get_read_version().await?);
-                match read_meta(&tx, &self.layout, Meta::CompactRev, true).await {
+                match read_meta(&tx, &self.layout, Meta::CompactRevision, true).await {
                     Err(Error::Fdb(error)) => Err(error),
                     result => Ok(result.map(|compact| (current, compact))),
                 }
@@ -66,7 +67,7 @@ impl Store {
         filter: Option<(&[u8], &[u8])>,
     ) -> Result<WatchPage, Error> {
         let current = self.codec.rv_upper(tx.get_read_version().await?);
-        let compact = read_meta(tx, &self.layout, Meta::CompactRev, true).await?;
+        let compact = read_meta(tx, &self.layout, Meta::CompactRevision, true).await?;
         let target = target.min(current);
         let mut page = WatchPage {
             events: Vec::new(),
@@ -82,12 +83,12 @@ impl Store {
         }
         let point = filter
             .filter(|(_, end)| end.is_empty())
-            .map(|(key, _)| c_bucket(key));
-        let buckets = point.map_or(0..C_BUCKETS as i64, |bucket| bucket..bucket + 1);
+            .map(|(key, _)| change_bucket(key));
+        let buckets = point.map_or(0..CHANGE_BUCKETS as i64, |bucket| bucket..bucket + 1);
 
         let scans = stream::iter(buckets)
             .map(|bucket| async move {
-                let (begin, end) = self.layout.c_bucket_range(
+                let (begin, end) = self.layout.change_bucket_range(
                     bucket,
                     self.codec.versionstamp(start),
                     self.codec.versionstamp(target),
@@ -107,14 +108,15 @@ impl Store {
                 for row in batch.iter() {
                     let (_, commit) = self
                         .layout
-                        .unpack_c_key(row.key())
+                        .unpack_change_key(row.key())
                         .expect("stored C key is valid");
-                    let change = CRecord::decode(row.value()).expect("stored C record is valid");
+                    let change =
+                        ChangeRecord::decode(row.value()).expect("stored C record is valid");
                     rows.push((commit, change));
                 }
                 let frontier = if batch.more() {
                     self.codec
-                        .from_commit(rows.last().expect("nonempty C page with more").0)
+                        .to_revision(rows.last().expect("nonempty C page with more").0)
                 } else {
                     target
                 };
@@ -132,7 +134,7 @@ impl Store {
 
         let mut bytes = 0;
         for (commit, change) in changes {
-            let revision = self.codec.from_commit(commit);
+            let revision = self.codec.to_revision(commit);
             if revision > page.revision {
                 break;
             }
@@ -161,9 +163,9 @@ impl Store {
         &self,
         tx: &Transaction,
         commit: CommitVersion,
-        change: CRecord,
+        change: ChangeRecord,
     ) -> Result<Event, Error> {
-        let revision = self.codec.from_commit(commit);
+        let revision = self.codec.to_revision(commit);
         let current = async {
             if change.op == OP_PUT {
                 self.read_watch_value(tx, &change.key, commit).await
@@ -203,12 +205,12 @@ impl Store {
         commit: CommitVersion,
     ) -> Result<KeyValue, Error> {
         let raw = tx
-            .get(&self.layout.pack_v_key(key, commit, 0), true)
+            .get(&self.layout.pack_value_key(key, commit, 0), true)
             .await?
             .expect("Watch V header exists");
-        let header = VHeader::decode(&raw).expect("stored Watch V header is valid");
+        let header = ValueHeader::decode(&raw).expect("stored Watch V header is valid");
         let meta = header
-            .view(commit, self.codec.from_commit(commit))
+            .view(commit, self.codec.to_revision(commit))
             .expect("Watch value is not a tombstone");
         let value = read_value(
             tx,
