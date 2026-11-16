@@ -184,12 +184,8 @@ fn test_lease_record_bytes() {
     let record = LeaseRecord {
         expire_at_ms: 0x0102_0304_0506_0708,
         expiring: false,
-        req_id: [0xab; 16],
     };
-    let bytes = [
-        8, 7, 6, 5, 4, 3, 2, 1, 0, 0xab, 0xab, 0xab, 0xab, 0xab, 0xab, 0xab, 0xab, 0xab, 0xab,
-        0xab, 0xab, 0xab, 0xab, 0xab, 0xab,
-    ];
+    let bytes = [8, 7, 6, 5, 4, 3, 2, 1, 0];
     assert_eq!(record.encode(), bytes);
     assert_eq!(LeaseRecord::decode(&bytes).unwrap(), record);
     let expiring = LeaseRecord {
@@ -200,8 +196,8 @@ fn test_lease_record_bytes() {
     expiring_bytes[8] = 1;
     assert_eq!(expiring.encode(), expiring_bytes);
     assert_eq!(LeaseRecord::decode(&expiring.encode()).unwrap(), expiring);
-    assert!(LeaseRecord::decode(&bytes[..24]).is_err());
-    assert!(LeaseRecord::decode(&[0; 26]).is_err());
+    assert!(LeaseRecord::decode(&bytes[..8]).is_err());
+    assert!(LeaseRecord::decode(&[0; 10]).is_err());
     let mut invalid = bytes;
     invalid[8] = 2;
     assert!(LeaseRecord::decode(&invalid).is_err());

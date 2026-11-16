@@ -3,13 +3,12 @@ use foundationdb::options::StreamingMode;
 use foundationdb::{KeySelector, RangeOption, Transaction};
 use futures::{StreamExt, TryStreamExt, stream};
 
+use super::{SCAN_BATCH, SCAN_CONCURRENCY, Store, read_meta};
 use crate::{
     CHUNK_SIZE, CommitVersion, Error, KeyValue, KeyValueMeta, LRecord, Layout, Meta,
     REGISTRY_PREFIX, RangeQuery, RangeResult, RevisionCodec, VHeader, continue_key, decode_i64,
     resource_of,
 };
-
-use super::{SCAN_BATCH, SCAN_CONCURRENCY, Store, read_meta};
 
 /// 判断 key range形状为 [/prefix/resource/xxx,/prefix/resource/xxx0]
 pub fn fast_path_resource(query: &RangeQuery) -> Option<&str> {

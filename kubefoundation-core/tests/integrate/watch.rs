@@ -14,12 +14,11 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tonic::{Code, Request, Streaming};
 
-use crate::watcher::{StreamMsg, Watcher};
-use crate::{Backend, EventType, Store, WatchCreateRequest};
-
 use super::{
     delete_txn, fdb, leased_put, new_store, pods_query, put_txn, random_cluster, shared_store,
 };
+use crate::watcher::{StreamMsg, Watcher};
+use crate::{Backend, EventType, Store, WatchCreateRequest};
 
 struct Server {
     backend: Option<Backend>,

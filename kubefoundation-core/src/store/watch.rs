@@ -3,12 +3,11 @@ use foundationdb::options::StreamingMode;
 use foundationdb::{RangeOption, Transaction};
 use futures::{StreamExt, TryStreamExt, stream};
 
+use super::{SCAN_CONCURRENCY, Store, read_meta, read_value};
 use crate::layout::C_BUCKETS;
 use crate::{
     CRecord, CommitVersion, Error, Event, EventType, KeyValue, Meta, OP_PUT, VHeader, c_bucket,
 };
-
-use super::{SCAN_CONCURRENCY, Store, read_meta, read_value};
 
 const BUCKET_PAGE: usize = 16;
 const PAGE_BYTES: usize = 1024 * 1024;

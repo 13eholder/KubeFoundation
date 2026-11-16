@@ -9,21 +9,19 @@ use foundationdb::api::NetworkAutoStop;
 use foundationdb::options::StreamingMode;
 use foundationdb::{Database, RangeOption, Transaction};
 use futures::FutureExt;
-use tokio::join;
-
 use kubefoundation_proto::etcdserverpb::kv_server::Kv;
 use kubefoundation_proto::etcdserverpb::lease_server::Lease;
 use kubefoundation_proto::etcdserverpb::{LeaseGrantRequest, RangeRequest};
+use tokio::join;
 use tonic::{Code, Request};
 
+use super::{CommitState, PendingCommit, new_req_id, read_value};
 use crate::{
     Backend, CHUNK_SIZE, CRecord, CasTxn, CommitVersion, Compare, Error, Fdb,
     KEY_OUTSIDE_LEGAL_RANGE, LeaseRecord, LeaseService, Meta, Mutation, NOT_COMMITTED, OP_DELETE,
     OP_PUT, RangeQuery, Store, TxnOutcome, V_HEADER_LEN, continue_key, decode_i64, encode_u64,
     now_ms,
 };
-
-use super::{CommitState, PendingCommit, new_req_id, read_value};
 
 const CLUSTER_FILE: &str = "../var/fdb.cluster";
 
@@ -1050,9 +1048,9 @@ async fn lease_record(store: &Store, id: i64) -> Option<LeaseRecord> {
 }
 
 async fn lease_pending_reap(store: &Store, id: i64) -> bool {
-    let record = lease_record(store, id)
-        .await
-        .expect("granted lease retained");
+    let Some(record) = lease_record(store, id).await else {
+        return false;
+    };
     store
         .db
         .transaction()
@@ -1305,7 +1303,7 @@ async fn test_lease_expiry_conflicts() {
         .reap_lease(record.expire_at_ms, commit, cutoff)
         .await
         .unwrap();
-    assert!(lease_record(&store, id).await.unwrap().expiring);
+    assert!(lease_record(&store, id).await.is_none());
     assert!(!lease_pending_reap(&store, id).await);
     assert_eq!(
         store.range(point_query(a)).await.unwrap().kvs[0].lease,
@@ -1537,19 +1535,24 @@ async fn test_pending_lease_grant() {
     }
     let id = store.codec.from_commit(commit);
     let record = lease_record(&store, id).await.unwrap();
-    assert_eq!(record.req_id, req_id);
     assert_eq!(pending.result, 60);
     assert!(!record.expiring);
     assert!(lease_pending_reap(&store, id).await);
-    assert!(
+    assert_eq!(
         store
             .db
             .transaction()
             .unwrap()
-            .get(&store.layout.pack_grant_fence_key(&req_id), true)
+            .get(
+                &store
+                    .layout
+                    .pack_grant_receipt_key(store.member_id(), &req_id),
+                true,
+            )
             .await
             .unwrap()
-            .is_none()
+            .map(|raw| raw.to_vec()),
+        Some(commit.as_vs10().to_vec())
     );
 }
 
@@ -1572,11 +1575,7 @@ async fn test_pending_lease_expired() {
         .unwrap();
     assert_eq!(store.range(point_query(key)).await.unwrap().count, 0);
     assert!(!lease_pending_reap(&store, id).await);
-    let tombstone = lease_record(&store, id).await.unwrap();
-    assert!(tombstone.expiring);
-    assert_eq!(tombstone.req_id, req_id);
-    drop(store);
-    let store = shared_store(cluster_id).await;
+    assert!(lease_record(&store, id).await.is_none());
     for state in [CommitState::Unknown, CommitState::Committed] {
         pending.state = state;
         assert_eq!(
@@ -1660,16 +1659,15 @@ async fn test_pending_lease_fence_conflict() {
     let (old, req_id, pending) = prepare_pending_grant(&store, 60).await;
     let probe = store.db.transaction().unwrap();
     assert_eq!(
-        store
-            .find_grant_commit(&probe, &req_id, pending.read_version)
-            .await
-            .unwrap(),
+        store.find_grant_commit(&probe, &req_id).await.unwrap(),
         None
     );
     let stamp = old.get_versionstamp();
     old.commit().await.unwrap();
     let commit = CommitVersion::from_vs10(stamp.await.unwrap().as_ref().try_into().unwrap());
-    let fence = store.layout.pack_grant_fence_key(&req_id);
+    let fence = store
+        .layout
+        .pack_grant_receipt_key(store.member_id(), &req_id);
     probe
         .add_conflict_range(&fence, &continue_key(&fence), ConflictRangeType::Write)
         .unwrap();
@@ -1695,6 +1693,65 @@ async fn test_pending_lease_fence_conflict() {
         store.range(point_query(key)).await.unwrap().kvs[0].lease,
         id
     );
+}
+
+#[tokio::test]
+async fn test_grant_receipt_reclaim() {
+    let cluster_id = random_cluster();
+    let store1 = shared_store(cluster_id).await;
+    let (orphan_tx, orphan_req, _) = prepare_pending_grant(&store1, 60).await;
+    orphan_tx.commit().await.unwrap();
+    store1.grant_lease(60).await.unwrap();
+    async fn receipt_count(store: &Store, member_id: u64) -> usize {
+        let (begin, _) = store.layout.stale_grant_receipt_range(member_id);
+        let (_, end) = store.layout.stale_grant_receipt_range(member_id + 1);
+        store
+            .db
+            .transaction()
+            .unwrap()
+            .get_range(
+                &RangeOption::from((begin.as_slice(), end.as_slice())),
+                1,
+                true,
+            )
+            .await
+            .unwrap()
+            .len()
+    }
+    assert_eq!(receipt_count(&store1, 1).await, 2);
+    store1.clear_retired_grants().await.unwrap();
+    assert_eq!(receipt_count(&store1, 1).await, 1);
+    assert!(
+        store1
+            .db
+            .transaction()
+            .unwrap()
+            .get(&store1.layout.pack_grant_receipt_key(1, &orphan_req), true)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    let backend = Backend::bootstrap(fdb(), cluster_id).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while receipt_count(&store1, 1).await > 0 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap();
+    backend
+        .lease_service()
+        .lease_grant(Request::new(LeaseGrantRequest { ttl: 60, id: 0 }))
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while receipt_count(&store1, 2).await > 0 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap();
+    backend.shutdown().await.unwrap();
 }
 
 #[tokio::test]

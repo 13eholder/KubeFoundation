@@ -10,8 +10,8 @@ const COMMIT_VERSION_LEN: usize = 10;
 pub struct CommitVersion([u8; COMMIT_VERSION_LEN]);
 
 impl CommitVersion {
-    pub const ZERO: Self = Self([0; COMMIT_VERSION_LEN]);
     pub const PLACEHOLDER: Self = Self([0xFF; COMMIT_VERSION_LEN]);
+    pub const ZERO: Self = Self([0; COMMIT_VERSION_LEN]);
 
     pub fn from_vs10(vs: &[u8; COMMIT_VERSION_LEN]) -> Self {
         Self(*vs)

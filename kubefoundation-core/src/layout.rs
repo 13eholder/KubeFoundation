@@ -23,7 +23,7 @@ pub const OP_PUT: u8 = 1;
 pub(crate) const OP_DELETE: u8 = 2;
 
 pub(crate) const REGISTRY_PREFIX: &[u8] = b"/registry/";
-pub(crate) const SCHEMA_VERSION: u64 = 4;
+pub(crate) const SCHEMA_VERSION: u64 = 5;
 
 pub(crate) const C_BUCKETS: u32 = 128;
 
@@ -272,8 +272,19 @@ impl Layout {
         ))
     }
 
-    pub(crate) fn pack_grant_fence_key(&self, req_id: &[u8; REQ_ID_LEN]) -> Vec<u8> {
-        self.lease.pack(&(4i64, req_id.as_slice()))
+    pub(crate) fn pack_grant_receipt_key(
+        &self,
+        member_id: u64,
+        req_id: &[u8; REQ_ID_LEN],
+    ) -> Vec<u8> {
+        self.lease.pack(&(5i64, member_id, req_id.as_slice()))
+    }
+
+    pub(crate) fn stale_grant_receipt_range(&self, current_member_id: u64) -> (Vec<u8>, Vec<u8>) {
+        (
+            self.lease.subspace(&(5i64,)).range().0,
+            self.lease.pack(&(5i64, current_member_id)),
+        )
     }
 
     pub fn pack_expiry_key(&self, expire_at_ms: i64, commit: CommitVersion) -> Vec<u8> {
@@ -477,19 +488,18 @@ pub struct KeyValueMeta {
 pub struct LeaseRecord {
     pub expire_at_ms: i64,
     pub expiring: bool,
-    pub req_id: [u8; REQ_ID_LEN],
 }
 
 impl LeaseRecord {
-    pub fn encode(&self) -> [u8; 25] {
-        let mut bytes = [0; 25];
+    pub fn encode(&self) -> [u8; 9] {
+        let mut bytes = [0; 9];
         bincode::serde::encode_into_slice(self, &mut bytes, VALUE_CODEC)
-            .expect("lease record fits 25 bytes");
+            .expect("lease record fits 9 bytes");
         bytes
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self, Error> {
-        if bytes.len() != 25 {
+        if bytes.len() != 9 {
             return Err(Error::data_loss("bad lease record length", &[]));
         }
         bincode::serde::decode_from_slice(bytes, VALUE_CODEC)

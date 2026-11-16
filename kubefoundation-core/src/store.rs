@@ -8,14 +8,15 @@ mod watch;
 #[path = "../tests/integrate/fdb.rs"]
 mod fdb_tests;
 
-pub(crate) use lease::now_ms;
-pub use range::fast_path_resource;
-use range::read_value;
-pub(crate) use watch::{WatchPage, matches_key};
+use std::sync::Mutex;
 
 use foundationdb::tuple::Subspace;
 use foundationdb::{FdbError, Transaction, TransactionCommitError};
+pub(crate) use lease::now_ms;
+pub use range::fast_path_resource;
+use range::read_value;
 use tokio::sync::Notify;
+pub(crate) use watch::{WatchPage, matches_key};
 
 use crate::{
     Error, Fdb, Layout, MAX_ATTEMPTS, Meta, RevisionCodec, SCHEMA_VERSION, decode_i64, encode_i64,
@@ -32,6 +33,7 @@ pub(crate) struct Store {
     layout: Layout,
     codec: RevisionCodec,
     pub(crate) changes: Notify,
+    retired_grants: Mutex<Vec<[u8; 16]>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -73,6 +75,7 @@ impl Store {
                         layout,
                         codec: RevisionCodec::new(base),
                         changes: Notify::new(),
+                        retired_grants: Mutex::new(Vec::new()),
                     });
                 }
                 Err(error) => tx = retry_commit(error, attempt).await?,
@@ -134,6 +137,31 @@ impl Store {
 
     pub(crate) fn cluster_id(&self) -> u64 {
         self.cluster_id
+    }
+
+    pub(crate) fn retire_grant_receipt(&self, req_id: [u8; 16]) {
+        self.retired_grants
+            .lock()
+            .expect("retired grants mutex poisoned")
+            .push(req_id);
+    }
+
+    pub(crate) fn take_retired_grants(&self, limit: usize) -> Vec<[u8; 16]> {
+        let mut queue = self
+            .retired_grants
+            .lock()
+            .expect("retired grants mutex poisoned");
+        let count = queue.len().min(limit);
+        queue.drain(..count).collect()
+    }
+
+    pub(crate) fn requeue_retired_grants(&self, mut batch: Vec<[u8; 16]>) {
+        let mut queue = self
+            .retired_grants
+            .lock()
+            .expect("retired grants mutex poisoned");
+        batch.append(&mut *queue);
+        *queue = batch;
     }
 }
 

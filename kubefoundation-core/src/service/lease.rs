@@ -8,9 +8,8 @@ use kubefoundation_proto::etcdserverpb::{
 };
 use tonic::{Request, Response, Status, Streaming};
 
-use crate::{Error, Store};
-
 use super::header;
+use crate::{Error, Store};
 
 pub struct LeaseService {
     store: Arc<Store>,
@@ -24,6 +23,8 @@ impl LeaseService {
 
 #[tonic::async_trait]
 impl Lease for LeaseService {
+    type LeaseKeepAliveStream = futures::stream::Empty<Result<LeaseKeepAliveResponse, Status>>;
+
     async fn lease_grant(
         &self,
         request: Request<LeaseGrantRequest>,
@@ -47,8 +48,6 @@ impl Lease for LeaseService {
     ) -> Result<Response<LeaseRevokeResponse>, Status> {
         Err(Error::Unsupported("LeaseRevoke is not supported").into())
     }
-
-    type LeaseKeepAliveStream = futures::stream::Empty<Result<LeaseKeepAliveResponse, Status>>;
 
     async fn lease_keep_alive(
         &self,

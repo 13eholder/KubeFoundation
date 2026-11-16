@@ -1,11 +1,10 @@
 use foundationdb::Transaction;
 use foundationdb::options::ConflictRangeType;
 
-use crate::{Error, MAX_ATTEMPTS, Meta, continue_key, encode_i64};
-
 use super::{
     CommitState, PendingCommit, Store, read_meta, retry_commit, retry_recovery, retry_write,
 };
+use crate::{Error, MAX_ATTEMPTS, Meta, continue_key, encode_i64};
 
 impl Store {
     pub(crate) async fn compact(&self, revision: i64) -> Result<i64, Error> {

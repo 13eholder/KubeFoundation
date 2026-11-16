@@ -14,9 +14,8 @@ use kubefoundation_proto::etcdserverpb::{
 use tonic::codegen::async_trait;
 use tonic::{Request, Response, Status};
 
-use crate::{CasTxn, Compare, Error, Mutation, RangeQuery, Store, continue_key};
-
 use super::header;
+use crate::{CasTxn, Compare, Error, Mutation, RangeQuery, Store, continue_key};
 
 pub struct KvService {
     store: Arc<Store>,

@@ -8,9 +8,8 @@ use kubefoundation_proto::etcdserverpb::{
 };
 use tonic::{Request, Response, Status};
 
-use crate::Store;
-
 use super::header;
+use crate::Store;
 
 pub struct MaintenanceService {
     store: Arc<Store>,
@@ -24,6 +23,8 @@ impl MaintenanceService {
 
 #[tonic::async_trait]
 impl Maintenance for MaintenanceService {
+    type SnapshotStream = futures::stream::Empty<Result<SnapshotResponse, Status>>;
+
     async fn status(&self, _: Request<StatusRequest>) -> Result<Response<StatusResponse>, Status> {
         let (revision, size) = self.store.storage_status().await?;
         let mut header = header(self.store.cluster_id(), self.store.member_id(), revision);
@@ -55,8 +56,6 @@ impl Maintenance for MaintenanceService {
     async fn hash_kv(&self, _: Request<HashKvRequest>) -> Result<Response<HashKvResponse>, Status> {
         Err(Status::unimplemented("HashKV is not supported"))
     }
-
-    type SnapshotStream = futures::stream::Empty<Result<SnapshotResponse, Status>>;
 
     async fn snapshot(
         &self,
