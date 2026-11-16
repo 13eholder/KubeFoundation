@@ -14,7 +14,7 @@ pub struct Backend {
     stop: watch::Sender<bool>,
     lessor: Option<JoinHandle<Result<(), Error>>>,
     watcher: Arc<Watcher>,
-    tailer: Option<JoinHandle<Result<(), Error>>>,
+    watch_tailer: Option<JoinHandle<Result<(), Error>>>,
 }
 
 impl Backend {
@@ -42,7 +42,7 @@ impl Backend {
             stop,
             lessor: Some(lessor),
             watcher,
-            tailer: Some(tailer),
+            watch_tailer: Some(tailer),
         })
     }
 
@@ -72,8 +72,8 @@ impl Backend {
                 self.lessor.take();
                 result
             },
-            result = self.tailer.as_mut().expect("tailer already joined") => {
-                self.tailer.take();
+            result = self.watch_tailer.as_mut().expect("tailer already joined") => {
+                self.watch_tailer.take();
                 result
             },
         };
@@ -86,8 +86,10 @@ impl Backend {
 
     pub async fn shutdown(mut self) -> Result<(), Error> {
         self.request_shutdown();
-        let (lessor, tailer) =
-            tokio::join!(join_task(self.lessor.take()), join_task(self.tailer.take()),);
+        let (lessor, tailer) = tokio::join!(
+            join_task(self.lessor.take()),
+            join_task(self.watch_tailer.take()),
+        );
         lessor.and(tailer)
     }
 }
@@ -98,7 +100,7 @@ impl Drop for Backend {
         if let Some(task) = self.lessor.take() {
             task.abort();
         }
-        if let Some(task) = self.tailer.take() {
+        if let Some(task) = self.watch_tailer.take() {
             task.abort();
         }
     }

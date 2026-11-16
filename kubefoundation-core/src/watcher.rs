@@ -44,6 +44,7 @@ fn event_bytes(event: &Event) -> usize {
 
 struct Entry {
     revision: i64,
+    size: usize,
     event: Arc<Event>,
 }
 /// 固定字节容量的服务端事件缓存
@@ -56,6 +57,7 @@ struct WatchCache {
     head: i64,
     bytes: usize,
     budget: usize,
+    /// syncing watcher的可见性水位,低于compacted的watch entry被丢弃
     compacted: i64,
 }
 
@@ -203,20 +205,24 @@ impl Watcher {
         let cache = &mut inner.cache;
         let revision = page.revision;
         for event in page.events {
-            cache.bytes += event_bytes(&event);
+            let size = event_bytes(&event);
+            cache.bytes += size;
             cache.seq += 1;
             cache.entries.push_back(Entry {
                 revision,
+                size,
                 event: Arc::new(event),
             });
         }
-        while cache.bytes > cache.budget {
-            let old = cache
-                .entries
-                .pop_front()
-                .expect("cache over budget while empty");
-            cache.bytes -= event_bytes(&old.event);
-            cache.compacted = old.revision;
+
+        if cache.bytes > cache.budget {
+            let low_water = cache.budget - cache.budget / 8;
+            while cache.bytes > low_water {
+                if let Some(entry) = cache.entries.pop_front() {
+                    cache.bytes -= entry.size;
+                    cache.compacted = entry.revision;
+                }
+            }
         }
         cache.head = revision;
         drop(inner);
