@@ -1,24 +1,20 @@
 use bytes::Bytes;
-use foundationdb::options::{ConflictRangeType, MutationType, StreamingMode};
-use foundationdb::{RangeOption, Transaction};
+use foundationdb::Transaction;
+use foundationdb::options::MutationType;
 
-use super::{
-    CommitState, PendingCommit, Store, new_req_id, read_value, retry_commit, retry_recovery,
-    retry_write,
-};
+use super::{CommitState, PendingCommit, Store, read_value, retry_commit, retry_write};
 use crate::{
     CHUNK_SIZE, CRecord, CasTxn, CommitVersion, Compare, Error, KeyValue, LRecord, MAX_ATTEMPTS,
-    Mutation, OP_DELETE, OP_PUT, TxnOutcome, VHeader, c_bucket, continue_key, encode_i64,
-    resource_of,
+    Mutation, OP_DELETE, OP_PUT, ReqKind, TxnOutcome, VHeader, c_bucket, encode_i64, resource_of,
 };
 
 impl Store {
     pub(crate) async fn cas_txn(&self, txn: CasTxn) -> Result<TxnOutcome, Error> {
-        let req_id = new_req_id();
+        let guard = self.cas_seq.acquire();
         let mut tx = self.db.transaction()?;
 
         for attempt in 1..=MAX_ATTEMPTS {
-            let (read_version, result, wrote) = match self.prepare_cas(&tx, &txn, &req_id).await {
+            let (result, wrote) = match self.prepare_cas(&tx, &txn, guard.seq()).await {
                 Ok(prepared) => prepared,
                 Err(error) => {
                     tx = retry_write(tx, error, attempt).await?;
@@ -30,7 +26,6 @@ impl Store {
             }
 
             let mut pending = PendingCommit {
-                read_version,
                 result,
                 state: CommitState::Unknown,
             };
@@ -61,7 +56,13 @@ impl Store {
             }
 
             if let Some(commit) = self
-                .resolve_pending(tx, &txn.key, &req_id, &pending)
+                .resolve_receipt(
+                    tx,
+                    ReqKind::Cas,
+                    guard.seq(),
+                    pending.state,
+                    "committed request missing from req receipts",
+                )
                 .await?
             {
                 pending.result.revision = self.codec.from_commit(commit);
@@ -80,8 +81,8 @@ impl Store {
         &self,
         tx: &Transaction,
         txn: &CasTxn,
-        req_id: &[u8; 16],
-    ) -> Result<(i64, TxnOutcome, bool), Error> {
+        seq: u64,
+    ) -> Result<(TxnOutcome, bool), Error> {
         let rv = tx.get_read_version().await?;
         let latest = tx
             .get(&self.layout.pack_l_key(&txn.key), false)
@@ -129,100 +130,25 @@ impl Store {
                     lease: visible.lease,
                 });
             }
-            return Ok((rv, outcome, false));
+            return Ok((outcome, false));
         }
 
         match &txn.then {
             Mutation::Delete => {
                 let Some(record) = live else {
-                    return Ok((rv, outcome, false));
+                    return Ok((outcome, false));
                 };
-                self.write_delete(tx, &txn.key, req_id, record)?;
+                self.prepare_receipt(tx, ReqKind::Cas, seq)?;
+                self.write_delete(tx, &txn.key, record)?;
                 outcome.deleted = 1;
             }
             Mutation::Put { value, lease } => {
                 self.check_lease(tx, *lease).await?;
-                self.write_put(tx, &txn.key, value, *lease, req_id, latest.as_ref())?;
+                self.prepare_receipt(tx, ReqKind::Cas, seq)?;
+                self.write_put(tx, &txn.key, value, *lease, latest.as_ref())?;
             }
         }
-        Ok((rv, outcome, true))
-    }
-
-    async fn find_commit(
-        &self,
-        tx: &Transaction,
-        key: &[u8],
-        req_id: &[u8; 16],
-        read_version: i64,
-    ) -> Result<Option<CommitVersion>, Error> {
-        if let Some(raw) = tx.get(&self.layout.pack_l_key(key), false).await? {
-            let record = LRecord::decode(&raw)?;
-            if record.req_id == *req_id {
-                return Ok(Some(record.mod_commit));
-            }
-        }
-
-        let after = self.codec.versionstamp(self.codec.rv_upper(read_version));
-        let mut begin = self.layout.v_version_range(key, after).1;
-        let end = self.layout.v_range(key).1;
-        loop {
-            let rows = tx
-                .get_range(
-                    &RangeOption {
-                        limit: Some(1),
-                        mode: StreamingMode::WantAll,
-                        ..RangeOption::from((begin.as_slice(), end.as_slice()))
-                    },
-                    1,
-                    true,
-                )
-                .await?;
-            let Some(row) = rows.first() else {
-                return Ok(None);
-            };
-            let (stored_key, commit, chunk) = self.layout.unpack_v_key(row.key())?;
-            if stored_key.as_ref() != key || chunk != 0 {
-                return Err(Error::data_loss("missing recovery version header", key));
-            }
-            if VHeader::decode(row.value())?.req_id == *req_id {
-                return Ok(Some(commit));
-            }
-            begin = self.layout.v_version_range(key, commit).1;
-        }
-    }
-
-    pub(super) async fn resolve_pending(
-        &self,
-        mut tx: Transaction,
-        key: &[u8],
-        req_id: &[u8; 16],
-        pending: &PendingCommit<TxnOutcome>,
-    ) -> Result<Option<CommitVersion>, Error> {
-        loop {
-            match self
-                .find_commit(&tx, key, req_id, pending.read_version)
-                .await
-            {
-                Ok(Some(commit)) => return Ok(Some(commit)),
-                Err(error) => {
-                    tx = retry_recovery(tx, error).await?;
-                    continue;
-                }
-                Ok(None) => {}
-            }
-            match pending.state {
-                CommitState::Committed => panic!("committed request missing from history"),
-                CommitState::Unknown => {}
-            }
-            let l_key = self.layout.pack_l_key(key);
-            tx.add_conflict_range(&l_key, &continue_key(&l_key), ConflictRangeType::Write)?;
-            match tx.commit().await {
-                Ok(_) => return Ok(None),
-                Err(error) => {
-                    tx = error.on_error().await?;
-                }
-            }
-        }
+        Ok((outcome, true))
     }
 
     fn write_put(
@@ -231,7 +157,6 @@ impl Store {
         key: &Bytes,
         value: &Bytes,
         lease: i64,
-        req_id: &[u8; 16],
         old: Option<&LRecord>,
     ) -> Result<(), Error> {
         let create = old.is_none_or(|o| o.tombstone);
@@ -258,7 +183,6 @@ impl Store {
             create_rev,
             version,
             lease,
-            req_id: *req_id,
         };
 
         self.write_chunks(tx, key, value, &header);
@@ -270,7 +194,6 @@ impl Store {
             create_rev,
             version,
             lease,
-            req_id: *req_id,
             raw_len: value.len() as u32,
         };
 
@@ -310,11 +233,9 @@ impl Store {
         &self,
         tx: &Transaction,
         key: &Bytes,
-        req_id: &[u8; 16],
         old: &LRecord,
     ) -> Result<(), Error> {
-        let mut header = VHeader::tombstone();
-        header.req_id = *req_id;
+        let header = VHeader::tombstone();
         self.write_chunks(tx, key, &[], &header);
         let record = LRecord {
             tombstone: true,
@@ -323,7 +244,6 @@ impl Store {
             create_rev: 0,
             version: 0,
             lease: 0,
-            req_id: *req_id,
             raw_len: 0,
         };
         let change = CRecord {

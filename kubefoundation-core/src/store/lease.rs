@@ -1,14 +1,11 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
-use foundationdb::options::{ConflictRangeType, MutationType, StreamingMode};
+use foundationdb::options::{MutationType, StreamingMode};
 use foundationdb::{RangeOption, Transaction};
 
-use super::{
-    CommitState, PendingCommit, SCAN_BATCH, Store, new_req_id, retry_commit, retry_recovery,
-    retry_write,
-};
-use crate::{CommitVersion, Error, LRecord, LeaseRecord, MAX_ATTEMPTS, continue_key};
+use super::{CommitState, PendingCommit, SCAN_BATCH, Store, retry_commit, retry_write};
+use crate::{CommitVersion, Error, LRecord, LeaseRecord, MAX_ATTEMPTS, ReqKind, continue_key};
 
 pub(crate) struct LeasePage {
     pub(crate) leases: Vec<(i64, CommitVersion)>,
@@ -24,31 +21,16 @@ pub(crate) fn now_ms() -> i64 {
         .expect("Unix milliseconds fit i64")
 }
 
-struct GrantReceiptGuard<'a> {
-    store: &'a Store,
-    req_id: [u8; 16],
-}
-
-impl Drop for GrantReceiptGuard<'_> {
-    fn drop(&mut self) {
-        self.store.retire_grant_receipt(self.req_id);
-    }
-}
-
 impl Store {
     pub(crate) async fn grant_lease(&self, ttl: i64) -> Result<(i64, i64), Error> {
         if ttl > 9_000_000_000 {
             return Err(Error::LeaseTtlTooLarge);
         }
         let ttl = ttl.max(5);
-        let req_id = new_req_id();
-        let _receipt_guard = GrantReceiptGuard {
-            store: self,
-            req_id,
-        };
+        let guard = self.grant_seq.acquire();
         let mut tx = self.db.transaction()?;
         for attempt in 1..=MAX_ATTEMPTS {
-            let mut pending = match self.prepare_grant(&tx, ttl, &req_id).await {
+            let mut pending = match self.prepare_grant(&tx, ttl, guard.seq()).await {
                 Ok(pending) => pending,
                 Err(error) => {
                     tx = retry_write(tx, error, attempt).await?;
@@ -79,7 +61,16 @@ impl Store {
                 }
                 Err(error) => return Err((*error).into()),
             }
-            if let Some(commit) = self.resolve_grant(tx, &req_id, &pending).await? {
+            if let Some(commit) = self
+                .resolve_receipt(
+                    tx,
+                    ReqKind::Grant,
+                    guard.seq(),
+                    pending.state,
+                    "committed grant missing from req receipts",
+                )
+                .await?
+            {
                 return Ok((self.codec.from_commit(commit), pending.result));
             }
             if attempt == MAX_ATTEMPTS {
@@ -94,26 +85,14 @@ impl Store {
         &self,
         tx: &Transaction,
         ttl: i64,
-        req_id: &[u8; 16],
+        seq: u64,
     ) -> Result<PendingCommit<i64>, Error> {
-        let read_version = tx.get_read_version().await?;
+        tx.get_read_version().await?;
         let ttl_ms = ttl.checked_mul(1000).ok_or(Error::LeaseTtlTooLarge)?;
         let expire_at_ms = now_ms()
             .checked_add(ttl_ms)
             .ok_or(Error::LeaseTtlTooLarge)?;
-        let receipt_key = self.layout.pack_grant_receipt_key(self.member_id, req_id);
-        tx.add_conflict_range(
-            &receipt_key,
-            &continue_key(&receipt_key),
-            ConflictRangeType::Read,
-        )?;
-        let mut receipt_param = [0xFFu8; 14];
-        receipt_param[10..14].copy_from_slice(&0u32.to_le_bytes());
-        tx.atomic_op(
-            &receipt_key,
-            &receipt_param,
-            MutationType::SetVersionstampedValue,
-        );
+        self.prepare_receipt(tx, ReqKind::Grant, seq)?;
         let record = LeaseRecord {
             expire_at_ms,
             expiring: false,
@@ -129,58 +108,9 @@ impl Store {
             MutationType::SetVersionstampedKey,
         );
         Ok(PendingCommit {
-            read_version,
             result: ttl,
             state: CommitState::Unknown,
         })
-    }
-
-    pub(super) async fn find_grant_commit(
-        &self,
-        tx: &Transaction,
-        req_id: &[u8; 16],
-    ) -> Result<Option<CommitVersion>, Error> {
-        let key = self.layout.pack_grant_receipt_key(self.member_id, req_id);
-        let Some(raw) = tx.get(&key, false).await? else {
-            return Ok(None);
-        };
-        let vs10: [u8; 10] = raw
-            .as_ref()
-            .try_into()
-            .map_err(|_| Error::data_loss("bad grant receipt length", &key))?;
-        Ok(Some(CommitVersion::from_vs10(&vs10)))
-    }
-
-    pub(super) async fn resolve_grant(
-        &self,
-        mut tx: Transaction,
-        req_id: &[u8; 16],
-        pending: &PendingCommit<i64>,
-    ) -> Result<Option<CommitVersion>, Error> {
-        loop {
-            match self.find_grant_commit(&tx, req_id).await {
-                Ok(Some(commit)) => return Ok(Some(commit)),
-                Ok(None) => {}
-                Err(error) => {
-                    tx = retry_recovery(tx, error).await?;
-                    continue;
-                }
-            }
-            match pending.state {
-                CommitState::Committed => panic!("committed grant missing from lease receipts"),
-                CommitState::Unknown => {}
-            }
-            let receipt_key = self.layout.pack_grant_receipt_key(self.member_id, req_id);
-            tx.add_conflict_range(
-                &receipt_key,
-                &continue_key(&receipt_key),
-                ConflictRangeType::Write,
-            )?;
-            match tx.commit().await {
-                Ok(_) => return Ok(None),
-                Err(error) => tx = error.on_error().await?,
-            }
-        }
     }
 
     pub(super) async fn check_lease(&self, tx: &Transaction, id: i64) -> Result<(), Error> {
@@ -255,13 +185,9 @@ impl Store {
         cutoff: i64,
     ) -> Result<(), Error> {
         for _ in 0..SCAN_BATCH {
-            let req_id = new_req_id();
             let mut tx = self.db.transaction()?;
             for attempt in 1..=MAX_ATTEMPTS {
-                let done = match self
-                    .prepare_reap(&tx, expire_at_ms, commit, cutoff, &req_id)
-                    .await
-                {
+                let done = match self.prepare_reap(&tx, expire_at_ms, commit, cutoff).await {
                     Ok(done) => done,
                     Err(error) => {
                         tx = retry_write(tx, error, attempt).await?;
@@ -289,7 +215,6 @@ impl Store {
         expire_at_ms: i64,
         commit: CommitVersion,
         cutoff: i64,
-        req_id: &[u8; 16],
     ) -> Result<bool, Error> {
         let lease_key = self.layout.pack_lease_key(commit);
         let expiry_key = self.layout.pack_expiry_key(expire_at_ms, commit);
@@ -343,48 +268,10 @@ impl Store {
             && !record.tombstone
             && record.lease == self.codec.from_commit(commit)
         {
-            self.write_delete(tx, &key, req_id, &record)?;
+            self.write_delete(tx, &key, &record)?;
         } else {
             tx.clear(&self.layout.pack_attachment_key(commit, &key));
         }
         Ok(false)
-    }
-
-    pub(crate) async fn clear_retired_grants(&self) -> Result<(), Error> {
-        loop {
-            let batch = self.take_retired_grants(SCAN_BATCH);
-            if batch.is_empty() {
-                return Ok(());
-            }
-            let mut tx = self.db.transaction()?;
-            for attempt in 1..=MAX_ATTEMPTS {
-                for req_id in &batch {
-                    tx.clear(&self.layout.pack_grant_receipt_key(self.member_id, req_id));
-                }
-                match tx.commit().await {
-                    Ok(_) => break,
-                    Err(error) => match retry_commit(error, attempt).await {
-                        Ok(next) => tx = next,
-                        Err(err) => {
-                            self.requeue_retired_grants(batch);
-                            return Err(err);
-                        }
-                    },
-                }
-            }
-        }
-    }
-
-    pub(crate) async fn clear_stale_grant_receipts(&self) -> Result<(), Error> {
-        let (begin, end) = self.layout.stale_grant_receipt_range(self.member_id);
-        let mut tx = self.db.transaction()?;
-        for attempt in 1..=MAX_ATTEMPTS {
-            tx.clear_range(&begin, &end);
-            match tx.commit().await {
-                Ok(_) => return Ok(()),
-                Err(error) => tx = retry_commit(error, attempt).await?,
-            }
-        }
-        unreachable!()
     }
 }

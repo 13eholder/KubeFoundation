@@ -8,8 +8,10 @@ mod watch;
 #[path = "../tests/integrate/fdb.rs"]
 mod fdb_tests;
 
+use std::collections::BTreeSet;
 use std::sync::Mutex;
 
+use foundationdb::options::{ConflictRangeType, MutationType};
 use foundationdb::tuple::Subspace;
 use foundationdb::{FdbError, Transaction, TransactionCommitError};
 pub(crate) use lease::now_ms;
@@ -19,12 +21,67 @@ use tokio::sync::Notify;
 pub(crate) use watch::{WatchPage, matches_key};
 
 use crate::{
-    Error, Fdb, Layout, MAX_ATTEMPTS, Meta, RevisionCodec, SCHEMA_VERSION, decode_i64, encode_i64,
-    encode_u64,
+    CommitVersion, Error, Fdb, Layout, MAX_ATTEMPTS, Meta, REQ_RECEIPT_LEN, ReqKind, RevisionCodec,
+    SCHEMA_VERSION, continue_key, decode_i64, encode_i64, encode_u64,
 };
 
 const SCAN_BATCH: usize = 256;
 const SCAN_CONCURRENCY: usize = 8;
+
+struct SeqState {
+    next_seq: u64,
+    inflight: BTreeSet<u64>,
+}
+
+pub(crate) struct SeqTracker {
+    state: Mutex<SeqState>,
+}
+
+impl SeqTracker {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(SeqState {
+                next_seq: 0,
+                inflight: BTreeSet::new(),
+            }),
+        }
+    }
+
+    pub(crate) fn acquire(&self) -> SeqGuard<'_> {
+        let mut state = self.state.lock().expect("seq tracker mutex poisoned");
+        let seq = state.next_seq;
+        state.next_seq += 1;
+        state.inflight.insert(seq);
+        SeqGuard { tracker: self, seq }
+    }
+
+    pub(crate) fn safe_seq(&self) -> u64 {
+        let state = self.state.lock().expect("seq tracker mutex poisoned");
+        state.inflight.first().copied().unwrap_or(state.next_seq)
+    }
+
+    fn release(&self, seq: u64) {
+        let mut state = self.state.lock().expect("seq tracker mutex poisoned");
+        state.inflight.remove(&seq);
+    }
+}
+
+pub(crate) struct SeqGuard<'a> {
+    tracker: &'a SeqTracker,
+    seq: u64,
+}
+
+impl SeqGuard<'_> {
+    pub(crate) fn seq(&self) -> u64 {
+        self.seq
+    }
+}
+
+impl Drop for SeqGuard<'_> {
+    fn drop(&mut self) {
+        self.tracker.release(self.seq);
+    }
+}
 
 pub(crate) struct Store {
     cluster_id: u64,
@@ -33,7 +90,8 @@ pub(crate) struct Store {
     layout: Layout,
     codec: RevisionCodec,
     pub(crate) changes: Notify,
-    retired_grants: Mutex<Vec<[u8; 16]>>,
+    grant_seq: SeqTracker,
+    cas_seq: SeqTracker,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -43,20 +101,13 @@ enum CommitState {
 }
 
 struct PendingCommit<T> {
-    read_version: i64,
     result: T,
     state: CommitState,
 }
 
-fn new_req_id() -> [u8; 16] {
-    let mut id = [0u8; 16];
-    getrandom::fill(&mut id).expect("getrandom cannot fail in practice");
-    id
-}
-
 impl Store {
     pub(crate) async fn bootstrap(db: Fdb, cluster_id: u64) -> Result<Self, Error> {
-        let layout = Layout::new(cluster_id);
+        let layout = crate::Layout::new(cluster_id);
         let mut tx = db.transaction()?;
         for attempt in 1..=MAX_ATTEMPTS {
             let (base, member_id) = match Self::prepare_bootstrap(&tx, &layout).await {
@@ -75,7 +126,8 @@ impl Store {
                         layout,
                         codec: RevisionCodec::new(base),
                         changes: Notify::new(),
-                        retired_grants: Mutex::new(Vec::new()),
+                        grant_seq: SeqTracker::new(),
+                        cas_seq: SeqTracker::new(),
                     });
                 }
                 Err(error) => tx = retry_commit(error, attempt).await?,
@@ -84,7 +136,10 @@ impl Store {
         unreachable!()
     }
 
-    async fn prepare_bootstrap(tx: &Transaction, layout: &Layout) -> Result<(i64, u64), Error> {
+    async fn prepare_bootstrap(
+        tx: &Transaction,
+        layout: &crate::Layout,
+    ) -> Result<(i64, u64), Error> {
         match tx.get(&layout.pack_m_key(Meta::Base), false).await? {
             None => {
                 let base = tx.get_read_version().await?;
@@ -139,35 +194,93 @@ impl Store {
         self.cluster_id
     }
 
-    pub(crate) fn retire_grant_receipt(&self, req_id: [u8; 16]) {
-        self.retired_grants
-            .lock()
-            .expect("retired grants mutex poisoned")
-            .push(req_id);
+    pub(crate) fn req_safe_seqs(&self) -> (u64, u64) {
+        (self.grant_seq.safe_seq(), self.cas_seq.safe_seq())
     }
 
-    pub(crate) fn take_retired_grants(&self, limit: usize) -> Vec<[u8; 16]> {
-        let mut queue = self
-            .retired_grants
-            .lock()
-            .expect("retired grants mutex poisoned");
-        let count = queue.len().min(limit);
-        queue.drain(..count).collect()
+    pub(crate) async fn clear_req_receipts(
+        &self,
+        grant_safe: u64,
+        cas_safe: u64,
+    ) -> Result<(), Error> {
+        let (grant_begin, grant_end) =
+            self.layout
+                .req_clear_range(ReqKind::Grant, self.member_id, grant_safe);
+        let (cas_begin, cas_end) =
+            self.layout
+                .req_clear_range(ReqKind::Cas, self.member_id, cas_safe);
+        let mut tx = self.db.transaction()?;
+        for attempt in 1..=MAX_ATTEMPTS {
+            tx.clear_range(&grant_begin, &grant_end);
+            tx.clear_range(&cas_begin, &cas_end);
+            match tx.commit().await {
+                Ok(_) => return Ok(()),
+                Err(error) => tx = retry_commit(error, attempt).await?,
+            }
+        }
+        unreachable!()
     }
 
-    pub(crate) fn requeue_retired_grants(&self, mut batch: Vec<[u8; 16]>) {
-        let mut queue = self
-            .retired_grants
-            .lock()
-            .expect("retired grants mutex poisoned");
-        batch.append(&mut *queue);
-        *queue = batch;
+    fn prepare_receipt(&self, tx: &Transaction, kind: ReqKind, seq: u64) -> Result<(), Error> {
+        let key = self.layout.pack_req_key(kind, self.member_id, seq);
+        tx.add_conflict_range(&key, &continue_key(&key), ConflictRangeType::Read)?;
+        let mut param = [0xFFu8; REQ_RECEIPT_LEN + 4];
+        param[REQ_RECEIPT_LEN..].copy_from_slice(&0u32.to_le_bytes());
+        tx.atomic_op(&key, &param, MutationType::SetVersionstampedValue);
+        Ok(())
+    }
+
+    async fn find_receipt(
+        &self,
+        tx: &Transaction,
+        kind: ReqKind,
+        seq: u64,
+    ) -> Result<Option<CommitVersion>, Error> {
+        let key = self.layout.pack_req_key(kind, self.member_id, seq);
+        let Some(raw) = tx.get(&key, false).await? else {
+            return Ok(None);
+        };
+        let vs10: [u8; REQ_RECEIPT_LEN] = raw
+            .as_ref()
+            .try_into()
+            .map_err(|_| Error::data_loss("bad req receipt length", &key))?;
+        Ok(Some(CommitVersion::from_vs10(&vs10)))
+    }
+
+    async fn resolve_receipt(
+        &self,
+        mut tx: Transaction,
+        kind: ReqKind,
+        seq: u64,
+        state: CommitState,
+        missing_msg: &str,
+    ) -> Result<Option<CommitVersion>, Error> {
+        let key = self.layout.pack_req_key(kind, self.member_id, seq);
+        loop {
+            match self.find_receipt(&tx, kind, seq).await {
+                Ok(Some(commit)) => return Ok(Some(commit)),
+                Ok(None) => {}
+                Err(error) => {
+                    tx = retry_recovery(tx, error).await?;
+                    continue;
+                }
+            }
+            match state {
+                CommitState::Committed => panic!("{missing_msg}"),
+                CommitState::Unknown => {}
+            }
+            tx.add_conflict_range(&key, &continue_key(&key), ConflictRangeType::Write)?;
+            match tx.commit().await {
+                Ok(_) => return Ok(None),
+                Err(error) => tx = error.on_error().await?,
+            }
+        }
     }
 }
 
 async fn read_meta(
     tx: &Transaction,
-    layout: &Layout,
+    layout: &crate::Layout,
     name: Meta,
     snapshot: bool,
 ) -> Result<i64, Error> {

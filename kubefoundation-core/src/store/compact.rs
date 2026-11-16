@@ -61,7 +61,6 @@ impl Store {
             &encode_i64(revision),
         );
         Ok(PendingCommit {
-            read_version,
             result: current,
             state: CommitState::Unknown,
         })

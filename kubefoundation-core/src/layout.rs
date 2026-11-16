@@ -10,12 +10,20 @@ const SUB_CHANGE: i64 = 3;
 const SUB_COUNTER: i64 = 4;
 const SUB_META: i64 = 5;
 const SUB_LEASE: i64 = 6;
+const SUB_REQ: i64 = 7;
 const COUNTER_KIND: i64 = 4;
 
-pub const L_RECORD_LEN: usize = 56;
-pub const V_HEADER_LEN: usize = 47;
+const LEASE_KEY_RECORD: i64 = 1;
+const LEASE_KEY_EXPIRY: i64 = 2;
+const LEASE_KEY_ATTACHMENT: i64 = 3;
+
+const VERSIONSTAMP_USER_VERSION: u16 = 0;
+
+pub const L_RECORD_LEN: usize = 40;
+pub const V_HEADER_LEN: usize = 31;
 pub const C_HEADER_LEN: usize = 20;
-const REQ_ID_LEN: usize = 16;
+pub const LEASE_RECORD_LEN: usize = 9;
+pub const REQ_RECEIPT_LEN: usize = 10;
 
 const L_VERSIONSTAMP_OFFSET: u32 = 2;
 
@@ -23,7 +31,14 @@ pub const OP_PUT: u8 = 1;
 pub(crate) const OP_DELETE: u8 = 2;
 
 pub(crate) const REGISTRY_PREFIX: &[u8] = b"/registry/";
-pub(crate) const SCHEMA_VERSION: u64 = 5;
+pub(crate) const SCHEMA_VERSION: u64 = 6;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(i64)]
+pub enum ReqKind {
+    Grant = 1,
+    Cas = 2,
+}
 
 pub(crate) const C_BUCKETS: u32 = 128;
 
@@ -125,6 +140,7 @@ pub struct Layout {
     counter: Subspace,
     m: Subspace,
     lease: Subspace,
+    req: Subspace,
 }
 
 impl Layout {
@@ -137,6 +153,7 @@ impl Layout {
             counter: root.subspace(&(SUB_COUNTER,)),
             m: root.subspace(&(SUB_META,)),
             lease: root.subspace(&(SUB_LEASE,)),
+            req: root.subspace(&(SUB_REQ,)),
         }
     }
 
@@ -161,12 +178,15 @@ impl Layout {
     }
 
     pub fn pack_v_versionstamped_key(&self, key: &[u8], chunk: i64) -> Vec<u8> {
-        self.v
-            .pack_with_versionstamp(&(key, &Versionstamp::incomplete(0), chunk))
+        self.v.pack_with_versionstamp(&(
+            key,
+            &Versionstamp::incomplete(VERSIONSTAMP_USER_VERSION),
+            chunk,
+        ))
     }
 
     pub fn pack_v_key(&self, key: &[u8], cv: CommitVersion, chunk: i64) -> Vec<u8> {
-        let vs = Versionstamp::complete(*cv.as_vs10(), 0);
+        let vs = Versionstamp::complete(*cv.as_vs10(), VERSIONSTAMP_USER_VERSION);
         self.v.pack(&(key, vs, chunk))
     }
 
@@ -179,7 +199,7 @@ impl Layout {
     }
 
     pub fn v_chunks_range(&self, key: &[u8], cv: CommitVersion, chunk: i64) -> (Vec<u8>, Vec<u8>) {
-        let vs = Versionstamp::complete(*cv.as_vs10(), 0);
+        let vs = Versionstamp::complete(*cv.as_vs10(), VERSIONSTAMP_USER_VERSION);
         (
             self.v.pack(&(key, vs.clone(), chunk)),
             self.v.subspace(&(key, vs)).range().1,
@@ -188,7 +208,7 @@ impl Layout {
 
     pub fn pack_c_versionstamped_key(&self, bucket: i64) -> Vec<u8> {
         self.c
-            .pack_with_versionstamp(&(bucket, &Versionstamp::incomplete(0)))
+            .pack_with_versionstamp(&(bucket, &Versionstamp::incomplete(VERSIONSTAMP_USER_VERSION)))
     }
 
     pub fn c_range(&self) -> (Vec<u8>, Vec<u8>) {
@@ -201,8 +221,8 @@ impl Layout {
         start: CommitVersion,
         end: CommitVersion,
     ) -> (Vec<u8>, Vec<u8>) {
-        let begin = Versionstamp::complete(*start.as_vs10(), 0);
-        let end = Versionstamp::complete(*end.as_vs10(), 0);
+        let begin = Versionstamp::complete(*start.as_vs10(), VERSIONSTAMP_USER_VERSION);
+        let end = Versionstamp::complete(*end.as_vs10(), VERSIONSTAMP_USER_VERSION);
         (
             self.c.pack(&(bucket, begin)),
             self.c.subspace(&(bucket, end)).range().1,
@@ -214,7 +234,9 @@ impl Layout {
             .c
             .unpack::<(i64, Versionstamp)>(key)
             .map_err(|_| Error::data_loss("bad C key", key))?;
-        if !(0..C_BUCKETS as i64).contains(&bucket) || vs.user_version() != 0 {
+        if !(0..C_BUCKETS as i64).contains(&bucket)
+            || vs.user_version() != VERSIONSTAMP_USER_VERSION
+        {
             return Err(Error::data_loss("bad C bucket or sequence", key));
         }
         Ok((
@@ -246,23 +268,27 @@ impl Layout {
     }
 
     pub fn pack_lease_key(&self, commit: CommitVersion) -> Vec<u8> {
-        self.lease
-            .pack(&(1i64, Versionstamp::complete(*commit.as_vs10(), 0)))
+        self.lease.pack(&(
+            LEASE_KEY_RECORD,
+            Versionstamp::complete(*commit.as_vs10(), VERSIONSTAMP_USER_VERSION),
+        ))
     }
 
     pub fn pack_lease_versionstamped_key(&self) -> Vec<u8> {
-        self.lease
-            .pack_with_versionstamp(&(1i64, Versionstamp::incomplete(0)))
+        self.lease.pack_with_versionstamp(&(
+            LEASE_KEY_RECORD,
+            Versionstamp::incomplete(VERSIONSTAMP_USER_VERSION),
+        ))
     }
 
     pub fn lease_range(&self) -> (Vec<u8>, Vec<u8>) {
-        self.lease.subspace(&(1i64,)).range()
+        self.lease.subspace(&(LEASE_KEY_RECORD,)).range()
     }
 
     pub fn unpack_lease_key(&self, key: &[u8]) -> Result<CommitVersion, Error> {
         let (vs,) = self
             .lease
-            .subspace(&(1i64,))
+            .subspace(&(LEASE_KEY_RECORD,))
             .unpack::<(Versionstamp,)>(key)
             .map_err(|_| Error::data_loss("bad lease key", key))?;
         Ok(CommitVersion::from_vs10(
@@ -272,45 +298,49 @@ impl Layout {
         ))
     }
 
-    pub(crate) fn pack_grant_receipt_key(
-        &self,
-        member_id: u64,
-        req_id: &[u8; REQ_ID_LEN],
-    ) -> Vec<u8> {
-        self.lease.pack(&(5i64, member_id, req_id.as_slice()))
+    pub fn pack_req_key(&self, kind: ReqKind, member_id: u64, seq: u64) -> Vec<u8> {
+        self.req.pack(&(kind as i64, member_id, seq))
     }
 
-    pub(crate) fn stale_grant_receipt_range(&self, current_member_id: u64) -> (Vec<u8>, Vec<u8>) {
+    pub fn req_clear_range(
+        &self,
+        kind: ReqKind,
+        member_id: u64,
+        safe_seq: u64,
+    ) -> (Vec<u8>, Vec<u8>) {
         (
-            self.lease.subspace(&(5i64,)).range().0,
-            self.lease.pack(&(5i64, current_member_id)),
+            self.req.subspace(&(kind as i64,)).range().0,
+            self.req.pack(&(kind as i64, member_id, safe_seq)),
         )
     }
 
     pub fn pack_expiry_key(&self, expire_at_ms: i64, commit: CommitVersion) -> Vec<u8> {
         self.lease.pack(&(
-            2i64,
+            LEASE_KEY_EXPIRY,
             expire_at_ms,
-            Versionstamp::complete(*commit.as_vs10(), 0),
+            Versionstamp::complete(*commit.as_vs10(), VERSIONSTAMP_USER_VERSION),
         ))
     }
 
     pub fn pack_expiry_versionstamped_key(&self, expire_at_ms: i64) -> Vec<u8> {
-        self.lease
-            .pack_with_versionstamp(&(2i64, expire_at_ms, Versionstamp::incomplete(0)))
+        self.lease.pack_with_versionstamp(&(
+            LEASE_KEY_EXPIRY,
+            expire_at_ms,
+            Versionstamp::incomplete(VERSIONSTAMP_USER_VERSION),
+        ))
     }
 
     pub fn expiry_range(&self, cutoff: i64) -> (Vec<u8>, Vec<u8>) {
         (
-            self.lease.subspace(&(2i64,)).range().0,
-            self.lease.subspace(&(2i64, cutoff)).range().1,
+            self.lease.subspace(&(LEASE_KEY_EXPIRY,)).range().0,
+            self.lease.subspace(&(LEASE_KEY_EXPIRY, cutoff)).range().1,
         )
     }
 
     pub fn unpack_expiry_key(&self, key: &[u8]) -> Result<(i64, CommitVersion), Error> {
         let (expire_at_ms, vs) = self
             .lease
-            .subspace(&(2i64,))
+            .subspace(&(LEASE_KEY_EXPIRY,))
             .unpack::<(i64, Versionstamp)>(key)
             .map_err(|_| Error::data_loss("bad expiry key", key))?;
         let commit = CommitVersion::from_vs10(
@@ -322,19 +352,28 @@ impl Layout {
     }
 
     pub fn pack_attachment_key(&self, commit: CommitVersion, key: &[u8]) -> Vec<u8> {
-        self.lease
-            .pack(&(3i64, Versionstamp::complete(*commit.as_vs10(), 0), key))
+        self.lease.pack(&(
+            LEASE_KEY_ATTACHMENT,
+            Versionstamp::complete(*commit.as_vs10(), VERSIONSTAMP_USER_VERSION),
+            key,
+        ))
     }
 
     pub fn attachment_range(&self, commit: CommitVersion) -> (Vec<u8>, Vec<u8>) {
         self.lease
-            .subspace(&(3i64, Versionstamp::complete(*commit.as_vs10(), 0)))
+            .subspace(&(
+                LEASE_KEY_ATTACHMENT,
+                Versionstamp::complete(*commit.as_vs10(), VERSIONSTAMP_USER_VERSION),
+            ))
             .range()
     }
 
     pub fn unpack_attachment_key(&self, commit: CommitVersion, key: &[u8]) -> Result<Bytes, Error> {
         self.lease
-            .subspace(&(3i64, Versionstamp::complete(*commit.as_vs10(), 0)))
+            .subspace(&(
+                LEASE_KEY_ATTACHMENT,
+                Versionstamp::complete(*commit.as_vs10(), VERSIONSTAMP_USER_VERSION),
+            ))
             .unpack::<(Vec<u8>,)>(key)
             .map(|(key,)| Bytes::from(key))
             .map_err(|_| Error::data_loss("bad attachment key", key))
@@ -349,7 +388,6 @@ pub struct LRecord {
     pub create_rev: i64,
     pub version: i64,
     pub lease: i64,
-    pub req_id: [u8; REQ_ID_LEN],
     pub raw_len: u32,
 }
 
@@ -402,7 +440,6 @@ pub struct VHeader {
     pub create_rev: i64,
     pub version: i64,
     pub lease: i64,
-    pub req_id: [u8; REQ_ID_LEN],
 }
 
 impl VHeader {
@@ -427,7 +464,6 @@ impl VHeader {
             create_rev: 0,
             version: 0,
             lease: 0,
-            req_id: [0; REQ_ID_LEN],
         }
     }
 
@@ -491,15 +527,15 @@ pub struct LeaseRecord {
 }
 
 impl LeaseRecord {
-    pub fn encode(&self) -> [u8; 9] {
-        let mut bytes = [0; 9];
+    pub fn encode(&self) -> [u8; LEASE_RECORD_LEN] {
+        let mut bytes = [0; LEASE_RECORD_LEN];
         bincode::serde::encode_into_slice(self, &mut bytes, VALUE_CODEC)
-            .expect("lease record fits 9 bytes");
+            .expect("lease record fits LEASE_RECORD_LEN");
         bytes
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self, Error> {
-        if bytes.len() != 9 {
+        if bytes.len() != LEASE_RECORD_LEN {
             return Err(Error::data_loss("bad lease record length", &[]));
         }
         bincode::serde::decode_from_slice(bytes, VALUE_CODEC)

@@ -22,9 +22,9 @@ pub use error::Error;
 pub(crate) use fdb::{Fdb, MAX_ATTEMPTS, start as start_fdb};
 pub use fdb::{KEY_OUTSIDE_LEGAL_RANGE, NOT_COMMITTED, TRANSACTION_TIMED_OUT, TRANSACTION_TOO_OLD};
 pub use layout::{
-    C_HEADER_LEN, CRecord, KeyValueMeta, L_RECORD_LEN, LRecord, Layout, LeaseRecord, OP_PUT,
-    V_HEADER_LEN, VHeader, c_bucket, continue_key, decode_i64, decode_u64, encode_i64, encode_u64,
-    fnv1a32, resource_of,
+    C_HEADER_LEN, CRecord, KeyValueMeta, L_RECORD_LEN, LEASE_RECORD_LEN, LRecord, Layout,
+    LeaseRecord, OP_PUT, REQ_RECEIPT_LEN, ReqKind, V_HEADER_LEN, VHeader, c_bucket, continue_key,
+    decode_i64, decode_u64, encode_i64, encode_u64, fnv1a32, resource_of,
 };
 pub(crate) use layout::{CHUNK_SIZE, Meta, OP_DELETE, REGISTRY_PREFIX, SCHEMA_VERSION};
 pub(crate) use lessor::run as run_lessor;

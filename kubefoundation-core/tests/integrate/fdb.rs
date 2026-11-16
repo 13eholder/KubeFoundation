@@ -9,18 +9,22 @@ use foundationdb::api::NetworkAutoStop;
 use foundationdb::options::StreamingMode;
 use foundationdb::{Database, RangeOption, Transaction};
 use futures::FutureExt;
+use kubefoundation_proto::etcdserverpb::compare::{CompareTarget, TargetUnion};
 use kubefoundation_proto::etcdserverpb::kv_server::Kv;
 use kubefoundation_proto::etcdserverpb::lease_server::Lease;
-use kubefoundation_proto::etcdserverpb::{LeaseGrantRequest, RangeRequest};
+use kubefoundation_proto::etcdserverpb::request_op::Request as OpRequest;
+use kubefoundation_proto::etcdserverpb::{
+    Compare as ProtoCompare, LeaseGrantRequest, PutRequest, RangeRequest, RequestOp, TxnRequest,
+};
 use tokio::join;
 use tonic::{Code, Request};
 
-use super::{CommitState, PendingCommit, new_req_id, read_value};
+use super::{CommitState, PendingCommit, SeqGuard, read_value};
 use crate::{
     Backend, CHUNK_SIZE, CRecord, CasTxn, CommitVersion, Compare, Error, Fdb,
     KEY_OUTSIDE_LEGAL_RANGE, LeaseRecord, LeaseService, Meta, Mutation, NOT_COMMITTED, OP_DELETE,
-    OP_PUT, RangeQuery, Store, TxnOutcome, V_HEADER_LEN, continue_key, decode_i64, encode_u64,
-    now_ms,
+    OP_PUT, RangeQuery, ReqKind, Store, TxnOutcome, V_HEADER_LEN, continue_key, decode_i64,
+    encode_u64, now_ms,
 };
 
 const CLUSTER_FILE: &str = "../var/fdb.cluster";
@@ -782,36 +786,35 @@ async fn test_fdb_read_error() {
     assert_eq!(error.code(), KEY_OUTSIDE_LEGAL_RANGE);
 }
 
-async fn prepare_pending(
-    store: &Store,
+async fn prepare_pending<'a>(
+    store: &'a Store,
     request: &CasTxn,
-) -> (Transaction, [u8; 16], PendingCommit<TxnOutcome>) {
-    let req_id = new_req_id();
+) -> (Transaction, SeqGuard<'a>, PendingCommit<TxnOutcome>) {
+    let guard = store.cas_seq.acquire();
     let tx = store.db.transaction().unwrap();
-    let (read_version, result, wrote) = store.prepare_cas(&tx, request, &req_id).await.unwrap();
+    let (result, wrote) = store.prepare_cas(&tx, request, guard.seq()).await.unwrap();
     assert!(wrote);
     (
         tx,
-        req_id,
+        guard,
         PendingCommit {
-            read_version,
             result,
             state: CommitState::Unknown,
         },
     )
 }
 
-async fn commit_pending(
-    store: &Store,
+async fn commit_pending<'a>(
+    store: &'a Store,
     request: &CasTxn,
-) -> ([u8; 16], PendingCommit<TxnOutcome>, CommitVersion) {
-    let (tx, req_id, mut pending) = prepare_pending(store, request).await;
+) -> (SeqGuard<'a>, PendingCommit<TxnOutcome>, CommitVersion) {
+    let (tx, guard, mut pending) = prepare_pending(store, request).await;
     let stamp = tx.get_versionstamp();
     tx.commit().await.unwrap();
     let stamp = stamp.await.unwrap();
     let commit = CommitVersion::from_vs10(stamp.as_ref().try_into().unwrap());
     pending.state = CommitState::Committed;
-    (req_id, pending, commit)
+    (guard, pending, commit)
 }
 
 #[tokio::test]
@@ -819,12 +822,18 @@ async fn test_pending_latest() {
     let store = new_store().await;
     let key = b"/registry/pods/pending-latest";
     let value = vec![7; CHUNK_SIZE * 3 + 17];
-    let (req_id, mut pending, commit) = commit_pending(&store, &put_txn(key, &value, 0)).await;
+    let (guard, mut pending, commit) = commit_pending(&store, &put_txn(key, &value, 0)).await;
 
     for state in [CommitState::Committed, CommitState::Unknown] {
         pending.state = state;
         let recovered = store
-            .resolve_pending(store.db.transaction().unwrap(), key, &req_id, &pending)
+            .resolve_receipt(
+                store.db.transaction().unwrap(),
+                ReqKind::Cas,
+                guard.seq(),
+                pending.state,
+                "committed request missing from req receipts",
+            )
             .await
             .unwrap();
         assert_eq!(recovered, Some(commit));
@@ -855,7 +864,7 @@ async fn test_pending_latest() {
 async fn test_pending_history() {
     let store = new_store().await;
     let key = b"/registry/pods/pending-history";
-    let (req_id, mut pending, commit) =
+    let (guard, mut pending, commit) =
         commit_pending(&store, &put_txn(key, &vec![3; CHUNK_SIZE * 4], 0)).await;
     let latest = store
         .cas_txn(put_txn(key, b"newer", store.codec.from_commit(commit)))
@@ -865,18 +874,26 @@ async fn test_pending_history() {
     pending.state = CommitState::Unknown;
     assert_eq!(
         store
-            .resolve_pending(store.db.transaction().unwrap(), key, &req_id, &pending)
+            .resolve_receipt(
+                store.db.transaction().unwrap(),
+                ReqKind::Cas,
+                guard.seq(),
+                pending.state,
+                "committed request missing from req receipts",
+            )
             .await
             .unwrap(),
         Some(commit)
     );
+    let unused = store.cas_seq.acquire();
     assert_eq!(
         store
-            .resolve_pending(
+            .resolve_receipt(
                 store.db.transaction().unwrap(),
-                key,
-                &new_req_id(),
-                &pending
+                ReqKind::Cas,
+                unused.seq(),
+                pending.state,
+                "committed request missing from req receipts",
             )
             .await
             .unwrap(),
@@ -894,12 +911,17 @@ async fn test_pending_delete_recreate() {
     let store = new_store().await;
     let key = b"/registry/pods/pending-delete";
     let created = store.cas_txn(put_txn(key, b"old", 0)).await.unwrap();
-    let (req_id, pending, commit) =
-        commit_pending(&store, &delete_txn(key, created.revision)).await;
+    let (guard, pending, commit) = commit_pending(&store, &delete_txn(key, created.revision)).await;
     let recreated = store.cas_txn(put_txn(key, b"recreated", 0)).await.unwrap();
     assert_eq!(
         store
-            .resolve_pending(store.db.transaction().unwrap(), key, &req_id, &pending)
+            .resolve_receipt(
+                store.db.transaction().unwrap(),
+                ReqKind::Cas,
+                guard.seq(),
+                pending.state,
+                "committed request missing from req receipts",
+            )
             .await
             .unwrap(),
         Some(commit)
@@ -918,10 +940,16 @@ async fn test_pending_delete_recreate() {
 async fn test_pending_fence() {
     let store = new_store().await;
     let key = b"/registry/pods/pending-fence";
-    let (old, req_id, pending) = prepare_pending(&store, &put_txn(key, b"old", 0)).await;
+    let (old, guard, pending) = prepare_pending(&store, &put_txn(key, b"old", 0)).await;
     assert_eq!(
         store
-            .resolve_pending(store.db.transaction().unwrap(), key, &req_id, &pending)
+            .resolve_receipt(
+                store.db.transaction().unwrap(),
+                ReqKind::Cas,
+                guard.seq(),
+                pending.state,
+                "committed request missing from req receipts",
+            )
             .await
             .unwrap(),
         None
@@ -952,7 +980,7 @@ async fn test_pending_fence() {
 async fn test_pending_fence_conflict() {
     let store = new_store().await;
     let key = b"/registry/pods/pending-race";
-    let (old, req_id, pending) = prepare_pending(&store, &put_txn(key, b"value", 0)).await;
+    let (old, guard, pending) = prepare_pending(&store, &put_txn(key, b"value", 0)).await;
     let recovery = store.db.transaction().unwrap();
     recovery.get_read_version().await.unwrap();
     let stamp = old.get_versionstamp();
@@ -961,7 +989,13 @@ async fn test_pending_fence_conflict() {
     let commit = CommitVersion::from_vs10(stamp.as_ref().try_into().unwrap());
     assert_eq!(
         store
-            .resolve_pending(recovery, key, &req_id, &pending)
+            .resolve_receipt(
+                recovery,
+                ReqKind::Cas,
+                guard.seq(),
+                pending.state,
+                "committed request missing from req receipts",
+            )
             .await
             .unwrap(),
         Some(commit)
@@ -1241,17 +1275,18 @@ async fn test_lease_expiry_conflicts() {
     let c = b"/registry/pods/c";
     let ra = store.cas_txn(leased_put(a, b"old-a", 0, id)).await.unwrap();
     let rb = store.cas_txn(leased_put(b, b"old-b", 0, id)).await.unwrap();
-    let (request_id, mut pending, committed) =
+    let (guard, mut pending, committed) =
         commit_pending(&store, &leased_put(c, b"old-c", 0, id)).await;
     let record = lease_record(&store, id).await.unwrap();
     let commit = store.codec.versionstamp(id);
     await_expiry(record).await;
     let cutoff = now_ms();
-    let (old_put, _, _) = prepare_pending(&store, &leased_put(a, b"late", ra.revision, id)).await;
+    let (old_put, _old_guard, _) =
+        prepare_pending(&store, &leased_put(a, b"late", ra.revision, id)).await;
     let marker = store.db.transaction().unwrap();
     assert!(
         !store
-            .prepare_reap(&marker, record.expire_at_ms, commit, cutoff, &new_req_id())
+            .prepare_reap(&marker, record.expire_at_ms, commit, cutoff)
             .await
             .unwrap()
     );
@@ -1264,13 +1299,7 @@ async fn test_lease_expiry_conflicts() {
     let old_delete = store.db.transaction().unwrap();
     assert!(
         !store
-            .prepare_reap(
-                &old_delete,
-                record.expire_at_ms,
-                commit,
-                cutoff,
-                &new_req_id()
-            )
+            .prepare_reap(&old_delete, record.expire_at_ms, commit, cutoff)
             .await
             .unwrap()
     );
@@ -1282,13 +1311,7 @@ async fn test_lease_expiry_conflicts() {
     let old_delete = store.db.transaction().unwrap();
     assert!(
         !store
-            .prepare_reap(
-                &old_delete,
-                record.expire_at_ms,
-                commit,
-                cutoff,
-                &new_req_id()
-            )
+            .prepare_reap(&old_delete, record.expire_at_ms, commit, cutoff)
             .await
             .unwrap()
     );
@@ -1320,7 +1343,13 @@ async fn test_lease_expiry_conflicts() {
     pending.state = CommitState::Unknown;
     assert_eq!(
         store
-            .resolve_pending(store.db.transaction().unwrap(), c, &request_id, &pending)
+            .resolve_receipt(
+                store.db.transaction().unwrap(),
+                ReqKind::Cas,
+                guard.seq(),
+                pending.state,
+                "committed request missing from req receipts",
+            )
             .await
             .unwrap(),
         Some(committed)
@@ -1498,14 +1527,14 @@ async fn test_lessor_shared_lease() {
     backend.shutdown().await.unwrap();
 }
 
-async fn prepare_pending_grant(
-    store: &Store,
+async fn prepare_pending_grant<'a>(
+    store: &'a Store,
     ttl: i64,
-) -> (Transaction, [u8; 16], PendingCommit<i64>) {
-    let req_id = new_req_id();
+) -> (Transaction, SeqGuard<'a>, PendingCommit<i64>) {
+    let guard = store.grant_seq.acquire();
     let tx = store.db.transaction().unwrap();
-    let pending = store.prepare_grant(&tx, ttl, &req_id).await.unwrap();
-    (tx, req_id, pending)
+    let pending = store.prepare_grant(&tx, ttl, guard.seq()).await.unwrap();
+    (tx, guard, pending)
 }
 
 #[tokio::test]
@@ -1513,7 +1542,7 @@ async fn test_pending_lease_grant() {
     use futures::{StreamExt, TryStreamExt, stream};
 
     let store = new_store().await;
-    let (tx, req_id, mut pending) = prepare_pending_grant(&store, 60).await;
+    let (tx, guard, mut pending) = prepare_pending_grant(&store, 60).await;
     stream::iter(0..257)
         .map(|_| store.grant_lease(60))
         .buffered(8)
@@ -1527,7 +1556,13 @@ async fn test_pending_lease_grant() {
         pending.state = state;
         assert_eq!(
             store
-                .resolve_grant(store.db.transaction().unwrap(), &req_id, &pending)
+                .resolve_receipt(
+                    store.db.transaction().unwrap(),
+                    ReqKind::Grant,
+                    guard.seq(),
+                    pending.state,
+                    "committed grant missing from req receipts",
+                )
                 .await
                 .unwrap(),
             Some(commit)
@@ -1546,7 +1581,7 @@ async fn test_pending_lease_grant() {
             .get(
                 &store
                     .layout
-                    .pack_grant_receipt_key(store.member_id(), &req_id),
+                    .pack_req_key(ReqKind::Grant, store.member_id(), guard.seq()),
                 true,
             )
             .await
@@ -1560,7 +1595,7 @@ async fn test_pending_lease_grant() {
 async fn test_pending_lease_expired() {
     let cluster_id = random_cluster();
     let store = shared_store(cluster_id).await;
-    let (tx, req_id, mut pending) = prepare_pending_grant(&store, 5).await;
+    let (tx, guard, mut pending) = prepare_pending_grant(&store, 5).await;
     let stamp = tx.get_versionstamp();
     tx.commit().await.unwrap();
     let commit = CommitVersion::from_vs10(stamp.await.unwrap().as_ref().try_into().unwrap());
@@ -1580,7 +1615,13 @@ async fn test_pending_lease_expired() {
         pending.state = state;
         assert_eq!(
             store
-                .resolve_grant(store.db.transaction().unwrap(), &req_id, &pending)
+                .resolve_receipt(
+                    store.db.transaction().unwrap(),
+                    ReqKind::Grant,
+                    guard.seq(),
+                    pending.state,
+                    "committed grant missing from req receipts",
+                )
                 .await
                 .unwrap(),
             Some(commit)
@@ -1599,11 +1640,17 @@ async fn test_pending_lease_expired() {
 #[tokio::test]
 async fn test_pending_lease_fence() {
     let store = new_store().await;
-    let (old, req_id, pending) = prepare_pending_grant(&store, 60).await;
-    let (unrelated, unrelated_id, unrelated_pending) = prepare_pending_grant(&store, 60).await;
+    let (old, guard, pending) = prepare_pending_grant(&store, 60).await;
+    let (unrelated, unrelated_guard, unrelated_pending) = prepare_pending_grant(&store, 60).await;
     assert_eq!(
         store
-            .resolve_grant(store.db.transaction().unwrap(), &req_id, &pending)
+            .resolve_receipt(
+                store.db.transaction().unwrap(),
+                ReqKind::Grant,
+                guard.seq(),
+                pending.state,
+                "committed grant missing from req receipts",
+            )
             .await
             .unwrap(),
         None
@@ -1615,10 +1662,12 @@ async fn test_pending_lease_fence() {
         CommitVersion::from_vs10(unrelated_stamp.await.unwrap().as_ref().try_into().unwrap());
     assert_eq!(
         store
-            .resolve_grant(
+            .resolve_receipt(
                 store.db.transaction().unwrap(),
-                &unrelated_id,
-                &unrelated_pending,
+                ReqKind::Grant,
+                unrelated_guard.seq(),
+                unrelated_pending.state,
+                "committed grant missing from req receipts",
             )
             .await
             .unwrap(),
@@ -1626,7 +1675,7 @@ async fn test_pending_lease_fence() {
     );
     let retry = store.db.transaction().unwrap();
     let pending = store
-        .prepare_grant(&retry, pending.result, &req_id)
+        .prepare_grant(&retry, pending.result, guard.seq())
         .await
         .unwrap();
     let stamp = retry.get_versionstamp();
@@ -1635,7 +1684,13 @@ async fn test_pending_lease_fence() {
     assert_ne!(commit, unrelated_commit);
     assert_eq!(
         store
-            .resolve_grant(store.db.transaction().unwrap(), &req_id, &pending)
+            .resolve_receipt(
+                store.db.transaction().unwrap(),
+                ReqKind::Grant,
+                guard.seq(),
+                pending.state,
+                "committed grant missing from req receipts",
+            )
             .await
             .unwrap(),
         Some(commit)
@@ -1656,10 +1711,13 @@ async fn test_pending_lease_fence_conflict() {
     use foundationdb::options::ConflictRangeType;
 
     let store = new_store().await;
-    let (old, req_id, pending) = prepare_pending_grant(&store, 60).await;
+    let (old, guard, pending) = prepare_pending_grant(&store, 60).await;
     let probe = store.db.transaction().unwrap();
     assert_eq!(
-        store.find_grant_commit(&probe, &req_id).await.unwrap(),
+        store
+            .find_receipt(&probe, ReqKind::Grant, guard.seq())
+            .await
+            .unwrap(),
         None
     );
     let stamp = old.get_versionstamp();
@@ -1667,7 +1725,7 @@ async fn test_pending_lease_fence_conflict() {
     let commit = CommitVersion::from_vs10(stamp.await.unwrap().as_ref().try_into().unwrap());
     let fence = store
         .layout
-        .pack_grant_receipt_key(store.member_id(), &req_id);
+        .pack_req_key(ReqKind::Grant, store.member_id(), guard.seq());
     probe
         .add_conflict_range(&fence, &continue_key(&fence), ConflictRangeType::Write)
         .unwrap();
@@ -1675,7 +1733,13 @@ async fn test_pending_lease_fence_conflict() {
     assert_eq!(error.code(), NOT_COMMITTED);
     assert_eq!(
         store
-            .resolve_grant(error.on_error().await.unwrap(), &req_id, &pending)
+            .resolve_receipt(
+                error.on_error().await.unwrap(),
+                ReqKind::Grant,
+                guard.seq(),
+                pending.state,
+                "committed grant missing from req receipts",
+            )
             .await
             .unwrap(),
         Some(commit)
@@ -1696,15 +1760,23 @@ async fn test_pending_lease_fence_conflict() {
 }
 
 #[tokio::test]
-async fn test_grant_receipt_reclaim() {
+async fn test_req_receipt_reclaim() {
     let cluster_id = random_cluster();
     let store1 = shared_store(cluster_id).await;
-    let (orphan_tx, orphan_req, _) = prepare_pending_grant(&store1, 60).await;
-    orphan_tx.commit().await.unwrap();
+    let (inflight_grant_tx, inflight_grant_guard, _) = prepare_pending_grant(&store1, 60).await;
+    inflight_grant_tx.commit().await.unwrap();
+    let (inflight_cas_tx, inflight_cas_guard, _) =
+        prepare_pending(&store1, &put_txn(b"/registry/pods/inflight", b"v0", 0)).await;
+    inflight_cas_tx.commit().await.unwrap();
     store1.grant_lease(60).await.unwrap();
-    async fn receipt_count(store: &Store, member_id: u64) -> usize {
-        let (begin, _) = store.layout.stale_grant_receipt_range(member_id);
-        let (_, end) = store.layout.stale_grant_receipt_range(member_id + 1);
+    store1
+        .cas_txn(put_txn(b"/registry/pods/done", b"v1", 0))
+        .await
+        .unwrap();
+
+    async fn receipt_count(store: &Store, kind: ReqKind, member_id: u64) -> usize {
+        let (_, begin) = store.layout.req_clear_range(kind, member_id, 0);
+        let (_, end) = store.layout.req_clear_range(kind, member_id + 1, 0);
         store
             .db
             .transaction()
@@ -1718,22 +1790,32 @@ async fn test_grant_receipt_reclaim() {
             .unwrap()
             .len()
     }
-    assert_eq!(receipt_count(&store1, 1).await, 2);
-    store1.clear_retired_grants().await.unwrap();
-    assert_eq!(receipt_count(&store1, 1).await, 1);
-    assert!(
-        store1
-            .db
-            .transaction()
-            .unwrap()
-            .get(&store1.layout.pack_grant_receipt_key(1, &orphan_req), true)
-            .await
-            .unwrap()
-            .is_some()
-    );
+
+    assert_eq!(receipt_count(&store1, ReqKind::Grant, 1).await, 2);
+    assert_eq!(receipt_count(&store1, ReqKind::Cas, 1).await, 2);
+    assert_eq!(store1.req_safe_seqs(), (0, 0));
+    store1.clear_req_receipts(0, 0).await.unwrap();
+    assert_eq!(receipt_count(&store1, ReqKind::Grant, 1).await, 2);
+    assert_eq!(receipt_count(&store1, ReqKind::Cas, 1).await, 2);
+
+    drop(inflight_cas_guard);
+    assert_eq!(store1.req_safe_seqs(), (0, 2));
+    store1.clear_req_receipts(0, 2).await.unwrap();
+    assert_eq!(receipt_count(&store1, ReqKind::Grant, 1).await, 2);
+    assert_eq!(receipt_count(&store1, ReqKind::Cas, 1).await, 0);
+
+    std::mem::forget(inflight_grant_guard);
+    let (orphan_cas_tx, orphan_cas_guard, _) =
+        prepare_pending(&store1, &put_txn(b"/registry/pods/orphan-cas", b"v2", 0)).await;
+    orphan_cas_tx.commit().await.unwrap();
+    std::mem::forget(orphan_cas_guard);
+    assert_eq!(receipt_count(&store1, ReqKind::Cas, 1).await, 1);
+
     let backend = Backend::bootstrap(fdb(), cluster_id).await.unwrap();
     tokio::time::timeout(Duration::from_secs(10), async {
-        while receipt_count(&store1, 1).await > 0 {
+        while receipt_count(&store1, ReqKind::Grant, 1).await > 0
+            || receipt_count(&store1, ReqKind::Cas, 1).await > 0
+        {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     })
@@ -1744,8 +1826,30 @@ async fn test_grant_receipt_reclaim() {
         .lease_grant(Request::new(LeaseGrantRequest { ttl: 60, id: 0 }))
         .await
         .unwrap();
+    backend
+        .kv_service()
+        .txn(Request::new(TxnRequest {
+            compare: vec![ProtoCompare {
+                key: Bytes::from_static(b"/registry/pods/rpc-reclaim"),
+                target: CompareTarget::Mod as i32,
+                target_union: Some(TargetUnion::ModRevision(0)),
+                ..Default::default()
+            }],
+            success: vec![RequestOp {
+                request: Some(OpRequest::RequestPut(PutRequest {
+                    key: Bytes::from_static(b"/registry/pods/rpc-reclaim"),
+                    value: Bytes::from_static(b"ok"),
+                    ..Default::default()
+                })),
+            }],
+            failure: vec![],
+        }))
+        .await
+        .unwrap();
     tokio::time::timeout(Duration::from_secs(10), async {
-        while receipt_count(&store1, 2).await > 0 {
+        while receipt_count(&store1, ReqKind::Grant, 2).await > 0
+            || receipt_count(&store1, ReqKind::Cas, 2).await > 0
+        {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     })

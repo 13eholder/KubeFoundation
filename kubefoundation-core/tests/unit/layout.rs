@@ -1,8 +1,8 @@
 use bytes::Bytes;
 use kubefoundation_core::{
-    C_HEADER_LEN, CRecord, CommitVersion, L_RECORD_LEN, LRecord, Layout, LeaseRecord, OP_PUT,
-    V_HEADER_LEN, VHeader, c_bucket, continue_key, decode_i64, decode_u64, encode_i64, encode_u64,
-    fnv1a32, resource_of,
+    C_HEADER_LEN, CRecord, CommitVersion, L_RECORD_LEN, LEASE_RECORD_LEN, LRecord, Layout,
+    LeaseRecord, OP_PUT, REQ_RECEIPT_LEN, ReqKind, V_HEADER_LEN, VHeader, c_bucket, continue_key,
+    decode_i64, decode_u64, encode_i64, encode_u64, fnv1a32, resource_of,
 };
 
 fn sample_l() -> LRecord {
@@ -13,13 +13,15 @@ fn sample_l() -> LRecord {
         create_rev: 0,
         version: 1,
         lease: 0,
-        req_id: [0xAB; 16],
         raw_len: 42,
     }
 }
 
 #[test]
 fn test_l_record_bytes() {
+    assert_eq!(L_RECORD_LEN, 40);
+    assert_eq!(LEASE_RECORD_LEN, 9);
+    assert_eq!(REQ_RECEIPT_LEN, 10);
     let bytes = sample_l().encode();
     assert_eq!(bytes.len(), L_RECORD_LEN);
     assert_eq!(LRecord::decode(&bytes).unwrap(), sample_l());
@@ -28,13 +30,14 @@ fn test_l_record_bytes() {
 #[test]
 fn test_l_versionstamped() {
     let param = sample_l().encode_versionstamped();
-    assert_eq!(param.len(), 60);
+    assert_eq!(param.len(), 44);
     assert_eq!(&param[2..12], &[0xFF; 10]);
-    assert_eq!(&param[56..60], &2u32.to_le_bytes());
+    assert_eq!(&param[40..44], &2u32.to_le_bytes());
 }
 
 #[test]
 fn test_v_header_bytes() {
+    assert_eq!(V_HEADER_LEN, 31);
     let h = VHeader {
         chunks: 2,
         raw_len: 1025,
@@ -42,7 +45,6 @@ fn test_v_header_bytes() {
         create_rev: 7,
         version: 3,
         lease: 0,
-        req_id: [0xCD; 16],
     };
     let bytes = h.encode();
     assert_eq!(bytes.len(), V_HEADER_LEN);
@@ -118,7 +120,6 @@ fn test_v_header_truncated() {
         create_rev: 7,
         version: 3,
         lease: 0,
-        req_id: [1; 16],
     };
     let b = h.encode();
     assert!(VHeader::decode(&b[..V_HEADER_LEN - 1]).is_err());
@@ -243,4 +244,30 @@ fn test_lease_value_metadata() {
         header.view(record.mod_commit, 42).unwrap().lease,
         record.lease
     );
+}
+
+#[test]
+fn test_req_key_order() {
+    let layout = Layout::new(7);
+    let g0 = layout.pack_req_key(ReqKind::Grant, 1, 0);
+    let g1 = layout.pack_req_key(ReqKind::Grant, 1, 1);
+    let g255 = layout.pack_req_key(ReqKind::Grant, 1, 255);
+    let g256 = layout.pack_req_key(ReqKind::Grant, 1, 256);
+    let gmax = layout.pack_req_key(ReqKind::Grant, 1, u64::MAX);
+    let g_next_member = layout.pack_req_key(ReqKind::Grant, 2, 0);
+    let cas0 = layout.pack_req_key(ReqKind::Cas, 1, 0);
+
+    assert!(g0 < g1 && g1 < g255 && g255 < g256 && g256 < gmax && gmax < g_next_member);
+    assert!(g_next_member < cas0);
+
+    let (begin_zero, end_zero) = layout.req_clear_range(ReqKind::Grant, 1, 0);
+    assert!(begin_zero < end_zero && end_zero == g0);
+
+    let (begin, end) = layout.req_clear_range(ReqKind::Grant, 2, 256);
+    assert!(begin <= g0 && gmax < end && end == layout.pack_req_key(ReqKind::Grant, 2, 256));
+    assert!(end <= layout.pack_req_key(ReqKind::Grant, 2, 256));
+    assert!(cas0 >= end);
+
+    let (cas_begin, cas_end) = layout.req_clear_range(ReqKind::Cas, 1, 1);
+    assert!(cas_begin <= cas0 && cas0 < cas_end && gmax < cas_begin);
 }
