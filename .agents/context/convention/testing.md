@@ -52,13 +52,32 @@ Rust 测试函数统一命名为 `test_<场景>_<行为>`：
 
 ## 分层
 
-- `tests/unit/`：单一测试目标，`main.rs` 声明 `mod`，每模块一个文件。只经 crate 公共 API 访问；被测纯函数需暴露为 `pub`（先例：`store::fast_path_resource`、`service::kv::{to_query, to_cas}`）。
+- `tests/unit/`：单一测试目标，`main.rs` 声明 `mod`，每模块一个文件。。
 - `tests/integrate/fdb.rs`：in-crate 编译，可访问私有项（`Store::bootstrap`、`layout`/`codec` 等内部字段），但不扩大公开接口；两类测试不得混放。
 - FDB 用例以随机 `cluster_id` 建独立根子空间隔离；禁止清空或复用共享数据目录。
 - 缺 FDB 后端时测试失败而非 skip（beta fail-fast）。
 - `fdb-tests` 门控下的测试不在默认构建里，相关检查必须显式覆盖该 feature。
 - 对外协议以 etcdctl 3.6.5 对真实进程手工验收，覆盖 CAS（MOD/VERSION）、失败分支 else-get、prefix range、count_only 快路径、compact 错误映射与双实例竞争。
+- Watch 用例位于 `tests/integrate/watch.rs`，由 `fdb.rs` 经 `#[path]` 引入；使用真实 FDB 和本机 tonic TCP 服务，不增加生产测试分支。窄检查：`cargo test -p kubefoundation-core --features fdb-tests --lib test_watch_`。
+- Watch 协议验收同时覆盖原生 clientv3 的 PrevKV、RequestProgress 广播、取消与重连；现有 KV 写入仍走 CAS Txn，不为验收添加独立 Put/Delete RPC。
 
 ## 门槛
 
-合入前：纯逻辑测试、真实 FDB 测试、`fmt`、普通与 `fdb-tests` 两套 clippy 全部通过。
+提交与合入前：必须执行 `cargo +nightly fmt` 格式化并运行全量测试（纯逻辑测试与真实 FDB 测试），同时普通与 `fdb-tests` 两套 clippy 全部通过。
+
+## 执行命令与前置条件
+
+- **工作目录**：仓库根目录（Cargo workspace 根）。
+- **FDB 集成测试前置条件**：宿主机需安装 `libfdb_c`（兼容 `fdb-7_3`），并通过 [scripts/start-fdb.sh](../../../scripts/start-fdb.sh) 启动单节点 `fdbserver`（监听 `127.0.0.1:14500` 并生成 `var/fdb.cluster`；[fdb.rs](../../../kubefoundation-core/tests/integrate/fdb.rs) 以 `../var/fdb.cluster` 相对 crate 目录读取）。
+- **参考命令**（对应 [Cargo.toml](../../../Cargo.toml) 与 [kubefoundation-core/Cargo.toml](../../../kubefoundation-core/Cargo.toml)）：
+  - 格式化：`cargo +nightly fmt --all`（检查：`cargo +nightly fmt --all -- --check`）
+  - Clippy（默认）：`cargo clippy --workspace --all-targets`
+  - Clippy（含 FDB 测试）：`cargo clippy -p kubefoundation-core --features fdb-tests --all-targets`
+  - 纯逻辑单元测试：`cargo test --workspace`（核心单测位于 `kubefoundation-core/tests/unit/`）
+  - 真实 FDB 全量集成测试：`cargo test -p kubefoundation-core --features fdb-tests --lib`
+  - Watch 窄检查（开发调试用，不能替代提交前全量测试）：`cargo test -p kubefoundation-core --features fdb-tests --lib test_watch_`
+
+## 待确认项
+
+- **待确认**：仓库未配置 CI workflow，上述门槛命令目前完全依赖本地运行；本次文档梳理未在当前环境实际执行这些命令。
+- **待确认**：合入门槛中的 clippy 是否要求附加 `-D warnings` 尚未明文规定（见 [code-style.md](./code-style.md)）。

@@ -1,0 +1,57 @@
+# 设计文档与核心约束基线
+
+> 来源核验状态：基于 `AGENTS.md`、`README.md`、`kubefoundation-proto` 与 `kubefoundation-core` 源码直接提取（核验日期：2026-11-17）；无独立的持久化 ADR 或追踪中的 `.agents/docs/` 设计文档。
+
+## 1. 项目目标与定位（已确立规范）
+
+源自根目录 [AGENTS.md](../../../AGENTS.md)：
+
+- **唯一上层应用**：Kubernetes v1.35.5。
+- **协议与行为基准**：对标 etcd v3.6.5，实现范围以 Kubernetes 实际使用的 API 子集为准。
+- **Beta 阶段策略**：允许大规模 fail-fast，不做注入测试、模拟测试、冒烟测试，不追求向后兼容性，允许大规模重构，假设当前没有需要迁移保留的持久化 FDB 数据。
+
+## 2. etcd v3.6.5 API 子集与明确裁减（现有实践 / 契约）
+
+由 [service/kv.rs](../../../kubefoundation-core/src/service/kv.rs)、[service/lease.rs](../../../kubefoundation-core/src/service/lease.rs)、[service/maintenance.rs](../../../kubefoundation-core/src/service/maintenance.rs)、[service/watch.rs](../../../kubefoundation-core/src/service/watch.rs) 实现并受单元测试覆盖：
+
+| gRPC 服务 | 支持的请求形状 | 明确拒绝（`InvalidArgument` / `Unimplemented`） |
+|---|---|---|
+| `KV.Range` | 线性读（`serializable == false`）、单键（`range_end` 为空）、范围、全局（`"\x00"`）、`limit >= 0`、`revision >= 0`、`keys_only`、`count_only`、升序按 Key 排序；`/registry/<prefix>/` 的当前 `count_only` 走计数器快路径 | `serializable = true`、`key` 为空、负 `limit`/`revision`、降序/非 Key 排序、`min/max_{mod,create}_revision` 过滤 |
+| `KV.Txn` | 单比较（`EQUAL`，目标为 `MOD` 或 `VERSION`，单键无 `range_end`）、单成功操作（同键 `Put` 或单键 `DeleteRange`）、至多 1 个失败分支（同键点查 `Range`） | 其余比较个数/操作符/靶标、`Put`/`Delete` 的 `prev_kv`/`ignore_*`/范围删、失败分支非单点查或带过滤/排序 |
+| `KV.Put` / `KV.DeleteRange` | 不支持 | 全部拒绝，要求改用 `KV.Txn` CAS |
+| `KV.Compact` | `revision > 0`，支持 `physical: bool` 触发后台异步物理回收 | `revision <= 0`、`revision <= compact_revision`（`Compacted`）、`revision > current`（`FutureRevision`） |
+| `Lease.LeaseGrant` | `id == 0` 自动分配（基于提交 versionstamp 转换），TTL 下限钳位至 `5s`，上限 `9_000_000_000s` | 显式指定 `id != 0`、`LeaseRevoke`、`LeaseKeepAlive`、`LeaseTimeToLive`、`LeaseLeases` |
+| `Watch.Watch` | 创建（可选 `start_revision >= 0`、`prev_kv`、`progress_notify`、单键/前缀/全范围）、取消、手动 `ProgressRequest`（`watch_id == -1` 广播），以及 10s 周期 `progress_notify` | 空 key、负 `start_revision`、非零 `watch_id`、`fragment`、`filters` |
+| `Maintenance` | `Status`（返回 `version = "3.6.5"`、估算库容量、`raft_term = epoch`） | `Alarm`、`Defragment`、`Hash`、`HashKV`、`Snapshot`、`MoveLeader`、`Downgrade` |
+
+## 3. Revision 映射与数据布局设计（现有实践）
+
+### 3.1 Revision 编解码（[rev.rs](../../../kubefoundation-core/src/rev.rs)）
+
+- FDB 10 字节 `CommitVersion` 由 8 字节大端 `commit_version`（`cv`）与 2 字节大端批内序号 `batch` 组成。
+- 集群首次启动时将 FDB `get_read_version()` 持久化为 `Meta::Base`，之后所有 `revision` 与 `CommitVersion` 按以下公式双向映射：
+  - `revision = (cv - base) << 16 | batch`
+  - `rv_upper(rv) = (rv - base) << 16 | 0xFFFF`（当 `rv == base` 时为 `0xFFFF`）
+- 效果：集群首次启动时 `revision` 从低位开始单调增长，且全局无需独立自增发号 key 即可获得严格单调有序的全局 revision（同时用于 KV revision 与 `LeaseGrant` ID）。
+
+### 3.2 FDB 子空间布局（[layout.rs](../../../kubefoundation-core/src/layout.rs) 与 `layout/*.rs`）
+
+全部键位于 `Subspace::from(cluster_id)` 下，当前 `SCHEMA_VERSION = 8`：
+
+| 子空间常量 | ID | Key Tuple 结构 | Value / 用途 |
+|---|---|---|---|
+| `SUB_LATEST` | `1` | `(key,)` | `LatestRecord`（40B 定长 `bincode`，内嵌 `mod_commit` Versionstamp 占位并由 FDB 原子回填），记录最新状态与墓碑标记 |
+| `SUB_VALUE` | `2` | `(key, Versionstamp, chunk_idx)` | `chunk_idx = 0` 存 `ValueHeader`（31B 定长 `bincode`，无 payload）；`chunk_idx >= 1` 存每块最多 `CHUNK_SIZE = 1024` 字节的切片 |
+| `SUB_CHANGE` | `3` | `(bucket, Versionstamp)` | 按 `fnv1a32(key) % 128` 分桶记录 `ChangeRecord`（`op`、`prev_tombstone`、`prev_commit`、`key`），支撑 Watch 扫描与增量物理压缩 |
+| `SUB_COUNTER` | `4` | `(4, prefix)` | 仅针对 `/registry/<prefix>/...` 键使用 FDB `MutationType::Add` 原子维护层级计数，支撑无过滤当前态 `count_only` O(1) 读取 |
+| `SUB_META` | `5` | `(name,)` | `schema`、`base`、`compact_revision`、`leader_epoch`（33B）、`leader_heartbeat`（16B） |
+| `SUB_LEASE` | `6` | `(kind, ...)` | `1`: 租约记录 `LeaseRecord`（9B）；`2`: `(expire_at_ms, vs)` 过期索引；`3`: `(vs, key)` 绑定键集合 |
+| `SUB_REQ` | `7` | `(kind, epoch, seq)` | `REQUEST_KIND_GRANT = 1`、`REQUEST_KIND_CAS = 2`，存 10B `CommitVersion` 凭证，用于 `maybe_committed` 恢复并由 `lessor` 周期清理 |
+
+## 4. 关键设计取舍与已知缺口
+
+- **单进程 Active-Standby 选主（[election.rs](../../../kubefoundation-core/src/election.rs)、[config.rs](../../../kubefoundation-core/src/config.rs)）**：集群同时仅允许一个活跃 Leader 对外提供服务，默认 `lease_ms = 6000`、`renew_interval_ms = 1500`、`self_fence_ms = 4500`；所有写入和后台清理事务均校验 `Store::fence_leader` 防止脑裂。WatchCache 与 SeqTracker 均为单 Leader 进程内状态。
+- **Watch 内存预算与驱逐（[watcher.rs](../../../kubefoundation-core/src/watcher.rs)）**：服务端 `WatchCache` 上限为 `CACHE_BYTES = 1 GiB`，超出时淘汰最旧事件（至 `7/8` 低水位）并推进 `compacted`/`frontier`，落后的 `Synced` watcher 将收到 `Canceled` 通知。
+- **不追踪历史设计文档（已确立规范）**：`.agents/docs/` 保留在 [.gitignore](../../../.gitignore) 中不纳入版本追踪；设计基线以本文件及当前源码实现为准。
+- **待确认**：
+  - 仓库尚无正式 ADR 索引或 SLA/容量约束说明（例如单键最大 value 大小与 FDB 10MB 事务限制的显式上界约束仅在 [domain/foundationdb.md](../domain/foundationdb.md) 说明，代码中尚未见专门配置项）。
