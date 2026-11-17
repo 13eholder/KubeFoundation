@@ -7,7 +7,7 @@ use foundationdb::{RangeOption, Transaction};
 use super::{CommitState, PendingCommit, SCAN_BATCH, Store, retry_commit, retry_write};
 use crate::Error;
 use crate::fdb::MAX_ATTEMPTS;
-use crate::layout::{LatestRecord, LeaseRecord, RequestKind, continue_key};
+use crate::layout::{LatestRecord, LeaseRecord, REQUEST_KIND_GRANT, continue_key};
 use crate::rev::CommitVersion;
 
 pub(crate) struct LeasePage {
@@ -67,7 +67,7 @@ impl Store {
             if let Some(commit) = self
                 .resolve_receipt(
                     tx,
-                    RequestKind::Grant,
+                    REQUEST_KIND_GRANT,
                     guard.seq(),
                     pending.state,
                     "committed grant missing from req receipts",
@@ -90,12 +90,15 @@ impl Store {
         ttl: i64,
         seq: u64,
     ) -> Result<PendingCommit<i64>, Error> {
-        tx.get_read_version().await?;
+        futures::try_join!(
+            async { tx.get_read_version().await.map_err(Error::from) },
+            self.fence_leader(tx),
+        )?;
         let ttl_ms = ttl.checked_mul(1000).ok_or(Error::LeaseTtlTooLarge)?;
         let expire_at_ms = now_ms()
             .checked_add(ttl_ms)
             .ok_or(Error::LeaseTtlTooLarge)?;
-        self.prepare_receipt(tx, RequestKind::Grant, seq)?;
+        self.prepare_receipt(tx, REQUEST_KIND_GRANT, seq)?;
         let record = LeaseRecord {
             expire_at_ms,
             expiring: false,
@@ -223,6 +226,7 @@ impl Store {
         commit: CommitVersion,
         cutoff: i64,
     ) -> Result<bool, Error> {
+        self.fence_leader(tx).await?;
         let lease_key = self.layout.pack_lease_record_key(commit);
         let expiry_key = self.layout.pack_lease_expire_key(expire_at_ms, commit);
         let Some(raw) = tx.get(&lease_key, false).await? else {

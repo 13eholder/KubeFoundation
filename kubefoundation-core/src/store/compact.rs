@@ -127,6 +127,7 @@ impl Store {
         cursor: &[u8],
         end: &[u8],
     ) -> Result<BucketStep, Error> {
+        self.fence_leader(tx).await?;
         let batch = tx
             .get_range(
                 &RangeOption {
@@ -196,9 +197,12 @@ impl Store {
         tx: &Transaction,
         revision: i64,
     ) -> Result<PendingCommit<i64>, Error> {
-        let read_version = tx.get_read_version().await?;
+        let (read_version, (), compact) = futures::try_join!(
+            async { tx.get_read_version().await.map_err(Error::from) },
+            self.fence_leader(tx),
+            read_meta(tx, &self.layout, Meta::CompactRevision, false),
+        )?;
         let current = self.codec.rv_upper(read_version);
-        let compact = read_meta(tx, &self.layout, Meta::CompactRevision, false).await?;
         if revision > current {
             return Err(Error::FutureRevision);
         }
@@ -229,6 +233,15 @@ impl Store {
                 Err(error) => {
                     tx = retry_recovery(tx, error).await?;
                     continue;
+                }
+            }
+            if let Err(error) = self.fence_leader(&tx).await {
+                match error {
+                    Error::Fdb(fdb_err) => {
+                        tx = tx.on_error(fdb_err).await?;
+                        continue;
+                    }
+                    other => return Err(other),
                 }
             }
             match pending.state {

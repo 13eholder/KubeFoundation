@@ -2,7 +2,7 @@ mod change;
 mod counter;
 mod latest;
 pub(crate) mod lease;
-mod meta;
+pub(crate) mod meta;
 mod request;
 pub(crate) mod value;
 
@@ -13,8 +13,11 @@ pub(crate) use change::{CHANGE_BUCKETS, ChangeRecord, OP_DELETE, OP_PUT, change_
 pub(crate) use counter::{REGISTRY_PREFIX, counter_prefix_parent, valid_counter_prefix};
 pub(crate) use latest::LatestRecord;
 pub(crate) use lease::LeaseRecord;
-pub(crate) use meta::{Meta, SCHEMA_VERSION};
-pub(crate) use request::{REQUEST_RECEIPT_LEN, RequestKind};
+pub(crate) use meta::{
+    LEADER_STATE_ACTIVE, LEADER_STATE_VACANT, LeaderEpochRecord, LeaderHeartbeatRecord, Meta,
+    SCHEMA_VERSION,
+};
+pub(crate) use request::{REQUEST_KIND_CAS, REQUEST_KIND_GRANT, REQUEST_RECEIPT_LEN};
 pub(crate) use value::{CHUNK_SIZE, ValueHeader};
 
 use crate::Error;

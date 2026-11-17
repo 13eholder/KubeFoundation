@@ -14,9 +14,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tonic::{Code, Request, Streaming};
 
-use super::{
-    delete_txn, fdb, leased_put, new_store, pods_query, put_txn, random_cluster, shared_store,
-};
+use super::{delete_txn, fdb, leased_put, new_store, pods_query, put_txn, random_cluster};
 use crate::Backend;
 use crate::command::{EventType, WatchCreateRequest};
 use crate::store::Store;
@@ -33,8 +31,8 @@ struct Server {
 impl Server {
     async fn start() -> Self {
         let cluster = random_cluster();
-        let store = Arc::new(shared_store(cluster).await);
         let backend = Backend::bootstrap(fdb(), cluster).await.unwrap();
+        let store = Arc::clone(backend.store());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = format!("http://{}", listener.local_addr().unwrap());
         let incoming = futures::stream::unfold(listener, |listener| async {
@@ -549,10 +547,12 @@ async fn test_watch_ttl_status() {
         .unwrap();
     let response = status.status(StatusRequest {}).await.unwrap().into_inner();
     assert_eq!(response.version, "3.6.5");
-    assert!(response.header.unwrap().revision > 0);
+    let header = response.header.unwrap();
+    assert!(header.revision > 0);
+    assert_eq!(header.raft_term, 1);
     assert_eq!(
         (response.leader, response.raft_term, response.raft_index),
-        (0, 0, 0)
+        (0, 1, 0)
     );
     let key = b"/registry/pods/ttl-watch";
     let (sender, mut output) = server.stream().await;

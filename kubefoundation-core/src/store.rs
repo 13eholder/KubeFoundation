@@ -17,14 +17,16 @@ use foundationdb::{FdbError, Transaction, TransactionCommitError};
 pub(crate) use lease::now_ms;
 pub use range::fast_path_counter;
 use range::read_value;
-use tokio::sync::Notify;
+use tokio::sync::{Notify, watch as sync_watch};
 pub(crate) use watch::{WatchPage, matches_key};
 
 use crate::Error;
+use crate::config::ElectionConfig;
+use crate::election::{self, Leadership};
 use crate::fdb::{Fdb, MAX_ATTEMPTS};
 use crate::layout::{
-    Layout, Meta, REQUEST_RECEIPT_LEN, RequestKind, SCHEMA_VERSION, continue_key, decode_i64,
-    encode_i64, encode_u64,
+    LEADER_STATE_ACTIVE, Layout, LeaderEpochRecord, Meta, REQUEST_KIND_CAS, REQUEST_KIND_GRANT,
+    REQUEST_RECEIPT_LEN, continue_key, decode_i64,
 };
 use crate::rev::{CommitVersion, RevisionCodec};
 
@@ -88,7 +90,8 @@ impl Drop for SeqGuard<'_> {
 
 pub(crate) struct Store {
     cluster_id: u64,
-    member_id: u64,
+    epoch: u64,
+    owner: [u8; 16],
     db: Fdb,
     layout: Layout,
     codec: RevisionCodec,
@@ -96,6 +99,7 @@ pub(crate) struct Store {
     pub(crate) compacted: Notify,
     grant_seq: SeqTracker,
     cas_seq: SeqTracker,
+    leadership_lost: sync_watch::Sender<bool>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -110,68 +114,61 @@ struct PendingCommit<T> {
 }
 
 impl Store {
-    pub(crate) async fn bootstrap(db: Fdb, cluster_id: u64) -> Result<Self, Error> {
-        let layout = Layout::new(cluster_id);
-        let mut tx = db.transaction()?;
-        for attempt in 1..=MAX_ATTEMPTS {
-            let (base, member_id) = match Self::prepare_bootstrap(&tx, &layout).await {
-                Ok(result) => result,
-                Err(error) => {
-                    tx = retry_write(tx, error, attempt).await?;
-                    continue;
-                }
-            };
-            match tx.commit().await {
-                Ok(_) => {
-                    return Ok(Self {
-                        cluster_id,
-                        member_id,
-                        db,
-                        layout,
-                        codec: RevisionCodec::new(base),
-                        changes: Notify::new(),
-                        compacted: Notify::new(),
-                        grant_seq: SeqTracker::new(),
-                        cas_seq: SeqTracker::new(),
-                    });
-                }
-                Err(error) => tx = retry_commit(error, attempt).await?,
-            }
+    pub(crate) fn open_leader(
+        db: Fdb,
+        cluster_id: u64,
+        base: i64,
+        leadership: &Leadership,
+    ) -> Self {
+        Self {
+            cluster_id,
+            epoch: leadership.epoch,
+            owner: leadership.owner,
+            db,
+            layout: Layout::new(cluster_id),
+            codec: RevisionCodec::new(base),
+            changes: Notify::new(),
+            compacted: Notify::new(),
+            grant_seq: SeqTracker::new(),
+            cas_seq: SeqTracker::new(),
+            leadership_lost: leadership.lost.clone(),
         }
-        unreachable!()
     }
 
-    async fn prepare_bootstrap(tx: &Transaction, layout: &Layout) -> Result<(i64, u64), Error> {
-        match tx.get(&layout.pack_meta_key(Meta::Base), false).await? {
-            None => {
-                let base = tx.get_read_version().await?;
-                tx.set(&layout.pack_meta_key(Meta::Base), &encode_i64(base));
-                tx.set(
-                    &layout.pack_meta_key(Meta::Schema),
-                    &encode_u64(SCHEMA_VERSION),
-                );
-                tx.set(&layout.pack_meta_key(Meta::MemberId), &encode_i64(1));
-                tx.set(&layout.pack_meta_key(Meta::CompactRevision), &encode_i64(0));
-                Ok((base, 1))
-            }
-            Some(base) => {
-                let schema = read_meta(tx, layout, Meta::Schema, false).await?;
-                if schema != SCHEMA_VERSION as i64 {
-                    tracing::error!(
-                        "schema mismatch, expect {}, actual {}",
-                        SCHEMA_VERSION,
-                        schema
-                    );
-                    return Err(Error::Internal("schema mismatch".into()));
-                }
-                let member_id = read_meta(tx, layout, Meta::MemberId, false).await? + 1;
-                tx.set(
-                    &layout.pack_meta_key(Meta::MemberId),
-                    &encode_i64(member_id),
-                );
-                Ok((decode_i64(&base)?, member_id as u64))
-            }
+    #[allow(dead_code)]
+    pub(crate) async fn bootstrap(db: Fdb, cluster_id: u64) -> Result<Self, Error> {
+        let layout = Layout::new(cluster_id);
+        let base = election::ensure_cluster_meta(&db, &layout).await?;
+        let (_stop_tx, stop_rx) = sync_watch::channel(false);
+        let leadership =
+            election::campaign_until_leader(&db, &layout, ElectionConfig::default(), stop_rx)
+                .await?
+                .ok_or_else(|| Error::Internal("election canceled during bootstrap".into()))?;
+        Ok(Self::open_leader(db, cluster_id, base, &leadership))
+    }
+
+    #[allow(dead_code)]
+    pub(crate) async fn step_down(&self) -> Result<(), Error> {
+        election::step_down(&self.db, &self.layout, self.epoch, self.owner).await
+    }
+
+    pub(crate) async fn fence_leader(&self, tx: &Transaction) -> Result<(), Error> {
+        let Some(raw) = tx
+            .get(&self.layout.pack_meta_key(Meta::LeaderEpoch), false)
+            .await?
+        else {
+            self.leadership_lost.send_replace(true);
+            return Err(Error::LeadershipLost);
+        };
+        let record = LeaderEpochRecord::decode(&raw)?;
+        if record.state != LEADER_STATE_ACTIVE
+            || record.epoch != self.epoch
+            || record.owner != self.owner
+        {
+            self.leadership_lost.send_replace(true);
+            return Err(Error::LeadershipLost);
         }
+        Ok(())
     }
 
     pub(crate) async fn storage_status(&self) -> Result<(i64, i64), Error> {
@@ -192,11 +189,15 @@ impl Store {
     }
 
     pub(crate) fn member_id(&self) -> u64 {
-        self.member_id
+        self.epoch
     }
 
     pub(crate) fn cluster_id(&self) -> u64 {
         self.cluster_id
+    }
+
+    pub(crate) fn epoch(&self) -> u64 {
+        self.epoch
     }
 
     pub(crate) fn req_safe_seqs(&self) -> (u64, u64) {
@@ -210,12 +211,16 @@ impl Store {
     ) -> Result<(), Error> {
         let (grant_begin, grant_end) =
             self.layout
-                .req_clear_range(RequestKind::Grant, self.member_id, grant_safe);
+                .req_clear_range(REQUEST_KIND_GRANT, self.epoch, grant_safe);
         let (cas_begin, cas_end) =
             self.layout
-                .req_clear_range(RequestKind::Cas, self.member_id, cas_safe);
+                .req_clear_range(REQUEST_KIND_CAS, self.epoch, cas_safe);
         let mut tx = self.db.transaction()?;
         for attempt in 1..=MAX_ATTEMPTS {
+            if let Err(error) = self.fence_leader(&tx).await {
+                tx = retry_write(tx, error, attempt).await?;
+                continue;
+            }
             tx.clear_range(&grant_begin, &grant_end);
             tx.clear_range(&cas_begin, &cas_end);
             match tx.commit().await {
@@ -226,8 +231,8 @@ impl Store {
         unreachable!()
     }
 
-    fn prepare_receipt(&self, tx: &Transaction, kind: RequestKind, seq: u64) -> Result<(), Error> {
-        let key = self.layout.pack_req_key(kind, self.member_id, seq);
+    fn prepare_receipt(&self, tx: &Transaction, kind: i64, seq: u64) -> Result<(), Error> {
+        let key = self.layout.pack_req_key(kind, self.epoch, seq);
         tx.add_conflict_range(&key, &continue_key(&key), ConflictRangeType::Read)?;
         let mut param = [0xFFu8; REQUEST_RECEIPT_LEN + 4];
         param[REQUEST_RECEIPT_LEN..].copy_from_slice(&0u32.to_le_bytes());
@@ -238,10 +243,10 @@ impl Store {
     async fn find_receipt(
         &self,
         tx: &Transaction,
-        kind: RequestKind,
+        kind: i64,
         seq: u64,
     ) -> Result<Option<CommitVersion>, Error> {
-        let key = self.layout.pack_req_key(kind, self.member_id, seq);
+        let key = self.layout.pack_req_key(kind, self.epoch, seq);
         let Some(raw) = tx.get(&key, false).await? else {
             return Ok(None);
         };
@@ -255,12 +260,12 @@ impl Store {
     async fn resolve_receipt(
         &self,
         mut tx: Transaction,
-        kind: RequestKind,
+        kind: i64,
         seq: u64,
         state: CommitState,
         missing_msg: &str,
     ) -> Result<Option<CommitVersion>, Error> {
-        let key = self.layout.pack_req_key(kind, self.member_id, seq);
+        let key = self.layout.pack_req_key(kind, self.epoch, seq);
         loop {
             match self.find_receipt(&tx, kind, seq).await {
                 Ok(Some(commit)) => return Ok(Some(commit)),
@@ -268,6 +273,15 @@ impl Store {
                 Err(error) => {
                     tx = retry_recovery(tx, error).await?;
                     continue;
+                }
+            }
+            if let Err(error) = self.fence_leader(&tx).await {
+                match error {
+                    Error::Fdb(fdb_err) => {
+                        tx = tx.on_error(fdb_err).await?;
+                        continue;
+                    }
+                    other => return Err(other),
                 }
             }
             match state {

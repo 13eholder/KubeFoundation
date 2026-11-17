@@ -1,36 +1,142 @@
 use std::sync::Arc;
+use std::time::Duration;
 
 use tokio::sync::watch;
 use tokio::task::{JoinError, JoinHandle};
 
+use crate::config::ElectionConfig;
+use crate::election::{self, Leadership};
 use crate::fdb::{self, Fdb};
+use crate::layout::Layout;
 use crate::store::Store;
 use crate::watcher::{self, Watcher};
 use crate::{
     Config, Error, KvService, LeaseService, MaintenanceService, WatchService, compactor, lessor,
 };
 
+const STEP_DOWN_TIMEOUT: Duration = Duration::from_secs(1);
+
+pub struct ClusterSession {
+    db: Fdb,
+    cluster_id: u64,
+    base: i64,
+    layout: Layout,
+    election: ElectionConfig,
+}
+
+impl ClusterSession {
+    pub async fn open(config: &Config) -> Result<Self, Error> {
+        let (network, database) = fdb::start(&config.cluster_file)?;
+        let db = Fdb::new(database, Arc::new(network));
+        let layout = Layout::new(config.cluster_id);
+        let base = election::ensure_cluster_meta(&db, &layout).await?;
+        Ok(Self {
+            db,
+            cluster_id: config.cluster_id,
+            base,
+            layout,
+            election: config.election,
+        })
+    }
+
+    pub async fn campaign(self, mut stop: watch::Receiver<bool>) -> Result<Option<Backend>, Error> {
+        let Some(leadership) =
+            election::campaign_until_leader(&self.db, &self.layout, self.election, stop.clone())
+                .await?
+        else {
+            return Ok(None);
+        };
+        let db = self.db.clone();
+        let layout = self.layout.clone();
+        let epoch = leadership.epoch;
+        let owner = leadership.owner;
+        tokio::select! {
+            biased;
+            _ = election::wait_flag(&mut stop) => {
+                let _ = tokio::time::timeout(
+                    STEP_DOWN_TIMEOUT,
+                    election::step_down(&db, &layout, epoch, owner),
+                )
+                .await;
+                Ok(None)
+            }
+            res = Backend::open_leader(
+                self.db,
+                self.cluster_id,
+                self.base,
+                leadership,
+                self.election,
+            ) => res.map(Some),
+        }
+    }
+}
+
 pub struct Backend {
     store: Arc<Store>,
+    db: Fdb,
+    layout: Layout,
+    leadership: Leadership,
     stop: watch::Sender<bool>,
     lessor: Option<JoinHandle<Result<(), Error>>>,
     compactor: Option<JoinHandle<Result<(), Error>>>,
     watcher: Arc<Watcher>,
     watch_tailer: Option<JoinHandle<Result<(), Error>>>,
+    renew: Option<JoinHandle<Result<(), Error>>>,
 }
 
 impl Backend {
-    pub async fn open(config: Config) -> Result<Self, Error> {
-        let (network, database) = fdb::start(&config.cluster_file)?;
-        Self::bootstrap(Fdb::new(database, Arc::new(network)), config.cluster_id).await
+    #[allow(dead_code)]
+    pub(crate) async fn bootstrap(db: Fdb, cluster_id: u64) -> Result<Self, Error> {
+        let layout = Layout::new(cluster_id);
+        let base = election::ensure_cluster_meta(&db, &layout).await?;
+        let (_stop_tx, stop_rx) = watch::channel(false);
+        let election = ElectionConfig::default();
+        let leadership = election::campaign_until_leader(&db, &layout, election, stop_rx)
+            .await?
+            .ok_or_else(|| Error::Internal("election canceled during bootstrap".into()))?;
+        Self::open_leader(db, cluster_id, base, leadership, election).await
     }
 
-    pub(crate) async fn bootstrap(db: Fdb, cluster_id: u64) -> Result<Self, Error> {
-        let store = Arc::new(Store::bootstrap(db, cluster_id).await?);
+    pub(crate) async fn open_leader(
+        db: Fdb,
+        cluster_id: u64,
+        base: i64,
+        mut leadership: Leadership,
+        election: ElectionConfig,
+    ) -> Result<Self, Error> {
+        let layout = Layout::new(cluster_id);
+        let self_fence = Duration::from_millis(election.self_fence_ms);
+        let remaining = self_fence
+            .checked_sub(leadership.lease_anchor.elapsed())
+            .filter(|d| !d.is_zero())
+            .ok_or_else(|| {
+                leadership.mark_lost();
+                Error::LeadershipLost
+            })?;
+
+        let store = Arc::new(Store::open_leader(
+            db.clone(),
+            cluster_id,
+            base,
+            &leadership,
+        ));
         let (stop, receiver) = watch::channel(false);
-        let watcher = Arc::new(
-            Watcher::new(Arc::clone(&store), receiver.clone(), watcher::CACHE_BYTES).await?,
-        );
+        let watcher = match tokio::time::timeout(
+            remaining,
+            Watcher::new(Arc::clone(&store), receiver.clone(), watcher::CACHE_BYTES),
+        )
+        .await
+        {
+            Ok(result) => Arc::new(result?),
+            Err(_) => {
+                leadership.mark_lost();
+                return Err(Error::LeadershipLost);
+            }
+        };
+
+        let anchor = election::confirm_leader(&db, &layout, &leadership, self_fence).await?;
+        leadership.lease_anchor = anchor;
+
         let runtime = Arc::clone(&watcher);
         let stopped = stop.clone();
         let tailer = tokio::spawn(async move {
@@ -39,15 +145,31 @@ impl Backend {
             result
         });
         let lessor = tokio::spawn(lessor::run(Arc::clone(&store), receiver.clone()));
-        let compactor = tokio::spawn(compactor::run(Arc::clone(&store), receiver));
+        let compactor = tokio::spawn(compactor::run(Arc::clone(&store), receiver.clone()));
+        let renew = tokio::spawn(election::renew_loop(
+            db.clone(),
+            layout.clone(),
+            leadership.clone(),
+            election,
+            receiver,
+        ));
         Ok(Self {
             store,
+            db,
+            layout,
+            leadership,
             stop,
             lessor: Some(lessor),
             compactor: Some(compactor),
             watcher,
             watch_tailer: Some(tailer),
+            renew: Some(renew),
         })
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn store(&self) -> &Arc<Store> {
+        &self.store
     }
 
     pub fn kv_service(&self) -> KvService {
@@ -71,6 +193,7 @@ impl Backend {
     }
 
     pub async fn wait(&mut self) -> Result<(), Error> {
+        let mut lost = self.leadership.lost.subscribe();
         let result = tokio::select! {
             result = self.lessor.as_mut().expect("lessor already joined") => {
                 self.lessor.take();
@@ -84,8 +207,19 @@ impl Backend {
                 self.watch_tailer.take();
                 result
             },
+            result = self.renew.as_mut().expect("renew already joined") => {
+                self.renew.take();
+                result
+            },
+            _ = election::wait_flag(&mut lost) => {
+                self.request_shutdown();
+                return Err(Error::LeadershipLost);
+            },
         };
         self.request_shutdown();
+        if self.leadership.is_lost() {
+            return Err(Error::LeadershipLost);
+        }
         join_result(result)?;
         Err(Error::Internal(
             "background task exited unexpectedly".into(),
@@ -94,12 +228,31 @@ impl Backend {
 
     pub async fn shutdown(mut self) -> Result<(), Error> {
         self.request_shutdown();
-        let (lessor, compactor, tailer) = tokio::join!(
-            join_task(self.lessor.take()),
-            join_task(self.compactor.take()),
-            join_task(self.watch_tailer.take()),
+        let (lessor, compactor, tailer, renew) = tokio::join!(
+            join_shutdown(self.lessor.take()),
+            join_shutdown(self.compactor.take()),
+            join_shutdown(self.watch_tailer.take()),
+            join_shutdown(self.renew.take()),
         );
-        lessor.and(compactor).and(tailer)
+        let step_down = if !self.leadership.is_lost() {
+            match tokio::time::timeout(
+                STEP_DOWN_TIMEOUT,
+                election::step_down(
+                    &self.db,
+                    &self.layout,
+                    self.leadership.epoch,
+                    self.leadership.owner,
+                ),
+            )
+            .await
+            {
+                Ok(result) => result,
+                Err(_) => Err(Error::Timeout),
+            }
+        } else {
+            Ok(())
+        };
+        lessor.and(compactor).and(tailer).and(renew).and(step_down)
     }
 }
 
@@ -115,12 +268,18 @@ impl Drop for Backend {
         if let Some(task) = self.watch_tailer.take() {
             task.abort();
         }
+        if let Some(task) = self.renew.take() {
+            task.abort();
+        }
     }
 }
 
-async fn join_task(task: Option<JoinHandle<Result<(), Error>>>) -> Result<(), Error> {
+async fn join_shutdown(task: Option<JoinHandle<Result<(), Error>>>) -> Result<(), Error> {
     match task {
-        Some(task) => join_result(task.await),
+        Some(task) => match join_result(task.await) {
+            Err(Error::LeadershipLost) => Ok(()),
+            result => result,
+        },
         None => Ok(()),
     }
 }

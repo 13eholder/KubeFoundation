@@ -13,6 +13,8 @@ pub enum Error {
     RequestTooLarge,
     #[error("etcdserver: request timed out")]
     Timeout,
+    #[error("etcdserver: leader changed")]
+    LeadershipLost,
     #[error("etcdserver: requested lease not found")]
     LeaseNotFound,
     #[error("etcdserver: too large lease TTL")]
@@ -43,7 +45,7 @@ impl Error {
             Error::RequestTooLarge | Error::Invalid(_) => {
                 Status::invalid_argument(self.to_string())
             }
-            Error::Timeout => Status::unavailable(self.to_string()),
+            Error::Timeout | Error::LeadershipLost => Status::unavailable(self.to_string()),
             Error::Unsupported(_) => Status::unimplemented(self.to_string()),
             Error::DataLoss(_) => Status::new(tonic::Code::DataLoss, self.to_string()),
             Error::Internal(_) => Status::internal(self.to_string()),

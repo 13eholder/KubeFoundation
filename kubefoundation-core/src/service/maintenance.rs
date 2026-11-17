@@ -27,13 +27,19 @@ impl Maintenance for MaintenanceService {
 
     async fn status(&self, _: Request<StatusRequest>) -> Result<Response<StatusResponse>, Status> {
         let (revision, size) = self.store.storage_status().await?;
-        let mut header = header(self.store.cluster_id(), self.store.member_id(), revision);
-        header.raft_term = 0;
+        let epoch = self.store.epoch();
+        let header = header(
+            self.store.cluster_id(),
+            self.store.member_id(),
+            revision,
+            epoch,
+        );
         Ok(Response::new(StatusResponse {
             header: Some(header),
             version: "3.6.5".into(),
             db_size: size,
             db_size_in_use: size,
+            raft_term: epoch,
             ..Default::default()
         }))
     }

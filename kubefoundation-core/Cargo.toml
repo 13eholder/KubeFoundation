@@ -17,10 +17,10 @@ tokio.workspace = true
 kubefoundation-proto.workspace = true
 foundationdb.workspace = true
 async-stream.workspace = true
+getrandom.workspace = true
 
 [features]
 fdb-tests = []
 
 [dev-dependencies]
-getrandom.workspace = true
 tonic = { workspace = true, features = ["transport", "router"] }

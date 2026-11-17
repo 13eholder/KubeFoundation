@@ -15,14 +15,18 @@ pub(crate) fn start(cluster_file: &str) -> Result<(NetworkAutoStop, Database), F
     Ok((network, database))
 }
 
+#[derive(Clone)]
 pub(crate) struct Fdb {
-    db: Database,
+    db: Arc<Database>,
     _net: Arc<NetworkAutoStop>,
 }
 
 impl Fdb {
     pub(crate) fn new(db: Database, net: Arc<NetworkAutoStop>) -> Self {
-        Self { db, _net: net }
+        Self {
+            db: Arc::new(db),
+            _net: net,
+        }
     }
 
     pub(crate) fn transaction(&self) -> Result<Transaction, FdbError> {

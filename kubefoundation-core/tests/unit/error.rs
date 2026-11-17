@@ -20,6 +20,7 @@ fn test_error_message() {
         "etcdserver: request is too large"
     );
     assert_eq!(msg(&Error::Timeout), "etcdserver: request timed out");
+    assert_eq!(msg(&Error::LeadershipLost), "etcdserver: leader changed");
     assert_eq!(
         msg(&Error::LeaseNotFound),
         "etcdserver: requested lease not found"
@@ -39,6 +40,7 @@ fn test_error_code() {
         Code::InvalidArgument
     );
     assert_eq!(Error::Timeout.to_status().code(), Code::Unavailable);
+    assert_eq!(Error::LeadershipLost.to_status().code(), Code::Unavailable);
     assert_eq!(Error::LeaseNotFound.to_status().code(), Code::NotFound);
     assert_eq!(Error::LeaseTtlTooLarge.to_status().code(), Code::OutOfRange);
     let timeout = Error::from(foundationdb::FdbError::from_code(1031));

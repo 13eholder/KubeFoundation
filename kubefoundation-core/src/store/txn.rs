@@ -6,7 +6,7 @@ use super::{CommitState, PendingCommit, Store, read_value, retry_commit, retry_w
 use crate::command::{KeyValue, TxnOutcome};
 use crate::fdb::MAX_ATTEMPTS;
 use crate::layout::{
-    CHUNK_SIZE, ChangeRecord, LatestRecord, OP_DELETE, OP_PUT, RequestKind, ValueHeader,
+    CHUNK_SIZE, ChangeRecord, LatestRecord, OP_DELETE, OP_PUT, REQUEST_KIND_CAS, ValueHeader,
     change_bucket, counter_prefix_parent, encode_i64,
 };
 use crate::rev::CommitVersion;
@@ -62,7 +62,7 @@ impl Store {
             if let Some(commit) = self
                 .resolve_receipt(
                     tx,
-                    RequestKind::Cas,
+                    REQUEST_KIND_CAS,
                     guard.seq(),
                     pending.state,
                     "committed request missing from req receipts",
@@ -87,10 +87,16 @@ impl Store {
         txn: &CasTxn,
         seq: u64,
     ) -> Result<(TxnOutcome, bool), Error> {
-        let rv = tx.get_read_version().await?;
-        let latest = tx
-            .get(&self.layout.pack_latest_key(&txn.key), false)
-            .await?
+        let (rv, (), latest_raw) = futures::try_join!(
+            async { tx.get_read_version().await.map_err(Error::from) },
+            self.fence_leader(tx),
+            async {
+                tx.get(&self.layout.pack_latest_key(&txn.key), false)
+                    .await
+                    .map_err(Error::from)
+            },
+        )?;
+        let latest = latest_raw
             .as_deref()
             .map(LatestRecord::decode)
             .transpose()?;
@@ -142,13 +148,13 @@ impl Store {
                 let Some(record) = live else {
                     return Ok((outcome, false));
                 };
-                self.prepare_receipt(tx, RequestKind::Cas, seq)?;
+                self.prepare_receipt(tx, REQUEST_KIND_CAS, seq)?;
                 self.write_delete(tx, &txn.key, record)?;
                 outcome.deleted = 1;
             }
             Mutation::Put { value, lease } => {
                 self.check_lease(tx, *lease).await?;
-                self.prepare_receipt(tx, RequestKind::Cas, seq)?;
+                self.prepare_receipt(tx, REQUEST_KIND_CAS, seq)?;
                 self.write_put(tx, &txn.key, value, *lease, latest.as_ref())?;
             }
         }

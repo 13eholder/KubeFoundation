@@ -1,12 +1,15 @@
 use std::process::ExitCode;
+use std::time::Duration;
 
-use kubefoundation_core::{Backend, Config};
+use kubefoundation_core::{ClusterSession, Config};
 use kubefoundation_proto::etcdserverpb::kv_server::KvServer;
 use kubefoundation_proto::etcdserverpb::lease_server::LeaseServer;
 use kubefoundation_proto::etcdserverpb::maintenance_server::MaintenanceServer;
 use kubefoundation_proto::etcdserverpb::watch_server::WatchServer;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
+const LOSS_DRAIN_TIMEOUT: Duration = Duration::from_millis(250);
+const GRACEFUL_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 
 const USAGE: &str = "usage: kubefoundation --config <toml>\n       kubefoundation --help\n       kubefoundation --version";
 
@@ -66,13 +69,10 @@ fn run(config_path: &str) -> Result<(), String> {
 async fn serve(config: Config) -> Result<(), String> {
     let listen = config.listen_client;
     let cluster_id = config.cluster_id;
-    let mut backend = Backend::open(config)
-        .await
-        .map_err(|e| format!("bootstrap failed: {}", e.to_status().message()))?;
+    let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
 
-    tracing::info!(cluster_id, listen = %listen, "kubefoundation started");
-
-    let shutdown = async {
+    let signal_tx = shutdown_tx.clone();
+    tokio::spawn(async move {
         let mut sigterm =
             tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
         tokio::select! {
@@ -84,7 +84,40 @@ async fn serve(config: Config) -> Result<(), String> {
                 }
             } => {},
         }
+        signal_tx.send_replace(true);
+    });
+
+    let session = {
+        let mut stop_open = shutdown_rx.clone();
+        tokio::select! {
+            biased;
+            _ = wait_shutdown(&mut stop_open) => {
+                tracing::info!(cluster_id, "kubefoundation stopped during bootstrap");
+                return Ok(());
+            }
+            res = ClusterSession::open(&config) => {
+                res.map_err(|e| format!("bootstrap failed: {}", e.to_status().message()))?
+            }
+        }
     };
+
+    tracing::info!(cluster_id, "kubefoundation campaigning for leadership");
+
+    let Some(mut backend) = session
+        .campaign(shutdown_rx.clone())
+        .await
+        .map_err(|e| format!("election failed: {}", e.to_status().message()))?
+    else {
+        tracing::info!(
+            cluster_id,
+            "kubefoundation stopped before acquiring leadership"
+        );
+        return Ok(());
+    };
+
+    tracing::info!(cluster_id, listen = %listen, "kubefoundation started as leader");
+
+    let shutdown = wait_shutdown(&mut shutdown_rx);
 
     let (stop, stopped) = tokio::sync::oneshot::channel();
     let server = tonic::transport::Server::builder()
@@ -102,7 +135,13 @@ async fn serve(config: Config) -> Result<(), String> {
             result = backend.wait() => {
                 backend.request_shutdown();
                 let _ = stop.send(());
-                let server_result = server.await.map_err(|e| format!("server error: {e}"));
+                let server_result = match tokio::time::timeout(LOSS_DRAIN_TIMEOUT, &mut server).await {
+                    Ok(res) => res.map_err(|e| format!("server error: {e}")),
+                    Err(_) => {
+                        tracing::warn!("timed out draining gRPC server after backend stop");
+                        Ok(())
+                    }
+                };
                 result
                     .map_err(|e| format!("background error: {}", e.to_status().message()))
                     .and(server_result)
@@ -110,7 +149,13 @@ async fn serve(config: Config) -> Result<(), String> {
             _ = shutdown => {
                 backend.request_shutdown();
                 let _ = stop.send(());
-                server.await.map_err(|e| format!("server error: {e}"))
+                match tokio::time::timeout(GRACEFUL_DRAIN_TIMEOUT, &mut server).await {
+                    Ok(res) => res.map_err(|e| format!("server error: {e}")),
+                    Err(_) => {
+                        tracing::warn!("timed out draining gRPC server on shutdown");
+                        Ok(())
+                    }
+                }
             },
         }
     };
@@ -120,4 +165,15 @@ async fn serve(config: Config) -> Result<(), String> {
         .map_err(|e| format!("shutdown failed: {}", e.to_status().message()));
     tracing::info!("kubefoundation stopped");
     result.and(stopped)
+}
+
+async fn wait_shutdown(shutdown_rx: &mut tokio::sync::watch::Receiver<bool>) {
+    if *shutdown_rx.borrow() {
+        return;
+    }
+    while shutdown_rx.changed().await.is_ok() {
+        if *shutdown_rx.borrow() {
+            return;
+        }
+    }
 }

@@ -173,6 +173,10 @@ impl Watcher {
         self.store.member_id()
     }
 
+    pub(crate) fn epoch(&self) -> u64 {
+        self.store.epoch()
+    }
+
     pub(crate) async fn run(&self) -> Result<(), Error> {
         let mut stop = self.stop.clone();
         if *stop.borrow() {

@@ -94,7 +94,12 @@ fn validate(request: &WatchCreateRequest) -> Result<(), Error> {
 fn response(watcher: &Watcher, msg: StreamMsg) -> WatchResponse {
     match msg {
         StreamMsg::Created { id, revision } => WatchResponse {
-            header: Some(header(watcher.cluster_id(), watcher.member_id(), revision)),
+            header: Some(header(
+                watcher.cluster_id(),
+                watcher.member_id(),
+                revision,
+                watcher.epoch(),
+            )),
             watch_id: id,
             created: true,
             ..Default::default()
@@ -104,13 +109,23 @@ fn response(watcher: &Watcher, msg: StreamMsg) -> WatchResponse {
             revision,
             events,
         } => WatchResponse {
-            header: Some(header(watcher.cluster_id(), watcher.member_id(), revision)),
+            header: Some(header(
+                watcher.cluster_id(),
+                watcher.member_id(),
+                revision,
+                watcher.epoch(),
+            )),
             watch_id: id,
             events,
             ..Default::default()
         },
         StreamMsg::Progress { id, revision } => WatchResponse {
-            header: Some(header(watcher.cluster_id(), watcher.member_id(), revision)),
+            header: Some(header(
+                watcher.cluster_id(),
+                watcher.member_id(),
+                revision,
+                watcher.epoch(),
+            )),
             watch_id: id,
             ..Default::default()
         },
@@ -119,7 +134,12 @@ fn response(watcher: &Watcher, msg: StreamMsg) -> WatchResponse {
             revision,
             compact_revision,
         } => WatchResponse {
-            header: Some(header(watcher.cluster_id(), watcher.member_id(), revision)),
+            header: Some(header(
+                watcher.cluster_id(),
+                watcher.member_id(),
+                revision,
+                watcher.epoch(),
+            )),
             watch_id: id,
             canceled: true,
             compact_revision,

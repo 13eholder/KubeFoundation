@@ -22,12 +22,18 @@ use tonic::{Code, Request};
 
 use super::{CommitState, PendingCommit, SeqGuard, read_value};
 use crate::command::TxnOutcome;
+use crate::config::ElectionConfig;
+use crate::election;
 use crate::fdb::{Fdb, NOT_COMMITTED};
 use crate::layout::lease::LEASE_KEY_RECORD;
+use crate::layout::meta::{
+    LEADER_EPOCH_RECORD_LEN, LEADER_HEARTBEAT_RECORD_LEN, LEADER_STATE_ACTIVE, LEADER_STATE_VACANT,
+    LeaderEpochRecord, LeaderHeartbeatRecord,
+};
 use crate::layout::value::VALUE_HEADER_LEN;
 use crate::layout::{
-    CHUNK_SIZE, ChangeRecord, LeaseRecord, Meta, OP_DELETE, OP_PUT, RequestKind, continue_key,
-    decode_i64, encode_u64,
+    CHUNK_SIZE, ChangeRecord, Layout, LeaseRecord, Meta, OP_DELETE, OP_PUT, REQUEST_KIND_CAS,
+    REQUEST_KIND_GRANT, continue_key, decode_i64, encode_u64,
 };
 use crate::rev::CommitVersion;
 use crate::store::{Store, now_ms};
@@ -123,30 +129,28 @@ fn pods_query(count_only: bool, limit: i64) -> RangeQuery {
 #[tokio::test]
 async fn test_bootstrap_concurrent() {
     let cluster_id = random_cluster();
+    let db = fdb();
+    let layout = Layout::new(cluster_id);
     let (a, b, c) = join!(
-        Store::bootstrap(fdb(), cluster_id),
-        Store::bootstrap(fdb(), cluster_id),
-        Store::bootstrap(fdb(), cluster_id)
+        election::ensure_cluster_meta(&db, &layout),
+        election::ensure_cluster_meta(&db, &layout),
+        election::ensure_cluster_meta(&db, &layout)
     );
-    let stores = [a, b, c].map(|result| result.expect("bootstrap"));
-    let mut ids: Vec<_> = stores.iter().map(Store::member_id).collect();
-    ids.sort_unstable();
-    assert_eq!(ids, [1, 2, 3]);
-    assert!(stores.iter().all(|store| store.cluster_id() == cluster_id));
-    assert!(
-        stores
-            .iter()
-            .all(|store| store.codec.base == stores[0].codec.base)
-    );
+    let bases = [a, b, c].map(|result| result.expect("ensure cluster meta"));
+    assert_eq!(bases[0], bases[1]);
+    assert_eq!(bases[1], bases[2]);
 }
 
 #[tokio::test]
 async fn test_bootstrap_member_seq() {
     let cluster_id = random_cluster();
     let first = shared_store(cluster_id).await;
-    let second = shared_store(cluster_id).await;
     assert_eq!(first.member_id(), 1);
+    assert_eq!(first.epoch(), 1);
+    first.step_down().await.unwrap();
+    let second = shared_store(cluster_id).await;
     assert_eq!(second.member_id(), 2);
+    assert_eq!(second.epoch(), 2);
     assert_eq!(first.codec.base, second.codec.base);
     assert_eq!(second.cluster_id(), cluster_id);
 }
@@ -643,20 +647,18 @@ async fn test_fast_path_count() {
 
 #[tokio::test]
 async fn test_concurrent_cas() {
-    let cluster_id = random_cluster();
-    let s1 = shared_store(cluster_id).await;
-    let s2 = shared_store(cluster_id).await;
+    let s = Arc::new(new_store().await);
     let key = b"/registry/pods/contended";
     let (a, b) = join!(
-        s1.cas_txn(put_txn(key, b"a", 0)),
-        s2.cas_txn(put_txn(key, b"b", 0))
+        s.cas_txn(put_txn(key, b"a", 0)),
+        s.cas_txn(put_txn(key, b"b", 0))
     );
     let wins: usize = [a, b]
         .iter()
         .map(|result| usize::from(matches!(result, Ok(outcome) if outcome.succeeded)))
         .sum();
     assert_eq!(wins, 1);
-    let got = s1.range(point_query(key)).await.unwrap();
+    let got = s.range(point_query(key)).await.unwrap();
     assert_eq!(got.count, 1);
     let value = got.kvs[0].value.clone();
     assert!(value == Bytes::from_static(b"a") || value == Bytes::from_static(b"b"));
@@ -1015,9 +1017,10 @@ async fn test_value_chunking() {
 async fn test_two_instances() {
     let cluster_id = random_cluster();
     let s1 = shared_store(cluster_id).await;
-    let s2 = shared_store(cluster_id).await;
     let key = b"/registry/pods/shared";
     s1.cas_txn(put_txn(key, b"from-1", 0)).await.unwrap();
+    s1.step_down().await.unwrap();
+    let s2 = shared_store(cluster_id).await;
     let got = s2.range(point_query(key)).await.unwrap();
     assert_eq!(got.kvs[0].value, Bytes::from_static(b"from-1"));
     let rev = got.kvs[0].mod_revision;
@@ -1082,7 +1085,7 @@ async fn test_pending_latest() {
         let recovered = store
             .resolve_receipt(
                 store.db.transaction().unwrap(),
-                RequestKind::Cas,
+                REQUEST_KIND_CAS,
                 guard.seq(),
                 pending.state,
                 "committed request missing from req receipts",
@@ -1129,7 +1132,7 @@ async fn test_pending_history() {
         store
             .resolve_receipt(
                 store.db.transaction().unwrap(),
-                RequestKind::Cas,
+                REQUEST_KIND_CAS,
                 guard.seq(),
                 pending.state,
                 "committed request missing from req receipts",
@@ -1143,7 +1146,7 @@ async fn test_pending_history() {
         store
             .resolve_receipt(
                 store.db.transaction().unwrap(),
-                RequestKind::Cas,
+                REQUEST_KIND_CAS,
                 unused.seq(),
                 pending.state,
                 "committed request missing from req receipts",
@@ -1170,7 +1173,7 @@ async fn test_pending_delete_recreate() {
         store
             .resolve_receipt(
                 store.db.transaction().unwrap(),
-                RequestKind::Cas,
+                REQUEST_KIND_CAS,
                 guard.seq(),
                 pending.state,
                 "committed request missing from req receipts",
@@ -1198,7 +1201,7 @@ async fn test_pending_fence() {
         store
             .resolve_receipt(
                 store.db.transaction().unwrap(),
-                RequestKind::Cas,
+                REQUEST_KIND_CAS,
                 guard.seq(),
                 pending.state,
                 "committed request missing from req receipts",
@@ -1244,7 +1247,7 @@ async fn test_pending_fence_conflict() {
         store
             .resolve_receipt(
                 recovery,
-                RequestKind::Cas,
+                REQUEST_KIND_CAS,
                 guard.seq(),
                 pending.state,
                 "committed request missing from req receipts",
@@ -1600,7 +1603,7 @@ async fn test_lease_expiry_conflicts() {
         store
             .resolve_receipt(
                 store.db.transaction().unwrap(),
-                RequestKind::Cas,
+                REQUEST_KIND_CAS,
                 guard.seq(),
                 pending.state,
                 "committed request missing from req receipts",
@@ -1623,8 +1626,8 @@ async fn test_lease_expiry_conflicts() {
 #[tokio::test]
 async fn test_backend_restart() {
     let cluster_id = random_cluster();
-    let store = shared_store(cluster_id).await;
     let mut backend = Backend::bootstrap(fdb(), cluster_id).await.unwrap();
+    let store = Arc::clone(backend.store());
     let granted = backend
         .lease_service()
         .lease_grant(Request::new(LeaseGrantRequest { ttl: 5, id: 0 }))
@@ -1693,6 +1696,7 @@ async fn test_lessor_shared_lease() {
         .await
         .unwrap();
     await_expiry(lease_record(&store, small).await.unwrap()).await;
+    store.step_down().await.unwrap();
     let started = std::time::Instant::now();
     let backend = Backend::bootstrap(fdb(), cluster_id).await.unwrap();
     tokio::time::timeout(Duration::from_secs(30), async {
@@ -1813,7 +1817,7 @@ async fn test_pending_lease_grant() {
             store
                 .resolve_receipt(
                     store.db.transaction().unwrap(),
-                    RequestKind::Grant,
+                    REQUEST_KIND_GRANT,
                     guard.seq(),
                     pending.state,
                     "committed grant missing from req receipts",
@@ -1836,7 +1840,7 @@ async fn test_pending_lease_grant() {
             .get(
                 &store
                     .layout
-                    .pack_req_key(RequestKind::Grant, store.member_id(), guard.seq()),
+                    .pack_req_key(REQUEST_KIND_GRANT, store.member_id(), guard.seq()),
                 true,
             )
             .await
@@ -1872,7 +1876,7 @@ async fn test_pending_lease_expired() {
             store
                 .resolve_receipt(
                     store.db.transaction().unwrap(),
-                    RequestKind::Grant,
+                    REQUEST_KIND_GRANT,
                     guard.seq(),
                     pending.state,
                     "committed grant missing from req receipts",
@@ -1901,7 +1905,7 @@ async fn test_pending_lease_fence() {
         store
             .resolve_receipt(
                 store.db.transaction().unwrap(),
-                RequestKind::Grant,
+                REQUEST_KIND_GRANT,
                 guard.seq(),
                 pending.state,
                 "committed grant missing from req receipts",
@@ -1919,7 +1923,7 @@ async fn test_pending_lease_fence() {
         store
             .resolve_receipt(
                 store.db.transaction().unwrap(),
-                RequestKind::Grant,
+                REQUEST_KIND_GRANT,
                 unrelated_guard.seq(),
                 unrelated_pending.state,
                 "committed grant missing from req receipts",
@@ -1941,7 +1945,7 @@ async fn test_pending_lease_fence() {
         store
             .resolve_receipt(
                 store.db.transaction().unwrap(),
-                RequestKind::Grant,
+                REQUEST_KIND_GRANT,
                 guard.seq(),
                 pending.state,
                 "committed grant missing from req receipts",
@@ -1974,7 +1978,7 @@ async fn test_pending_lease_fence_conflict() {
     let probe = store.db.transaction().unwrap();
     assert_eq!(
         store
-            .find_receipt(&probe, RequestKind::Grant, guard.seq())
+            .find_receipt(&probe, REQUEST_KIND_GRANT, guard.seq())
             .await
             .unwrap(),
         None
@@ -1984,7 +1988,7 @@ async fn test_pending_lease_fence_conflict() {
     let commit = CommitVersion::from_vs10(stamp.await.unwrap().as_ref().try_into().unwrap());
     let fence = store
         .layout
-        .pack_req_key(RequestKind::Grant, store.member_id(), guard.seq());
+        .pack_req_key(REQUEST_KIND_GRANT, store.member_id(), guard.seq());
     probe
         .add_conflict_range(&fence, &continue_key(&fence), ConflictRangeType::Write)
         .unwrap();
@@ -1994,7 +1998,7 @@ async fn test_pending_lease_fence_conflict() {
         store
             .resolve_receipt(
                 error.on_error().await.unwrap(),
-                RequestKind::Grant,
+                REQUEST_KIND_GRANT,
                 guard.seq(),
                 pending.state,
                 "committed grant missing from req receipts",
@@ -2033,7 +2037,7 @@ async fn test_req_receipt_reclaim() {
         .await
         .unwrap();
 
-    async fn receipt_count(store: &Store, kind: RequestKind, member_id: u64) -> usize {
+    async fn receipt_count(store: &Store, kind: i64, member_id: u64) -> usize {
         let (_, begin) = store.layout.req_clear_range(kind, member_id, 0);
         let (_, end) = store.layout.req_clear_range(kind, member_id + 1, 0);
         store
@@ -2050,30 +2054,31 @@ async fn test_req_receipt_reclaim() {
             .len()
     }
 
-    assert_eq!(receipt_count(&store1, RequestKind::Grant, 1).await, 2);
-    assert_eq!(receipt_count(&store1, RequestKind::Cas, 1).await, 2);
+    assert_eq!(receipt_count(&store1, REQUEST_KIND_GRANT, 1).await, 2);
+    assert_eq!(receipt_count(&store1, REQUEST_KIND_CAS, 1).await, 2);
     assert_eq!(store1.req_safe_seqs(), (0, 0));
     store1.clear_req_receipts(0, 0).await.unwrap();
-    assert_eq!(receipt_count(&store1, RequestKind::Grant, 1).await, 2);
-    assert_eq!(receipt_count(&store1, RequestKind::Cas, 1).await, 2);
+    assert_eq!(receipt_count(&store1, REQUEST_KIND_GRANT, 1).await, 2);
+    assert_eq!(receipt_count(&store1, REQUEST_KIND_CAS, 1).await, 2);
 
     drop(inflight_cas_guard);
     assert_eq!(store1.req_safe_seqs(), (0, 2));
     store1.clear_req_receipts(0, 2).await.unwrap();
-    assert_eq!(receipt_count(&store1, RequestKind::Grant, 1).await, 2);
-    assert_eq!(receipt_count(&store1, RequestKind::Cas, 1).await, 0);
+    assert_eq!(receipt_count(&store1, REQUEST_KIND_GRANT, 1).await, 2);
+    assert_eq!(receipt_count(&store1, REQUEST_KIND_CAS, 1).await, 0);
 
     std::mem::forget(inflight_grant_guard);
     let (orphan_cas_tx, orphan_cas_guard, _) =
         prepare_pending(&store1, &put_txn(b"/registry/pods/orphan-cas", b"v2", 0)).await;
     orphan_cas_tx.commit().await.unwrap();
     std::mem::forget(orphan_cas_guard);
-    assert_eq!(receipt_count(&store1, RequestKind::Cas, 1).await, 1);
+    assert_eq!(receipt_count(&store1, REQUEST_KIND_CAS, 1).await, 1);
 
+    store1.step_down().await.unwrap();
     let backend = Backend::bootstrap(fdb(), cluster_id).await.unwrap();
     tokio::time::timeout(Duration::from_secs(10), async {
-        while receipt_count(&store1, RequestKind::Grant, 1).await > 0
-            || receipt_count(&store1, RequestKind::Cas, 1).await > 0
+        while receipt_count(&store1, REQUEST_KIND_GRANT, 1).await > 0
+            || receipt_count(&store1, REQUEST_KIND_CAS, 1).await > 0
         {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
@@ -2106,8 +2111,8 @@ async fn test_req_receipt_reclaim() {
         .await
         .unwrap();
     tokio::time::timeout(Duration::from_secs(10), async {
-        while receipt_count(&store1, RequestKind::Grant, 2).await > 0
-            || receipt_count(&store1, RequestKind::Cas, 2).await > 0
+        while receipt_count(&store1, REQUEST_KIND_GRANT, 2).await > 0
+            || receipt_count(&store1, REQUEST_KIND_CAS, 2).await > 0
         {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
@@ -2214,7 +2219,7 @@ async fn test_physical_compact() {
     let cluster_id = random_cluster();
     let backend = Backend::bootstrap(fdb(), cluster_id).await.unwrap();
     let kv = backend.kv_service();
-    let store = shared_store(cluster_id).await;
+    let store = Arc::clone(backend.store());
 
     let k_multi = b"/registry/pods/compact-multi";
     let v1 = vec![1u8; CHUNK_SIZE * 2 + 5];
@@ -2407,7 +2412,7 @@ async fn test_physical_compact_batch() {
     let cluster_id = random_cluster();
     let backend = Backend::bootstrap(fdb(), cluster_id).await.unwrap();
     let kv = backend.kv_service();
-    let store = shared_store(cluster_id).await;
+    let store = Arc::clone(backend.store());
     let key = b"/registry/pods/batch-churn";
     let mut revs = Vec::new();
     let mut prev = 0;
@@ -2447,7 +2452,7 @@ async fn test_physical_compact_mid_range() {
     let cluster_id = random_cluster();
     let backend = Backend::bootstrap(fdb(), cluster_id).await.unwrap();
     let kv = backend.kv_service();
-    let store = shared_store(cluster_id).await;
+    let store = Arc::clone(backend.store());
     let mut r1 = 0;
     for i in 0..4 {
         let key = format!("/registry/pods/mid-{i:02}");
@@ -2534,7 +2539,9 @@ async fn test_background_compactor() {
     assert!(latest_exists(&store, k2).await);
     assert!(value_version_exists(&store, k1, r1).await);
 
+    store.step_down().await.unwrap();
     let backend = Backend::bootstrap(fdb(), cluster_id).await.unwrap();
+    let store = Arc::clone(backend.store());
     tokio::time::timeout(Duration::from_secs(10), async {
         while changes_before_count(&store, r_head1).await > 0
             || latest_exists(&store, k2).await
@@ -2602,4 +2609,382 @@ async fn test_background_compactor() {
     .unwrap();
     assert!(value_version_exists(&store, k1, r3).await);
     backend.shutdown().await.unwrap();
+}
+
+#[test]
+fn test_election_record_codec() {
+    let epoch = LeaderEpochRecord {
+        epoch: 0x0102_0304_0506_0708,
+        owner: [7; 16],
+        lease_ms: 6000,
+        state: LEADER_STATE_ACTIVE,
+    };
+    let encoded_epoch = epoch.encode();
+    assert_eq!(encoded_epoch.len(), LEADER_EPOCH_RECORD_LEN);
+    assert_eq!(LeaderEpochRecord::decode(&encoded_epoch).unwrap(), epoch);
+    let vacant = LeaderEpochRecord {
+        state: LEADER_STATE_VACANT,
+        ..epoch
+    };
+    assert_eq!(LeaderEpochRecord::decode(&vacant.encode()).unwrap(), vacant);
+    assert!(matches!(
+        LeaderEpochRecord::decode(&encoded_epoch[..LEADER_EPOCH_RECORD_LEN - 1]),
+        Err(Error::DataLoss(_))
+    ));
+    let mut bad_state = encoded_epoch;
+    bad_state[LEADER_EPOCH_RECORD_LEN - 1] = 2;
+    assert!(matches!(
+        LeaderEpochRecord::decode(&bad_state),
+        Err(Error::DataLoss(_))
+    ));
+
+    let hb = LeaderHeartbeatRecord { epoch: 5, seq: 9 };
+    let encoded_hb = hb.encode();
+    assert_eq!(encoded_hb.len(), LEADER_HEARTBEAT_RECORD_LEN);
+    assert_eq!(LeaderHeartbeatRecord::decode(&encoded_hb).unwrap(), hb);
+    assert!(matches!(
+        LeaderHeartbeatRecord::decode(&encoded_hb[..LEADER_HEARTBEAT_RECORD_LEN - 1]),
+        Err(Error::DataLoss(_))
+    ));
+}
+
+#[tokio::test]
+async fn test_election_concurrent() {
+    let cluster_id = random_cluster();
+    let db = fdb();
+    let layout = Layout::new(cluster_id);
+    election::ensure_cluster_meta(&db, &layout).await.unwrap();
+    let cfg = ElectionConfig::default();
+
+    let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    let mut h1 = tokio::spawn({
+        let db = db.clone();
+        let layout = layout.clone();
+        let stop = stop_rx.clone();
+        async move { election::campaign_until_leader(&db, &layout, cfg, stop).await }
+    });
+    let mut h2 = tokio::spawn({
+        let db = db.clone();
+        let layout = layout.clone();
+        let stop = stop_rx.clone();
+        async move { election::campaign_until_leader(&db, &layout, cfg, stop).await }
+    });
+    let mut h3 = tokio::spawn({
+        let db = db.clone();
+        let layout = layout.clone();
+        let stop = stop_rx.clone();
+        async move { election::campaign_until_leader(&db, &layout, cfg, stop).await }
+    });
+
+    let winner = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::select! {
+            r = &mut h1 => (1, r.unwrap().unwrap().unwrap()),
+            r = &mut h2 => (2, r.unwrap().unwrap().unwrap()),
+            r = &mut h3 => (3, r.unwrap().unwrap().unwrap()),
+        }
+    })
+    .await
+    .unwrap();
+
+    assert_eq!(winner.1.epoch, 1);
+
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    if winner.0 != 1 {
+        assert!(!h1.is_finished());
+    }
+    if winner.0 != 2 {
+        assert!(!h2.is_finished());
+    }
+    if winner.0 != 3 {
+        assert!(!h3.is_finished());
+    }
+
+    stop_tx.send_replace(true);
+    for (idx, h) in [(1, h1), (2, h2), (3, h3)] {
+        if idx != winner.0 {
+            assert!(h.await.unwrap().unwrap().is_none());
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_election_step_down() {
+    let cluster_id = random_cluster();
+    let db = fdb();
+    let layout = Layout::new(cluster_id);
+    let base = election::ensure_cluster_meta(&db, &layout).await.unwrap();
+    let cfg = ElectionConfig::default();
+
+    let (_stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    let first = election::campaign_until_leader(&db, &layout, cfg, stop_rx.clone())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(first.epoch, 1);
+
+    let standby = tokio::spawn({
+        let db = db.clone();
+        let layout = layout.clone();
+        async move { election::campaign_until_leader(&db, &layout, cfg, stop_rx).await }
+    });
+
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!standby.is_finished());
+
+    let store = Store::open_leader(db.clone(), cluster_id, base, &first);
+    assert_eq!(store.member_id(), 1);
+    store.step_down().await.unwrap();
+
+    let second = tokio::time::timeout(Duration::from_secs(2), standby)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(second.epoch, 2);
+
+    let raw = db
+        .read(|tx| {
+            let key = layout.pack_meta_key(Meta::LeaderEpoch);
+            async move { tx.get(&key, false).await }
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    let rec = LeaderEpochRecord::decode(&raw).unwrap();
+    assert_eq!(rec.epoch, 2);
+    assert_eq!(rec.state, LEADER_STATE_ACTIVE);
+    assert_eq!(rec.owner, second.owner);
+}
+
+#[tokio::test]
+async fn test_election_lease_expiry() {
+    let cluster_id = random_cluster();
+    let db = fdb();
+    let layout = Layout::new(cluster_id);
+    election::ensure_cluster_meta(&db, &layout).await.unwrap();
+    let cfg = ElectionConfig {
+        lease_ms: 400,
+        renew_interval_ms: 100,
+        self_fence_ms: 280,
+    };
+
+    let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    let first = election::campaign_until_leader(&db, &layout, cfg, stop_rx.clone())
+        .await
+        .unwrap()
+        .unwrap();
+    let renew_task = tokio::spawn(election::renew_loop(
+        db.clone(),
+        layout.clone(),
+        first.clone(),
+        cfg,
+        stop_rx.clone(),
+    ));
+
+    let (_standby_stop, standby_rx) = tokio::sync::watch::channel(false);
+    let standby = tokio::spawn({
+        let db = db.clone();
+        let layout = layout.clone();
+        async move { election::campaign_until_leader(&db, &layout, cfg, standby_rx).await }
+    });
+
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert!(!standby.is_finished());
+    assert!(!renew_task.is_finished());
+
+    stop_tx.send_replace(true);
+    renew_task.await.unwrap().unwrap();
+
+    let second = tokio::time::timeout(Duration::from_secs(3), standby)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(second.epoch, 2);
+}
+
+#[tokio::test]
+async fn test_startup_expired_lease() {
+    let cluster_id = random_cluster();
+    let db = fdb();
+    let layout = Layout::new(cluster_id);
+    let cfg = ElectionConfig {
+        lease_ms: 300,
+        renew_interval_ms: 80,
+        self_fence_ms: 200,
+    };
+    let base = election::ensure_cluster_meta(&db, &layout).await.unwrap();
+    let (_stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    let first = election::campaign_until_leader(&db, &layout, cfg, stop_rx)
+        .await
+        .unwrap()
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(240)).await;
+
+    let err = match Backend::open_leader(db, cluster_id, base, first.clone(), cfg).await {
+        Ok(_) => panic!("expired lease must fail startup"),
+        Err(err) => err,
+    };
+    assert!(matches!(err, Error::LeadershipLost));
+    assert!(first.is_lost());
+}
+
+#[tokio::test]
+async fn test_startup_preempted() {
+    let cluster_id = random_cluster();
+    let db = fdb();
+    let layout = Layout::new(cluster_id);
+    let cfg = ElectionConfig::default();
+    let base = election::ensure_cluster_meta(&db, &layout).await.unwrap();
+    let (_stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    let first = election::campaign_until_leader(&db, &layout, cfg, stop_rx)
+        .await
+        .unwrap()
+        .unwrap();
+
+    let second = election::try_campaign(&db, &layout, cfg, [8; 16], 1, 1)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(second.epoch, 2);
+
+    let err = match Backend::open_leader(db, cluster_id, base, first.clone(), cfg).await {
+        Ok(_) => panic!("preempted leader must fail startup"),
+        Err(err) => err,
+    };
+    assert!(matches!(err, Error::LeadershipLost));
+    assert!(first.is_lost());
+}
+
+#[tokio::test]
+async fn test_leader_fencing() {
+    let cluster_id = random_cluster();
+    let db = fdb();
+    let layout = Layout::new(cluster_id);
+    let cfg = ElectionConfig {
+        lease_ms: 300,
+        renew_interval_ms: 80,
+        self_fence_ms: 200,
+    };
+    let base = election::ensure_cluster_meta(&db, &layout).await.unwrap();
+    let (_stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    let first = election::campaign_until_leader(&db, &layout, cfg, stop_rx.clone())
+        .await
+        .unwrap()
+        .unwrap();
+    let old_store = Store::open_leader(db.clone(), cluster_id, base, &first);
+    let written = old_store
+        .cas_txn(put_txn(b"/registry/pods/fence-keep", b"v1", 0))
+        .await
+        .unwrap();
+    assert!(written.succeeded);
+
+    let mut backend = Backend::open_leader(db.clone(), cluster_id, base, first.clone(), cfg)
+        .await
+        .unwrap();
+
+    let second = loop {
+        let hb_raw = db
+            .read(|tx| {
+                let key = layout.pack_meta_key(Meta::LeaderHeartbeat);
+                async move { tx.get(&key, false).await }
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        let hb = LeaderHeartbeatRecord::decode(&hb_raw).unwrap();
+        if let Some(won) = election::try_campaign(&db, &layout, cfg, [9; 16], hb.epoch, hb.seq)
+            .await
+            .unwrap()
+        {
+            break won;
+        }
+    };
+    assert_eq!(second.epoch, 2);
+    let new_store = Store::open_leader(db.clone(), cluster_id, base, &second);
+
+    let lost = tokio::time::timeout(Duration::from_secs(2), backend.wait())
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert!(matches!(lost, Error::LeadershipLost));
+    backend.shutdown().await.unwrap();
+
+    let err = old_store
+        .cas_txn(put_txn(b"/registry/pods/fence-stale", b"v2", 0))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::LeadershipLost));
+
+    let err = old_store.grant_lease(10).await.unwrap_err();
+    assert!(matches!(err, Error::LeadershipLost));
+
+    let err = old_store.compact(written.revision, true).await.unwrap_err();
+    assert!(matches!(err, Error::LeadershipLost));
+
+    let err = old_store.clear_req_receipts(0, 0).await.unwrap_err();
+    assert!(matches!(err, Error::LeadershipLost));
+
+    assert_eq!(
+        new_store
+            .range(point_query(b"/registry/pods/fence-stale"))
+            .await
+            .unwrap()
+            .count,
+        0
+    );
+}
+
+#[tokio::test]
+async fn test_raft_term_tracks_epoch() {
+    use kubefoundation_proto::etcdserverpb::StatusRequest;
+    use kubefoundation_proto::etcdserverpb::maintenance_server::Maintenance;
+
+    let cluster_id = random_cluster();
+    let b1 = Backend::bootstrap(fdb(), cluster_id).await.unwrap();
+    let put = b1
+        .kv_service()
+        .txn(Request::new(TxnRequest {
+            compare: vec![ProtoCompare {
+                result: 0,
+                target: CompareTarget::Mod as i32,
+                key: Bytes::from_static(b"/registry/pods/term"),
+                target_union: Some(TargetUnion::ModRevision(0)),
+                range_end: Bytes::new(),
+            }],
+            success: vec![RequestOp {
+                request: Some(OpRequest::RequestPut(PutRequest {
+                    key: Bytes::from_static(b"/registry/pods/term"),
+                    value: Bytes::from_static(b"v1"),
+                    ..PutRequest::default()
+                })),
+            }],
+            failure: vec![],
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(put.header.unwrap().raft_term, 1);
+
+    let lease = b1
+        .lease_service()
+        .lease_grant(Request::new(LeaseGrantRequest { ttl: 10, id: 0 }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(lease.header.unwrap().raft_term, 1);
+    b1.shutdown().await.unwrap();
+
+    let b2 = Backend::bootstrap(fdb(), cluster_id).await.unwrap();
+    let status = b2
+        .maintenance_service()
+        .status(Request::new(StatusRequest {}))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(status.raft_term, 2);
+    assert_eq!(status.header.unwrap().raft_term, 2);
+    b2.shutdown().await.unwrap();
 }
