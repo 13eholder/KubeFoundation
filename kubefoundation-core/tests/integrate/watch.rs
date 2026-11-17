@@ -17,6 +17,7 @@ use tonic::{Code, Request, Streaming};
 use super::{delete_txn, fdb, leased_put, new_store, pods_query, put_txn, random_cluster};
 use crate::Backend;
 use crate::command::{EventType, WatchCreateRequest};
+use crate::config::WatchConfig;
 use crate::store::Store;
 use crate::watcher::{StreamMsg, Watcher};
 
@@ -579,9 +580,16 @@ async fn test_watch_cache_eviction() {
     let store = Arc::new(new_store().await);
     let (_stop, stopped) = watch::channel(false);
     let watcher = Arc::new(
-        Watcher::new(Arc::clone(&store), stopped, 2048)
-            .await
-            .unwrap(),
+        Watcher::new(
+            Arc::clone(&store),
+            stopped,
+            WatchConfig {
+                cache_bytes: 2048,
+                ..WatchConfig::default()
+            },
+        )
+        .await
+        .unwrap(),
     );
     let runtime = Arc::clone(&watcher);
     let tailer = tokio::spawn(async move { runtime.run().await });

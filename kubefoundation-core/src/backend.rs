@@ -4,17 +4,15 @@ use std::time::Duration;
 use tokio::sync::watch;
 use tokio::task::{JoinError, JoinHandle};
 
-use crate::config::ElectionConfig;
+use crate::config::{ElectionConfig, StoreConfig, WatchConfig};
 use crate::election::{self, Leadership};
 use crate::fdb::{self, Fdb};
 use crate::layout::Layout;
 use crate::store::Store;
-use crate::watcher::{self, Watcher};
+use crate::watcher::Watcher;
 use crate::{
     Config, Error, KvService, LeaseService, MaintenanceService, WatchService, compactor, lessor,
 };
-
-const STEP_DOWN_TIMEOUT: Duration = Duration::from_secs(1);
 
 pub struct ClusterSession {
     db: Fdb,
@@ -22,12 +20,14 @@ pub struct ClusterSession {
     base: i64,
     layout: Layout,
     election: ElectionConfig,
+    store: StoreConfig,
+    watch: WatchConfig,
 }
 
 impl ClusterSession {
     pub async fn open(config: &Config) -> Result<Self, Error> {
         let (network, database) = fdb::start(&config.cluster_file)?;
-        let db = Fdb::new(database, Arc::new(network));
+        let db = Fdb::new(database, Arc::new(network), config.fdb.max_attempts);
         let layout = Layout::new(config.cluster_id);
         let base = election::ensure_cluster_meta(&db, &layout).await?;
         Ok(Self {
@@ -36,6 +36,8 @@ impl ClusterSession {
             base,
             layout,
             election: config.election,
+            store: config.store,
+            watch: config.watch,
         })
     }
 
@@ -50,11 +52,12 @@ impl ClusterSession {
         let layout = self.layout.clone();
         let epoch = leadership.epoch;
         let owner = leadership.owner;
+        let step_down_timeout = Duration::from_millis(self.election.step_down_timeout_ms);
         tokio::select! {
             biased;
             _ = election::wait_flag(&mut stop) => {
                 let _ = tokio::time::timeout(
-                    STEP_DOWN_TIMEOUT,
+                    step_down_timeout,
                     election::step_down(&db, &layout, epoch, owner),
                 )
                 .await;
@@ -66,6 +69,8 @@ impl ClusterSession {
                 self.base,
                 leadership,
                 self.election,
+                self.store,
+                self.watch,
             ) => res.map(Some),
         }
     }
@@ -76,6 +81,7 @@ pub struct Backend {
     db: Fdb,
     layout: Layout,
     leadership: Leadership,
+    step_down_timeout: Duration,
     stop: watch::Sender<bool>,
     lessor: Option<JoinHandle<Result<(), Error>>>,
     compactor: Option<JoinHandle<Result<(), Error>>>,
@@ -94,7 +100,16 @@ impl Backend {
         let leadership = election::campaign_until_leader(&db, &layout, election, stop_rx)
             .await?
             .ok_or_else(|| Error::Internal("election canceled during bootstrap".into()))?;
-        Self::open_leader(db, cluster_id, base, leadership, election).await
+        Self::open_leader(
+            db,
+            cluster_id,
+            base,
+            leadership,
+            election,
+            StoreConfig::default(),
+            WatchConfig::default(),
+        )
+        .await
     }
 
     pub(crate) async fn open_leader(
@@ -103,6 +118,8 @@ impl Backend {
         base: i64,
         mut leadership: Leadership,
         election: ElectionConfig,
+        store_cfg: StoreConfig,
+        watch_cfg: WatchConfig,
     ) -> Result<Self, Error> {
         let layout = Layout::new(cluster_id);
         let self_fence = Duration::from_millis(election.self_fence_ms);
@@ -119,11 +136,13 @@ impl Backend {
             cluster_id,
             base,
             &leadership,
+            store_cfg,
+            watch_cfg,
         ));
         let (stop, receiver) = watch::channel(false);
         let watcher = match tokio::time::timeout(
             remaining,
-            Watcher::new(Arc::clone(&store), receiver.clone(), watcher::CACHE_BYTES),
+            Watcher::new(Arc::clone(&store), receiver.clone(), watch_cfg),
         )
         .await
         {
@@ -158,6 +177,7 @@ impl Backend {
             db,
             layout,
             leadership,
+            step_down_timeout: Duration::from_millis(election.step_down_timeout_ms),
             stop,
             lessor: Some(lessor),
             compactor: Some(compactor),
@@ -236,7 +256,7 @@ impl Backend {
         );
         let step_down = if !self.leadership.is_lost() {
             match tokio::time::timeout(
-                STEP_DOWN_TIMEOUT,
+                self.step_down_timeout,
                 election::step_down(
                     &self.db,
                     &self.layout,

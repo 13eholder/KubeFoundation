@@ -9,13 +9,8 @@ use tonic::Status;
 
 use crate::Error;
 use crate::command::{Event, KeyValue, WatchCreateRequest};
+use crate::config::WatchConfig;
 use crate::store::{Store, WatchPage, matches_key};
-
-const PROGRESS_INTERVAL: Duration = Duration::from_secs(10);
-const POLL_INTERVAL: Duration = Duration::from_millis(100);
-
-pub(crate) const CACHE_BYTES: usize = 1 << 30;
-pub(crate) const EVENT_QUEUE: usize = 1024;
 
 pub(crate) enum StreamMsg {
     Created {
@@ -134,6 +129,7 @@ struct Inner {
 pub(crate) struct Watcher {
     pub(crate) store: Arc<Store>,
     pub(crate) stop: watch::Receiver<bool>,
+    config: WatchConfig,
     inner: Mutex<Inner>,
     changed: Notify,
 }
@@ -142,19 +138,20 @@ impl Watcher {
     pub(crate) async fn new(
         store: Arc<Store>,
         stop: watch::Receiver<bool>,
-        budget: usize,
+        config: WatchConfig,
     ) -> Result<Self, Error> {
         let (head, _) = store.watch_head().await?;
         Ok(Self {
             store,
             stop,
+            config,
             inner: Mutex::new(Inner {
                 cache: WatchCache {
                     entries: VecDeque::new(),
                     seq: 0,
                     head,
                     bytes: 0,
-                    budget,
+                    budget: config.cache_bytes,
                     compacted: 0,
                     skipped: 0,
                 },
@@ -163,6 +160,14 @@ impl Watcher {
             }),
             changed: Notify::new(),
         })
+    }
+
+    pub(crate) fn event_queue(&self) -> usize {
+        self.config.event_queue
+    }
+
+    pub(crate) fn output_queue(&self) -> usize {
+        self.config.output_queue
     }
 
     pub(crate) fn cluster_id(&self) -> u64 {
@@ -191,7 +196,7 @@ impl Watcher {
 
     async fn tail(&self) -> Result<(), Error> {
         let mut next = self.inner.lock().expect("watcher lock poisoned").cache.head + 1;
-        let mut ticks = tokio::time::interval(POLL_INTERVAL);
+        let mut ticks = tokio::time::interval(Duration::from_millis(self.config.poll_interval_ms));
         ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             tokio::select! {
@@ -336,8 +341,9 @@ enum Out {
 }
 
 async fn forward(watcher: Arc<Watcher>, sid: u64, tx: mpsc::Sender<StreamMsg>) {
-    let mut ticks = tokio::time::interval(POLL_INTERVAL);
+    let mut ticks = tokio::time::interval(Duration::from_millis(watcher.config.poll_interval_ms));
     ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let progress_interval = Duration::from_millis(watcher.config.progress_interval_ms);
     let mut last_sweep = Instant::now();
 
     loop {
@@ -401,7 +407,7 @@ async fn forward(watcher: Arc<Watcher>, sid: u64, tx: mpsc::Sender<StreamMsg>) {
             if let Some(msg) = maybe_progress(entry) {
                 out.push(Out::Msg(msg));
             }
-            if last_sweep.elapsed() >= PROGRESS_INTERVAL {
+            if last_sweep.elapsed() >= progress_interval {
                 last_sweep = Instant::now();
                 for (&id, handle) in &entry.handles {
                     if handle.progress_notify()

@@ -3,14 +3,11 @@ use foundationdb::options::StreamingMode;
 use foundationdb::{RangeOption, Transaction};
 use futures::{StreamExt, TryStreamExt, stream};
 
-use super::{SCAN_CONCURRENCY, Store, read_meta, read_value};
+use super::{Store, read_meta, read_value};
 use crate::Error;
 use crate::command::{Event, EventType, KeyValue};
 use crate::layout::{CHANGE_BUCKETS, ChangeRecord, Meta, OP_PUT, ValueHeader, change_bucket};
 use crate::rev::CommitVersion;
-
-const BUCKET_PAGE: usize = 16;
-const PAGE_BYTES: usize = 1024 * 1024;
 
 #[derive(Debug)]
 pub(crate) struct WatchPage {
@@ -95,7 +92,7 @@ impl Store {
                 let batch = tx
                     .get_range(
                         &RangeOption {
-                            limit: Some(BUCKET_PAGE),
+                            limit: Some(self.watch.bucket_page),
                             mode: StreamingMode::WantAll,
                             ..RangeOption::from((begin.as_slice(), end.as_slice()))
                         },
@@ -117,7 +114,7 @@ impl Store {
                 };
                 Ok::<_, Error>((rows, frontier))
             })
-            .buffered(SCAN_CONCURRENCY);
+            .buffered(self.config.scan_concurrency);
 
         let mut scans = std::pin::pin!(scans);
         let mut changes = Vec::new();
@@ -146,7 +143,7 @@ impl Store {
                 .as_ref()
                 .map_or(0, |kv| kv.key.len() + kv.value.len() + 64);
             page.events.push(event);
-            if bytes >= PAGE_BYTES {
+            if bytes >= self.watch.page_bytes {
                 page.revision = revision;
                 break;
             }

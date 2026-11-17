@@ -21,7 +21,7 @@ use tonic::{Code, Request};
 
 use super::{CommitState, PendingCommit, SeqGuard, read_value};
 use crate::command::TxnOutcome;
-use crate::config::ElectionConfig;
+use crate::config::{ElectionConfig, FdbConfig, StoreConfig, WatchConfig};
 use crate::fdb::{Fdb, NOT_COMMITTED};
 use crate::layout::lease::LEASE_KEY_RECORD;
 use crate::layout::meta::{
@@ -54,7 +54,7 @@ fn fdb() -> Fdb {
         .clone();
     let db = Database::new(Some(CLUSTER_FILE))
         .expect("var/fdb.cluster unreachable; run scripts/start-fdb.sh");
-    Fdb::new(db, net)
+    Fdb::new(db, net, FdbConfig::default().max_attempts)
 }
 
 async fn new_store() -> Store {
@@ -2729,7 +2729,14 @@ async fn test_election_step_down() {
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert!(!standby.is_finished());
 
-    let store = Store::open_leader(db.clone(), cluster_id, base, &first);
+    let store = Store::open_leader(
+        db.clone(),
+        cluster_id,
+        base,
+        &first,
+        StoreConfig::default(),
+        WatchConfig::default(),
+    );
     assert_eq!(store.member_id(), 1);
     store.step_down().await.unwrap();
 
@@ -2765,6 +2772,7 @@ async fn test_election_lease_expiry() {
         lease_ms: 400,
         renew_interval_ms: 100,
         self_fence_ms: 280,
+        ..ElectionConfig::default()
     };
 
     let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
@@ -2812,6 +2820,7 @@ async fn test_startup_expired_lease() {
         lease_ms: 300,
         renew_interval_ms: 80,
         self_fence_ms: 200,
+        ..ElectionConfig::default()
     };
     let base = election::ensure_cluster_meta(&db, &layout).await.unwrap();
     let (_stop_tx, stop_rx) = tokio::sync::watch::channel(false);
@@ -2821,7 +2830,17 @@ async fn test_startup_expired_lease() {
         .unwrap();
     tokio::time::sleep(Duration::from_millis(240)).await;
 
-    let err = match Backend::open_leader(db, cluster_id, base, first.clone(), cfg).await {
+    let err = match Backend::open_leader(
+        db,
+        cluster_id,
+        base,
+        first.clone(),
+        cfg,
+        StoreConfig::default(),
+        WatchConfig::default(),
+    )
+    .await
+    {
         Ok(_) => panic!("expired lease must fail startup"),
         Err(err) => err,
     };
@@ -2848,7 +2867,17 @@ async fn test_startup_preempted() {
         .unwrap();
     assert_eq!(second.epoch, 2);
 
-    let err = match Backend::open_leader(db, cluster_id, base, first.clone(), cfg).await {
+    let err = match Backend::open_leader(
+        db,
+        cluster_id,
+        base,
+        first.clone(),
+        cfg,
+        StoreConfig::default(),
+        WatchConfig::default(),
+    )
+    .await
+    {
         Ok(_) => panic!("preempted leader must fail startup"),
         Err(err) => err,
     };
@@ -2865,6 +2894,7 @@ async fn test_leader_fencing() {
         lease_ms: 300,
         renew_interval_ms: 80,
         self_fence_ms: 200,
+        ..ElectionConfig::default()
     };
     let base = election::ensure_cluster_meta(&db, &layout).await.unwrap();
     let (_stop_tx, stop_rx) = tokio::sync::watch::channel(false);
@@ -2872,16 +2902,31 @@ async fn test_leader_fencing() {
         .await
         .unwrap()
         .unwrap();
-    let old_store = Store::open_leader(db.clone(), cluster_id, base, &first);
+    let old_store = Store::open_leader(
+        db.clone(),
+        cluster_id,
+        base,
+        &first,
+        StoreConfig::default(),
+        WatchConfig::default(),
+    );
     let written = old_store
         .cas_txn(put_txn(b"/registry/pods/fence-keep", b"v1", 0))
         .await
         .unwrap();
     assert!(written.succeeded);
 
-    let mut backend = Backend::open_leader(db.clone(), cluster_id, base, first.clone(), cfg)
-        .await
-        .unwrap();
+    let mut backend = Backend::open_leader(
+        db.clone(),
+        cluster_id,
+        base,
+        first.clone(),
+        cfg,
+        StoreConfig::default(),
+        WatchConfig::default(),
+    )
+    .await
+    .unwrap();
 
     let second = loop {
         let hb_raw = db
@@ -2901,7 +2946,14 @@ async fn test_leader_fencing() {
         }
     };
     assert_eq!(second.epoch, 2);
-    let new_store = Store::open_leader(db.clone(), cluster_id, base, &second);
+    let new_store = Store::open_leader(
+        db.clone(),
+        cluster_id,
+        base,
+        &second,
+        StoreConfig::default(),
+        WatchConfig::default(),
+    );
 
     let lost = tokio::time::timeout(Duration::from_secs(2), backend.wait())
         .await

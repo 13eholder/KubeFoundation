@@ -5,3 +5,29 @@ client = "127.0.0.1:12379"
 
 [fdb]
 clusterFile = "var/fdb.cluster"
+max_attempts = 6
+
+[election]
+lease_ms = 6000
+renew_interval_ms = 1500
+self_fence_ms = 4500
+step_down_timeout_ms = 1000
+
+[store]
+scan_batch = 256
+scan_concurrency = 8
+compact_batch = 64
+reap_interval_ms = 500
+
+[watch]
+cache_bytes = 1073741824
+page_bytes = 1048576
+bucket_page = 16
+poll_interval_ms = 100
+progress_interval_ms = 10000
+event_queue = 1024
+output_queue = 1024
+
+[server]
+loss_drain_timeout_ms = 250
+graceful_drain_timeout_ms = 5000

@@ -4,7 +4,6 @@ use foundationdb::options::MutationType;
 
 use super::{CommitState, PendingCommit, Store, read_value, retry_commit, retry_write};
 use crate::command::{KeyValue, TxnOutcome};
-use crate::fdb::MAX_ATTEMPTS;
 use crate::layout::{
     CHUNK_SIZE, ChangeRecord, LatestRecord, OP_DELETE, OP_PUT, REQUEST_KIND_CAS, ValueHeader,
     change_bucket, counter_prefix_parent, encode_i64,
@@ -15,13 +14,14 @@ use crate::{CasTxn, Compare, Error, Mutation};
 impl Store {
     pub(crate) async fn cas_txn(&self, txn: CasTxn) -> Result<TxnOutcome, Error> {
         let guard = self.cas_seq.acquire();
+        let max_attempts = self.db.max_attempts();
         let mut tx = self.db.transaction()?;
 
-        for attempt in 1..=MAX_ATTEMPTS {
+        for attempt in 1..=max_attempts {
             let (result, wrote) = match self.prepare_cas(&tx, &txn, guard.seq()).await {
                 Ok(prepared) => prepared,
                 Err(error) => {
-                    tx = retry_write(tx, error, attempt).await?;
+                    tx = retry_write(tx, error, attempt, max_attempts).await?;
                     continue;
                 }
             };
@@ -50,7 +50,7 @@ impl Store {
                     tx = committed.reset();
                 }
                 Err(error) if error.is_retryable_not_committed() => {
-                    tx = retry_commit(error, attempt).await?;
+                    tx = retry_commit(error, attempt, max_attempts).await?;
                     continue;
                 }
                 Err(error) if error.is_maybe_committed() => {
@@ -73,7 +73,7 @@ impl Store {
                 self.changes.notify_one();
                 return Ok(pending.result);
             }
-            if attempt == MAX_ATTEMPTS {
+            if attempt == max_attempts {
                 return Err(Error::Timeout);
             }
             tx = self.db.transaction()?;

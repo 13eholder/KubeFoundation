@@ -3,7 +3,7 @@ use foundationdb::options::StreamingMode;
 use foundationdb::{KeySelector, RangeOption, Transaction};
 use futures::{StreamExt, TryStreamExt, stream};
 
-use super::{SCAN_BATCH, SCAN_CONCURRENCY, Store, read_meta};
+use super::{Store, read_meta};
 use crate::command::{KeyValue, RangeResult};
 use crate::layout::{
     CHUNK_SIZE, KeyValueMeta, LatestRecord, Layout, Meta, REGISTRY_PREFIX, ValueHeader, decode_i64,
@@ -247,7 +247,7 @@ impl Store {
         let batch = tx
             .get_range(
                 &RangeOption {
-                    limit: Some(SCAN_BATCH),
+                    limit: Some(self.config.scan_batch),
                     mode: StreamingMode::WantAll,
                     ..RangeOption::from(bounds)
                 },
@@ -266,7 +266,7 @@ impl Store {
                     Ok::<_, Error>(visible.map(|visible| (key, visible)))
                 }
             })
-            .buffered(SCAN_CONCURRENCY)
+            .buffered(self.config.scan_concurrency)
             .try_filter_map(|visible| std::future::ready(Ok(visible)));
         let rows = visible
             .enumerate()
@@ -297,7 +297,7 @@ impl Store {
                     lease: visible.lease,
                 }))
             })
-            .buffered(SCAN_CONCURRENCY);
+            .buffered(self.config.scan_concurrency);
         let mut rows = std::pin::pin!(rows);
         let mut values = Vec::new();
         let mut count = 0;

@@ -1,5 +1,4 @@
 use std::sync::Arc;
-use std::time::Duration;
 
 use tokio::sync::watch;
 use tokio::time::{MissedTickBehavior, interval};
@@ -17,7 +16,7 @@ pub(crate) async fn run(store: Arc<Store>, mut stop: watch::Receiver<bool>) -> R
 
 async fn reap_loop(store: &Store) -> Result<(), Error> {
     let mut last_cleared = None;
-    let mut ticks = interval(Duration::from_millis(500));
+    let mut ticks = interval(store.reap_interval());
     ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut cursor = None;
     loop {

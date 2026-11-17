@@ -8,8 +8,6 @@ use kubefoundation_proto::etcdserverpb::maintenance_server::MaintenanceServer;
 use kubefoundation_proto::etcdserverpb::watch_server::WatchServer;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
-const LOSS_DRAIN_TIMEOUT: Duration = Duration::from_millis(250);
-const GRACEFUL_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 
 const USAGE: &str = "usage: kubefoundation --config <toml>\n       kubefoundation --help\n       kubefoundation --version";
 
@@ -69,6 +67,8 @@ fn run(config_path: &str) -> Result<(), String> {
 async fn serve(config: Config) -> Result<(), String> {
     let listen = config.listen_client;
     let cluster_id = config.cluster_id;
+    let loss_drain_timeout = Duration::from_millis(config.server.loss_drain_timeout_ms);
+    let graceful_drain_timeout = Duration::from_millis(config.server.graceful_drain_timeout_ms);
     let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
 
     let signal_tx = shutdown_tx.clone();
@@ -135,7 +135,7 @@ async fn serve(config: Config) -> Result<(), String> {
             result = backend.wait() => {
                 backend.request_shutdown();
                 let _ = stop.send(());
-                let server_result = match tokio::time::timeout(LOSS_DRAIN_TIMEOUT, &mut server).await {
+                let server_result = match tokio::time::timeout(loss_drain_timeout, &mut server).await {
                     Ok(res) => res.map_err(|e| format!("server error: {e}")),
                     Err(_) => {
                         tracing::warn!("timed out draining gRPC server after backend stop");
@@ -149,7 +149,7 @@ async fn serve(config: Config) -> Result<(), String> {
             _ = shutdown => {
                 backend.request_shutdown();
                 let _ = stop.send(());
-                match tokio::time::timeout(GRACEFUL_DRAIN_TIMEOUT, &mut server).await {
+                match tokio::time::timeout(graceful_drain_timeout, &mut server).await {
                     Ok(res) => res.map_err(|e| format!("server error: {e}")),
                     Err(_) => {
                         tracing::warn!("timed out draining gRPC server on shutdown");

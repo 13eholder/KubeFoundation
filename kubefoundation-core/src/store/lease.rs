@@ -4,8 +4,7 @@ use bytes::Bytes;
 use foundationdb::options::{MutationType, StreamingMode};
 use foundationdb::{RangeOption, Transaction};
 
-use super::{CommitState, PendingCommit, SCAN_BATCH, Store, retry_commit, retry_write};
-use crate::fdb::MAX_ATTEMPTS;
+use super::{CommitState, PendingCommit, Store, retry_commit, retry_write};
 use crate::layout::{LatestRecord, LeaseRecord, REQUEST_KIND_GRANT};
 use crate::rev::CommitVersion;
 use crate::{Error, continue_key};
@@ -31,12 +30,13 @@ impl Store {
         }
         let ttl = ttl.max(5);
         let guard = self.grant_seq.acquire();
+        let max_attempts = self.db.max_attempts();
         let mut tx = self.db.transaction()?;
-        for attempt in 1..=MAX_ATTEMPTS {
+        for attempt in 1..=max_attempts {
             let mut pending = match self.prepare_grant(&tx, ttl, guard.seq()).await {
                 Ok(pending) => pending,
                 Err(error) => {
-                    tx = retry_write(tx, error, attempt).await?;
+                    tx = retry_write(tx, error, attempt, max_attempts).await?;
                     continue;
                 }
             };
@@ -56,7 +56,7 @@ impl Store {
                     tx = committed.reset();
                 }
                 Err(error) if error.is_retryable_not_committed() => {
-                    tx = retry_commit(error, attempt).await?;
+                    tx = retry_commit(error, attempt, max_attempts).await?;
                     continue;
                 }
                 Err(error) if error.is_maybe_committed() => {
@@ -76,7 +76,7 @@ impl Store {
             {
                 return Ok((self.codec.to_revision(commit), pending.result));
             }
-            if attempt == MAX_ATTEMPTS {
+            if attempt == max_attempts {
                 return Err(Error::Timeout);
             }
             tx = self.db.transaction()?;
@@ -163,7 +163,7 @@ impl Store {
                 async move {
                     tx.get_range(
                         &RangeOption {
-                            limit: Some(SCAN_BATCH),
+                            limit: Some(self.config.scan_batch),
                             mode: StreamingMode::WantAll,
                             ..RangeOption::from((begin, end))
                         },
@@ -194,13 +194,14 @@ impl Store {
         commit: CommitVersion,
         cutoff: i64,
     ) -> Result<(), Error> {
-        for _ in 0..SCAN_BATCH {
+        let max_attempts = self.db.max_attempts();
+        for _ in 0..self.config.scan_batch {
             let mut tx = self.db.transaction()?;
-            for attempt in 1..=MAX_ATTEMPTS {
+            for attempt in 1..=max_attempts {
                 let done = match self.prepare_reap(&tx, expire_at_ms, commit, cutoff).await {
                     Ok(done) => done,
                     Err(error) => {
-                        tx = retry_write(tx, error, attempt).await?;
+                        tx = retry_write(tx, error, attempt, max_attempts).await?;
                         continue;
                     }
                 };
@@ -212,7 +213,7 @@ impl Store {
                         }
                         break;
                     }
-                    Err(error) => tx = retry_commit(error, attempt).await?,
+                    Err(error) => tx = retry_commit(error, attempt, max_attempts).await?,
                 }
             }
         }

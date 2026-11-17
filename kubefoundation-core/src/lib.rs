@@ -17,7 +17,7 @@ mod watcher;
 pub use backend::{Backend, ClusterSession};
 use bytes::Bytes;
 pub use command::{CasTxn, Compare, Mutation, RangeQuery};
-pub use config::{Config, ElectionConfig};
+pub use config::{Config, ElectionConfig, FdbConfig, ServerConfig, StoreConfig, WatchConfig};
 pub use error::Error;
 pub use service::{KvService, LeaseService, MaintenanceService, WatchService, to_cas, to_query};
 pub use store::fast_path_counter;

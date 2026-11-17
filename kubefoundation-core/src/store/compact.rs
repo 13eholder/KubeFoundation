@@ -6,15 +6,11 @@ use foundationdb::{RangeOption, Transaction};
 use futures::{StreamExt, TryStreamExt, stream};
 
 use super::{
-    CommitState, PendingCommit, SCAN_CONCURRENCY, Store, read_meta, retry_commit, retry_recovery,
-    retry_write,
+    CommitState, PendingCommit, Store, read_meta, retry_commit, retry_recovery, retry_write,
 };
-use crate::fdb::MAX_ATTEMPTS;
 use crate::layout::{CHANGE_BUCKETS, ChangeRecord, LatestRecord, Meta, OP_DELETE, encode_i64};
 use crate::rev::CommitVersion;
 use crate::{Error, continue_key};
-
-const COMPACT_BATCH: usize = 64;
 
 enum BucketStep {
     Done,
@@ -26,12 +22,13 @@ impl Store {
         if revision <= 0 {
             return Err(Error::Invalid("revision must be positive"));
         }
+        let max_attempts = self.db.max_attempts();
         let mut tx = self.db.transaction()?;
-        for attempt in 1..=MAX_ATTEMPTS {
+        for attempt in 1..=max_attempts {
             let pending = match self.prepare_compact(&tx, revision).await {
                 Ok(pending) => pending,
                 Err(error) => {
-                    tx = retry_write(tx, error, attempt).await?;
+                    tx = retry_write(tx, error, attempt, max_attempts).await?;
                     continue;
                 }
             };
@@ -43,7 +40,7 @@ impl Store {
                     return Ok(pending.result);
                 }
                 Err(error) if error.is_retryable_not_committed() => {
-                    tx = retry_commit(error, attempt).await?;
+                    tx = retry_commit(error, attempt, max_attempts).await?;
                     continue;
                 }
                 Err(error) if error.is_maybe_committed() => {
@@ -57,7 +54,7 @@ impl Store {
                 }
                 return Ok(pending.result);
             }
-            if attempt == MAX_ATTEMPTS {
+            if attempt == max_attempts {
                 return Err(Error::Timeout);
             }
             tx = self.db.transaction()?;
@@ -84,7 +81,7 @@ impl Store {
         let end_commit = self.codec.versionstamp(compact);
         stream::iter(0..CHANGE_BUCKETS as i64)
             .map(|bucket| self.reclaim_bucket(bucket, end_commit))
-            .buffer_unordered(SCAN_CONCURRENCY)
+            .buffer_unordered(self.config.scan_concurrency)
             .try_collect::<()>()
             .await?;
         Ok(compact)
@@ -92,13 +89,14 @@ impl Store {
 
     async fn reclaim_bucket(&self, bucket: i64, end_commit: CommitVersion) -> Result<(), Error> {
         let (mut cursor, end) = self.layout.change_bucket_compact_range(bucket, end_commit);
+        let max_attempts = self.db.max_attempts();
         loop {
             let mut tx = self.db.transaction()?;
-            for attempt in 1..=MAX_ATTEMPTS {
+            for attempt in 1..=max_attempts {
                 let step = match self.prepare_reclaim_bucket(&tx, &cursor, &end).await {
                     Ok(step) => step,
                     Err(error) => {
-                        tx = retry_write(tx, error, attempt).await?;
+                        tx = retry_write(tx, error, attempt, max_attempts).await?;
                         continue;
                     }
                 };
@@ -112,7 +110,7 @@ impl Store {
                             }
                             None => return Ok(()),
                         },
-                        Err(error) => tx = retry_commit(error, attempt).await?,
+                        Err(error) => tx = retry_commit(error, attempt, max_attempts).await?,
                     },
                 }
             }
@@ -129,7 +127,7 @@ impl Store {
         let batch = tx
             .get_range(
                 &RangeOption {
-                    limit: Some(COMPACT_BATCH),
+                    limit: Some(self.config.compact_batch),
                     mode: StreamingMode::WantAll,
                     ..RangeOption::from((cursor, end))
                 },
@@ -169,7 +167,7 @@ impl Store {
                 let latest = LatestRecord::decode(&raw)?;
                 Ok((latest.tombstone && latest.mod_commit == delete_commit).then_some(l_key))
             })
-            .buffered(SCAN_CONCURRENCY)
+            .buffered(self.config.scan_concurrency)
             .try_collect::<Vec<_>>()
             .await?;
 

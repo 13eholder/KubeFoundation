@@ -4,8 +4,6 @@ use std::sync::Arc;
 use foundationdb::api::NetworkAutoStop;
 use foundationdb::{Database, FdbError, Transaction};
 
-pub(crate) const MAX_ATTEMPTS: usize = 6;
-
 pub(crate) const NOT_COMMITTED: i32 = 1020;
 pub(crate) const TRANSACTION_TIMED_OUT: i32 = 1031;
 
@@ -19,14 +17,20 @@ pub(crate) fn start(cluster_file: &str) -> Result<(NetworkAutoStop, Database), F
 pub(crate) struct Fdb {
     db: Arc<Database>,
     _net: Arc<NetworkAutoStop>,
+    max_attempts: usize,
 }
 
 impl Fdb {
-    pub(crate) fn new(db: Database, net: Arc<NetworkAutoStop>) -> Self {
+    pub(crate) fn new(db: Database, net: Arc<NetworkAutoStop>, max_attempts: usize) -> Self {
         Self {
             db: Arc::new(db),
             _net: net,
+            max_attempts,
         }
+    }
+
+    pub(crate) fn max_attempts(&self) -> usize {
+        self.max_attempts
     }
 
     pub(crate) fn transaction(&self) -> Result<Transaction, FdbError> {
@@ -40,10 +44,10 @@ impl Fdb {
     where
         Fut: Future<Output = Result<T, FdbError>> + Send,
     {
-        for attempts in 1..=MAX_ATTEMPTS {
+        for attempts in 1..=self.max_attempts {
             let tx = self.transaction()?;
             match f(tx).await {
-                Err(e) if e.is_retryable() && attempts < MAX_ATTEMPTS => continue,
+                Err(e) if e.is_retryable() && attempts < self.max_attempts => continue,
                 result => return result,
             }
         }

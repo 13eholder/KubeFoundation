@@ -10,6 +10,7 @@ mod fdb_tests;
 
 use std::collections::BTreeSet;
 use std::sync::Mutex;
+use std::time::Duration;
 
 use foundationdb::options::{ConflictRangeType, MutationType};
 use foundationdb::tuple::Subspace;
@@ -20,18 +21,15 @@ use range::read_value;
 use tokio::sync::{Notify, watch as sync_watch};
 pub(crate) use watch::{WatchPage, matches_key};
 
-use crate::config::ElectionConfig;
+use crate::config::{ElectionConfig, StoreConfig, WatchConfig};
 use crate::election::{self, Leadership};
-use crate::fdb::{Fdb, MAX_ATTEMPTS};
+use crate::fdb::Fdb;
 use crate::layout::{
     LEADER_STATE_ACTIVE, Layout, LeaderEpochRecord, Meta, REQUEST_KIND_CAS, REQUEST_KIND_GRANT,
     REQUEST_RECEIPT_LEN, decode_i64,
 };
 use crate::rev::{CommitVersion, RevisionCodec};
 use crate::{Error, continue_key};
-
-const SCAN_BATCH: usize = 256;
-const SCAN_CONCURRENCY: usize = 8;
 
 struct SeqState {
     next_seq: u64,
@@ -95,6 +93,8 @@ pub(crate) struct Store {
     db: Fdb,
     layout: Layout,
     codec: RevisionCodec,
+    config: StoreConfig,
+    watch: WatchConfig,
     pub(crate) changes: Notify,
     pub(crate) compacted: Notify,
     grant_seq: SeqTracker,
@@ -119,6 +119,8 @@ impl Store {
         cluster_id: u64,
         base: i64,
         leadership: &Leadership,
+        config: StoreConfig,
+        watch: WatchConfig,
     ) -> Self {
         Self {
             cluster_id,
@@ -127,6 +129,8 @@ impl Store {
             db,
             layout: Layout::new(cluster_id),
             codec: RevisionCodec::new(base),
+            config,
+            watch,
             changes: Notify::new(),
             compacted: Notify::new(),
             grant_seq: SeqTracker::new(),
@@ -144,7 +148,14 @@ impl Store {
             election::campaign_until_leader(&db, &layout, ElectionConfig::default(), stop_rx)
                 .await?
                 .ok_or_else(|| Error::Internal("election canceled during bootstrap".into()))?;
-        Ok(Self::open_leader(db, cluster_id, base, &leadership))
+        Ok(Self::open_leader(
+            db,
+            cluster_id,
+            base,
+            &leadership,
+            StoreConfig::default(),
+            WatchConfig::default(),
+        ))
     }
 
     #[allow(dead_code)]
@@ -200,6 +211,10 @@ impl Store {
         self.epoch
     }
 
+    pub(crate) fn reap_interval(&self) -> Duration {
+        Duration::from_millis(self.config.reap_interval_ms)
+    }
+
     pub(crate) fn req_safe_seqs(&self) -> (u64, u64) {
         (self.grant_seq.safe_seq(), self.cas_seq.safe_seq())
     }
@@ -215,17 +230,18 @@ impl Store {
         let (cas_begin, cas_end) =
             self.layout
                 .req_clear_range(REQUEST_KIND_CAS, self.epoch, cas_safe);
+        let max_attempts = self.db.max_attempts();
         let mut tx = self.db.transaction()?;
-        for attempt in 1..=MAX_ATTEMPTS {
+        for attempt in 1..=max_attempts {
             if let Err(error) = self.fence_leader(&tx).await {
-                tx = retry_write(tx, error, attempt).await?;
+                tx = retry_write(tx, error, attempt, max_attempts).await?;
                 continue;
             }
             tx.clear_range(&grant_begin, &grant_end);
             tx.clear_range(&cas_begin, &cas_end);
             match tx.commit().await {
                 Ok(_) => return Ok(()),
-                Err(error) => tx = retry_commit(error, attempt).await?,
+                Err(error) => tx = retry_commit(error, attempt, max_attempts).await?,
             }
         }
         unreachable!()
@@ -310,10 +326,15 @@ async fn read_meta(
     decode_i64(&raw)
 }
 
-async fn retry_write(tx: Transaction, error: Error, attempt: usize) -> Result<Transaction, Error> {
+async fn retry_write(
+    tx: Transaction,
+    error: Error,
+    attempt: usize,
+    max_attempts: usize,
+) -> Result<Transaction, Error> {
     match error {
         Error::Fdb(error) if error.is_retryable() => {
-            if attempt == MAX_ATTEMPTS {
+            if attempt == max_attempts {
                 return Err(Error::Timeout);
             }
             Ok(tx.on_error(error).await?)
@@ -322,11 +343,15 @@ async fn retry_write(tx: Transaction, error: Error, attempt: usize) -> Result<Tr
     }
 }
 
-async fn retry_commit(error: TransactionCommitError, attempt: usize) -> Result<Transaction, Error> {
+async fn retry_commit(
+    error: TransactionCommitError,
+    attempt: usize,
+    max_attempts: usize,
+) -> Result<Transaction, Error> {
     if !error.is_retryable() {
         return Err(FdbError::from(error).into());
     }
-    if attempt == MAX_ATTEMPTS {
+    if attempt == max_attempts {
         return Err(Error::Timeout);
     }
     Ok(error.on_error().await?)

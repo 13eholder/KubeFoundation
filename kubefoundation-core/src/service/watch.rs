@@ -11,9 +11,7 @@ use tonic::{Request, Response, Status, Streaming};
 use super::header;
 use crate::Error;
 use crate::command::WatchCreateRequest;
-use crate::watcher::{EVENT_QUEUE, StreamMsg, Watcher};
-
-const OUTPUT_QUEUE: usize = 1024;
+use crate::watcher::{StreamMsg, Watcher};
 
 pub struct WatchService {
     watcher: Arc<Watcher>,
@@ -42,7 +40,7 @@ impl Watch for WatchService {
             return Err(stopped(require_leader));
         }
 
-        let (sender, mut receiver) = mpsc::channel(OUTPUT_QUEUE);
+        let (sender, mut receiver) = mpsc::channel(self.watcher.output_queue());
         let watcher = Arc::clone(&self.watcher);
 
         let output_stream = try_stream! {
@@ -154,7 +152,7 @@ async fn run_stream(
     watch_resp_tx: mpsc::Sender<Result<WatchResponse, Error>>,
     require_leader: bool,
 ) -> Result<(), Status> {
-    let mut session = watcher.session(EVENT_QUEUE);
+    let mut session = watcher.session(watcher.event_queue());
     let mut stop = watcher.stop.clone();
     loop {
         if *stop.borrow() {

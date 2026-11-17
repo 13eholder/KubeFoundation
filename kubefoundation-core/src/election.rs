@@ -6,7 +6,7 @@ use tokio::sync::watch;
 use tokio::time::Instant;
 
 use crate::config::ElectionConfig;
-use crate::fdb::{Fdb, MAX_ATTEMPTS};
+use crate::fdb::Fdb;
 use crate::layout::{
     LEADER_STATE_ACTIVE, LEADER_STATE_VACANT, Layout, LeaderEpochRecord, LeaderHeartbeatRecord,
     Meta, SCHEMA_VERSION, decode_i64, encode_i64, encode_u64,
@@ -44,12 +44,13 @@ enum ObserveOutcome<W1, W2> {
 }
 
 pub(crate) async fn ensure_cluster_meta(db: &Fdb, layout: &Layout) -> Result<i64, Error> {
+    let max_attempts = db.max_attempts();
     let mut tx = db.transaction()?;
-    for attempt in 1..=MAX_ATTEMPTS {
+    for attempt in 1..=max_attempts {
         let existing = match prepare_cluster_meta(&tx, layout).await {
             Ok(result) => result,
             Err(error) => {
-                tx = retry_write(tx, error, attempt).await?;
+                tx = retry_write(tx, error, attempt, max_attempts).await?;
                 continue;
             }
         };
@@ -68,7 +69,7 @@ pub(crate) async fn ensure_cluster_meta(db: &Fdb, layout: &Layout) -> Result<i64
                         .await?;
                     return decode_i64(&base);
                 }
-                Err(error) => tx = retry_commit(error, attempt).await?,
+                Err(error) => tx = retry_commit(error, attempt, max_attempts).await?,
             },
         }
     }
@@ -211,14 +212,15 @@ async fn observe_and_watch(
 > {
     let epoch_key = layout.pack_meta_key(Meta::LeaderEpoch);
     let hb_key = layout.pack_meta_key(Meta::LeaderHeartbeat);
+    let max_attempts = db.max_attempts();
     let mut tx = db.transaction()?;
 
-    for attempt in 1..=MAX_ATTEMPTS {
+    for attempt in 1..=max_attempts {
         let (epoch_raw, hb_raw) =
             match futures::try_join!(tx.get(&epoch_key, false), tx.get(&hb_key, false)) {
                 Ok(pair) => pair,
                 Err(error) => {
-                    tx = retry_write(tx, Error::Fdb(error), attempt).await?;
+                    tx = retry_write(tx, Error::Fdb(error), attempt, max_attempts).await?;
                     continue;
                 }
             };
@@ -274,7 +276,7 @@ async fn observe_and_watch(
                     deadline: *last_progress + lease,
                 });
             }
-            Err(error) => tx = retry_commit(error, attempt).await?,
+            Err(error) => tx = retry_commit(error, attempt, max_attempts).await?,
         }
     }
     unreachable!()
@@ -290,9 +292,10 @@ pub(crate) async fn try_campaign(
 ) -> Result<Option<Leadership>, Error> {
     let epoch_key = layout.pack_meta_key(Meta::LeaderEpoch);
     let hb_key = layout.pack_meta_key(Meta::LeaderHeartbeat);
+    let max_attempts = db.max_attempts();
 
     let mut tx = db.transaction()?;
-    for attempt in 1..=MAX_ATTEMPTS {
+    for attempt in 1..=max_attempts {
         let attempt_started = Instant::now();
         let prepared = match prepare_campaign(
             &tx, &epoch_key, &hb_key, cfg, owner, prev_epoch, prev_seq,
@@ -301,7 +304,7 @@ pub(crate) async fn try_campaign(
         {
             Ok(prepared) => prepared,
             Err(error) => {
-                tx = retry_write(tx, error, attempt).await?;
+                tx = retry_write(tx, error, attempt, max_attempts).await?;
                 continue;
             }
         };
@@ -320,7 +323,7 @@ pub(crate) async fn try_campaign(
                 }));
             }
             Err(error) if error.is_retryable_not_committed() => {
-                tx = retry_commit(error, attempt).await?;
+                tx = retry_commit(error, attempt, max_attempts).await?;
             }
             Err(error) if error.is_maybe_committed() => {
                 tx = error.on_error().await?;
@@ -551,17 +554,18 @@ pub(crate) async fn renew_loop(
 async fn renew_once(db: &Fdb, layout: &Layout, leadership: &Leadership) -> Result<(), Error> {
     let epoch_key = layout.pack_meta_key(Meta::LeaderEpoch);
     let hb_key = layout.pack_meta_key(Meta::LeaderHeartbeat);
+    let max_attempts = db.max_attempts();
     let mut tx = db.transaction()?;
 
-    for attempt in 1..=MAX_ATTEMPTS {
+    for attempt in 1..=max_attempts {
         if let Err(error) = prepare_renew(&tx, &epoch_key, &hb_key, leadership).await {
-            tx = retry_write(tx, error, attempt).await?;
+            tx = retry_write(tx, error, attempt, max_attempts).await?;
             continue;
         }
 
         match tx.commit().await {
             Ok(_) => return Ok(()),
-            Err(error) => tx = retry_commit(error, attempt).await?,
+            Err(error) => tx = retry_commit(error, attempt, max_attempts).await?,
         }
     }
     Err(Error::Timeout)
@@ -610,12 +614,13 @@ pub(crate) async fn step_down(
     owner: [u8; 16],
 ) -> Result<(), Error> {
     let epoch_key = layout.pack_meta_key(Meta::LeaderEpoch);
+    let max_attempts = db.max_attempts();
     let mut tx = db.transaction()?;
-    for attempt in 1..=MAX_ATTEMPTS {
+    for attempt in 1..=max_attempts {
         let active = match tx.get(&epoch_key, false).await {
             Ok(raw) => raw.as_deref().map(LeaderEpochRecord::decode).transpose()?,
             Err(error) => {
-                tx = retry_write(tx, Error::Fdb(error), attempt).await?;
+                tx = retry_write(tx, Error::Fdb(error), attempt, max_attempts).await?;
                 continue;
             }
         };
@@ -629,7 +634,7 @@ pub(crate) async fn step_down(
         tx.set(&epoch_key, &rec.encode());
         match tx.commit().await {
             Ok(_) => return Ok(()),
-            Err(error) => tx = retry_commit(error, attempt).await?,
+            Err(error) => tx = retry_commit(error, attempt, max_attempts).await?,
         }
     }
     unreachable!()
@@ -666,10 +671,15 @@ async fn sleep_or_stop(duration: Duration, stop: &mut watch::Receiver<bool>) -> 
     }
 }
 
-async fn retry_write(tx: Transaction, error: Error, attempt: usize) -> Result<Transaction, Error> {
+async fn retry_write(
+    tx: Transaction,
+    error: Error,
+    attempt: usize,
+    max_attempts: usize,
+) -> Result<Transaction, Error> {
     match error {
         Error::Fdb(error) if error.is_retryable() => {
-            if attempt == MAX_ATTEMPTS {
+            if attempt == max_attempts {
                 return Err(Error::Timeout);
             }
             Ok(tx.on_error(error).await?)
@@ -678,11 +688,15 @@ async fn retry_write(tx: Transaction, error: Error, attempt: usize) -> Result<Tr
     }
 }
 
-async fn retry_commit(error: TransactionCommitError, attempt: usize) -> Result<Transaction, Error> {
+async fn retry_commit(
+    error: TransactionCommitError,
+    attempt: usize,
+    max_attempts: usize,
+) -> Result<Transaction, Error> {
     if !error.is_retryable() {
         return Err(FdbError::from(error).into());
     }
-    if attempt == MAX_ATTEMPTS {
+    if attempt == max_attempts {
         return Err(Error::Timeout);
     }
     Ok(error.on_error().await?)
