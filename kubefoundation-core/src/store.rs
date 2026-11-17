@@ -15,7 +15,7 @@ use foundationdb::options::{ConflictRangeType, MutationType};
 use foundationdb::tuple::Subspace;
 use foundationdb::{FdbError, Transaction, TransactionCommitError};
 pub(crate) use lease::now_ms;
-pub use range::fast_path_resource;
+pub use range::fast_path_counter;
 use range::read_value;
 use tokio::sync::Notify;
 pub(crate) use watch::{WatchPage, matches_key};

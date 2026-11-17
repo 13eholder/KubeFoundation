@@ -7,7 +7,7 @@ use crate::command::{KeyValue, TxnOutcome};
 use crate::fdb::MAX_ATTEMPTS;
 use crate::layout::{
     CHUNK_SIZE, ChangeRecord, LatestRecord, OP_DELETE, OP_PUT, RequestKind, ValueHeader,
-    change_bucket, encode_i64, resource_of,
+    change_bucket, counter_prefix_parent, encode_i64,
 };
 use crate::rev::CommitVersion;
 use crate::{CasTxn, Compare, Error, Mutation};
@@ -305,10 +305,16 @@ impl Store {
     }
 
     fn counter_add(&self, tx: &Transaction, key: &[u8], delta: i64) -> Result<(), Error> {
-        if let Some(resource) = resource_of(key) {
-            let key = self.layout.pack_counter_key(resource);
-            tx.atomic_op(&key, &encode_i64(delta), MutationType::Add);
+        let Some(parent) = counter_prefix_parent(key) else {
+            return Ok(());
+        };
+        let value = encode_i64(delta);
+        for (idx, _) in parent.match_indices('/') {
+            let key = self.layout.pack_counter_key(&parent[..idx]);
+            tx.atomic_op(&key, &value, MutationType::Add);
         }
+        let key = self.layout.pack_counter_key(parent);
+        tx.atomic_op(&key, &value, MutationType::Add);
         Ok(())
     }
 }

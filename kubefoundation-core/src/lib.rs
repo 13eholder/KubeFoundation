@@ -18,4 +18,4 @@ pub use command::{CasTxn, Compare, Mutation, RangeQuery};
 pub use config::Config;
 pub use error::Error;
 pub use service::{KvService, LeaseService, MaintenanceService, WatchService, to_cas, to_query};
-pub use store::fast_path_resource;
+pub use store::fast_path_counter;

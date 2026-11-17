@@ -31,7 +31,7 @@ pub(crate) const OP_PUT: u8 = 1;
 pub(crate) const OP_DELETE: u8 = 2;
 
 pub(crate) const REGISTRY_PREFIX: &[u8] = b"/registry/";
-pub(crate) const SCHEMA_VERSION: u64 = 6;
+pub(crate) const SCHEMA_VERSION: u64 = 7;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(i64)]
@@ -82,27 +82,14 @@ pub(crate) fn change_bucket(key: &[u8]) -> i64 {
     (fnv1a32(key) % CHANGE_BUCKETS) as i64
 }
 
-pub(crate) fn resource_of(key: &[u8]) -> Option<&str> {
-    let rest = key.strip_prefix(REGISTRY_PREFIX)?;
-    let idx = rest.iter().position(|&b| b == b'/')?;
-    let (first, tail) = rest.split_at(idx);
-    let tail = &tail[1..];
-    if first.is_empty() {
-        return None;
-    }
-    // 额外判断自定义资源类型
-    let resource = if first.contains(&b'.') {
-        let idx2 = tail.iter().position(|&b| b == b'/')?;
-        let (second, _) = tail.split_at(idx2);
-        if second.is_empty() || !second.is_ascii() {
-            return None;
-        }
-        &rest[..idx + 1 + idx2]
-    } else {
-        first
-    };
+pub(crate) fn valid_counter_prefix(prefix: &str) -> bool {
+    !prefix.is_empty() && prefix.is_ascii() && !prefix.split('/').any(str::is_empty)
+}
 
-    std::str::from_utf8(resource).ok()
+pub(crate) fn counter_prefix_parent(key: &[u8]) -> Option<&str> {
+    let rest = std::str::from_utf8(key.strip_prefix(REGISTRY_PREFIX)?).ok()?;
+    let (parent, name) = rest.rsplit_once('/')?;
+    (!name.is_empty() && valid_counter_prefix(parent)).then_some(parent)
 }
 
 pub(crate) fn continue_key(key: &[u8]) -> Bytes {
@@ -130,10 +117,10 @@ pub(crate) fn encode_u64(value: u64) -> [u8; 8] {
 pub(crate) struct Layout {
     latest: Subspace,
     value: Subspace,
-    change: Subspace,
+    pub(crate) change: Subspace,
     counter: Subspace,
     meta: Subspace,
-    lease: Subspace,
+    pub(crate) lease: Subspace,
     request: Subspace,
 }
 
@@ -268,8 +255,8 @@ impl Layout {
         ))
     }
 
-    pub(crate) fn pack_counter_key(&self, resource: &str) -> Vec<u8> {
-        self.counter.pack(&(COUNTER_KIND, resource))
+    pub(crate) fn pack_counter_key(&self, prefix: &str) -> Vec<u8> {
+        self.counter.pack(&(COUNTER_KIND, prefix))
     }
 
     pub(crate) fn pack_meta_key(&self, name: Meta) -> Vec<u8> {

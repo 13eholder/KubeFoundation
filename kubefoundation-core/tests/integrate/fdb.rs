@@ -332,10 +332,14 @@ async fn test_tombstone_recreate() {
 #[tokio::test]
 async fn test_counter() {
     let store = new_store().await;
-    let keys: [&[u8]; 3] = [
-        b"/registry/pods/a",
-        b"/registry/pods/b",
-        b"/registry/other/c",
+    let keys: [&[u8]; 7] = [
+        b"/registry/pods/default/a",
+        b"/registry/pods/default/b",
+        b"/registry/pods/kube-system/c",
+        b"/registry/namespaces/default",
+        b"/registry/services/specs/default/kubernetes",
+        b"/registry/apps.example.com/widgets/default/w1",
+        b"/registry/apps.example.com/widgets/other/w2",
     ];
     for key in keys {
         store.cas_txn(put_txn(key, b"x", 0)).await.unwrap();
@@ -347,13 +351,60 @@ async fn test_counter() {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(decode_i64(&pods).unwrap(), 2);
-    let other = tx
-        .get(&store.layout.pack_counter_key("other"), false)
+    assert_eq!(decode_i64(&pods).unwrap(), 3);
+    let pods_default = tx
+        .get(&store.layout.pack_counter_key("pods/default"), false)
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(decode_i64(&other).unwrap(), 1);
+    assert_eq!(decode_i64(&pods_default).unwrap(), 2);
+    let pods_kube_system = tx
+        .get(&store.layout.pack_counter_key("pods/kube-system"), false)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(decode_i64(&pods_kube_system).unwrap(), 1);
+    let namespaces = tx
+        .get(&store.layout.pack_counter_key("namespaces"), false)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(decode_i64(&namespaces).unwrap(), 1);
+    assert!(
+        tx.get(&store.layout.pack_counter_key("namespaces/default"), false)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let services_default = tx
+        .get(
+            &store.layout.pack_counter_key("services/specs/default"),
+            false,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(decode_i64(&services_default).unwrap(), 1);
+    let widgets = tx
+        .get(
+            &store.layout.pack_counter_key("apps.example.com/widgets"),
+            false,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(decode_i64(&widgets).unwrap(), 2);
+    let widgets_default = tx
+        .get(
+            &store
+                .layout
+                .pack_counter_key("apps.example.com/widgets/default"),
+            false,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(decode_i64(&widgets_default).unwrap(), 1);
     assert!(
         tx.get(&store.layout.pack_counter_key("empty"), false)
             .await
@@ -362,34 +413,230 @@ async fn test_counter() {
     );
 }
 
-#[tokio::test]
-async fn test_fast_path_count() {
-    let store = new_store().await;
-    let k1 = b"/registry/pods/a";
-    let r1 = store.cas_txn(put_txn(k1, b"x", 0)).await.unwrap().revision;
-    store
-        .cas_txn(put_txn(b"/registry/pods/b", b"y", 0))
-        .await
-        .unwrap();
-    store
-        .cas_txn(put_txn(b"/registry/other/c", b"z", 0))
-        .await
-        .unwrap();
-
-    assert_eq!(store.range(pods_query(true, 0)).await.unwrap().count, 2);
-
-    store.cas_txn(delete_txn(k1, r1)).await.unwrap();
-    assert_eq!(store.range(pods_query(true, 0)).await.unwrap().count, 1);
-
-    let other = RangeQuery {
-        start: Bytes::from_static(b"/registry/other/"),
-        end: Some(Bytes::from_static(b"/registry/other0")),
-        revision: 0,
+fn count_prefix_query(prefix: &'static [u8], end: &'static [u8], revision: i64) -> RangeQuery {
+    RangeQuery {
+        start: Bytes::from_static(prefix),
+        end: Some(Bytes::from_static(end)),
+        revision,
         limit: 0,
         keys_only: false,
         count_only: true,
-    };
-    assert_eq!(store.range(other).await.unwrap().count, 1);
+    }
+}
+
+#[tokio::test]
+async fn test_fast_path_count() {
+    let store = new_store().await;
+    let k1 = b"/registry/pods/default/a";
+    let r1 = store.cas_txn(put_txn(k1, b"x", 0)).await.unwrap().revision;
+    let r1_update = store
+        .cas_txn(put_txn(k1, b"x2", r1))
+        .await
+        .unwrap()
+        .revision;
+    store
+        .cas_txn(put_txn(b"/registry/pods/default/b", b"y", 0))
+        .await
+        .unwrap();
+    store
+        .cas_txn(put_txn(b"/registry/pods/kube-system/c", b"z", 0))
+        .await
+        .unwrap();
+    store
+        .cas_txn(put_txn(b"/registry/namespaces/default", b"ns", 0))
+        .await
+        .unwrap();
+    store
+        .cas_txn(put_txn(
+            b"/registry/services/specs/default/kubernetes",
+            b"svc",
+            0,
+        ))
+        .await
+        .unwrap();
+    store
+        .cas_txn(put_txn(
+            b"/registry/apps.example.com/widgets/default/w1",
+            b"w",
+            0,
+        ))
+        .await
+        .unwrap();
+
+    assert_eq!(store.range(pods_query(true, 0)).await.unwrap().count, 3);
+    assert_eq!(
+        store
+            .range(count_prefix_query(
+                b"/registry/pods/default/",
+                b"/registry/pods/default0",
+                0,
+            ))
+            .await
+            .unwrap()
+            .count,
+        2
+    );
+    assert_eq!(
+        store
+            .range(count_prefix_query(
+                b"/registry/pods/kube-system/",
+                b"/registry/pods/kube-system0",
+                0,
+            ))
+            .await
+            .unwrap()
+            .count,
+        1
+    );
+    assert_eq!(
+        store
+            .range(count_prefix_query(
+                b"/registry/pods/missing/",
+                b"/registry/pods/missing0",
+                0,
+            ))
+            .await
+            .unwrap()
+            .count,
+        0
+    );
+    assert_eq!(
+        store
+            .range(count_prefix_query(
+                b"/registry/namespaces/",
+                b"/registry/namespaces0",
+                0,
+            ))
+            .await
+            .unwrap()
+            .count,
+        1
+    );
+    assert_eq!(
+        store
+            .range(count_prefix_query(
+                b"/registry/namespaces/default/",
+                b"/registry/namespaces/default0",
+                0,
+            ))
+            .await
+            .unwrap()
+            .count,
+        0
+    );
+    assert_eq!(
+        store
+            .range(count_prefix_query(
+                b"/registry/services/specs/",
+                b"/registry/services/specs0",
+                0,
+            ))
+            .await
+            .unwrap()
+            .count,
+        1
+    );
+    assert_eq!(
+        store
+            .range(count_prefix_query(
+                b"/registry/services/specs/default/",
+                b"/registry/services/specs/default0",
+                0,
+            ))
+            .await
+            .unwrap()
+            .count,
+        1
+    );
+    assert_eq!(
+        store
+            .range(count_prefix_query(
+                b"/registry/apps.example.com/widgets/default/",
+                b"/registry/apps.example.com/widgets/default0",
+                0,
+            ))
+            .await
+            .unwrap()
+            .count,
+        1
+    );
+
+    let r_before_del = store
+        .cas_txn(delete_txn(k1, r1_update))
+        .await
+        .unwrap()
+        .revision;
+    assert_eq!(store.range(pods_query(true, 0)).await.unwrap().count, 2);
+    assert_eq!(
+        store
+            .range(count_prefix_query(
+                b"/registry/pods/default/",
+                b"/registry/pods/default0",
+                0,
+            ))
+            .await
+            .unwrap()
+            .count,
+        1
+    );
+    assert_eq!(
+        store
+            .range(count_prefix_query(
+                b"/registry/pods/default/",
+                b"/registry/pods/default0",
+                r_before_del - 1,
+            ))
+            .await
+            .unwrap()
+            .count,
+        2
+    );
+
+    let (lease_id, _) = store.grant_lease(5).await.unwrap();
+    store
+        .cas_txn(leased_put(
+            b"/registry/pods/default/leased",
+            b"lv",
+            0,
+            lease_id,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(store.range(pods_query(true, 0)).await.unwrap().count, 3);
+    assert_eq!(
+        store
+            .range(count_prefix_query(
+                b"/registry/pods/default/",
+                b"/registry/pods/default0",
+                0,
+            ))
+            .await
+            .unwrap()
+            .count,
+        2
+    );
+    let commit = store.codec.versionstamp(lease_id);
+    store
+        .reap_lease(
+            lease_record(&store, lease_id).await.unwrap().expire_at_ms,
+            commit,
+            i64::MAX,
+        )
+        .await
+        .unwrap();
+    assert_eq!(store.range(pods_query(true, 0)).await.unwrap().count, 2);
+    assert_eq!(
+        store
+            .range(count_prefix_query(
+                b"/registry/pods/default/",
+                b"/registry/pods/default0",
+                0,
+            ))
+            .await
+            .unwrap()
+            .count,
+        1
+    );
 }
 
 #[tokio::test]

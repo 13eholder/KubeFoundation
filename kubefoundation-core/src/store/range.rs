@@ -7,23 +7,23 @@ use super::{SCAN_BATCH, SCAN_CONCURRENCY, Store, read_meta};
 use crate::command::{KeyValue, RangeResult};
 use crate::layout::{
     CHUNK_SIZE, KeyValueMeta, LatestRecord, Layout, Meta, REGISTRY_PREFIX, ValueHeader,
-    continue_key, decode_i64, resource_of,
+    continue_key, decode_i64, valid_counter_prefix,
 };
 use crate::rev::{CommitVersion, RevisionCodec};
 use crate::{Error, RangeQuery};
 
-/// 判断 key range形状为 [/prefix/resource/xxx,/prefix/resource/xxx0]
-pub fn fast_path_resource(query: &RangeQuery) -> Option<&str> {
+pub fn fast_path_counter(query: &RangeQuery) -> Option<&str> {
     if query.revision != 0 || !query.count_only {
         return None;
     }
     let start = query.start.as_ref();
-    let resource = resource_of(start)?;
-    if start.len() != REGISTRY_PREFIX.len() + resource.len() + 1 {
+    let end = query.end.as_deref()?;
+    let prefix = start.strip_suffix(b"/")?;
+    if end.strip_suffix(&[b'/' + 1])? != prefix {
         return None;
     }
-    let end = query.end.as_deref()?;
-    (end.strip_suffix(&[b'/' + 1])? == start.strip_suffix(b"/")?).then_some(resource)
+    let target = std::str::from_utf8(prefix.strip_prefix(REGISTRY_PREFIX)?).ok()?;
+    valid_counter_prefix(target).then_some(target)
 }
 
 pub(super) async fn read_value(
@@ -134,14 +134,14 @@ pub(super) struct ScanPage {
 
 impl Store {
     pub(crate) async fn range(&self, query: RangeQuery) -> Result<RangeResult, Error> {
-        if let Some(resource) = fast_path_resource(&query) {
-            return self.range_fast_count(resource).await;
+        if let Some(target) = fast_path_counter(&query) {
+            return self.range_fast_count(target).await;
         }
         self.range_scan(query).await
     }
 
-    async fn range_fast_count(&self, resource: &str) -> Result<RangeResult, Error> {
-        let key = self.layout.pack_counter_key(resource);
+    async fn range_fast_count(&self, target: &str) -> Result<RangeResult, Error> {
+        let key = self.layout.pack_counter_key(target);
 
         let (rv, raw) = self
             .db
