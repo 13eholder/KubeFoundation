@@ -105,12 +105,8 @@ impl Store {
                     .await?;
                 let mut rows = Vec::with_capacity(batch.len());
                 for row in batch.iter() {
-                    let (_, commit) = self
-                        .layout
-                        .unpack_change_key(row.key())
-                        .expect("stored C key is valid");
-                    let change =
-                        ChangeRecord::decode(row.value()).expect("stored C record is valid");
+                    let (_, commit) = self.layout.unpack_change_key(row.key())?;
+                    let change = ChangeRecord::decode(row.value())?;
                     rows.push((commit, change));
                 }
                 let frontier = if batch.more() {

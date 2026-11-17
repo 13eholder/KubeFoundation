@@ -43,7 +43,9 @@ pub(super) async fn read_value(
             .get(&layout.pack_value_key(key, cv, 1), true)
             .await?
             .ok_or_else(|| Error::data_loss("missing value chunk", key))?;
-        assert_eq!(chunk.len(), raw_len, "invalid chunk length");
+        if chunk.len() != raw_len {
+            return Err(Error::data_loss("invalid chunk length", key));
+        }
         return Ok(Bytes::from_owner(chunk));
     }
 
@@ -79,7 +81,9 @@ pub(super) async fn read_value(
         cursor = continue_key(batch.last().expect("nonempty value batch").key()).to_vec();
     }
 
-    assert_eq!(buffer.len(), raw_len, "missing value chunk");
+    if buffer.len() != raw_len {
+        return Err(Error::data_loss("missing value chunk", key));
+    }
 
     Ok(buffer.freeze())
 }

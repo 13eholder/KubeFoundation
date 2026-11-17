@@ -8,7 +8,6 @@ use bytes::Bytes;
 use foundationdb::api::NetworkAutoStop;
 use foundationdb::options::StreamingMode;
 use foundationdb::{Database, RangeOption, Transaction};
-use futures::FutureExt;
 use kubefoundation_proto::etcdserverpb::compare::{CompareTarget, TargetUnion};
 use kubefoundation_proto::etcdserverpb::kv_server::Kv;
 use kubefoundation_proto::etcdserverpb::lease_server::Lease;
@@ -23,7 +22,6 @@ use tonic::{Code, Request};
 use super::{CommitState, PendingCommit, SeqGuard, read_value};
 use crate::command::TxnOutcome;
 use crate::config::ElectionConfig;
-use crate::election;
 use crate::fdb::{Fdb, NOT_COMMITTED};
 use crate::layout::lease::LEASE_KEY_RECORD;
 use crate::layout::meta::{
@@ -37,7 +35,7 @@ use crate::layout::{
 };
 use crate::rev::CommitVersion;
 use crate::store::{Store, now_ms};
-use crate::{Backend, CasTxn, Compare, Error, LeaseService, Mutation, RangeQuery};
+use crate::{Backend, CasTxn, Compare, Error, LeaseService, Mutation, RangeQuery, election};
 
 const CLUSTER_FILE: &str = "../var/fdb.cluster";
 
@@ -726,12 +724,10 @@ async fn test_single_chunk_length() {
     let commit = store.codec.versionstamp(written.revision);
     let tx = store.db.transaction().unwrap();
     for expected in [value.len() - 1, value.len() + 1] {
-        assert!(
-            std::panic::AssertUnwindSafe(read_value(&tx, &store.layout, &key, commit, expected, 1))
-                .catch_unwind()
-                .await
-                .is_err()
-        );
+        assert!(matches!(
+            read_value(&tx, &store.layout, &key, commit, expected, 1).await,
+            Err(Error::DataLoss(_))
+        ));
     }
     assert_eq!(
         store.range(point_query(&key)).await.unwrap().kvs[0].value,

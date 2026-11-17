@@ -7,10 +7,9 @@ mod request;
 pub(crate) mod value;
 
 use bytes::{Buf, Bytes};
-use foundationdb::tuple::Subspace;
-
 pub(crate) use change::{CHANGE_BUCKETS, ChangeRecord, OP_DELETE, OP_PUT, change_bucket, fnv1a32};
 pub(crate) use counter::{REGISTRY_PREFIX, counter_prefix_parent, valid_counter_prefix};
+use foundationdb::tuple::Subspace;
 pub(crate) use latest::LatestRecord;
 pub(crate) use lease::LeaseRecord;
 pub(crate) use meta::{
