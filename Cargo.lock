@@ -638,7 +638,6 @@ dependencies = [
 name = "kubefoundation"
 version = "0.1.0"
 dependencies = [
- "foundationdb",
  "kubefoundation-core",
  "kubefoundation-proto",
  "tokio",
