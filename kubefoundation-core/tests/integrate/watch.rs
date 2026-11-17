@@ -355,7 +355,7 @@ async fn test_watch_compact_boundary() {
         .await
         .unwrap()
         .revision;
-    server.store.compact(revision).await.unwrap();
+    server.store.compact(revision, false).await.unwrap();
     let (sender, mut output) = server.stream().await;
     sender.send(create(key, b"", revision - 1)).await.unwrap();
     assert!(receive(&mut output).await.created);

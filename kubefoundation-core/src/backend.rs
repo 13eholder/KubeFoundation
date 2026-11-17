@@ -4,15 +4,17 @@ use tokio::sync::watch;
 use tokio::task::{JoinError, JoinHandle};
 
 use crate::fdb::{self, Fdb};
-use crate::lessor;
 use crate::store::Store;
 use crate::watcher::{self, Watcher};
-use crate::{Config, Error, KvService, LeaseService, MaintenanceService, WatchService};
+use crate::{
+    Config, Error, KvService, LeaseService, MaintenanceService, WatchService, compactor, lessor,
+};
 
 pub struct Backend {
     store: Arc<Store>,
     stop: watch::Sender<bool>,
     lessor: Option<JoinHandle<Result<(), Error>>>,
+    compactor: Option<JoinHandle<Result<(), Error>>>,
     watcher: Arc<Watcher>,
     watch_tailer: Option<JoinHandle<Result<(), Error>>>,
 }
@@ -36,11 +38,13 @@ impl Backend {
             stopped.send_replace(true);
             result
         });
-        let lessor = tokio::spawn(lessor::run(Arc::clone(&store), receiver));
+        let lessor = tokio::spawn(lessor::run(Arc::clone(&store), receiver.clone()));
+        let compactor = tokio::spawn(compactor::run(Arc::clone(&store), receiver));
         Ok(Self {
             store,
             stop,
             lessor: Some(lessor),
+            compactor: Some(compactor),
             watcher,
             watch_tailer: Some(tailer),
         })
@@ -72,6 +76,10 @@ impl Backend {
                 self.lessor.take();
                 result
             },
+            result = self.compactor.as_mut().expect("compactor already joined") => {
+                self.compactor.take();
+                result
+            },
             result = self.watch_tailer.as_mut().expect("tailer already joined") => {
                 self.watch_tailer.take();
                 result
@@ -86,11 +94,12 @@ impl Backend {
 
     pub async fn shutdown(mut self) -> Result<(), Error> {
         self.request_shutdown();
-        let (lessor, tailer) = tokio::join!(
+        let (lessor, compactor, tailer) = tokio::join!(
             join_task(self.lessor.take()),
+            join_task(self.compactor.take()),
             join_task(self.watch_tailer.take()),
         );
-        lessor.and(tailer)
+        lessor.and(compactor).and(tailer)
     }
 }
 
@@ -98,6 +107,9 @@ impl Drop for Backend {
     fn drop(&mut self) {
         self.stop.send_replace(true);
         if let Some(task) = self.lessor.take() {
+            task.abort();
+        }
+        if let Some(task) = self.compactor.take() {
             task.abort();
         }
         if let Some(task) = self.watch_tailer.take() {

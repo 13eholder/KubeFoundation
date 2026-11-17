@@ -297,12 +297,9 @@ impl Kv for KvService {
         request: Request<CompactionRequest>,
     ) -> Result<Response<CompactionResponse>, Status> {
         let req = request.into_inner();
-        if req.physical {
-            return Err(unsupported("physical compaction is not supported").to_status());
-        }
         let revision = self
             .store
-            .compact(req.revision)
+            .compact(req.revision, req.physical)
             .await
             .map_err(Status::from)?;
         Ok(Response::new(CompactionResponse {

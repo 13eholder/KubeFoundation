@@ -14,7 +14,8 @@ use kubefoundation_proto::etcdserverpb::kv_server::Kv;
 use kubefoundation_proto::etcdserverpb::lease_server::Lease;
 use kubefoundation_proto::etcdserverpb::request_op::Request as OpRequest;
 use kubefoundation_proto::etcdserverpb::{
-    Compare as ProtoCompare, LeaseGrantRequest, PutRequest, RangeRequest, RequestOp, TxnRequest,
+    CompactionRequest, Compare as ProtoCompare, LeaseGrantRequest, PutRequest, RangeRequest,
+    RequestOp, TxnRequest,
 };
 use tokio::join;
 use tonic::{Code, Request};
@@ -179,7 +180,7 @@ async fn test_fresh_store() {
         .await
         .unwrap();
     assert_eq!(empty.count, 0);
-    let head = store.compact(1).await.unwrap();
+    let head = store.compact(1, false).await.unwrap();
     assert!(head >= empty.revision);
 }
 
@@ -672,19 +673,19 @@ async fn test_compact() {
         Error::FutureRevision
     ));
     assert!(matches!(
-        store.compact(i64::MAX).await.unwrap_err(),
+        store.compact(i64::MAX, false).await.unwrap_err(),
         Error::FutureRevision
     ));
     assert!(matches!(
-        store.compact(0).await.unwrap_err(),
+        store.compact(0, false).await.unwrap_err(),
         Error::Invalid(_)
     ));
 
-    let head = store.compact(rev1).await.unwrap();
+    let head = store.compact(rev1, false).await.unwrap();
     assert!(head >= rev1);
 
     assert!(matches!(
-        store.compact(rev1).await.unwrap_err(),
+        store.compact(rev1, false).await.unwrap_err(),
         Error::Compacted
     ));
 
@@ -873,7 +874,7 @@ async fn test_pending_history() {
         .cas_txn(put_txn(key, b"newer", store.codec.to_revision(commit)))
         .await
         .unwrap();
-    store.compact(latest.revision).await.unwrap();
+    store.compact(latest.revision, false).await.unwrap();
     pending.state = CommitState::Unknown;
     assert_eq!(
         store
@@ -1029,7 +1030,7 @@ async fn test_pending_compact() {
             .unwrap()
     );
     assert!(matches!(
-        store.compact(revision).await.unwrap_err(),
+        store.compact(revision, false).await.unwrap_err(),
         Error::Compacted
     ));
 }
@@ -1051,9 +1052,9 @@ async fn test_pending_compact_fence() {
             .unwrap()
     );
     assert_eq!(old.commit().await.unwrap_err().code(), NOT_COMMITTED);
-    assert!(store.compact(revision).await.unwrap() >= revision);
+    assert!(store.compact(revision, false).await.unwrap() >= revision);
     assert!(matches!(
-        store.compact(revision).await.unwrap_err(),
+        store.compact(revision, false).await.unwrap_err(),
         Error::Compacted
     ));
 }
@@ -1896,4 +1897,460 @@ async fn test_maintenance_status_after_shutdown() {
     assert_eq!(header.cluster_id, cluster);
     assert!(header.revision >= written.revision);
     assert!(header.revision > before.header.unwrap().revision);
+}
+
+async fn latest_exists(store: &Store, key: &[u8]) -> bool {
+    store
+        .db
+        .transaction()
+        .unwrap()
+        .get(&store.layout.pack_latest_key(key), true)
+        .await
+        .unwrap()
+        .is_some()
+}
+
+async fn value_version_exists(store: &Store, key: &[u8], revision: i64) -> bool {
+    let (begin, end) = store
+        .layout
+        .value_version_range(key, store.codec.versionstamp(revision));
+    !store
+        .db
+        .transaction()
+        .unwrap()
+        .get_range(
+            &RangeOption::from((begin.as_slice(), end.as_slice())),
+            1,
+            true,
+        )
+        .await
+        .unwrap()
+        .is_empty()
+}
+
+async fn changes_before_count(store: &Store, revision: i64) -> usize {
+    let tx = store.db.transaction().unwrap();
+    let end_commit = store.codec.versionstamp(revision);
+    let mut count = 0;
+    for bucket in 0..crate::layout::CHANGE_BUCKETS as i64 {
+        let (begin, end) = store.layout.change_bucket_compact_range(bucket, end_commit);
+        count += tx
+            .get_range(
+                &RangeOption {
+                    mode: StreamingMode::WantAll,
+                    ..RangeOption::from((begin.as_slice(), end.as_slice()))
+                },
+                1,
+                true,
+            )
+            .await
+            .unwrap()
+            .len();
+    }
+    count
+}
+
+async fn await_reclaimed(store: &Store, revision: i64) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while changes_before_count(store, revision).await > 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn test_physical_compact() {
+    let cluster_id = random_cluster();
+    let backend = Backend::bootstrap(fdb(), cluster_id).await.unwrap();
+    let kv = backend.kv_service();
+    let store = shared_store(cluster_id).await;
+
+    let k_multi = b"/registry/pods/compact-multi";
+    let v1 = vec![1u8; CHUNK_SIZE * 2 + 5];
+    let v2 = vec![2u8; CHUNK_SIZE * 2 + 7];
+    let v3 = b"v3";
+    let r_m1 = store
+        .cas_txn(put_txn(k_multi, &v1, 0))
+        .await
+        .unwrap()
+        .revision;
+    let r_m2 = store
+        .cas_txn(put_txn(k_multi, &v2, r_m1))
+        .await
+        .unwrap()
+        .revision;
+
+    let k_tomb = b"/registry/pods/compact-tombstone";
+    let r_t1 = store
+        .cas_txn(put_txn(k_tomb, b"gone", 0))
+        .await
+        .unwrap()
+        .revision;
+    let r_t2 = store
+        .cas_txn(delete_txn(k_tomb, r_t1))
+        .await
+        .unwrap()
+        .revision;
+
+    let k_recreated = b"/registry/pods/compact-recreated";
+    let r_r1 = store
+        .cas_txn(put_txn(k_recreated, b"old", 0))
+        .await
+        .unwrap()
+        .revision;
+    let r_r2 = store
+        .cas_txn(delete_txn(k_recreated, r_r1))
+        .await
+        .unwrap()
+        .revision;
+    let r_r3 = store
+        .cas_txn(put_txn(k_recreated, b"reborn", 0))
+        .await
+        .unwrap()
+        .revision;
+
+    let k_boundary = b"/registry/pods/compact-boundary";
+    let r_b1 = store
+        .cas_txn(put_txn(k_boundary, b"prev-boundary", 0))
+        .await
+        .unwrap()
+        .revision;
+    let k_bdel = b"/registry/pods/compact-boundary-del";
+    let r_bd1 = store
+        .cas_txn(put_txn(k_bdel, b"prev-del", 0))
+        .await
+        .unwrap()
+        .revision;
+
+    let r_b2 = store
+        .cas_txn(put_txn(k_boundary, b"at-boundary", r_b1))
+        .await
+        .unwrap()
+        .revision;
+    let _r_m3 = store
+        .cas_txn(put_txn(k_multi, v3, r_m2))
+        .await
+        .unwrap()
+        .revision;
+
+    let response = kv
+        .compact(Request::new(CompactionRequest {
+            revision: r_b2,
+            physical: true,
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(response.header.unwrap().revision >= r_b2);
+    await_reclaimed(&store, r_b2).await;
+
+    assert_eq!(changes_before_count(&store, r_b2).await, 0);
+    assert!(!value_version_exists(&store, k_multi, r_m1).await);
+    assert!(value_version_exists(&store, k_multi, r_m2).await);
+    assert!(!value_version_exists(&store, k_tomb, r_t1).await);
+    assert!(!value_version_exists(&store, k_tomb, r_t2).await);
+    assert!(!latest_exists(&store, k_tomb).await);
+    assert!(!value_version_exists(&store, k_recreated, r_r1).await);
+    assert!(!value_version_exists(&store, k_recreated, r_r2).await);
+    assert!(value_version_exists(&store, k_recreated, r_r3).await);
+    assert!(latest_exists(&store, k_recreated).await);
+    assert!(value_version_exists(&store, k_boundary, r_b1).await);
+    assert!(value_version_exists(&store, k_boundary, r_b2).await);
+    assert!(value_version_exists(&store, k_bdel, r_bd1).await);
+
+    let at_boundary = store
+        .range(RangeQuery {
+            revision: r_b2,
+            ..pods_query(false, 0)
+        })
+        .await
+        .unwrap();
+    let got: Vec<_> = at_boundary
+        .kvs
+        .into_iter()
+        .map(|item| (item.key, item.value))
+        .collect();
+    assert_eq!(
+        got,
+        vec![
+            (
+                Bytes::from_static(k_boundary),
+                Bytes::from_static(b"at-boundary")
+            ),
+            (Bytes::from_static(k_bdel), Bytes::from_static(b"prev-del")),
+            (Bytes::from_static(k_multi), Bytes::from(v2)),
+            (
+                Bytes::from_static(k_recreated),
+                Bytes::from_static(b"reborn")
+            ),
+        ]
+    );
+    assert!(matches!(
+        store
+            .range(RangeQuery {
+                revision: r_b2 - 1,
+                ..point_query(k_multi)
+            })
+            .await
+            .unwrap_err(),
+        Error::Compacted
+    ));
+
+    let head = store.watch_head().await.unwrap().0;
+    let watch = store.watch_page(r_b2, head, None).await.unwrap();
+    assert_eq!(watch.events.len(), 2);
+    assert_eq!(
+        watch.events[0].prev_kv.as_ref().unwrap().value.as_ref(),
+        b"prev-boundary"
+    );
+
+    let r_bd2 = store
+        .cas_txn(delete_txn(k_bdel, r_bd1))
+        .await
+        .unwrap()
+        .revision;
+    kv.compact(Request::new(CompactionRequest {
+        revision: r_bd2,
+        physical: true,
+    }))
+    .await
+    .unwrap();
+    await_reclaimed(&store, r_bd2).await;
+    assert_eq!(changes_before_count(&store, r_bd2).await, 0);
+    assert!(!value_version_exists(&store, k_boundary, r_b1).await);
+    assert!(value_version_exists(&store, k_boundary, r_b2).await);
+    assert!(value_version_exists(&store, k_bdel, r_bd1).await);
+    assert!(value_version_exists(&store, k_bdel, r_bd2).await);
+    assert!(latest_exists(&store, k_bdel).await);
+    let watch_del = store
+        .watch_page(r_bd2, store.watch_head().await.unwrap().0, None)
+        .await
+        .unwrap();
+    assert_eq!(watch_del.events.len(), 1);
+    assert_eq!(
+        watch_del.events[0].prev_kv.as_ref().unwrap().value.as_ref(),
+        b"prev-del"
+    );
+
+    let r_sentinel = store
+        .cas_txn(put_txn(b"/registry/pods/sentinel", b"ok", 0))
+        .await
+        .unwrap()
+        .revision;
+    kv.compact(Request::new(CompactionRequest {
+        revision: r_sentinel,
+        physical: true,
+    }))
+    .await
+    .unwrap();
+    await_reclaimed(&store, r_sentinel).await;
+    assert_eq!(changes_before_count(&store, r_sentinel).await, 0);
+    assert!(!value_version_exists(&store, k_bdel, r_bd1).await);
+    assert!(!value_version_exists(&store, k_bdel, r_bd2).await);
+    assert!(!latest_exists(&store, k_bdel).await);
+    backend.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn test_physical_compact_batch() {
+    let cluster_id = random_cluster();
+    let backend = Backend::bootstrap(fdb(), cluster_id).await.unwrap();
+    let kv = backend.kv_service();
+    let store = shared_store(cluster_id).await;
+    let key = b"/registry/pods/batch-churn";
+    let mut revs = Vec::new();
+    let mut prev = 0;
+    for i in 0..80u8 {
+        prev = store
+            .cas_txn(put_txn(key, &[i; 16], prev))
+            .await
+            .unwrap()
+            .revision;
+        revs.push(prev);
+    }
+    let deleted = store.cas_txn(delete_txn(key, prev)).await.unwrap().revision;
+    let sentinel = store
+        .cas_txn(put_txn(b"/registry/pods/batch-sentinel", b"s", 0))
+        .await
+        .unwrap()
+        .revision;
+    kv.compact(Request::new(CompactionRequest {
+        revision: sentinel,
+        physical: true,
+    }))
+    .await
+    .unwrap();
+    await_reclaimed(&store, sentinel).await;
+    assert_eq!(changes_before_count(&store, sentinel).await, 0);
+    assert!(!latest_exists(&store, key).await);
+    for rev in revs {
+        assert!(!value_version_exists(&store, key, rev).await);
+    }
+    assert!(!value_version_exists(&store, key, deleted).await);
+    assert_eq!(store.range(pods_query(true, 0)).await.unwrap().count, 1);
+    backend.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn test_physical_compact_mid_range() {
+    let cluster_id = random_cluster();
+    let backend = Backend::bootstrap(fdb(), cluster_id).await.unwrap();
+    let kv = backend.kv_service();
+    let store = shared_store(cluster_id).await;
+    let mut r1 = 0;
+    for i in 0..4 {
+        let key = format!("/registry/pods/mid-{i:02}");
+        r1 = store
+            .cas_txn(put_txn(key.as_bytes(), b"v1", 0))
+            .await
+            .unwrap()
+            .revision;
+    }
+    let (begin, end) = store
+        .layout
+        .latest_range(b"/registry/pods/", Some(b"/registry/pods0"));
+    let tx = store.db.transaction().unwrap();
+    let page = store
+        .read_page(
+            &tx,
+            &pods_query(false, 2),
+            (begin.as_slice(), end.as_slice()),
+            None,
+            2,
+        )
+        .await
+        .unwrap();
+    let mut r2 = store
+        .cas_txn(put_txn(b"/registry/pods/mid-00", b"v2", r1))
+        .await
+        .unwrap()
+        .revision;
+    while r2 <= page.read_revision {
+        tokio::time::sleep(Duration::from_millis(2)).await;
+        r2 = store
+            .cas_txn(put_txn(b"/registry/pods/mid-00", b"v3", r2))
+            .await
+            .unwrap()
+            .revision;
+    }
+    kv.compact(Request::new(CompactionRequest {
+        revision: r2,
+        physical: true,
+    }))
+    .await
+    .unwrap();
+    await_reclaimed(&store, r2).await;
+    let tx2 = store.db.transaction().unwrap();
+    let err = store
+        .read_page(
+            &tx2,
+            &pods_query(false, 2),
+            (begin.as_slice(), end.as_slice()),
+            Some((page.read_revision, page.header_revision)),
+            2,
+        )
+        .await
+        .err()
+        .expect("compacted mid-scan page must fail");
+    assert!(matches!(err, Error::Compacted));
+    backend.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn test_background_compactor() {
+    let cluster_id = random_cluster();
+    let store = shared_store(cluster_id).await;
+    let k1 = b"/registry/pods/bg-k1";
+    let k2 = b"/registry/pods/bg-k2";
+    let r1 = store.cas_txn(put_txn(k1, b"v1", 0)).await.unwrap().revision;
+    let r2 = store
+        .cas_txn(put_txn(k1, b"v2", r1))
+        .await
+        .unwrap()
+        .revision;
+    let r_del = store
+        .cas_txn(put_txn(k2, b"bye", 0))
+        .await
+        .unwrap()
+        .revision;
+    store.cas_txn(delete_txn(k2, r_del)).await.unwrap();
+    let r_head1 = store
+        .cas_txn(put_txn(b"/registry/pods/bg-head1", b"h1", 0))
+        .await
+        .unwrap()
+        .revision;
+    store.compact(r_head1, false).await.unwrap();
+    assert!(latest_exists(&store, k2).await);
+    assert!(value_version_exists(&store, k1, r1).await);
+
+    let backend = Backend::bootstrap(fdb(), cluster_id).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while changes_before_count(&store, r_head1).await > 0
+            || latest_exists(&store, k2).await
+            || value_version_exists(&store, k1, r1).await
+        {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(value_version_exists(&store, k1, r2).await);
+
+    let k3 = b"/registry/pods/bg-k3";
+    let r3 = store
+        .cas_txn(put_txn(k1, b"v3", r2))
+        .await
+        .unwrap()
+        .revision;
+    let r_k3 = store
+        .cas_txn(put_txn(k3, b"tmp", 0))
+        .await
+        .unwrap()
+        .revision;
+    store.cas_txn(delete_txn(k3, r_k3)).await.unwrap();
+    let r_head2 = store
+        .cas_txn(put_txn(b"/registry/pods/bg-head2", b"h2", 0))
+        .await
+        .unwrap()
+        .revision;
+    backend
+        .kv_service()
+        .compact(Request::new(CompactionRequest {
+            revision: r_head2,
+            physical: false,
+        }))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(changes_before_count(&store, r_head2).await > 0);
+    assert!(latest_exists(&store, k3).await);
+    assert!(value_version_exists(&store, k1, r2).await);
+
+    let r_head3 = store
+        .cas_txn(put_txn(b"/registry/pods/bg-head3", b"h3", 0))
+        .await
+        .unwrap()
+        .revision;
+    backend
+        .kv_service()
+        .compact(Request::new(CompactionRequest {
+            revision: r_head3,
+            physical: true,
+        }))
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while changes_before_count(&store, r_head3).await > 0
+            || latest_exists(&store, k3).await
+            || value_version_exists(&store, k1, r2).await
+        {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(value_version_exists(&store, k1, r3).await);
+    backend.shutdown().await.unwrap();
 }

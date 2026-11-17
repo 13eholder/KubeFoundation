@@ -93,6 +93,7 @@ pub(crate) struct Store {
     layout: Layout,
     codec: RevisionCodec,
     pub(crate) changes: Notify,
+    pub(crate) compacted: Notify,
     grant_seq: SeqTracker,
     cas_seq: SeqTracker,
 }
@@ -129,6 +130,7 @@ impl Store {
                         layout,
                         codec: RevisionCodec::new(base),
                         changes: Notify::new(),
+                        compacted: Notify::new(),
                         grant_seq: SeqTracker::new(),
                         cas_seq: SeqTracker::new(),
                     });

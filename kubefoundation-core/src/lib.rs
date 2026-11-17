@@ -2,6 +2,7 @@
 
 mod backend;
 mod command;
+mod compactor;
 mod config;
 mod error;
 mod fdb;

@@ -1,15 +1,30 @@
-use foundationdb::Transaction;
-use foundationdb::options::ConflictRangeType;
+use std::collections::HashMap;
+
+use bytes::Bytes;
+use foundationdb::options::{ConflictRangeType, StreamingMode};
+use foundationdb::{RangeOption, Transaction};
+use futures::{StreamExt, TryStreamExt, stream};
 
 use super::{
-    CommitState, PendingCommit, Store, read_meta, retry_commit, retry_recovery, retry_write,
+    CommitState, PendingCommit, SCAN_CONCURRENCY, Store, read_meta, retry_commit, retry_recovery,
+    retry_write,
 };
 use crate::Error;
 use crate::fdb::MAX_ATTEMPTS;
-use crate::layout::{Meta, continue_key, encode_i64};
+use crate::layout::{
+    CHANGE_BUCKETS, ChangeRecord, LatestRecord, Meta, OP_DELETE, continue_key, encode_i64,
+};
+use crate::rev::CommitVersion;
+
+const COMPACT_BATCH: usize = 64;
+
+enum BucketStep {
+    Done,
+    Cleared(Option<Vec<u8>>),
+}
 
 impl Store {
-    pub(crate) async fn compact(&self, revision: i64) -> Result<i64, Error> {
+    pub(crate) async fn compact(&self, revision: i64, physical: bool) -> Result<i64, Error> {
         if revision <= 0 {
             return Err(Error::Invalid("revision must be positive"));
         }
@@ -23,7 +38,12 @@ impl Store {
                 }
             };
             match tx.commit().await {
-                Ok(_) => return Ok(pending.result),
+                Ok(_) => {
+                    if physical {
+                        self.compacted.notify_one();
+                    }
+                    return Ok(pending.result);
+                }
                 Err(error) if error.is_retryable_not_committed() => {
                     tx = retry_commit(error, attempt).await?;
                     continue;
@@ -34,6 +54,9 @@ impl Store {
                 Err(error) => return Err((*error).into()),
             }
             if self.resolve_compact(tx, revision, &pending).await? {
+                if physical {
+                    self.compacted.notify_one();
+                }
                 return Ok(pending.result);
             }
             if attempt == MAX_ATTEMPTS {
@@ -42,6 +65,130 @@ impl Store {
             tx = self.db.transaction()?;
         }
         unreachable!()
+    }
+
+    pub(crate) async fn compact_revision(&self) -> Result<i64, Error> {
+        self.db
+            .read(|tx| async move {
+                match read_meta(&tx, &self.layout, Meta::CompactRevision, true).await {
+                    Err(Error::Fdb(error)) => Err(error),
+                    result => Ok(result),
+                }
+            })
+            .await?
+    }
+
+    pub(crate) async fn reclaim_compacted(&self) -> Result<i64, Error> {
+        let compact = self.compact_revision().await?;
+        if compact <= 0 {
+            return Ok(compact);
+        }
+        let end_commit = self.codec.versionstamp(compact);
+        stream::iter(0..CHANGE_BUCKETS as i64)
+            .map(|bucket| self.reclaim_bucket(bucket, end_commit))
+            .buffer_unordered(SCAN_CONCURRENCY)
+            .try_collect::<()>()
+            .await?;
+        Ok(compact)
+    }
+
+    async fn reclaim_bucket(&self, bucket: i64, end_commit: CommitVersion) -> Result<(), Error> {
+        let (mut cursor, end) = self.layout.change_bucket_compact_range(bucket, end_commit);
+        loop {
+            let mut tx = self.db.transaction()?;
+            for attempt in 1..=MAX_ATTEMPTS {
+                let step = match self.prepare_reclaim_bucket(&tx, &cursor, &end).await {
+                    Ok(step) => step,
+                    Err(error) => {
+                        tx = retry_write(tx, error, attempt).await?;
+                        continue;
+                    }
+                };
+                match step {
+                    BucketStep::Done => return Ok(()),
+                    BucketStep::Cleared(next) => match tx.commit().await {
+                        Ok(_) => match next {
+                            Some(next) => {
+                                cursor = next;
+                                break;
+                            }
+                            None => return Ok(()),
+                        },
+                        Err(error) => tx = retry_commit(error, attempt).await?,
+                    },
+                }
+            }
+        }
+    }
+
+    async fn prepare_reclaim_bucket(
+        &self,
+        tx: &Transaction,
+        cursor: &[u8],
+        end: &[u8],
+    ) -> Result<BucketStep, Error> {
+        let batch = tx
+            .get_range(
+                &RangeOption {
+                    limit: Some(COMPACT_BATCH),
+                    mode: StreamingMode::WantAll,
+                    ..RangeOption::from((cursor, end))
+                },
+                1,
+                false,
+            )
+            .await?;
+        if batch.is_empty() {
+            return Ok(BucketStep::Done);
+        }
+
+        let mut delete_candidates: HashMap<Bytes, CommitVersion> = HashMap::new();
+        for row in batch.iter() {
+            let (_, commit) = self.layout.unpack_change_key(row.key())?;
+            let change = ChangeRecord::decode(row.value())?;
+            if !change.prev_tombstone && change.prev_commit != CommitVersion::ZERO {
+                let (vb, ve) = self
+                    .layout
+                    .value_version_range(&change.key, change.prev_commit);
+                tx.clear_range(&vb, &ve);
+            }
+            if change.op == OP_DELETE {
+                let (vb, ve) = self.layout.value_version_range(&change.key, commit);
+                tx.clear_range(&vb, &ve);
+                delete_candidates.insert(change.key, commit);
+            } else {
+                delete_candidates.remove(&change.key);
+            }
+        }
+
+        let doomed = stream::iter(delete_candidates)
+            .map(|(key, delete_commit)| async move {
+                let l_key = self.layout.pack_latest_key(&key);
+                let Some(raw) = tx.get(&l_key, false).await? else {
+                    return Ok::<_, Error>(None);
+                };
+                let latest = LatestRecord::decode(&raw)?;
+                Ok((latest.tombstone && latest.mod_commit == delete_commit).then_some(l_key))
+            })
+            .buffered(SCAN_CONCURRENCY)
+            .try_collect::<Vec<_>>()
+            .await?;
+
+        for l_key in doomed.into_iter().flatten() {
+            tx.clear(&l_key);
+        }
+
+        let next = if batch.more() {
+            let last = batch
+                .last()
+                .ok_or_else(|| Error::data_loss("empty compact batch with more", b""))?;
+            Some(continue_key(last.key()).to_vec())
+        } else {
+            None
+        };
+        let clear_end = next.as_deref().unwrap_or(end);
+        tx.clear_range(cursor, clear_end);
+        Ok(BucketStep::Cleared(next))
     }
 
     pub(super) async fn prepare_compact(

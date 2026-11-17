@@ -130,10 +130,10 @@ pub(crate) fn encode_u64(value: u64) -> [u8; 8] {
 pub(crate) struct Layout {
     latest: Subspace,
     value: Subspace,
-    pub(crate) change: Subspace,
+    change: Subspace,
     counter: Subspace,
     meta: Subspace,
-    pub(crate) lease: Subspace,
+    lease: Subspace,
     request: Subspace,
 }
 
@@ -232,6 +232,18 @@ impl Layout {
         (
             self.change.pack(&(bucket, begin)),
             self.change.subspace(&(bucket, end)).range().1,
+        )
+    }
+
+    pub(crate) fn change_bucket_compact_range(
+        &self,
+        bucket: i64,
+        end: CommitVersion,
+    ) -> (Vec<u8>, Vec<u8>) {
+        let end = Versionstamp::complete(*end.as_vs10(), VERSIONSTAMP_USER_VERSION);
+        (
+            self.change.subspace(&(bucket,)).range().0,
+            self.change.pack(&(bucket, end)),
         )
     }
 

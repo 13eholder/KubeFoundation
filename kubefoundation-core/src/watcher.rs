@@ -60,6 +60,7 @@ struct WatchCache {
     budget: usize,
     /// syncing watcher的可见性水位,低于compacted的watch entry被丢弃
     compacted: i64,
+    skipped: i64,
 }
 
 impl WatchCache {
@@ -155,6 +156,7 @@ impl Watcher {
                     bytes: 0,
                     budget,
                     compacted: 0,
+                    skipped: 0,
                 },
                 sessions: HashMap::new(),
                 next_session: 0,
@@ -205,6 +207,18 @@ impl Watcher {
         let mut inner = self.inner.lock().expect("watcher lock poisoned");
         let cache = &mut inner.cache;
         let revision = page.revision;
+        if cache.head + 1 < page.compact_revision {
+            cache.skipped = cache.skipped.max(page.compact_revision);
+            cache.compacted = cache.compacted.max(page.compact_revision);
+            while let Some(front) = cache.entries.front() {
+                if front.revision >= page.compact_revision {
+                    break;
+                }
+                if let Some(entry) = cache.entries.pop_front() {
+                    cache.bytes -= entry.size;
+                }
+            }
+        }
         for event in page.events {
             let size = event_bytes(&event);
             cache.bytes += size;
@@ -342,7 +356,9 @@ async fn forward(watcher: Arc<Watcher>, sid: u64, tx: mpsc::Sender<StreamMsg>) {
                 let Handle::Synced(synced) = handle else {
                     continue;
                 };
-                if synced.cursor < frontier {
+                if synced.cursor < frontier
+                    || (synced.start < cache.skipped && synced.delivered + 1 < cache.skipped)
+                {
                     out.push(Out::Msg(StreamMsg::Canceled {
                         id,
                         revision: cache.head,

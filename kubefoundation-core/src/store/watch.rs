@@ -206,11 +206,11 @@ impl Store {
         let raw = tx
             .get(&self.layout.pack_value_key(key, commit, 0), true)
             .await?
-            .expect("Watch V header exists");
-        let header = ValueHeader::decode(&raw).expect("stored Watch V header is valid");
+            .ok_or_else(|| Error::data_loss("missing watch value header", key))?;
+        let header = ValueHeader::decode(&raw)?;
         let meta = header
             .view(commit, self.codec.to_revision(commit))
-            .expect("Watch value is not a tombstone");
+            .ok_or_else(|| Error::data_loss("unexpected tombstone in watch value", key))?;
         let value = read_value(
             tx,
             &self.layout,

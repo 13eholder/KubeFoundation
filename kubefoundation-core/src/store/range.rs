@@ -42,7 +42,7 @@ pub(super) async fn read_value(
         let chunk = tx
             .get(&layout.pack_value_key(key, cv, 1), true)
             .await?
-            .expect("value chunk exists");
+            .ok_or_else(|| Error::data_loss("missing value chunk", key))?;
         assert_eq!(chunk.len(), raw_len, "invalid chunk length");
         return Ok(Bytes::from_owner(chunk));
     }
@@ -124,9 +124,9 @@ async fn visible_at(
     }
 }
 
-struct ScanPage {
-    read_revision: i64,
-    header_revision: i64,
+pub(super) struct ScanPage {
+    pub(super) read_revision: i64,
+    pub(super) header_revision: i64,
     values: Vec<KeyValue>,
     count: i64,
     next_cursor: Option<Vec<u8>>,
@@ -211,7 +211,7 @@ impl Store {
         }
     }
 
-    async fn read_page(
+    pub(super) async fn read_page(
         &self,
         tx: &Transaction,
         query: &RangeQuery,
@@ -232,14 +232,13 @@ impl Store {
                 } else {
                     current
                 };
-
-                let compact = read_meta(tx, &self.layout, Meta::CompactRevision, true).await?;
-                if query.revision > 0 && resolved < compact {
-                    return Err(Error::Compacted);
-                }
                 (resolved, current)
             }
         };
+        let compact = read_meta(tx, &self.layout, Meta::CompactRevision, true).await?;
+        if read_revision < compact {
+            return Err(Error::Compacted);
+        }
 
         let batch = tx
             .get_range(
