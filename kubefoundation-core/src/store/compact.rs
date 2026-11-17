@@ -9,12 +9,10 @@ use super::{
     CommitState, PendingCommit, SCAN_CONCURRENCY, Store, read_meta, retry_commit, retry_recovery,
     retry_write,
 };
-use crate::Error;
 use crate::fdb::MAX_ATTEMPTS;
-use crate::layout::{
-    CHANGE_BUCKETS, ChangeRecord, LatestRecord, Meta, OP_DELETE, continue_key, encode_i64,
-};
+use crate::layout::{CHANGE_BUCKETS, ChangeRecord, LatestRecord, Meta, OP_DELETE, encode_i64};
 use crate::rev::CommitVersion;
+use crate::{Error, continue_key};
 
 const COMPACT_BATCH: usize = 64;
 

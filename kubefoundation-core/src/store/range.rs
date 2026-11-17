@@ -6,11 +6,11 @@ use futures::{StreamExt, TryStreamExt, stream};
 use super::{SCAN_BATCH, SCAN_CONCURRENCY, Store, read_meta};
 use crate::command::{KeyValue, RangeResult};
 use crate::layout::{
-    CHUNK_SIZE, KeyValueMeta, LatestRecord, Layout, Meta, REGISTRY_PREFIX, ValueHeader,
-    continue_key, decode_i64, valid_counter_prefix,
+    CHUNK_SIZE, KeyValueMeta, LatestRecord, Layout, Meta, REGISTRY_PREFIX, ValueHeader, decode_i64,
+    valid_counter_prefix,
 };
 use crate::rev::{CommitVersion, RevisionCodec};
-use crate::{Error, RangeQuery};
+use crate::{Error, RangeQuery, continue_key};
 
 pub fn fast_path_counter(query: &RangeQuery) -> Option<&str> {
     if query.revision != 0 || !query.count_only {

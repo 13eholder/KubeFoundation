@@ -31,11 +31,13 @@ use crate::layout::meta::{
 use crate::layout::value::VALUE_HEADER_LEN;
 use crate::layout::{
     CHUNK_SIZE, ChangeRecord, Layout, LeaseRecord, Meta, OP_DELETE, OP_PUT, REQUEST_KIND_CAS,
-    REQUEST_KIND_GRANT, continue_key, decode_i64, encode_u64,
+    REQUEST_KIND_GRANT, decode_i64, encode_u64,
 };
 use crate::rev::CommitVersion;
 use crate::store::{Store, now_ms};
-use crate::{Backend, CasTxn, Compare, Error, LeaseService, Mutation, RangeQuery, election};
+use crate::{
+    Backend, CasTxn, Compare, Error, LeaseService, Mutation, RangeQuery, continue_key, election,
+};
 
 const CLUSTER_FILE: &str = "../var/fdb.cluster";
 

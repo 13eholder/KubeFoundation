@@ -5,13 +5,13 @@ use foundationdb::{FdbError, Transaction, TransactionCommitError};
 use tokio::sync::watch;
 use tokio::time::Instant;
 
-use crate::Error;
 use crate::config::ElectionConfig;
 use crate::fdb::{Fdb, MAX_ATTEMPTS};
 use crate::layout::{
     LEADER_STATE_ACTIVE, LEADER_STATE_VACANT, Layout, LeaderEpochRecord, LeaderHeartbeatRecord,
-    Meta, SCHEMA_VERSION, continue_key, decode_i64, encode_i64, encode_u64,
+    Meta, SCHEMA_VERSION, decode_i64, encode_i64, encode_u64,
 };
+use crate::{Error, continue_key};
 
 #[derive(Clone)]
 pub(crate) struct Leadership {

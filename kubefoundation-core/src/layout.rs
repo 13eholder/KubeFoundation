@@ -6,7 +6,7 @@ pub(crate) mod meta;
 mod request;
 pub(crate) mod value;
 
-use bytes::{Buf, Bytes};
+use bytes::Buf;
 pub(crate) use change::{CHANGE_BUCKETS, ChangeRecord, OP_DELETE, OP_PUT, change_bucket, fnv1a32};
 pub(crate) use counter::{REGISTRY_PREFIX, counter_prefix_parent, valid_counter_prefix};
 use foundationdb::tuple::Subspace;
@@ -37,13 +37,6 @@ const VALUE_CODEC: bincode::config::Configuration<
     bincode::config::Fixint,
     bincode::config::NoLimit,
 > = bincode::config::standard().with_fixed_int_encoding();
-
-pub(crate) fn continue_key(key: &[u8]) -> Bytes {
-    let mut next = Vec::with_capacity(key.len() + 1);
-    next.extend_from_slice(key);
-    next.push(0);
-    Bytes::from(next)
-}
 
 pub(crate) fn encode_i64(value: i64) -> [u8; 8] {
     value.to_le_bytes()

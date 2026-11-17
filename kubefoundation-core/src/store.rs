@@ -20,15 +20,15 @@ use range::read_value;
 use tokio::sync::{Notify, watch as sync_watch};
 pub(crate) use watch::{WatchPage, matches_key};
 
-use crate::Error;
 use crate::config::ElectionConfig;
 use crate::election::{self, Leadership};
 use crate::fdb::{Fdb, MAX_ATTEMPTS};
 use crate::layout::{
     LEADER_STATE_ACTIVE, Layout, LeaderEpochRecord, Meta, REQUEST_KIND_CAS, REQUEST_KIND_GRANT,
-    REQUEST_RECEIPT_LEN, continue_key, decode_i64,
+    REQUEST_RECEIPT_LEN, decode_i64,
 };
 use crate::rev::{CommitVersion, RevisionCodec};
+use crate::{Error, continue_key};
 
 const SCAN_BATCH: usize = 256;
 const SCAN_CONCURRENCY: usize = 8;
