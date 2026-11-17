@@ -14,7 +14,7 @@
    - 根模块声明 `#![deny(unreachable_pub)]`。
    - 内部子模块（`backend`、`command`、`compactor`、`config`、`election`、`error`、`fdb`、`layout`、`lessor`、`rev`、`service`、`store`、`watcher`）全部为私有 `mod`，仅通过 `lib.rs` 显式 `pub use` 对外暴露最小接口集：
      - 会话与装配：`Backend`、`ClusterSession`
-     - 配置与错误：`Config`、`ElectionConfig`、`Error`
+     - 配置与错误：`Config`、`FdbConfig`、`ElectionConfig`、`StoreConfig`、`WatchConfig`、`ServerConfig`、`Error`
      - gRPC 服务与校验：`KvService`、`LeaseService`、`MaintenanceService`、`WatchService`、`to_cas`、`to_query`
      - 查询/事务边界类型与快路径判定：`CasTxn`、`Compare`、`Mutation`、`RangeQuery`、`fast_path_counter`
 3. **测试隔离边界**（[testing.md](./testing.md)）：
@@ -35,9 +35,5 @@
 | `store` | 核心执行层；依赖 `fdb`、`layout`、`rev`、`command`、`election`、`Error`；向 `service`、`watcher`、`lessor`、`compactor`、`backend` 提供 `pub(crate)` 能力 |
 | `watcher` | 依赖 `store`、`command`、`Error`、`tonic::Status`；向 `service/watch` 与 `backend` 提供 `Watcher` 与 `Session` |
 | `lessor` / `compactor` | 后台驱动循环，仅通过 `Arc<Store>` 与 `watch::Receiver<bool>` 工作 |
-| `service` | gRPC 协议适配层，向 `kubefoundation` 暴露四个 `pub` Service 结构体，内部调用 `Store` 或 `Watcher` |
+| `service` | gRPC 协议适配层，向 `kubefoundation` 暴露四个 `pub` Service 结构体，内部调用 `Store`、`Watcher`、`command` 与 `crate::continue_key`；禁止直接依赖 `layout` |
 | `backend` | 唯一协调启动 `Fdb`、`election`、`Store`、`Watcher`、`lessor`、`compactor` 的装配模块 |
-
-## 3. 待确认项
-
-- **待确认**：[service/kv.rs](../../../kubefoundation-core/src/service/kv.rs) 第 18 行直接导入了 `crate::layout::continue_key` 构造单键查询上界；若希望严格禁止 `service` 层直接依赖 `layout` 细节，需确认 `continue_key` 是否应下沉到 `command` 或 `store`。

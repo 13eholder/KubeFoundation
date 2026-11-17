@@ -30,7 +30,7 @@ kubefoundation (bin)
 
 | 模块 | 核心类型 / 入口 | 职责 |
 |---|---|---|
-| `config` | `Config`、`ElectionConfig` | 加载并校验 TOML 配置（`cluster_id`、`listen.client`、`fdb.clusterFile`、`election.*`） |
+| `config` | `Config`、`FdbConfig`、`ElectionConfig`、`StoreConfig`、`WatchConfig`、`ServerConfig` | 加载并校验 TOML 配置（`cluster_id`、`listen.client`、`fdb.*`、`election.*`、`store.*`、`watch.*`、`server.*`） |
 | `error` | `Error` | 领域错误定义、`fnv1a32` key 摘要脱敏及向 `tonic::Status` / `FdbError` 的映射 |
 | `fdb` | `Fdb`、`start` | 引导 FDB 网络线程（`foundationdb::boot`）、持有 `Arc<Database>` + `Arc<NetworkAutoStop>`、提供可重试只读执行器 `Fdb::read` |
 | `rev` | `CommitVersion`、`RevisionCodec` | FDB 10 字节 Versionstamp 与 etcd 64-bit `revision` 之间的无损映射 |
@@ -38,9 +38,9 @@ kubefoundation (bin)
 | `command` | `CasTxn`、`RangeQuery`、`Compare`、`Mutation` | 服务层与存储层之间的领域命令边界类型与 proto 类型别名 |
 | `election` | `Leadership`、`ensure_cluster_meta`、`campaign_until_leader`、`confirm_leader`、`renew_loop`、`step_down` | 基于 FDB meta key 的单集群主备选主、租约续期、自围栏（`self_fence_ms`）与主动卸任 |
 | `store` | `Store`、`SeqTracker` | FDB 事务执行核心：leader fencing、单键 CAS 写入、并发分页 Range/Fast-path 计数、Lease 授予与过期回收、逻辑与增量物理压缩、Watch 变更页扫描 |
-| `lessor` | `lessor::run` | 后台周期（500ms）清理已完成请求的 req receipts，并扫描回收过期租约及其绑定 key |
+| `lessor` | `lessor::run` | 后台周期（默认 500ms，可配 `store.reap_interval_ms`）清理已完成请求的 req receipts，并扫描回收过期租约及其绑定 key |
 | `compactor` | `compactor::run` | 监听 `Store::compacted` 通知，按变化日志增量回收已压缩历史版本与孤儿墓碑 |
-| `watcher` | `Watcher`、`Session` | 单 leader 内共享的 1 GiB（`CACHE_BYTES`）事件尾随缓存；管理客户端流 `Session` 的 `Syncing`（历史追赶）到 `Synced`（缓存广播）切换 |
+| `watcher` | `Watcher`、`Session` | 单 leader 内共享的事件尾随缓存（默认 1 GiB，可配 `watch.cache_bytes`）；管理客户端流 `Session` 的 `Syncing`（历史追赶）到 `Synced`（缓存广播）切换 |
 | `service` | `KvService`、`LeaseService`、`MaintenanceService`、`WatchService` | 实现 tonic gRPC Trait，校验并收窄 etcd API 子集、构造 `ResponseHeader` |
 | `backend` | `ClusterSession`、`Backend` | 装配 FDB 会话、选主、启动 `Watcher`/`lessor`/`compactor`/`renew_loop` 四个后台任务、监控失主并协调优雅停机 |
 
