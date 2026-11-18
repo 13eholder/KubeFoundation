@@ -14,15 +14,15 @@
 
 由 [service/kv.rs](../../../kubefoundation-core/src/service/kv.rs)、[service/lease.rs](../../../kubefoundation-core/src/service/lease.rs)、[service/maintenance.rs](../../../kubefoundation-core/src/service/maintenance.rs)、[service/watch.rs](../../../kubefoundation-core/src/service/watch.rs) 实现并受单元测试覆盖：
 
-| gRPC 服务 | 支持的请求形状 | 明确拒绝（`InvalidArgument` / `Unimplemented`） |
-|---|---|---|
-| `KV.Range` | 线性读（`serializable == false`）、单键（`range_end` 为空）、范围、全局（`"\x00"`）、`limit >= 0`、`revision >= 0`、`keys_only`、`count_only`、升序按 Key 排序；`/registry/<prefix>/` 的当前 `count_only` 走计数器快路径 | `serializable = true`、`key` 为空、负 `limit`/`revision`、降序/非 Key 排序、`min/max_{mod,create}_revision` 过滤 |
-| `KV.Txn` | 单比较（`EQUAL`，目标为 `MOD` 或 `VERSION`，单键无 `range_end`）、单成功操作（同键 `Put` 或单键 `DeleteRange`）、至多 1 个失败分支（同键点查 `Range`） | 其余比较个数/操作符/靶标、`Put`/`Delete` 的 `prev_kv`/`ignore_*`/范围删、失败分支非单点查或带过滤/排序 |
-| `KV.Put` / `KV.DeleteRange` | 不支持 | 全部拒绝，要求改用 `KV.Txn` CAS |
-| `KV.Compact` | `revision > 0`，支持 `physical: bool` 触发后台异步物理回收 | `revision <= 0`、`revision <= compact_revision`（`Compacted`）、`revision > current`（`FutureRevision`） |
-| `Lease.LeaseGrant` | `id == 0` 自动分配（基于提交 versionstamp 转换），TTL 下限钳位至 `5s`，上限 `9_000_000_000s` | 显式指定 `id != 0`、`LeaseRevoke`、`LeaseKeepAlive`、`LeaseTimeToLive`、`LeaseLeases` |
-| `Watch.Watch` | 创建（可选 `start_revision >= 0`、`prev_kv`、`progress_notify`、单键/前缀/全范围）、取消、手动 `ProgressRequest`（`watch_id == -1` 广播），以及 10s 周期 `progress_notify` | 空 key、负 `start_revision`、非零 `watch_id`、`fragment`、`filters` |
-| `Maintenance` | `Status`（返回 `version = "3.6.5"`、估算库容量、`raft_term = epoch`） | `Alarm`、`Defragment`、`Hash`、`HashKV`、`Snapshot`、`MoveLeader`、`Downgrade` |
+| gRPC 服务                   | 支持的请求形状                                                                                                                                                                                                           | 明确拒绝（`InvalidArgument` / `Unimplemented`）                                                                  |
+| --------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------- |
+| `KV.Range`                  | 线性读（`serializable == false`）、单键（`range_end` 为空）、范围、全局（`"\x00"`）、`limit >= 0`、`revision >= 0`、`keys_only`、`count_only`、升序按 Key 排序；`/registry/<prefix>/` 的当前 `count_only` 走计数器快路径 | `serializable = true`、`key` 为空、负 `limit`/`revision`、降序/非 Key 排序、`min/max_{mod,create}_revision` 过滤 |
+| `KV.Txn`                    | 单比较（`EQUAL`，目标为 `MOD` 或 `VERSION`，单键无 `range_end`）、单成功操作（同键 `Put` 或单键 `DeleteRange`）、至多 1 个失败分支（同键点查 `Range`）                                                                   | 其余比较个数/操作符/靶标、`Put`/`Delete` 的 `prev_kv`/`ignore_*`/范围删、失败分支非单点查或带过滤/排序           |
+| `KV.Put` / `KV.DeleteRange` | 不支持                                                                                                                                                                                                                   | 全部拒绝，要求改用 `KV.Txn` CAS                                                                                  |
+| `KV.Compact`                | `revision > 0`，支持 `physical: bool` 触发后台异步物理回收                                                                                                                                                               | `revision <= 0`、`revision <= compact_revision`（`Compacted`）、`revision > current`（`FutureRevision`）         |
+| `Lease.LeaseGrant`          | `id == 0` 自动分配（基于提交 versionstamp 转换），TTL 下限钳位至 `5s`，上限 `9_000_000_000s`                                                                                                                             | 显式指定 `id != 0`、`LeaseRevoke`、`LeaseKeepAlive`、`LeaseTimeToLive`、`LeaseLeases`                            |
+| `Watch.Watch`               | 创建（可选 `start_revision >= 0`、`prev_kv`、`progress_notify`、单键/前缀/全范围）、取消、手动 `ProgressRequest`（`watch_id == -1` 广播），以及 10s 周期 `progress_notify`                                               | 空 key、负 `start_revision`、非零 `watch_id`、`fragment`、`filters`                                              |
+| `Maintenance`               | `Status`（返回 `version = "3.6.5"`、估算库容量、`raft_term = epoch`）                                                                                                                                                    | `Alarm`、`Defragment`、`Hash`、`HashKV`、`Snapshot`、`MoveLeader`、`Downgrade`                                   |
 
 ## 3. Revision 映射与数据布局设计（现有实践）
 
@@ -38,15 +38,15 @@
 
 全部键位于 `Subspace::from(cluster_id)` 下，当前 `SCHEMA_VERSION = 8`：
 
-| 子空间常量 | ID | Key Tuple 结构 | Value / 用途 |
-|---|---|---|---|
-| `SUB_LATEST` | `1` | `(key,)` | `LatestRecord`（40B 定长 `bincode`，内嵌 `mod_commit` Versionstamp 占位并由 FDB 原子回填），记录最新状态与墓碑标记 |
-| `SUB_VALUE` | `2` | `(key, Versionstamp, chunk_idx)` | `chunk_idx = 0` 存 `ValueHeader`（31B 定长 `bincode`，无 payload）；`chunk_idx >= 1` 存每块最多 `CHUNK_SIZE = 1024` 字节的切片 |
-| `SUB_CHANGE` | `3` | `(bucket, Versionstamp)` | 按 `fnv1a32(key) % 128` 分桶记录 `ChangeRecord`（`op`、`prev_tombstone`、`prev_commit`、`key`），支撑 Watch 扫描与增量物理压缩 |
-| `SUB_COUNTER` | `4` | `(4, prefix)` | 仅针对 `/registry/<prefix>/...` 键使用 FDB `MutationType::Add` 原子维护层级计数，支撑无过滤当前态 `count_only` O(1) 读取 |
-| `SUB_META` | `5` | `(name,)` | `schema`、`base`、`compact_revision`、`leader_epoch`（33B）、`leader_heartbeat`（16B） |
-| `SUB_LEASE` | `6` | `(kind, ...)` | `1`: 租约记录 `LeaseRecord`（9B）；`2`: `(expire_at_ms, vs)` 过期索引；`3`: `(vs, key)` 绑定键集合 |
-| `SUB_REQ` | `7` | `(kind, epoch, seq)` | `REQUEST_KIND_GRANT = 1`、`REQUEST_KIND_CAS = 2`，存 10B `CommitVersion` 凭证，用于 `maybe_committed` 恢复并由 `lessor` 周期清理 |
+| 子空间常量    | ID  | Key Tuple 结构                   | Value / 用途                                                                                                                     |
+| ------------- | --- | -------------------------------- | -------------------------------------------------------------------------------------------------------------------------------- |
+| `SUB_LATEST`  | `1` | `(key,)`                         | `LatestRecord`（40B 定长 `bincode`，内嵌 `mod_commit` Versionstamp 占位并由 FDB 原子回填），记录最新状态与墓碑标记               |
+| `SUB_VALUE`   | `2` | `(key, Versionstamp, chunk_idx)` | `chunk_idx = 0` 存 `ValueHeader`（31B 定长 `bincode`，无 payload）；`chunk_idx >= 1` 存每块最多 `CHUNK_SIZE = 1024` 字节的切片   |
+| `SUB_CHANGE`  | `3` | `(bucket, Versionstamp)`         | 按 `fnv1a32(key) % 128` 分桶记录 `ChangeRecord`（`op`、`prev_tombstone`、`prev_commit`、`key`），支撑 Watch 扫描与增量物理压缩   |
+| `SUB_COUNTER` | `4` | `(4, prefix)`                    | 仅针对 `/registry/<prefix>/...` 键使用 FDB `MutationType::Add` 原子维护层级计数，支撑无过滤当前态 `count_only` O(1) 读取         |
+| `SUB_META`    | `5` | `(name,)`                        | `schema`、`base`、`compact_revision`、`leader_epoch`（33B）、`leader_heartbeat`（16B）                                           |
+| `SUB_LEASE`   | `6` | `(kind, ...)`                    | `1`: 租约记录 `LeaseRecord`（9B）；`2`: `(expire_at_ms, vs)` 过期索引；`3`: `(vs, key)` 绑定键集合                               |
+| `SUB_REQ`     | `7` | `(kind, epoch, seq)`             | `REQUEST_KIND_GRANT = 1`、`REQUEST_KIND_CAS = 2`，存 10B `CommitVersion` 凭证，用于 `maybe_committed` 恢复并由 `lessor` 周期清理 |
 
 ## 4. 关键设计取舍与已知缺口
 

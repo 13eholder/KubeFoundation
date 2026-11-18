@@ -20,6 +20,7 @@
 | 提交代码、撰写 commit message 或操作分支时 | [Git 提交与分支约定](.agents/context/convention/git-conventions.md) |
 | 涉及 FoundationDB 事务模型、冲突范围、未知提交协议或原语语义时 | [FoundationDB 领域知识](.agents/context/domain/foundationdb.md) |
 | 涉及 `foundationdb` Rust 客户端绑定、所有权、Future 或网络生命周期时 | [FoundationDB Rust 客户端指南](.agents/context/domain/foundationdb-rust.md) |
+| **Gemini 系列模型执行测试前必读**（了解 AGY 命令会话进程回收问题与正确的测试启停模式） | [AGY 命令执行与测试环境说明](.agents/context/domain/agy.md) |
 
 ## 维护约定
 
