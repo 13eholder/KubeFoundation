@@ -2,8 +2,8 @@ use std::sync::Arc;
 
 use tokio::time::MissedTickBehavior;
 
+use super::Watcher;
 use crate::Error;
-use crate::watcher::Watcher;
 
 pub(crate) async fn run(watcher: Arc<Watcher>) -> Result<(), Error> {
     let mut stop = watcher.stop.clone();
@@ -24,11 +24,14 @@ async fn tail(watcher: &Watcher) -> Result<(), Error> {
     loop {
         tokio::select! {
             _ = ticks.tick() => {},
-            _ = watcher.store.changes.notified() => {},
+            _ = watcher.store.wait_changes() => {},
         }
         let (target, _) = watcher.store.watch_head().await?;
         while next <= target {
-            let page = watcher.store.watch_page(next, target, None).await?;
+            let page = watcher
+                .store
+                .watch_page(next, target, None, watcher.config)
+                .await?;
             next = page.revision + 1;
             watcher.publish(page);
         }

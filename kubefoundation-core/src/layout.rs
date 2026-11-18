@@ -7,7 +7,7 @@ mod request;
 pub(crate) mod value;
 
 use bytes::Buf;
-pub(crate) use change::{CHANGE_BUCKETS, ChangeRecord, OP_DELETE, OP_PUT, change_bucket, fnv1a32};
+pub(crate) use change::{CHANGE_BUCKETS, ChangeRecord, OP_DELETE, OP_PUT, change_bucket};
 pub(crate) use counter::{REGISTRY_PREFIX, counter_prefix_parent, valid_counter_prefix};
 use foundationdb::tuple::Subspace;
 pub(crate) use latest::LatestRecord;
@@ -16,7 +16,7 @@ pub(crate) use meta::{
     LEADER_STATE_ACTIVE, LEADER_STATE_VACANT, LeaderEpochRecord, LeaderHeartbeatRecord, Meta,
     SCHEMA_VERSION,
 };
-pub(crate) use request::{REQUEST_KIND_CAS, REQUEST_KIND_GRANT, REQUEST_RECEIPT_LEN};
+pub(crate) use request::REQUEST_RECEIPT_LEN;
 pub(crate) use value::{CHUNK_SIZE, ValueHeader};
 
 use crate::Error;

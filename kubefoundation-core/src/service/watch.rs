@@ -8,18 +8,19 @@ use kubefoundation_proto::etcdserverpb::{WatchRequest, WatchResponse};
 use tokio::sync::mpsc;
 use tonic::{Request, Response, Status, Streaming};
 
-use super::header;
+use super::HeaderCtx;
 use crate::Error;
 use crate::command::WatchCreateRequest;
 use crate::watcher::{StreamMsg, Watcher};
 
 pub struct WatchService {
     watcher: Arc<Watcher>,
+    header: HeaderCtx,
 }
 
 impl WatchService {
-    pub(crate) fn new(watcher: Arc<Watcher>) -> Self {
-        Self { watcher }
+    pub(crate) fn new(watcher: Arc<Watcher>, header: HeaderCtx) -> Self {
+        Self { watcher, header }
     }
 }
 
@@ -36,15 +37,16 @@ impl Watch for WatchService {
             .get("hasleader")
             .is_some_and(|v| v == "true");
 
-        if *self.watcher.stop.borrow() {
+        if self.watcher.is_stopped() {
             return Err(stopped(require_leader));
         }
 
         let (sender, mut receiver) = mpsc::channel(self.watcher.output_queue());
         let watcher = Arc::clone(&self.watcher);
+        let header = self.header;
 
         let output_stream = try_stream! {
-            let run = run_stream(watcher, request.into_inner(), sender, require_leader);
+            let run = run_stream(watcher, header, request.into_inner(), sender, require_leader);
             tokio::pin!(run);
             let mut running = true;
             loop {
@@ -89,15 +91,10 @@ fn validate(request: &WatchCreateRequest) -> Result<(), Error> {
     Ok(())
 }
 
-fn response(watcher: &Watcher, msg: StreamMsg) -> WatchResponse {
+fn response(header: HeaderCtx, msg: StreamMsg) -> WatchResponse {
     match msg {
         StreamMsg::Created { id, revision } => WatchResponse {
-            header: Some(header(
-                watcher.cluster_id(),
-                watcher.member_id(),
-                revision,
-                watcher.epoch(),
-            )),
+            header: Some(header.header(revision)),
             watch_id: id,
             created: true,
             ..Default::default()
@@ -107,23 +104,13 @@ fn response(watcher: &Watcher, msg: StreamMsg) -> WatchResponse {
             revision,
             events,
         } => WatchResponse {
-            header: Some(header(
-                watcher.cluster_id(),
-                watcher.member_id(),
-                revision,
-                watcher.epoch(),
-            )),
+            header: Some(header.header(revision)),
             watch_id: id,
             events,
             ..Default::default()
         },
         StreamMsg::Progress { id, revision } => WatchResponse {
-            header: Some(header(
-                watcher.cluster_id(),
-                watcher.member_id(),
-                revision,
-                watcher.epoch(),
-            )),
+            header: Some(header.header(revision)),
             watch_id: id,
             ..Default::default()
         },
@@ -132,12 +119,7 @@ fn response(watcher: &Watcher, msg: StreamMsg) -> WatchResponse {
             revision,
             compact_revision,
         } => WatchResponse {
-            header: Some(header(
-                watcher.cluster_id(),
-                watcher.member_id(),
-                revision,
-                watcher.epoch(),
-            )),
+            header: Some(header.header(revision)),
             watch_id: id,
             canceled: true,
             compact_revision,
@@ -148,12 +130,13 @@ fn response(watcher: &Watcher, msg: StreamMsg) -> WatchResponse {
 
 async fn run_stream(
     watcher: Arc<Watcher>,
+    header: HeaderCtx,
     mut watch_req_stream: Streaming<WatchRequest>,
     watch_resp_tx: mpsc::Sender<Result<WatchResponse, Error>>,
     require_leader: bool,
 ) -> Result<(), Status> {
     let mut session = watcher.session(watcher.event_queue());
-    let mut stop = watcher.stop.clone();
+    let mut stop = watcher.subscribe_stop();
     loop {
         if *stop.borrow() {
             return Err(stopped(require_leader));
@@ -163,7 +146,7 @@ async fn run_stream(
             request = watch_req_stream.message() => {
                 let Some(request) = request? else {
                     while let Some(msg) = session.try_recv() {
-                        if watch_resp_tx.send(Ok(response(&watcher, msg))).await.is_err() {
+                        if watch_resp_tx.send(Ok(response(header, msg))).await.is_err() {
                             return Ok(());
                         }
                     }
@@ -188,7 +171,7 @@ async fn run_stream(
             },
             msg = session.recv() => {
                 let msg = msg?;
-                if watch_resp_tx.send(Ok(response(&watcher, msg))).await.is_err() {
+                if watch_resp_tx.send(Ok(response(header, msg))).await.is_err() {
                     return Ok(());
                 }
             },

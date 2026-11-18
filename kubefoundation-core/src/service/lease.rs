@@ -8,17 +8,18 @@ use kubefoundation_proto::etcdserverpb::{
 };
 use tonic::{Request, Response, Status, Streaming};
 
-use super::header;
+use super::HeaderCtx;
 use crate::Error;
 use crate::store::Store;
 
 pub struct LeaseService {
     store: Arc<Store>,
+    header: HeaderCtx,
 }
 
 impl LeaseService {
-    pub(crate) fn new(store: Arc<Store>) -> Self {
-        Self { store }
+    pub(crate) fn new(store: Arc<Store>, header: HeaderCtx) -> Self {
+        Self { store, header }
     }
 }
 
@@ -36,12 +37,7 @@ impl Lease for LeaseService {
         }
         let (id, ttl) = self.store.grant_lease(request.ttl).await?;
         Ok(Response::new(LeaseGrantResponse {
-            header: Some(header(
-                self.store.cluster_id(),
-                self.store.member_id(),
-                id,
-                self.store.epoch(),
-            )),
+            header: Some(self.header.header(id)),
             id,
             ttl,
             error: String::new(),

@@ -1,100 +1,38 @@
 use bytes::Bytes;
 
-use super::{
-    CommitState, PendingCommit, ReceiptOutcome, Store, read_value, retry_commit, retry_write,
-};
+use super::{ReceiptWitness, Store, read_value};
 use crate::command::{KeyValue, TxnOutcome};
-use crate::fdb::{MutationType, Tx};
+use crate::fdb::{IdempotentPlan, IdempotentStep, MutationType, Tx};
 use crate::layout::{
-    CHUNK_SIZE, ChangeRecord, LatestRecord, OP_DELETE, OP_PUT, REQUEST_KIND_CAS, ValueHeader,
-    change_bucket, counter_prefix_parent, encode_i64,
+    CHUNK_SIZE, ChangeRecord, LatestRecord, OP_DELETE, OP_PUT, ValueHeader, change_bucket,
+    counter_prefix_parent, encode_i64,
 };
-use crate::metrics::{
-    RecoveryKind, RetryReason, TxOp, record_commit_unknown, record_revision_current,
-};
+use crate::metrics::{RecoveryKind, TxOp, record_revision_current};
 use crate::rev::CommitVersion;
 use crate::{CasTxn, Compare, Error, Mutation};
 
 impl Store {
     pub(crate) async fn cas_txn(&self, txn: CasTxn) -> Result<TxnOutcome, Error> {
-        let guard = self.cas_seq.acquire();
-        let max_attempts = self.db.max_attempts();
-        let mut tx = self.db.tx(TxOp::TxnCas)?;
-
-        for attempt in 1..=max_attempts {
-            let (result, wrote) = match self.prepare_cas(&tx, &txn, guard.seq()).await {
-                Ok(prepared) => prepared,
-                Err(error) => {
-                    tx = retry_write(tx, error, attempt, max_attempts, RetryReason::Retryable)
-                        .await?;
-                    continue;
-                }
+        let guard = self.req_seq.acquire();
+        let witness = ReceiptWitness::new(self, RecoveryKind::Cas, guard.seq());
+        let mut w = self.db.write_tx(TxOp::TxnCas)?;
+        loop {
+            let res = match self.prepare_cas(w.tx(), &txn, guard.seq()).await {
+                Ok((result, true)) => Ok(IdempotentPlan::Commit(result)),
+                Ok((result, false)) => Ok(IdempotentPlan::Done(result)),
+                Err(error) => Err(error),
             };
-            if !wrote {
-                tx.ok();
-                return Ok(result);
-            }
-
-            let mut pending = PendingCommit {
-                result,
-                state: CommitState::Unknown,
-            };
-            let versionstamp = tx.get_versionstamp();
-            match tx.commit().await {
-                Ok(committed) => {
-                    pending.state = CommitState::Committed;
-                    if let Ok(stamp) = versionstamp.await {
-                        let vs10 = stamp
-                            .as_ref()
-                            .try_into()
-                            .expect("committed versionstamp must contain 10 bytes");
-                        pending.result.revision =
-                            self.codec.to_revision(CommitVersion::from_vs10(vs10));
-                        record_revision_current(pending.result.revision);
-                        self.changes.notify_one();
-                        return Ok(pending.result);
-                    }
-                    record_commit_unknown(RecoveryKind::Cas);
-                    tx = committed.reset();
+            match w.step_idempotent(&witness, res).await? {
+                IdempotentStep::Done(result) => return Ok(result),
+                IdempotentStep::Committed(mut result, commit) => {
+                    result.revision = self.codec.to_revision(commit);
+                    record_revision_current(result.revision);
+                    self.notify_changes();
+                    return Ok(result);
                 }
-                Err(error) if error.is_retryable_not_committed() => {
-                    tx = retry_commit(error, attempt, max_attempts).await?;
-                    continue;
-                }
-                Err(error) if error.is_maybe_committed() => {
-                    record_commit_unknown(RecoveryKind::Cas);
-                    tx = error.on_error().await?;
-                }
-                Err(error) => return Err(error.into_error()),
-            }
-
-            match self
-                .resolve_receipt(
-                    tx,
-                    REQUEST_KIND_CAS,
-                    RecoveryKind::Cas,
-                    guard.seq(),
-                    pending.state,
-                    "committed request missing from req receipts",
-                )
-                .await?
-            {
-                ReceiptOutcome::Committed(commit) => {
-                    pending.result.revision = self.codec.to_revision(commit);
-                    record_revision_current(pending.result.revision);
-                    self.changes.notify_one();
-                    return Ok(pending.result);
-                }
-                ReceiptOutcome::Aborted(committed) => {
-                    if attempt == max_attempts {
-                        committed.timeout();
-                        return Err(Error::Timeout);
-                    }
-                    tx = self.db.reopen_committed(committed)?;
-                }
+                IdempotentStep::Retry => {}
             }
         }
-        unreachable!()
     }
 
     pub(super) async fn prepare_cas(
@@ -116,12 +54,14 @@ impl Store {
             .as_deref()
             .map(LatestRecord::decode)
             .transpose()?;
-        let live = latest.as_ref().filter(|record| !record.tombstone);
+        let live = latest.as_ref().filter(|record| !record.is_tombstone());
         let matched = match txn.compare {
             Compare::Mod(expected) => {
                 live.map_or(0, |record| self.codec.to_revision(record.mod_commit)) == expected
             }
-            Compare::Version(expected) => live.map_or(0, |record| record.version) == expected,
+            Compare::Version(expected) => {
+                live.map_or(0, |record| record.header.version) == expected
+            }
         };
         let mut outcome = TxnOutcome {
             succeeded: matched,
@@ -164,13 +104,13 @@ impl Store {
                 let Some(record) = live else {
                     return Ok((outcome, false));
                 };
-                self.prepare_receipt(tx, REQUEST_KIND_CAS, seq)?;
+                self.prepare_receipt(tx, seq)?;
                 self.write_delete(tx, &txn.key, record)?;
                 outcome.deleted = 1;
             }
             Mutation::Put { value, lease } => {
                 self.check_lease(tx, *lease).await?;
-                self.prepare_receipt(tx, REQUEST_KIND_CAS, seq)?;
+                self.prepare_receipt(tx, seq)?;
                 self.write_put(tx, &txn.key, value, *lease, latest.as_ref())?;
             }
         }
@@ -185,18 +125,18 @@ impl Store {
         lease: i64,
         old: Option<&LatestRecord>,
     ) -> Result<(), Error> {
-        let create = old.is_none_or(|o| o.tombstone);
+        let create = old.is_none_or(LatestRecord::is_tombstone);
         let version = match old {
-            Some(o) if !o.tombstone => o.version + 1,
+            Some(o) if !o.is_tombstone() => o.header.version + 1,
             _ => 1,
         };
 
         let create_rev = match old {
-            Some(o) if !o.tombstone => {
-                if o.create_self {
+            Some(o) if !o.is_tombstone() => {
+                if o.header.create_self {
                     self.codec.to_revision(o.mod_commit)
                 } else {
-                    o.create_rev
+                    o.header.create_rev
                 }
             }
             _ => 0,
@@ -214,24 +154,21 @@ impl Store {
         self.write_chunks(tx, key, value, &header);
 
         let record = LatestRecord {
-            tombstone: false,
-            create_self: create,
             mod_commit: CommitVersion::PLACEHOLDER,
-            create_rev,
-            version,
-            lease,
-            raw_len: value.len() as u32,
+            header,
         };
 
         let change = ChangeRecord {
             op: OP_PUT,
-            prev_tombstone: old.is_some_and(|o| o.tombstone),
+            prev_tombstone: old.is_some_and(LatestRecord::is_tombstone),
             prev_commit: old.map(|o| o.mod_commit).unwrap_or(CommitVersion::ZERO),
             key: key.clone(),
         };
 
         self.write_records(tx, key, &record, &change)?;
-        let old_lease = old.filter(|o| !o.tombstone).map_or(0, |o| o.lease);
+        let old_lease = old
+            .filter(|o| !o.is_tombstone())
+            .map_or(0, |o| o.header.lease);
         if old_lease != lease {
             if old_lease != 0 {
                 tx.clear(
@@ -264,13 +201,8 @@ impl Store {
         let header = ValueHeader::tombstone();
         self.write_chunks(tx, key, &[], &header);
         let record = LatestRecord {
-            tombstone: true,
-            create_self: false,
             mod_commit: CommitVersion::PLACEHOLDER,
-            create_rev: 0,
-            version: 0,
-            lease: 0,
-            raw_len: 0,
+            header,
         };
         let change = ChangeRecord {
             op: OP_DELETE,
@@ -279,11 +211,11 @@ impl Store {
             key: key.clone(),
         };
         self.write_records(tx, key, &record, &change)?;
-        if old.lease != 0 {
+        if old.header.lease != 0 {
             tx.clear(
                 &self
                     .layout
-                    .pack_lease_attachment_key(self.codec.versionstamp(old.lease), key),
+                    .pack_lease_attachment_key(self.codec.versionstamp(old.header.lease), key),
             );
         }
         self.counter_add(tx, key, -1)

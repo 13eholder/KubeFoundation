@@ -1,10 +1,8 @@
 use foundationdb::FdbError;
 
 use crate::Error;
+use crate::error::{NOT_COMMITTED, TRANSACTION_TIMED_OUT};
 use crate::metrics::{RetryReason, TxOutcome};
-
-pub(crate) const NOT_COMMITTED: i32 = 1020;
-pub(crate) const TRANSACTION_TIMED_OUT: i32 = 1031;
 
 pub(crate) fn not_committed_error() -> Error {
     Error::Fdb(FdbError::from_code(NOT_COMMITTED))

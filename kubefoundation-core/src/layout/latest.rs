@@ -1,12 +1,12 @@
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 
-use super::{KeyValueMeta, Layout, VALUE_CODEC};
+use super::{KeyValueMeta, Layout, VALUE_CODEC, ValueHeader};
 use crate::Error;
 use crate::rev::CommitVersion;
 
-const LATEST_RECORD_LEN: usize = 40;
-const LATEST_VERSIONSTAMP_OFFSET: u32 = 2;
+const LATEST_RECORD_LEN: usize = 41;
+const LATEST_VERSIONSTAMP_OFFSET: u32 = 0;
 
 impl Layout {
     pub(crate) fn unpack_latest_key(&self, key: &[u8]) -> Result<Bytes, Error> {
@@ -32,16 +32,15 @@ impl Layout {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct LatestRecord {
-    pub(crate) tombstone: bool,
-    pub(crate) create_self: bool,
     pub(crate) mod_commit: CommitVersion,
-    pub(crate) create_rev: i64,
-    pub(crate) version: i64,
-    pub(crate) lease: i64,
-    pub(crate) raw_len: u32,
+    pub(crate) header: ValueHeader,
 }
 
 impl LatestRecord {
+    pub(crate) fn is_tombstone(&self) -> bool {
+        self.header.version == 0
+    }
+
     pub(crate) fn encode(&self) -> [u8; LATEST_RECORD_LEN] {
         let mut b = [0u8; LATEST_RECORD_LEN];
         bincode::serde::encode_into_slice(self, &mut b, VALUE_CODEC)
@@ -64,20 +63,6 @@ impl LatestRecord {
     }
 
     pub(crate) fn view(&self, mod_rev: i64) -> Option<KeyValueMeta> {
-        if self.tombstone {
-            return None;
-        }
-        Some(KeyValueMeta {
-            commit: self.mod_commit,
-            mod_rev,
-            create_rev: if self.create_self {
-                mod_rev
-            } else {
-                self.create_rev
-            },
-            version: self.version,
-            raw_len: self.raw_len,
-            lease: self.lease,
-        })
+        self.header.view(self.mod_commit, mod_rev)
     }
 }

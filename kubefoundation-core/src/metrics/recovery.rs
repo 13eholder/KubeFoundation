@@ -69,6 +69,6 @@ pub(crate) fn record_commit_recovery(kind: RecoveryKind, outcome: RecoveryOutcom
         .increment(1);
 }
 
-pub(crate) fn record_req_receipt_inflight(kind: &'static str, count: usize) {
-    gauge!(REQ_RECEIPT_INFLIGHT, "kind" => kind).set(count as f64);
+pub(crate) fn record_req_receipt_inflight(count: usize) {
+    gauge!(REQ_RECEIPT_INFLIGHT).set(count as f64);
 }

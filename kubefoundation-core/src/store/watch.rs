@@ -3,7 +3,8 @@ use futures::{StreamExt, TryStreamExt, stream};
 
 use super::{Store, read_meta, read_value};
 use crate::Error;
-use crate::command::{Event, EventType, KeyValue};
+use crate::command::{Event, EventType, KeyValue, event_bytes, matches_key};
+use crate::config::WatchConfig;
 use crate::fdb::{RangeOption, StreamingMode, Tx};
 use crate::layout::{CHANGE_BUCKETS, ChangeRecord, Meta, OP_PUT, ValueHeader, change_bucket};
 use crate::metrics::TxOp;
@@ -14,16 +15,6 @@ pub(crate) struct WatchPage {
     pub(crate) events: Vec<Event>,
     pub(crate) revision: i64,
     pub(crate) compact_revision: i64,
-}
-
-pub(crate) fn matches_key(key: &[u8], start: &[u8], end: &[u8]) -> bool {
-    if end.is_empty() {
-        key == start
-    } else if end == b"\0" {
-        start == b"\0" || key >= start
-    } else {
-        key >= start && key < end
-    }
 }
 
 impl Store {
@@ -42,10 +33,12 @@ impl Store {
         start: i64,
         target: i64,
         filter: Option<(&[u8], &[u8])>,
+        config: WatchConfig,
     ) -> Result<WatchPage, Error> {
         self.db
             .read(TxOp::WatchPage, |tx| async move {
-                self.read_watch_page(&tx, start, target, filter).await
+                self.read_watch_page(&tx, start, target, filter, config)
+                    .await
             })
             .await
     }
@@ -56,6 +49,7 @@ impl Store {
         start: i64,
         target: i64,
         filter: Option<(&[u8], &[u8])>,
+        config: WatchConfig,
     ) -> Result<WatchPage, Error> {
         let current = self.codec.rv_upper(tx.get_read_version().await?);
         let compact = read_meta(tx, &self.layout, Meta::CompactRevision, true).await?;
@@ -87,7 +81,7 @@ impl Store {
                 let batch = tx
                     .get_range(
                         &RangeOption {
-                            limit: Some(self.watch.bucket_page),
+                            limit: Some(config.bucket_page),
                             mode: StreamingMode::WantAll,
                             ..RangeOption::from((begin.as_slice(), end.as_slice()))
                         },
@@ -129,16 +123,9 @@ impl Store {
                 continue;
             }
             let event = self.read_watch_event(tx, commit, change).await?;
-            bytes += event
-                .kv
-                .as_ref()
-                .map_or(0, |kv| kv.key.len() + kv.value.len() + 64);
-            bytes += event
-                .prev_kv
-                .as_ref()
-                .map_or(0, |kv| kv.key.len() + kv.value.len() + 64);
+            bytes += event_bytes(&event);
             page.events.push(event);
-            if bytes >= self.watch.page_bytes {
+            if bytes >= config.page_bytes {
                 page.revision = revision;
                 break;
             }

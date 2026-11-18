@@ -1,19 +1,22 @@
+mod tailer;
+
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
+pub(crate) use tailer::run as run_tailer;
 use tokio::sync::{Notify, mpsc, watch};
 use tokio::task::AbortHandle;
 use tonic::Status;
 
 use crate::Error;
-use crate::command::{Event, KeyValue, WatchCreateRequest};
+use crate::command::{Event, WatchCreateRequest, event_bytes, matches_key};
 use crate::config::WatchConfig;
 use crate::metrics::{
     record_watch_events_sent, record_watch_session_killed, record_watch_snapshot,
 };
-use crate::store::{Store, WatchPage, matches_key};
+use crate::store::{Store, WatchPage};
 
 pub(crate) enum StreamMsg {
     Created {
@@ -34,11 +37,6 @@ pub(crate) enum StreamMsg {
         revision: i64,
         compact_revision: i64,
     },
-}
-
-fn event_bytes(event: &Event) -> usize {
-    let size = |kv: &KeyValue| kv.key.len() + kv.value.len() + 64;
-    event.kv.as_ref().map_or(0, size) + event.prev_kv.as_ref().map_or(0, size) + 32
 }
 
 struct Entry {
@@ -130,8 +128,8 @@ struct Inner {
 }
 
 pub(crate) struct Watcher {
-    pub(crate) store: Arc<Store>,
-    pub(crate) stop: watch::Receiver<bool>,
+    store: Arc<Store>,
+    stop: watch::Receiver<bool>,
     config: WatchConfig,
     inner: Mutex<Inner>,
     changed: Notify,
@@ -173,16 +171,12 @@ impl Watcher {
         self.config.output_queue
     }
 
-    pub(crate) fn cluster_id(&self) -> u64 {
-        self.store.cluster_id()
+    pub(crate) fn is_stopped(&self) -> bool {
+        *self.stop.borrow()
     }
 
-    pub(crate) fn member_id(&self) -> u64 {
-        self.store.member_id()
-    }
-
-    pub(crate) fn epoch(&self) -> u64 {
-        self.store.epoch()
+    pub(crate) fn subscribe_stop(&self) -> watch::Receiver<bool> {
+        self.stop.clone()
     }
 
     pub(crate) fn head(&self) -> i64 {
@@ -532,7 +526,12 @@ async fn sync_task(
         // 追赶进度,读取的数据不进缓存
         let page = match watcher
             .store
-            .watch_page(next, target, Some((&request.key, &request.range_end)))
+            .watch_page(
+                next,
+                target,
+                Some((&request.key, &request.range_end)),
+                watcher.config,
+            )
             .await
         {
             Ok(page) => page,
@@ -738,7 +737,7 @@ impl Session {
             .watch_head()
             .await
             .map_err(Status::from)?;
-        self.watcher.store.changes.notify_one();
+        self.watcher.store.notify_changes();
         let Some((tx, msg)) = ({
             let mut inner = self.watcher.inner.lock().expect("watcher lock poisoned");
             inner.sessions.get_mut(&self.id).and_then(|entry| {

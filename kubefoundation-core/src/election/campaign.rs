@@ -1,13 +1,15 @@
+use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::sync::watch;
 use tokio::time::Instant;
 
 use super::observe::{ObserveOutcome, observe_and_watch};
-use super::{Leadership, is_transient, retry_commit, retry_write, sleep_or_stop, wait_flag};
+use super::{Leadership, is_transient};
 use crate::Error;
 use crate::config::ElectionConfig;
 use crate::fdb::{Fdb, Tx};
+use crate::fence::LeaderFence;
 use crate::layout::{
     LEADER_STATE_ACTIVE, LEADER_STATE_VACANT, Layout, LeaderEpochRecord, LeaderHeartbeatRecord,
     Meta,
@@ -16,6 +18,7 @@ use crate::metrics::{
     LeaderTransition, RecoveryKind, RecoveryOutcome, RetryReason, TxOp, record_commit_recovery,
     record_commit_unknown, record_leader_state, record_leader_transition,
 };
+use crate::util::{sleep_or_stop, wait_flag};
 
 pub(crate) async fn campaign_until_leader(
     db: &Fdb,
@@ -87,7 +90,7 @@ pub(crate) async fn campaign_until_leader(
                 };
                 match campaign_result {
                     Ok(Some(leadership)) => {
-                        record_leader_state(true, leadership.epoch);
+                        record_leader_state(true, leadership.fence.epoch());
                         record_leader_transition(LeaderTransition::Acquired);
                         return Ok(Some(leadership));
                     }
@@ -123,7 +126,6 @@ pub(crate) async fn try_campaign(
     let epoch_key = layout.pack_meta_key(Meta::LeaderEpoch);
     let hb_key = layout.pack_meta_key(Meta::LeaderHeartbeat);
     let max_attempts = db.max_attempts();
-
     let mut tx = db.tx(TxOp::ElectionCampaign)?;
     for attempt in 1..=max_attempts {
         let attempt_started = Instant::now();
@@ -134,7 +136,7 @@ pub(crate) async fn try_campaign(
         {
             Ok(prepared) => prepared,
             Err(error) => {
-                tx = retry_write(tx, error, attempt, max_attempts).await?;
+                tx = db.retry_write(tx, error, attempt).await?;
                 continue;
             }
         };
@@ -147,20 +149,23 @@ pub(crate) async fn try_campaign(
         match tx.commit().await {
             Ok(_) => {
                 return Ok(Some(Leadership {
-                    epoch: target_epoch,
-                    owner,
+                    fence: Arc::new(LeaderFence::new(target_epoch, owner)),
                     lease_anchor: attempt_started,
-                    lost: watch::channel(false).0,
                 }));
             }
             Err(error) if error.is_retryable_not_committed() => {
-                tx = retry_commit(error, attempt, max_attempts).await?;
+                tx = db.retry_commit(error, attempt).await?;
             }
             Err(error) if error.is_maybe_committed() => {
                 record_commit_unknown(RecoveryKind::Campaign);
                 tx = error.on_error().await?;
-                return resolve_campaign(tx, &epoch_key, owner, target_epoch, attempt_started)
-                    .await;
+                return resolve_campaign(
+                    tx,
+                    &epoch_key,
+                    LeaderFence::new(target_epoch, owner),
+                    attempt_started,
+                )
+                .await;
             }
             Err(error) => return Err(error.into_error()),
         }
@@ -226,8 +231,7 @@ async fn prepare_campaign(
 async fn resolve_campaign(
     mut tx: Tx,
     epoch_key: &[u8],
-    owner: [u8; 16],
-    target_epoch: u64,
+    fence: LeaderFence,
     attempt_started: Instant,
 ) -> Result<Option<Leadership>, Error> {
     loop {
@@ -253,17 +257,15 @@ async fn resolve_campaign(
                     return Err(err);
                 }
             };
-            if rec.epoch == target_epoch && rec.owner == owner && rec.state == LEADER_STATE_ACTIVE {
+            if fence.matches(&rec) {
                 tx.ok();
                 record_commit_recovery(RecoveryKind::Campaign, RecoveryOutcome::Committed);
                 return Ok(Some(Leadership {
-                    epoch: target_epoch,
-                    owner,
+                    fence: Arc::new(fence),
                     lease_anchor: attempt_started,
-                    lost: watch::channel(false).0,
                 }));
             }
-            if rec.epoch >= target_epoch {
+            if rec.epoch >= fence.epoch() {
                 tx.ok();
                 record_commit_recovery(RecoveryKind::Campaign, RecoveryOutcome::Aborted);
                 return Ok(None);

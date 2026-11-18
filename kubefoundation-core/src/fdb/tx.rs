@@ -8,8 +8,9 @@ use foundationdb::{
 };
 
 use super::error::{outcome_from_error, outcome_from_fdb, retry_reason_from_fdb};
+use crate::Error;
 use crate::metrics::{RetryReason, TxOp, TxOutcome, record_tx_finish, record_tx_retry};
-use crate::{Error, continue_key};
+use crate::util::continue_key;
 
 pub(super) struct TxState {
     pub(super) op: TxOp,
@@ -86,7 +87,7 @@ impl Tx {
         }
     }
 
-    pub(crate) fn timeout(mut self) {
+    pub(super) fn timeout(mut self) {
         if let Some(state) = self.state.as_mut() {
             state.outcome = Some(TxOutcome::Timeout);
         }
@@ -177,7 +178,7 @@ impl TxCommitted {
         }
     }
 
-    pub(crate) fn timeout(mut self) {
+    pub(super) fn timeout(mut self) {
         if let Some(state) = self.state.as_mut() {
             state.outcome = Some(TxOutcome::Timeout);
         }
@@ -223,7 +224,7 @@ impl TxCommitError {
         }
     }
 
-    pub(crate) fn timeout(mut self) {
+    pub(super) fn timeout(mut self) {
         if let Some(state) = self.state.as_mut() {
             state.outcome = Some(TxOutcome::Timeout);
         }

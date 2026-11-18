@@ -2,9 +2,9 @@ use std::sync::Arc;
 
 use tokio::sync::watch;
 
+use super::Store;
 use crate::Error;
 use crate::metrics::record_compact_revisions;
-use crate::store::Store;
 
 pub(crate) async fn run(store: Arc<Store>, mut stop: watch::Receiver<bool>) -> Result<(), Error> {
     if *stop.borrow() {

@@ -14,65 +14,54 @@ use kubefoundation_proto::etcdserverpb::{
 use tonic::codegen::async_trait;
 use tonic::{Request, Response, Status};
 
-use super::header;
+use super::HeaderCtx;
 use crate::store::Store;
-use crate::{CasTxn, Compare, Error, Mutation, RangeQuery, continue_key};
+use crate::util::continue_key;
+use crate::{CasTxn, Compare, Error, Mutation, RangeQuery};
 
 pub struct KvService {
     store: Arc<Store>,
+    header: HeaderCtx,
 }
 
 impl KvService {
-    pub(crate) fn new(store: Arc<Store>) -> Self {
-        Self { store }
+    pub(crate) fn new(store: Arc<Store>, header: HeaderCtx) -> Self {
+        Self { store, header }
     }
 
     fn header(&self, revision: i64) -> ResponseHeader {
-        header(
-            self.store.cluster_id(),
-            self.store.member_id(),
-            revision,
-            self.store.epoch(),
-        )
+        self.header.header(revision)
     }
-}
-
-fn invalid(reason: &'static str) -> Error {
-    Error::Invalid(reason)
-}
-
-fn unsupported(reason: &'static str) -> Error {
-    Error::Unsupported(reason)
 }
 
 pub fn to_query(req: &RangeRequest) -> Result<RangeQuery, Error> {
     if req.key.is_empty() {
-        return Err(invalid("key is not provided"));
+        return Err(Error::Invalid("key is not provided"));
     }
     if req.serializable {
-        return Err(invalid("serializable reads are not supported"));
+        return Err(Error::Invalid("serializable reads are not supported"));
     }
     if req.limit < 0 {
-        return Err(invalid("limit must not be negative"));
+        return Err(Error::Invalid("limit must not be negative"));
     }
     if req.revision < 0 {
-        return Err(invalid("revision must not be negative"));
+        return Err(Error::Invalid("revision must not be negative"));
     }
     if req.sort_order != SortOrder::None as i32
         && !(req.sort_order == SortOrder::Ascend as i32
             && req.sort_target == SortTarget::Key as i32)
     {
-        return Err(unsupported("only ascending key order is supported"));
+        return Err(Error::Unsupported("only ascending key order is supported"));
     }
     if req.sort_target != SortTarget::Key as i32 {
-        return Err(unsupported("only key sort target is supported"));
+        return Err(Error::Unsupported("only key sort target is supported"));
     }
     if req.min_mod_revision != 0
         || req.max_mod_revision != 0
         || req.min_create_revision != 0
         || req.max_create_revision != 0
     {
-        return Err(unsupported("revision filters are not supported"));
+        return Err(Error::Unsupported("revision filters are not supported"));
     }
     let sentinel = Bytes::from_static(b"\x00");
     let unbounded = req.range_end == sentinel;
@@ -103,35 +92,35 @@ pub fn to_query(req: &RangeRequest) -> Result<RangeQuery, Error> {
 
 pub fn to_cas(req: &TxnRequest) -> Result<CasTxn, Error> {
     if req.compare.len() != 1 {
-        return Err(unsupported("txn requires exactly one compare"));
+        return Err(Error::Unsupported("txn requires exactly one compare"));
     }
     let c: &ProtoCompare = &req.compare[0];
     if c.result != CompareResult::Equal as i32 {
-        return Err(unsupported("only EQUAL compare is supported"));
+        return Err(Error::Unsupported("only EQUAL compare is supported"));
     }
     if !c.range_end.is_empty() {
-        return Err(unsupported("range compare is not supported"));
+        return Err(Error::Unsupported("range compare is not supported"));
     }
     if c.key.is_empty() {
-        return Err(invalid("key is not provided"));
+        return Err(Error::Invalid("key is not provided"));
     }
     let compare = match (CompareTarget::try_from(c.target), &c.target_union) {
         (Ok(CompareTarget::Mod), Some(TargetUnion::ModRevision(v))) => Compare::Mod(*v),
         (Ok(CompareTarget::Version), Some(TargetUnion::Version(v))) => Compare::Version(*v),
         _ => {
-            return Err(unsupported(
+            return Err(Error::Unsupported(
                 "only MOD and VERSION compare targets are supported",
             ));
         }
     };
     if req.success.len() != 1 {
-        return Err(unsupported("txn requires exactly one success op"));
+        return Err(Error::Unsupported("txn requires exactly one success op"));
     }
     let then = match req.success[0].request.as_ref() {
         Some(OpRequest::RequestPut(p)) => {
             check_put(p)?;
             if p.key != c.key {
-                return Err(unsupported("success op key must match compare key"));
+                return Err(Error::Unsupported("success op key must match compare key"));
             }
             Mutation::Put {
                 value: p.value.clone(),
@@ -141,53 +130,59 @@ pub fn to_cas(req: &TxnRequest) -> Result<CasTxn, Error> {
         Some(OpRequest::RequestDeleteRange(d)) => {
             check_delete(d)?;
             if d.key != c.key {
-                return Err(unsupported("success op key must match compare key"));
+                return Err(Error::Unsupported("success op key must match compare key"));
             }
             Mutation::Delete
         }
-        _ => return Err(unsupported("success op must be a put or single-key delete")),
+        _ => {
+            return Err(Error::Unsupported(
+                "success op must be a put or single-key delete",
+            ));
+        }
     };
     if req.failure.len() > 1 {
-        return Err(unsupported("failure branch supports at most one point get"));
+        return Err(Error::Unsupported(
+            "failure branch supports at most one point get",
+        ));
     }
     let mut get_on_failure = false;
     if let Some(op) = req.failure.first() {
         match op.request.as_ref() {
             Some(OpRequest::RequestRange(r)) => {
                 if r.revision != 0 {
-                    return Err(unsupported(
+                    return Err(Error::Unsupported(
                         "else get at explicit revision is not supported",
                     ));
                 }
                 if r.serializable {
-                    return Err(invalid("serializable reads are not supported"));
+                    return Err(Error::Invalid("serializable reads are not supported"));
                 }
                 if r.sort_order != SortOrder::None as i32 {
-                    return Err(unsupported("else get sorting is not supported"));
+                    return Err(Error::Unsupported("else get sorting is not supported"));
                 }
                 if r.keys_only || r.count_only {
-                    return Err(unsupported(
+                    return Err(Error::Unsupported(
                         "else get keys_only/count_only is not supported",
                     ));
                 }
                 if r.limit != 0 && r.limit != 1 {
-                    return Err(unsupported("else get limit must be 0 or 1"));
+                    return Err(Error::Unsupported("else get limit must be 0 or 1"));
                 }
                 if r.min_mod_revision != 0
                     || r.max_mod_revision != 0
                     || r.min_create_revision != 0
                     || r.max_create_revision != 0
                 {
-                    return Err(unsupported("revision filters are not supported"));
+                    return Err(Error::Unsupported("revision filters are not supported"));
                 }
                 if r.key != c.key || !r.range_end.is_empty() {
-                    return Err(unsupported(
+                    return Err(Error::Unsupported(
                         "else get must be a point read of the compare key",
                     ));
                 }
                 get_on_failure = true;
             }
-            _ => return Err(unsupported("failure op must be a single point get")),
+            _ => return Err(Error::Unsupported("failure op must be a single point get")),
         }
     }
     Ok(CasTxn {
@@ -200,23 +195,23 @@ pub fn to_cas(req: &TxnRequest) -> Result<CasTxn, Error> {
 
 fn check_put(p: &PutRequest) -> Result<(), Error> {
     if p.prev_kv || p.ignore_value || p.ignore_lease {
-        return Err(unsupported("put options are not supported"));
+        return Err(Error::Unsupported("put options are not supported"));
     }
     if p.key.is_empty() {
-        return Err(invalid("key is not provided"));
+        return Err(Error::Invalid("key is not provided"));
     }
     Ok(())
 }
 
 fn check_delete(d: &DeleteRangeRequest) -> Result<(), Error> {
     if !d.range_end.is_empty() {
-        return Err(unsupported("range delete is not supported"));
+        return Err(Error::Unsupported("range delete is not supported"));
     }
     if d.prev_kv {
-        return Err(unsupported("delete prev_kv is not supported"));
+        return Err(Error::Unsupported("delete prev_kv is not supported"));
     }
     if d.key.is_empty() {
-        return Err(invalid("key is not provided"));
+        return Err(Error::Invalid("key is not provided"));
     }
     Ok(())
 }
@@ -240,14 +235,14 @@ impl Kv for KvService {
     }
 
     async fn put(&self, _request: Request<PutRequest>) -> Result<Response<PutResponse>, Status> {
-        Err(unsupported("KV.Put is not supported, use KV.Txn").to_status())
+        Err(Error::Unsupported("KV.Put is not supported, use KV.Txn").to_status())
     }
 
     async fn delete_range(
         &self,
         _request: Request<DeleteRangeRequest>,
     ) -> Result<Response<DeleteRangeResponse>, Status> {
-        Err(unsupported("KV.DeleteRange is not supported, use KV.Txn").to_status())
+        Err(Error::Unsupported("KV.DeleteRange is not supported, use KV.Txn").to_status())
     }
 
     async fn txn(&self, request: Request<TxnRequest>) -> Result<Response<TxnResponse>, Status> {

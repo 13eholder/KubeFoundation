@@ -5,19 +5,11 @@ use serde::{Deserialize, Serialize};
 use super::{Layout, VALUE_CODEC, VERSIONSTAMP_USER_VERSION};
 use crate::Error;
 use crate::rev::CommitVersion;
+use crate::util::fnv1a32;
 
 pub(crate) const OP_PUT: u8 = 1;
 pub(crate) const OP_DELETE: u8 = 2;
 pub(crate) const CHANGE_BUCKETS: u32 = 128;
-
-pub(crate) fn fnv1a32(data: &[u8]) -> u32 {
-    let mut hash: u32 = 0x811C_9DC5;
-    for &b in data {
-        hash ^= u32::from(b);
-        hash = hash.wrapping_mul(0x0100_0193);
-    }
-    hash
-}
 
 pub(crate) fn change_bucket(key: &[u8]) -> i64 {
     (fnv1a32(key) % CHANGE_BUCKETS) as i64

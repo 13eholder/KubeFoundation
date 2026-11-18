@@ -10,7 +10,8 @@ use crate::layout::{
 };
 use crate::metrics::TxOp;
 use crate::rev::{CommitVersion, RevisionCodec};
-use crate::{Error, RangeQuery, continue_key};
+use crate::util::continue_key;
+use crate::{Error, RangeQuery};
 
 pub fn fast_path_counter(query: &RangeQuery) -> Option<&str> {
     if query.revision != 0 || !query.count_only {

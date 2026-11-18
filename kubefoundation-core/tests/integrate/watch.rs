@@ -14,7 +14,9 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tonic::{Code, Request, Streaming};
 
-use super::{delete_txn, fdb, leased_put, new_store, pods_query, put_txn, random_cluster};
+use super::{
+    bootstrap_backend, delete_txn, fdb, leased_put, new_store, pods_query, put_txn, random_cluster,
+};
 use crate::Backend;
 use crate::command::{EventType, WatchCreateRequest};
 use crate::config::WatchConfig;
@@ -32,8 +34,8 @@ struct Server {
 impl Server {
     async fn start() -> Self {
         let cluster = random_cluster();
-        let backend = Backend::bootstrap(fdb(), cluster).await.unwrap();
-        let store = Arc::clone(backend.store());
+        let backend = bootstrap_backend(fdb(), cluster).await.unwrap();
+        let store = Arc::clone(&backend.store);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = format!("http://{}", listener.local_addr().unwrap());
         let incoming = futures::stream::unfold(listener, |listener| async {
@@ -151,7 +153,10 @@ async fn test_watch_log_order() {
     let mut next = initial + 1;
     let mut revisions = Vec::new();
     while next <= target {
-        let page = store.watch_page(next, target, None).await.unwrap();
+        let page = store
+            .watch_page(next, target, None, WatchConfig::default())
+            .await
+            .unwrap();
         assert!(page.revision >= next);
         for event in page.events {
             let kv = event.kv.unwrap();
@@ -162,7 +167,12 @@ async fn test_watch_log_order() {
     }
     assert_eq!(revisions, expected);
     let page = store
-        .watch_page(initial + 1, target, Some((b"/registry/pods/hot", b"")))
+        .watch_page(
+            initial + 1,
+            target,
+            Some((b"/registry/pods/hot", b"")),
+            WatchConfig::default(),
+        )
         .await
         .unwrap();
     assert_eq!(page.events.len(), 16);
@@ -208,7 +218,12 @@ async fn test_watch_event_versions() {
         .unwrap()
         .revision;
     let page = store
-        .watch_page(first, store.watch_head().await.unwrap().0, None)
+        .watch_page(
+            first,
+            store.watch_head().await.unwrap().0,
+            None,
+            WatchConfig::default(),
+        )
         .await
         .unwrap();
     assert_eq!(page.events.len(), 4);
@@ -592,7 +607,7 @@ async fn test_watch_cache_eviction() {
         .unwrap(),
     );
     let runtime = Arc::clone(&watcher);
-    let tailer = tokio::spawn(async move { crate::bg_worker::tailer::run(runtime).await });
+    let tailer = tokio::spawn(async move { crate::watcher::run_tailer(runtime).await });
     let mut session = watcher.session(1);
     session
         .create(WatchCreateRequest {

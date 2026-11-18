@@ -3,9 +3,9 @@ use std::sync::Arc;
 use tokio::sync::watch;
 use tokio::time::{MissedTickBehavior, interval};
 
+use super::{Store, now_ms};
 use crate::Error;
 use crate::metrics::record_req_receipt_inflight;
-use crate::store::{Store, now_ms};
 
 pub(crate) async fn run(store: Arc<Store>, mut stop: watch::Receiver<bool>) -> Result<(), Error> {
     tokio::select! {
@@ -22,14 +22,7 @@ async fn reap_loop(store: &Store) -> Result<(), Error> {
     let mut cursor = None;
     loop {
         ticks.tick().await;
-        let (grant_inflight, cas_inflight) = store.req_inflight();
-        record_req_receipt_inflight("grant", grant_inflight);
-        record_req_receipt_inflight("cas", cas_inflight);
-        let safes = store.req_safe_seqs();
-        if last_cleared != Some(safes) {
-            store.clear_req_receipts(safes.0, safes.1).await?;
-            last_cleared = Some(safes);
-        }
+        reap_receipts(store, &mut last_cleared).await?;
         let cutoff = now_ms();
         let page = store.expired_leases(cursor.as_deref(), cutoff).await?;
         for (expire_at_ms, commit) in page.leases {
@@ -37,4 +30,14 @@ async fn reap_loop(store: &Store) -> Result<(), Error> {
         }
         cursor = page.next;
     }
+}
+
+async fn reap_receipts(store: &Store, last_cleared: &mut Option<u64>) -> Result<(), Error> {
+    record_req_receipt_inflight(store.req_inflight());
+    let safe = store.req_safe_seq();
+    if *last_cleared != Some(safe) {
+        store.clear_req_receipts(safe).await?;
+        *last_cleared = Some(safe);
+    }
+    Ok(())
 }

@@ -51,3 +51,18 @@ pub(crate) struct TxnOutcome {
     pub(crate) deleted: i64,
     pub(crate) kv: Option<KeyValue>,
 }
+
+pub(crate) fn event_bytes(event: &Event) -> usize {
+    let size = |kv: &KeyValue| kv.key.len() + kv.value.len() + 64;
+    event.kv.as_ref().map_or(0, size) + event.prev_kv.as_ref().map_or(0, size) + 32
+}
+
+pub(crate) fn matches_key(key: &[u8], start: &[u8], end: &[u8]) -> bool {
+    if end.is_empty() {
+        key == start
+    } else if end == b"\0" {
+        start == b"\0" || key >= start
+    } else {
+        key >= start && key < end
+    }
+}
