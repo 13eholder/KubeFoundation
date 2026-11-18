@@ -12,7 +12,7 @@
    - `kubefoundation` 作为应用装配层，通过 `kubefoundation_core` 公开门面启动与管理服务，不重复实现协议校验或存储逻辑。
 2. **`kubefoundation-core` 门面收口**（[lib.rs](../../../kubefoundation-core/src/lib.rs)）：
    - 根模块声明 `#![deny(unreachable_pub)]`。
-   - 内部子模块（`backend`、`command`、`compactor`、`config`、`election`、`error`、`fdb`、`layout`、`lessor`、`metrics`、`rev`、`service`、`store`、`watcher`）全部为私有 `mod`，仅通过 `lib.rs` 显式 `pub use` 对外暴露最小接口集：
+   - 内部子模块（`backend`、`cluster_meta`、`command`、`config`、`election`、`error`、`fdb`、`fence`、`layout`、`metrics`、`rev`、`service`、`store`、`util`、`watcher`）全部为私有 `mod`，仅通过 `lib.rs` 显式 `pub use` 对外暴露最小接口集：
      - 会话与装配：`Backend`、`ClusterSession`、`AdminProbe`
      - 配置与错误：`Config`、`FdbConfig`、`ElectionConfig`、`StoreConfig`、`WatchConfig`、`ServerConfig`、`Error`
      - 指标注册：`register_metric_descriptions`
@@ -29,13 +29,15 @@
 | 模块 | 访问范围与允许的依赖方向 |
 |---|---|
 | `rev` | 纯值类型与算术转换（`CommitVersion`、`RevisionCodec`），不依赖 `fdb`、`store`、`service` 或 Tokio |
-| `layout` | 只依赖 `rev`、`Error`、`bytes`、`serde`、`bincode` 与 `foundationdb::tuple::{Subspace, Versionstamp}`；不持有 `Database`/`Transaction`，不执行异步 I/O |
-| `command` | 仅定义 `service` 与 `store`/`watcher` 之间的 DTO 与 `kubefoundation-proto` 类型别名 |
+| `util` | 无业务状态纯工具（`continue_key`、`fnv1a32`、`wait_flag`、`sleep_or_stop`），供各层共用 |
+| `layout` | 只依赖 `rev`、`util`、`Error`、`bytes`、`serde`、`bincode` 与 `foundationdb::tuple::{Subspace, Versionstamp}`；不持有 `Database`/`Transaction`，不执行异步 I/O |
+| `command` | 仅定义 `service` 与 `store`/`watcher` 之间的 DTO、`kubefoundation-proto` 类型别名与 Watch 匹配/字节估算辅助 |
 | `metrics` | 集中定义 Prometheus 指标名、固定基数标签枚举、`describe_*!` 注册与上报辅助 |
-| `fdb` | 唯一封装 `foundationdb` 网络启动、`Database` 持有、`Tx` / `TxCommitted` / `TxCommitError` 事务观测与重试、客户端健康/忙碌度采样并重导出查询选项；不包含业务逻辑 |
-| `election` | 依赖 `fdb`、`layout`、`metrics`、`config`、`Error`（不直接导入 `foundationdb`）；向 `backend` 与 `store` 提供协调原语 |
-| `store` | 核心执行层；依赖 `fdb`、`layout`、`metrics`、`rev`、`command`、`election`、`Error`（不直接导入 `foundationdb`）；向 `service`、`watcher`、`lessor`、`compactor`、`backend` 提供 `pub(crate)` 能力 |
-| `watcher` | 依赖 `store`、`command`、`Error`、`tonic::Status`；向 `service/watch` 与 `backend` 提供 `Watcher` 与 `Session` |
-| `lessor` / `compactor` | 后台驱动循环，仅通过 `Arc<Store>` 与 `watch::Receiver<bool>` 工作 |
-| `service` | gRPC 协议适配层，向 `kubefoundation` 暴露四个 `pub` Service 结构体，内部调用 `Store`、`Watcher`、`command` 与 `crate::continue_key`；禁止直接依赖 `layout` |
-| `backend` | 唯一协调启动 `Fdb`、`election`、`Store`、`Watcher`、`lessor`、`compactor` 的装配模块 |
+| `fdb` | 唯一封装 `foundationdb` 网络启动、`Database` 持有、`Tx` / `WriteTx` / `CommitWitness` 事务观测与重试、客户端健康/忙碌度采样并重导出查询选项 |
+| `cluster_meta` | 依赖 `fdb`、`layout`、`metrics`、`Error`，负责 `Base` / `Schema` / `CompactRevision` 引导 |
+| `fence` | 依赖 `fdb`、`layout`、`metrics`、`Error`，提供 `LeaderFence` 作为单一身份与围栏事实源 |
+| `election` | 依赖 `fdb`、`fence`、`layout`、`metrics`、`config`、`util`、`Error`（不直接导入 `foundationdb`）；包含 `renewer` 后台续期循环 |
+| `store` | 核心执行层；依赖 `fdb`、`fence`、`layout`、`metrics`、`rev`、`command`、`util`、`Error`（不直接导入 `foundationdb` 或 `election`）；包含 `lessor` 与 `compactor` 后台循环 |
+| `watcher` | 依赖 `store`、`command`、`Error`、`tonic::Status`；包含 `tailer` 后台尾随循环，向 `service/watch` 与 `backend` 提供 `Watcher`、`Session` 与 `run_tailer` |
+| `service` | gRPC 协议适配层，向 `kubefoundation` 暴露四个 `pub` Service 结构体，内部持有 `HeaderCtx` 并调用 `Store` / `storage_status`、`Watcher`、`command` 与 `util::continue_key`；禁止直接依赖 `layout`（`MaintenanceService` 仅通过 `backend` 注入构造） |
+| `backend` | 唯一协调启动 `Fdb`、`cluster_meta`、`election`、`Store`、`Watcher` 与 `TaskGroup` 后台任务的装配模块 |

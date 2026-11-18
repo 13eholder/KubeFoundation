@@ -36,17 +36,17 @@
 
 ### 3.2 FDB 子空间布局（[layout.rs](../../../kubefoundation-core/src/layout.rs) 与 `layout/*.rs`）
 
-全部键位于 `Subspace::from(cluster_id)` 下，当前 `SCHEMA_VERSION = 8`：
+全部键位于 `Subspace::from(cluster_id)` 下，当前 `SCHEMA_VERSION = 9`：
 
 | 子空间常量    | ID  | Key Tuple 结构                   | Value / 用途                                                                                                                     |
 | ------------- | --- | -------------------------------- | -------------------------------------------------------------------------------------------------------------------------------- |
-| `SUB_LATEST`  | `1` | `(key,)`                         | `LatestRecord`（40B 定长 `bincode`，内嵌 `mod_commit` Versionstamp 占位并由 FDB 原子回填），记录最新状态与墓碑标记               |
+| `SUB_LATEST`  | `1` | `(key,)`                         | `LatestRecord`（41B 定长 `bincode`，内嵌 `mod_commit` Versionstamp 占位并由 FDB 原子回填与 `ValueHeader`），记录最新状态与墓碑标记 |
 | `SUB_VALUE`   | `2` | `(key, Versionstamp, chunk_idx)` | `chunk_idx = 0` 存 `ValueHeader`（31B 定长 `bincode`，无 payload）；`chunk_idx >= 1` 存每块最多 `CHUNK_SIZE = 1024` 字节的切片   |
 | `SUB_CHANGE`  | `3` | `(bucket, Versionstamp)`         | 按 `fnv1a32(key) % 128` 分桶记录 `ChangeRecord`（`op`、`prev_tombstone`、`prev_commit`、`key`），支撑 Watch 扫描与增量物理压缩   |
 | `SUB_COUNTER` | `4` | `(4, prefix)`                    | 仅针对 `/registry/<prefix>/...` 键使用 FDB `MutationType::Add` 原子维护层级计数，支撑无过滤当前态 `count_only` O(1) 读取         |
 | `SUB_META`    | `5` | `(name,)`                        | `schema`、`base`、`compact_revision`、`leader_epoch`（33B）、`leader_heartbeat`（16B）                                           |
 | `SUB_LEASE`   | `6` | `(kind, ...)`                    | `1`: 租约记录 `LeaseRecord`（9B）；`2`: `(expire_at_ms, vs)` 过期索引；`3`: `(vs, key)` 绑定键集合                               |
-| `SUB_REQ`     | `7` | `(kind, epoch, seq)`             | `REQUEST_KIND_GRANT = 1`、`REQUEST_KIND_CAS = 2`，存 10B `CommitVersion` 凭证，用于 `maybe_committed` 恢复并由 `lessor` 周期清理 |
+| `SUB_REQ`     | `7` | `(epoch, seq)`                   | 存 10B `CommitVersion` 凭证，用于 `maybe_committed` 恢复并由 `lessor` 周期清理                                                   |
 
 ## 4. 关键设计取舍与已知缺口
 
