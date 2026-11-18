@@ -4,6 +4,7 @@ use std::time::Duration;
 use tokio::sync::watch;
 use tokio::task::{JoinError, JoinHandle};
 
+use crate::bg_worker::{compactor, lessor, renewer, tailer};
 use crate::config::{ElectionConfig, StoreConfig, WatchConfig};
 use crate::election::{self, Leadership};
 use crate::fdb::{self, Fdb};
@@ -12,9 +13,7 @@ use crate::metrics::{TxOp, record_main_thread_busyness, record_storage_status};
 use crate::rev::RevisionCodec;
 use crate::store::Store;
 use crate::watcher::Watcher;
-use crate::{
-    Config, Error, KvService, LeaseService, MaintenanceService, WatchService, compactor, lessor,
-};
+use crate::{Config, Error, KvService, LeaseService, MaintenanceService, WatchService};
 
 #[derive(Clone)]
 pub struct AdminProbe {
@@ -208,13 +207,13 @@ impl Backend {
         let runtime = Arc::clone(&watcher);
         let stopped = stop.clone();
         let tailer = tokio::spawn(async move {
-            let result = runtime.run().await;
+            let result = tailer::run(runtime).await;
             stopped.send_replace(true);
             result
         });
         let lessor = tokio::spawn(lessor::run(Arc::clone(&store), receiver.clone()));
         let compactor = tokio::spawn(compactor::run(Arc::clone(&store), receiver.clone()));
-        let renew = tokio::spawn(election::renew_loop(
+        let renew = tokio::spawn(renewer::run(
             db.clone(),
             layout.clone(),
             leadership.clone(),

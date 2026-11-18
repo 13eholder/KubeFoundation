@@ -2830,7 +2830,7 @@ async fn test_election_lease_expiry() {
         .await
         .unwrap()
         .unwrap();
-    let renew_task = tokio::spawn(election::renew_loop(
+    let renew_task = tokio::spawn(crate::bg_worker::renewer::run(
         db.clone(),
         layout.clone(),
         first.clone(),

@@ -592,7 +592,7 @@ async fn test_watch_cache_eviction() {
         .unwrap(),
     );
     let runtime = Arc::clone(&watcher);
-    let tailer = tokio::spawn(async move { runtime.run().await });
+    let tailer = tokio::spawn(async move { crate::bg_worker::tailer::run(runtime).await });
     let mut session = watcher.session(1);
     session
         .create(WatchCreateRequest {

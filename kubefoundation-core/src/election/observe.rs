@@ -1,0 +1,112 @@
+use std::time::Duration;
+
+use tokio::time::Instant;
+
+use super::{retry_commit, retry_write};
+use crate::Error;
+use crate::config::ElectionConfig;
+use crate::fdb::{Fdb, FdbError};
+use crate::layout::{LEADER_STATE_VACANT, Layout, LeaderEpochRecord, LeaderHeartbeatRecord, Meta};
+use crate::metrics::{TxOp, record_leader_state};
+
+pub(super) enum ObserveOutcome<W1, W2> {
+    Campaign {
+        prev_epoch: u64,
+        prev_seq: u64,
+    },
+    Wait {
+        w_epoch: W1,
+        w_hb: W2,
+        deadline: Instant,
+    },
+}
+
+pub(super) async fn observe_and_watch(
+    db: &Fdb,
+    layout: &Layout,
+    cfg: ElectionConfig,
+    observed: &mut Option<(u64, u64)>,
+    last_progress: &mut Instant,
+) -> Result<
+    ObserveOutcome<
+        impl std::future::Future<Output = Result<(), FdbError>> + Send + Sync + Unpin + use<>,
+        impl std::future::Future<Output = Result<(), FdbError>> + Send + Sync + Unpin + use<>,
+    >,
+    Error,
+> {
+    let epoch_key = layout.pack_meta_key(Meta::LeaderEpoch);
+    let hb_key = layout.pack_meta_key(Meta::LeaderHeartbeat);
+    let max_attempts = db.max_attempts();
+    let mut tx = db.tx(TxOp::ElectionObserve)?;
+
+    for attempt in 1..=max_attempts {
+        let (epoch_raw, hb_raw) =
+            match futures::try_join!(tx.get(&epoch_key, false), tx.get(&hb_key, false)) {
+                Ok(pair) => pair,
+                Err(error) => {
+                    tx = retry_write(tx, Error::Fdb(error), attempt, max_attempts).await?;
+                    continue;
+                }
+            };
+
+        let epoch_rec = epoch_raw
+            .as_deref()
+            .map(LeaderEpochRecord::decode)
+            .transpose()?;
+        let hb_rec = hb_raw
+            .as_deref()
+            .map(LeaderHeartbeatRecord::decode)
+            .transpose()?;
+
+        let Some(epoch_rec) = epoch_rec else {
+            record_leader_state(false, 0);
+            tx.ok();
+            return Ok(ObserveOutcome::Campaign {
+                prev_epoch: 0,
+                prev_seq: 0,
+            });
+        };
+
+        record_leader_state(false, epoch_rec.epoch);
+        let hb_seq = hb_rec
+            .filter(|hb| hb.epoch == epoch_rec.epoch)
+            .map_or(0, |hb| hb.seq);
+
+        if epoch_rec.state == LEADER_STATE_VACANT {
+            tx.ok();
+            return Ok(ObserveOutcome::Campaign {
+                prev_epoch: epoch_rec.epoch,
+                prev_seq: hb_seq,
+            });
+        }
+
+        let cur = (epoch_rec.epoch, hb_seq);
+        if *observed != Some(cur) {
+            *observed = Some(cur);
+            *last_progress = Instant::now();
+        }
+
+        let lease = Duration::from_millis(cfg.lease_ms.max(epoch_rec.lease_ms));
+        if last_progress.elapsed() >= lease {
+            tx.ok();
+            return Ok(ObserveOutcome::Campaign {
+                prev_epoch: epoch_rec.epoch,
+                prev_seq: hb_seq,
+            });
+        }
+
+        let w_epoch = tx.watch(&epoch_key);
+        let w_hb = tx.watch(&hb_key);
+        match tx.commit().await {
+            Ok(_) => {
+                return Ok(ObserveOutcome::Wait {
+                    w_epoch,
+                    w_hb,
+                    deadline: *last_progress + lease,
+                });
+            }
+            Err(error) => tx = retry_commit(error, attempt, max_attempts).await?,
+        }
+    }
+    unreachable!()
+}

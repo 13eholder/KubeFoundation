@@ -1,14 +1,13 @@
 #![deny(unreachable_pub)]
 
 mod backend;
+mod bg_worker;
 mod command;
-mod compactor;
 mod config;
 mod election;
 mod error;
 mod fdb;
 mod layout;
-mod lessor;
 mod metrics;
 mod rev;
 mod service;

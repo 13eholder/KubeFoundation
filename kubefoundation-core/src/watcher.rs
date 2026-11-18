@@ -185,38 +185,15 @@ impl Watcher {
         self.store.epoch()
     }
 
-    pub(crate) async fn run(&self) -> Result<(), Error> {
-        let mut stop = self.stop.clone();
-        if *stop.borrow() {
-            return Ok(());
-        }
-        tokio::select! {
-            biased;
-            _ = stop.changed() => Ok(()),
-            result = self.tail() => result,
-        }
+    pub(crate) fn head(&self) -> i64 {
+        self.inner.lock().expect("watcher lock poisoned").cache.head
     }
 
-    async fn tail(&self) -> Result<(), Error> {
-        let mut next = self.inner.lock().expect("watcher lock poisoned").cache.head + 1;
-        let mut ticks = tokio::time::interval(Duration::from_millis(self.config.poll_interval_ms));
-        ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        loop {
-            tokio::select! {
-                _ = ticks.tick() => {},
-                _ = self.store.changes.notified() => {},
-            }
-            let (target, _) = self.store.watch_head().await?;
-            while next <= target {
-                let page = self.store.watch_page(next, target, None).await?;
-                next = page.revision + 1;
-                self.publish(page);
-            }
-            self.record_snapshot();
-        }
+    pub(crate) fn poll_interval(&self) -> Duration {
+        Duration::from_millis(self.config.poll_interval_ms)
     }
 
-    fn record_snapshot(&self) {
+    pub(crate) fn record_snapshot(&self) {
         let (sessions, syncing, synced, cache_bytes, cache_entries, head, compacted) = {
             let inner = self.inner.lock().expect("watcher lock poisoned");
             let mut syncing = 0;
@@ -250,7 +227,7 @@ impl Watcher {
         );
     }
 
-    fn publish(&self, page: WatchPage) {
+    pub(crate) fn publish(&self, page: WatchPage) {
         let mut inner = self.inner.lock().expect("watcher lock poisoned");
         let cache = &mut inner.cache;
         let revision = page.revision;
