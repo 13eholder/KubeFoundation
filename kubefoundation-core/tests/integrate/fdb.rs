@@ -19,7 +19,8 @@ use tokio::join;
 use tonic::{Code, Request};
 
 use super::compact::CompactOutcome;
-use super::{CommitState, PendingCommit, ReceiptOutcome, SeqGuard, read_value};
+use super::seq::SeqGuard;
+use super::{CommitState, PendingCommit, ReceiptOutcome, read_value};
 use crate::command::TxnOutcome;
 use crate::config::{ElectionConfig, FdbConfig, StoreConfig, WatchConfig};
 use crate::fdb::{Fdb, NOT_COMMITTED, RangeOption, StreamingMode, Tx};
