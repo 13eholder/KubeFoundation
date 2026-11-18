@@ -1,0 +1,53 @@
+use metrics::{Unit, counter, describe_counter, describe_gauge, gauge};
+
+const STORAGE_ESTIMATED_BYTES: &str = "kubefoundation_storage_estimated_bytes";
+const REVISION_CURRENT: &str = "kubefoundation_revision_current";
+const REVISION_COMPACTED: &str = "kubefoundation_revision_compacted";
+const REVISION_RECLAIMED: &str = "kubefoundation_revision_reclaimed";
+const COMPACTOR_RECLAIMED_BATCHES_TOTAL: &str = "kubefoundation_compactor_reclaimed_batches_total";
+
+pub(super) fn register_descriptions() {
+    describe_gauge!(
+        STORAGE_ESTIMATED_BYTES,
+        Unit::Bytes,
+        "Estimated logical size of the cluster subspace in FDB"
+    );
+    describe_gauge!(
+        REVISION_CURRENT,
+        Unit::Count,
+        "Latest observed etcd revision"
+    );
+    describe_gauge!(
+        REVISION_COMPACTED,
+        Unit::Count,
+        "Logical compact revision watermark"
+    );
+    describe_gauge!(
+        REVISION_RECLAIMED,
+        Unit::Count,
+        "Latest revision reclaimed physically by compactor"
+    );
+    describe_counter!(
+        COMPACTOR_RECLAIMED_BATCHES_TOTAL,
+        Unit::Count,
+        "Number of physical compaction batches processed"
+    );
+}
+
+pub(crate) fn record_storage_status(revision: i64, bytes: i64) {
+    gauge!(REVISION_CURRENT).set(revision as f64);
+    gauge!(STORAGE_ESTIMATED_BYTES).set(bytes.max(0) as f64);
+}
+
+pub(crate) fn record_revision_current(revision: i64) {
+    gauge!(REVISION_CURRENT).set(revision as f64);
+}
+
+pub(crate) fn record_compact_revisions(compacted: i64, reclaimed: i64) {
+    gauge!(REVISION_COMPACTED).set(compacted as f64);
+    gauge!(REVISION_RECLAIMED).set(reclaimed as f64);
+}
+
+pub(crate) fn record_compactor_batch(outcome: &'static str) {
+    counter!(COMPACTOR_RECLAIMED_BATCHES_TOTAL, "outcome" => outcome).increment(1);
+}

@@ -1,0 +1,193 @@
+use std::time::Duration;
+
+use foundationdb::metrics::CounterMetrics;
+use metrics::{
+    Unit, counter, describe_counter, describe_gauge, describe_histogram, gauge, histogram,
+};
+
+const TX_DURATION_SECONDS: &str = "kubefoundation_tx_duration_seconds";
+const TX_ATTEMPTS: &str = "kubefoundation_tx_attempts";
+const TX_RETRIES_TOTAL: &str = "kubefoundation_tx_retries_total";
+const TX_BYTES_READ: &str = "kubefoundation_tx_bytes_read";
+const TX_BYTES_WRITTEN: &str = "kubefoundation_tx_bytes_written";
+const TX_APPROX_SIZE_BYTES: &str = "kubefoundation_tx_approx_size_bytes";
+const TX_FDB_OPS_TOTAL: &str = "kubefoundation_tx_fdb_ops_total";
+const FDB_CLIENT_MAIN_THREAD_BUSYNESS: &str = "kubefoundation_fdb_client_main_thread_busyness";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TxOp {
+    Range,
+    RangeCounter,
+    TxnCas,
+    LeaseGrant,
+    Compact,
+    CompactReclaim,
+    WatchHead,
+    WatchPage,
+    LeaseExpiredScan,
+    LeaseReap,
+    ReceiptGc,
+    StorageStatus,
+    ElectionMeta,
+    ElectionObserve,
+    ElectionCampaign,
+    ElectionRenew,
+    ElectionStepDown,
+}
+
+impl TxOp {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            TxOp::Range => "range",
+            TxOp::RangeCounter => "range_counter",
+            TxOp::TxnCas => "txn_cas",
+            TxOp::LeaseGrant => "lease_grant",
+            TxOp::Compact => "compact",
+            TxOp::CompactReclaim => "compact_reclaim",
+            TxOp::WatchHead => "watch_head",
+            TxOp::WatchPage => "watch_page",
+            TxOp::LeaseExpiredScan => "lease_expired_scan",
+            TxOp::LeaseReap => "lease_reap",
+            TxOp::ReceiptGc => "receipt_gc",
+            TxOp::StorageStatus => "storage_status",
+            TxOp::ElectionMeta => "election_meta",
+            TxOp::ElectionObserve => "election_observe",
+            TxOp::ElectionCampaign => "election_campaign",
+            TxOp::ElectionRenew => "election_renew",
+            TxOp::ElectionStepDown => "election_step_down",
+        }
+    }
+
+    pub(crate) fn tracks_approx_size(self) -> bool {
+        matches!(
+            self,
+            TxOp::TxnCas
+                | TxOp::LeaseGrant
+                | TxOp::Compact
+                | TxOp::CompactReclaim
+                | TxOp::LeaseReap
+                | TxOp::ReceiptGc
+        )
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TxOutcome {
+    Ok,
+    Aborted,
+    Timeout,
+    LeadershipLost,
+    Error,
+}
+
+impl TxOutcome {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            TxOutcome::Ok => "ok",
+            TxOutcome::Aborted => "aborted",
+            TxOutcome::Timeout => "timeout",
+            TxOutcome::LeadershipLost => "leadership_lost",
+            TxOutcome::Error => "error",
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RetryReason {
+    NotCommitted,
+    MaybeCommitted,
+    Retryable,
+    FenceRetry,
+}
+
+impl RetryReason {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            RetryReason::NotCommitted => "not_committed_1020",
+            RetryReason::MaybeCommitted => "maybe_committed",
+            RetryReason::Retryable => "retryable",
+            RetryReason::FenceRetry => "fence_retry",
+        }
+    }
+}
+
+pub(super) fn register_descriptions() {
+    describe_histogram!(
+        TX_DURATION_SECONDS,
+        Unit::Seconds,
+        "End-to-end duration of a logical FDB transaction operation including retries"
+    );
+    describe_histogram!(
+        TX_ATTEMPTS,
+        Unit::Count,
+        "Number of FDB attempts taken by a logical transaction operation"
+    );
+    describe_counter!(
+        TX_RETRIES_TOTAL,
+        Unit::Count,
+        "Total number of FDB transaction retries"
+    );
+    describe_histogram!(
+        TX_BYTES_READ,
+        Unit::Bytes,
+        "Total bytes read across all attempts of a logical transaction operation"
+    );
+    describe_histogram!(
+        TX_BYTES_WRITTEN,
+        Unit::Bytes,
+        "Total bytes written across all attempts of a logical transaction operation"
+    );
+    describe_histogram!(
+        TX_APPROX_SIZE_BYTES,
+        Unit::Bytes,
+        "Approximate FDB transaction mutation and conflict range size before commit"
+    );
+    describe_counter!(
+        TX_FDB_OPS_TOTAL,
+        Unit::Count,
+        "Total FDB primitive operations executed"
+    );
+    describe_gauge!(
+        FDB_CLIENT_MAIN_THREAD_BUSYNESS,
+        Unit::Count,
+        "FoundationDB client network thread busyness"
+    );
+}
+
+pub(crate) fn record_tx_retry(op: TxOp, reason: RetryReason) {
+    counter!(TX_RETRIES_TOTAL, "op" => op.as_str(), "reason" => reason.as_str()).increment(1);
+}
+
+pub(crate) fn record_tx_finish(
+    op: TxOp,
+    outcome: TxOutcome,
+    duration: Duration,
+    attempts: u32,
+    totals: &CounterMetrics,
+    approx_size_bytes: Option<i64>,
+) {
+    let op_str = op.as_str();
+    histogram!(TX_DURATION_SECONDS, "op" => op_str, "outcome" => outcome.as_str())
+        .record(duration.as_secs_f64());
+    histogram!(TX_ATTEMPTS, "op" => op_str).record(f64::from(attempts));
+    histogram!(TX_BYTES_READ, "op" => op_str).record(totals.bytes_read as f64);
+    histogram!(TX_BYTES_WRITTEN, "op" => op_str).record(totals.bytes_written as f64);
+    if let Some(size) = approx_size_bytes.filter(|&s| s >= 0) {
+        histogram!(TX_APPROX_SIZE_BYTES, "op" => op_str).record(size as f64);
+    }
+    record_cmd(op_str, "get", totals.call_get);
+    record_cmd(op_str, "set", totals.call_set);
+    record_cmd(op_str, "clear", totals.call_clear);
+    record_cmd(op_str, "clear_range", totals.call_clear_range);
+    record_cmd(op_str, "atomic", totals.call_atomic_op);
+}
+
+fn record_cmd(op: &'static str, cmd: &'static str, count: u64) {
+    if count > 0 {
+        counter!(TX_FDB_OPS_TOTAL, "op" => op, "cmd" => cmd).increment(count);
+    }
+}
+
+pub(crate) fn record_main_thread_busyness(busyness: f64) {
+    gauge!(FDB_CLIENT_MAIN_THREAD_BUSYNESS).set(busyness);
+}
