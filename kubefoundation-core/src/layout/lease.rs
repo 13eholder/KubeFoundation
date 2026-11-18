@@ -62,6 +62,9 @@ impl Layout {
             .subspace(&(LEASE_KEY_EXPIRE,))
             .unpack::<(i64, Versionstamp)>(key)
             .map_err(|_| Error::data_loss("bad lease expire key", key))?;
+        if versionstamp.user_version() != VERSIONSTAMP_USER_VERSION {
+            return Err(Error::data_loss("bad lease expire versionstamp", key));
+        }
         let commit = CommitVersion::from_vs10(
             versionstamp
                 .transaction_version()

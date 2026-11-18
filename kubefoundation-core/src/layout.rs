@@ -1,21 +1,26 @@
 mod change;
 mod counter;
 mod latest;
-pub(crate) mod lease;
-pub(crate) mod meta;
-mod request;
-pub(crate) mod value;
+mod lease;
+mod meta;
+mod receipt;
+mod value;
 
-use bytes::Buf;
 pub(crate) use change::{CHANGE_BUCKETS, ChangeRecord, OP_DELETE, OP_PUT, change_bucket};
 use foundationdb::tuple::Subspace;
 pub(crate) use latest::LatestRecord;
+#[cfg(all(test, feature = "fdb-tests"))]
+pub(crate) use lease::LEASE_KEY_RECORD;
 pub(crate) use lease::LeaseRecord;
+#[cfg(all(test, feature = "fdb-tests"))]
+pub(crate) use meta::{LEADER_EPOCH_RECORD_LEN, LEADER_HEARTBEAT_RECORD_LEN};
 pub(crate) use meta::{
     LEADER_STATE_ACTIVE, LEADER_STATE_VACANT, LeaderEpochRecord, LeaderHeartbeatRecord, Meta,
     SCHEMA_VERSION,
 };
-pub(crate) use request::REQUEST_RECEIPT_LEN;
+pub(crate) use receipt::REQUEST_RECEIPT_LEN;
+#[cfg(all(test, feature = "fdb-tests"))]
+pub(crate) use value::VALUE_HEADER_LEN;
 pub(crate) use value::{CHUNK_SIZE, ValueHeader};
 
 use crate::Error;
@@ -27,7 +32,7 @@ const SUB_CHANGE: i64 = 3;
 const SUB_COUNTER: i64 = 4;
 const SUB_META: i64 = 5;
 const SUB_LEASE: i64 = 6;
-const SUB_REQ: i64 = 7;
+const SUB_RECEIPT: i64 = 7;
 
 const VERSIONSTAMP_USER_VERSION: u16 = 0;
 
@@ -42,13 +47,21 @@ pub(crate) fn encode_i64(value: i64) -> [u8; 8] {
 }
 
 pub(crate) fn decode_i64(bytes: &[u8]) -> Result<i64, Error> {
-    let mut buf = bytes;
-    buf.try_get_i64_le()
-        .map_err(|_| Error::data_loss("bad i64", b""))
+    let raw: [u8; 8] = bytes
+        .try_into()
+        .map_err(|_| Error::data_loss("bad i64", b""))?;
+    Ok(i64::from_le_bytes(raw))
 }
 
 pub(crate) fn encode_u64(value: u64) -> [u8; 8] {
     value.to_le_bytes()
+}
+
+pub(crate) fn decode_u64(bytes: &[u8]) -> Result<u64, Error> {
+    let raw: [u8; 8] = bytes
+        .try_into()
+        .map_err(|_| Error::data_loss("bad u64", b""))?;
+    Ok(u64::from_le_bytes(raw))
 }
 
 #[derive(Debug, Clone)]
@@ -60,7 +73,7 @@ pub(crate) struct Layout {
     counter: Subspace,
     meta: Subspace,
     pub(crate) lease: Subspace,
-    request: Subspace,
+    receipt: Subspace,
 }
 
 impl Layout {
@@ -73,7 +86,7 @@ impl Layout {
             counter: root.subspace(&(SUB_COUNTER,)),
             meta: root.subspace(&(SUB_META,)),
             lease: root.subspace(&(SUB_LEASE,)),
-            request: root.subspace(&(SUB_REQ,)),
+            receipt: root.subspace(&(SUB_RECEIPT,)),
             root,
         }
     }

@@ -25,12 +25,12 @@ pub(crate) enum WriteStep<T> {
     Done(T),
 }
 
-pub(crate) enum IdempotentPlan<P, R> {
+pub(crate) enum WitnessPlan<P, R> {
     Commit(P),
     Done(R),
 }
 
-pub(crate) enum IdempotentStep<P, C, R> {
+pub(crate) enum WitnessStep<P, C, R> {
     Done(R),
     Committed(P, C),
     Retry,
@@ -99,23 +99,23 @@ impl WriteTx<'_> {
         }
     }
 
-    pub(crate) async fn step_idempotent<P, R, W: CommitWitness + Sync>(
+    pub(crate) async fn step_witnessed<P, R, W: CommitWitness + Sync>(
         &mut self,
         witness: &W,
-        result: Result<IdempotentPlan<P, R>, Error>,
-    ) -> Result<IdempotentStep<P, W::Committed, R>, Error> {
+        result: Result<WitnessPlan<P, R>, Error>,
+    ) -> Result<WitnessStep<P, W::Committed, R>, Error> {
         let mut tx = self.tx.take().expect("write transaction missing");
         let plan = match result {
-            Ok(IdempotentPlan::Done(done)) => {
+            Ok(WitnessPlan::Done(done)) => {
                 tx.ok();
-                return Ok(IdempotentStep::Done(done));
+                return Ok(WitnessStep::Done(done));
             }
-            Ok(IdempotentPlan::Commit(plan)) => plan,
+            Ok(WitnessPlan::Commit(plan)) => plan,
             Err(error) => {
                 let next = self.db.retry_write(tx, error, self.attempt).await?;
                 self.attempt += 1;
                 self.tx = Some(next);
-                return Ok(IdempotentStep::Retry);
+                return Ok(WitnessStep::Retry);
             }
         };
 
@@ -129,19 +129,19 @@ impl WriteTx<'_> {
                             .try_into()
                             .expect("committed versionstamp must contain 10 bytes");
                         let value = W::from_versionstamp(Some(CommitVersion::from_vs10(vs10)));
-                        return Ok(IdempotentStep::Committed(plan, value));
+                        return Ok(WitnessStep::Committed(plan, value));
                     }
                     record_commit_unknown(witness.kind());
                     tx = committed.reset();
                 } else {
-                    return Ok(IdempotentStep::Committed(plan, W::from_versionstamp(None)));
+                    return Ok(WitnessStep::Committed(plan, W::from_versionstamp(None)));
                 }
             }
             Err(error) if error.is_retryable_not_committed() => {
                 let next = self.db.retry_commit(error, self.attempt).await?;
                 self.attempt += 1;
                 self.tx = Some(next);
-                return Ok(IdempotentStep::Retry);
+                return Ok(WitnessStep::Retry);
             }
             Err(error) if error.is_maybe_committed() => {
                 record_commit_unknown(witness.kind());
@@ -151,16 +151,16 @@ impl WriteTx<'_> {
         }
 
         match self.db.resolve_commit(tx, witness).await? {
-            CommitResolution::Committed(value) => Ok(IdempotentStep::Committed(plan, value)),
+            CommitResolution::Committed(value) => Ok(WitnessStep::Committed(plan, value)),
             CommitResolution::Aborted(committed) => {
                 if self.attempt == self.db.max_attempts {
                     committed.timeout();
                     return Err(Error::Timeout);
                 }
-                let next = self.db.reopen_committed(committed)?;
+                let next = self.db.reopen_tx(committed)?;
                 self.attempt += 1;
                 self.tx = Some(next);
-                Ok(IdempotentStep::Retry)
+                Ok(WitnessStep::Retry)
             }
         }
     }
@@ -211,7 +211,7 @@ impl Fdb {
         })
     }
 
-    pub(crate) fn reopen_committed(&self, mut committed: TxCommitted) -> Result<Tx, FdbError> {
+    pub(crate) fn reopen_tx(&self, mut committed: TxCommitted) -> Result<Tx, FdbError> {
         let inner = match committed.state.as_mut() {
             Some(state) => {
                 state.outcome = None;

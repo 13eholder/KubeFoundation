@@ -5,12 +5,22 @@ use bytes::Bytes;
 use super::{ReceiptWitness, Store};
 use crate::Error;
 use crate::fdb::{
-    IdempotentPlan, IdempotentStep, MutationType, RangeOption, StreamingMode, Tx, WriteStep,
+    MutationType, RangeOption, StreamingMode, Tx, WitnessPlan, WitnessStep, WriteStep,
 };
 use crate::layout::{LatestRecord, LeaseRecord};
 use crate::metrics::{RecoveryKind, TxOp, record_lessor_reap, record_revision_current};
 use crate::rev::CommitVersion;
 use crate::util::continue_key;
+
+const MIN_LEASE_TTL_SECS: i64 = 5;
+const MAX_LEASE_TTL_SECS: i64 = 9_000_000_000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReapStep {
+    Done,
+    Continue,
+    Deleted,
+}
 
 pub(crate) struct LeasePage {
     pub(crate) leases: Vec<(i64, CommitVersion)>,
@@ -28,26 +38,26 @@ pub(crate) fn now_ms() -> i64 {
 
 impl Store {
     pub(crate) async fn grant_lease(&self, ttl: i64) -> Result<(i64, i64), Error> {
-        if ttl > 9_000_000_000 {
+        if ttl > MAX_LEASE_TTL_SECS {
             return Err(Error::LeaseTtlTooLarge);
         }
-        let ttl = ttl.max(5);
-        let guard = self.req_seq.acquire();
+        let ttl = ttl.max(MIN_LEASE_TTL_SECS);
+        let guard = self.receipt_seq.acquire();
         let witness = ReceiptWitness::new(self, RecoveryKind::Grant, guard.seq());
-        let mut w = self.cluster.db.write_tx(TxOp::LeaseGrant)?;
+        let mut writer = self.cluster.db.write_tx(TxOp::LeaseGrant)?;
         loop {
             let res = self
-                .prepare_grant(w.tx(), ttl, &witness)
+                .prepare_grant(writer.tx(), ttl, &witness)
                 .await
-                .map(IdempotentPlan::Commit);
-            match w.step_idempotent(&witness, res).await? {
-                IdempotentStep::Done(res) => return Ok(res),
-                IdempotentStep::Committed(ttl, commit) => {
+                .map(WitnessPlan::Commit);
+            match writer.step_witnessed(&witness, res).await? {
+                WitnessStep::Done(res) => return Ok(res),
+                WitnessStep::Committed(ttl, commit) => {
                     let revision = self.cluster.codec.to_revision(commit);
                     record_revision_current(revision);
                     return Ok((revision, ttl));
                 }
-                IdempotentStep::Retry => {}
+                WitnessStep::Retry => {}
             }
         }
     }
@@ -110,7 +120,7 @@ impl Store {
         Ok(())
     }
 
-    pub(crate) async fn expired_leases(
+    pub(crate) async fn scan_expired_leases(
         &self,
         cursor: Option<&[u8]>,
         cutoff: i64,
@@ -164,20 +174,20 @@ impl Store {
         cutoff: i64,
     ) -> Result<(), Error> {
         for _ in 0..self.config.reap_batch {
-            let mut w = match self.cluster.db.write_tx(TxOp::LeaseReap) {
-                Ok(w) => w,
+            let mut writer = match self.cluster.db.write_tx(TxOp::LeaseReap) {
+                Ok(writer) => writer,
                 Err(err) => {
                     record_lessor_reap("error");
                     return Err(err);
                 }
             };
-            let done = loop {
+            let step = loop {
                 let res = self
-                    .prepare_reap(w.tx(), expire_at_ms, commit, cutoff)
+                    .prepare_reap(writer.tx(), expire_at_ms, commit, cutoff)
                     .await
                     .map(WriteStep::Commit);
-                match w.step(res).await {
-                    Ok(Some(done)) => break done,
+                match writer.step(res).await {
+                    Ok(Some(step)) => break step,
                     Ok(None) => {}
                     Err(err) => {
                         record_lessor_reap("error");
@@ -185,10 +195,13 @@ impl Store {
                     }
                 }
             };
-            self.notify_changes();
-            if done {
-                record_lessor_reap("ok");
-                return Ok(());
+            match step {
+                ReapStep::Done => {
+                    record_lessor_reap("ok");
+                    return Ok(());
+                }
+                ReapStep::Deleted => self.notify_changes(),
+                ReapStep::Continue => {}
             }
         }
         Ok(())
@@ -200,7 +213,7 @@ impl Store {
         expire_at_ms: i64,
         commit: CommitVersion,
         cutoff: i64,
-    ) -> Result<bool, Error> {
+    ) -> Result<ReapStep, Error> {
         self.fence_leader(tx).await?;
         let lease_key = self.cluster.layout.pack_lease_record_key(commit);
         let expiry_key = self
@@ -209,7 +222,7 @@ impl Store {
             .pack_lease_expire_key(expire_at_ms, commit);
         let Some(raw) = tx.get(&lease_key, false).await? else {
             tx.clear(&expiry_key);
-            return Ok(true);
+            return Ok(ReapStep::Done);
         };
         let mut record = LeaseRecord::decode(&raw)?;
         if record.expire_at_ms != expire_at_ms {
@@ -217,11 +230,11 @@ impl Store {
         }
         if !record.expiring {
             if record.expire_at_ms > cutoff {
-                return Ok(true);
+                return Ok(ReapStep::Done);
             }
             record.expiring = true;
             tx.set(&lease_key, &record.encode());
-            return Ok(false);
+            return Ok(ReapStep::Continue);
         }
         let key = {
             let bounds = self.cluster.layout.lease_attachment_range(commit);
@@ -248,7 +261,7 @@ impl Store {
         let Some(key) = key else {
             tx.clear(&expiry_key);
             tx.clear(&lease_key);
-            return Ok(true);
+            return Ok(ReapStep::Done);
         };
 
         let current = tx
@@ -262,9 +275,10 @@ impl Store {
             && record.header.lease == self.cluster.codec.to_revision(commit)
         {
             self.write_delete(tx, &key, &record)?;
+            Ok(ReapStep::Deleted)
         } else {
             tx.clear(&self.cluster.layout.pack_lease_attachment_key(commit, &key));
+            Ok(ReapStep::Continue)
         }
-        Ok(false)
     }
 }

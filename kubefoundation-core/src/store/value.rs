@@ -41,7 +41,7 @@ pub(super) async fn read_value(
     tx: &Tx,
     layout: &Layout,
     key: &Bytes,
-    cv: CommitVersion,
+    commit: CommitVersion,
     raw_len: usize,
     chunks: usize,
 ) -> Result<Bytes, Error> {
@@ -51,7 +51,7 @@ pub(super) async fn read_value(
 
     if chunks == 1 {
         let chunk = tx
-            .get(&layout.pack_value_key(key, cv, 1), true)
+            .get(&layout.pack_value_key(key, commit, 1), true)
             .await?
             .ok_or_else(|| Error::data_loss("missing value chunk", key))?;
         if chunk.len() != raw_len {
@@ -62,7 +62,7 @@ pub(super) async fn read_value(
 
     let mut buffer = BytesMut::with_capacity(raw_len);
     let mut remaining = chunks;
-    let (mut cursor, stop) = layout.value_chunks_range(key, cv, 1);
+    let (mut cursor, stop) = layout.value_chunks_range(key, commit, 1);
     loop {
         let batch = tx
             .get_range(

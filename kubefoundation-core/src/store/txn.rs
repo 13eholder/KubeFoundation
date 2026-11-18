@@ -5,7 +5,7 @@ use super::value::read_kv;
 use super::{ReceiptWitness, Store};
 use crate::Error;
 use crate::command::{CasTxn, Compare, Mutation, TxnOutcome};
-use crate::fdb::{IdempotentPlan, IdempotentStep, MutationType, Tx};
+use crate::fdb::{MutationType, Tx, WitnessPlan, WitnessStep};
 use crate::layout::{
     CHUNK_SIZE, ChangeRecord, LatestRecord, OP_DELETE, OP_PUT, ValueHeader, change_bucket,
 };
@@ -14,24 +14,24 @@ use crate::rev::CommitVersion;
 
 impl Store {
     pub(crate) async fn cas_txn(&self, txn: CasTxn) -> Result<TxnOutcome, Error> {
-        let guard = self.req_seq.acquire();
+        let guard = self.receipt_seq.acquire();
         let witness = ReceiptWitness::new(self, RecoveryKind::Cas, guard.seq());
-        let mut w = self.cluster.db.write_tx(TxOp::TxnCas)?;
+        let mut writer = self.cluster.db.write_tx(TxOp::TxnCas)?;
         loop {
-            let res = match self.prepare_cas(w.tx(), &txn, &witness).await {
-                Ok((result, true)) => Ok(IdempotentPlan::Commit(result)),
-                Ok((result, false)) => Ok(IdempotentPlan::Done(result)),
+            let res = match self.prepare_cas(writer.tx(), &txn, &witness).await {
+                Ok((result, true)) => Ok(WitnessPlan::Commit(result)),
+                Ok((result, false)) => Ok(WitnessPlan::Done(result)),
                 Err(error) => Err(error),
             };
-            match w.step_idempotent(&witness, res).await? {
-                IdempotentStep::Done(result) => return Ok(result),
-                IdempotentStep::Committed(mut result, commit) => {
+            match writer.step_witnessed(&witness, res).await? {
+                WitnessStep::Done(result) => return Ok(result),
+                WitnessStep::Committed(mut result, commit) => {
                     result.revision = self.cluster.codec.to_revision(commit);
                     record_revision_current(result.revision);
                     self.notify_changes();
                     return Ok(result);
                 }
-                IdempotentStep::Retry => {}
+                WitnessStep::Retry => {}
             }
         }
     }
@@ -68,7 +68,7 @@ impl Store {
         };
         let mut outcome = TxnOutcome {
             succeeded: matched,
-            revision: self.cluster.codec.rv_upper(rv),
+            revision: self.cluster.codec.max_revision(rv),
             deleted: 0,
             kv: None,
         };
@@ -115,16 +115,16 @@ impl Store {
     ) -> Result<(), Error> {
         let create = old.is_none_or(LatestRecord::is_tombstone);
         let version = match old {
-            Some(o) if !o.is_tombstone() => o.header.version + 1,
+            Some(prev) if !prev.is_tombstone() => prev.header.version + 1,
             _ => 1,
         };
 
         let create_rev = match old {
-            Some(o) if !o.is_tombstone() => {
-                if o.header.create_self {
-                    self.cluster.codec.to_revision(o.mod_commit)
+            Some(prev) if !prev.is_tombstone() => {
+                if prev.header.create_self {
+                    self.cluster.codec.to_revision(prev.mod_commit)
                 } else {
-                    o.header.create_rev
+                    prev.header.create_rev
                 }
             }
             _ => 0,
@@ -149,14 +149,16 @@ impl Store {
         let change = ChangeRecord {
             op: OP_PUT,
             prev_tombstone: old.is_some_and(LatestRecord::is_tombstone),
-            prev_commit: old.map(|o| o.mod_commit).unwrap_or(CommitVersion::ZERO),
+            prev_commit: old
+                .map(|prev| prev.mod_commit)
+                .unwrap_or(CommitVersion::ZERO),
             key: key.clone(),
         };
 
         self.write_records(tx, key, &record, &change)?;
         let old_lease = old
-            .filter(|o| !o.is_tombstone())
-            .map_or(0, |o| o.header.lease);
+            .filter(|prev| !prev.is_tombstone())
+            .map_or(0, |prev| prev.header.lease);
         if old_lease != lease {
             if old_lease != 0 {
                 tx.clear(
@@ -219,17 +221,21 @@ impl Store {
         record: &LatestRecord,
         change: &ChangeRecord,
     ) -> Result<(), Error> {
-        let l_key = self.cluster.layout.pack_latest_key(key);
+        let latest_key = self.cluster.layout.pack_latest_key(key);
         tx.atomic_op(
-            &l_key,
+            &latest_key,
             &record.encode_versionstamped(),
             MutationType::SetVersionstampedValue,
         );
-        let c_key = self
+        let change_key = self
             .cluster
             .layout
             .pack_change_versionstamped_key(change_bucket(key));
-        tx.atomic_op(&c_key, &change.encode(), MutationType::SetVersionstampedKey);
+        tx.atomic_op(
+            &change_key,
+            &change.encode(),
+            MutationType::SetVersionstampedKey,
+        );
         Ok(())
     }
 

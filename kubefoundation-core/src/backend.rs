@@ -190,7 +190,7 @@ impl Backend {
         watch_cfg: WatchConfig,
     ) -> Result<Self, Error> {
         let epoch = leadership.fence.epoch();
-        let header = HeaderCtx::new(cluster_id, epoch, epoch);
+        let header = HeaderCtx::new(cluster_id, epoch);
         let self_fence = Duration::from_millis(election.self_fence_ms);
         let remaining = leadership.remaining_or_lost(self_fence)?;
 

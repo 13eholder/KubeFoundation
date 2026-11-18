@@ -6,7 +6,7 @@ use futures::{StreamExt, TryStreamExt, stream};
 use super::{Store, read_meta};
 use crate::Error;
 use crate::fdb::{
-    CommitWitness, IdempotentPlan, IdempotentStep, RangeOption, RecoveryPoll, StreamingMode, Tx,
+    CommitWitness, RangeOption, RecoveryPoll, StreamingMode, Tx, WitnessPlan, WitnessStep,
     WriteStep,
 };
 use crate::layout::{CHANGE_BUCKETS, ChangeRecord, LatestRecord, Meta, OP_DELETE, encode_i64};
@@ -71,21 +71,21 @@ impl Store {
             return Err(Error::Invalid("revision must be positive"));
         }
         let witness = CompactWitness::new(self, revision);
-        let mut w = self.cluster.db.write_tx(TxOp::Compact)?;
+        let mut writer = self.cluster.db.write_tx(TxOp::Compact)?;
         loop {
             let res = self
-                .prepare_compact(w.tx(), revision)
+                .prepare_compact(writer.tx(), revision)
                 .await
-                .map(IdempotentPlan::Commit);
-            match w.step_idempotent(&witness, res).await? {
-                IdempotentStep::Done(current) => return Ok(current),
-                IdempotentStep::Committed(current, ()) => {
+                .map(WitnessPlan::Commit);
+            match writer.step_witnessed(&witness, res).await? {
+                WitnessStep::Done(current) => return Ok(current),
+                WitnessStep::Committed(current, ()) => {
                     if physical {
                         self.compacted.notify_one();
                     }
                     return Ok(current);
                 }
-                IdempotentStep::Retry => {}
+                WitnessStep::Retry => {}
             }
         }
     }
@@ -99,18 +99,16 @@ impl Store {
             .await
     }
 
-    pub(crate) async fn reclaim_compacted(&self) -> Result<i64, Error> {
-        let compact = self.compact_revision().await?;
+    pub(crate) async fn reclaim_compacted(&self, compact: i64) -> Result<(), Error> {
         if compact <= 0 {
-            return Ok(compact);
+            return Ok(());
         }
         let end_commit = self.cluster.codec.versionstamp(compact);
         stream::iter(0..CHANGE_BUCKETS as i64)
             .map(|bucket| self.reclaim_bucket(bucket, end_commit))
             .buffer_unordered(self.config.scan_concurrency)
             .try_collect::<()>()
-            .await?;
-        Ok(compact)
+            .await
     }
 
     async fn reclaim_bucket(&self, bucket: i64, end_commit: CommitVersion) -> Result<(), Error> {
@@ -119,20 +117,23 @@ impl Store {
             .layout
             .change_bucket_compact_range(bucket, end_commit);
         loop {
-            let mut w = match self.cluster.db.write_tx(TxOp::CompactReclaim) {
-                Ok(w) => w,
+            let mut writer = match self.cluster.db.write_tx(TxOp::CompactReclaim) {
+                Ok(writer) => writer,
                 Err(err) => {
                     record_compactor_batch("error");
                     return Err(err);
                 }
             };
             let step = loop {
-                let res = match self.prepare_reclaim_bucket(w.tx(), &cursor, &end).await {
+                let res = match self
+                    .prepare_reclaim_bucket(writer.tx(), &cursor, &end)
+                    .await
+                {
                     Ok(BucketStep::Done) => Ok(WriteStep::Done(None)),
                     Ok(BucketStep::Cleared(next)) => Ok(WriteStep::Commit(Some(next))),
                     Err(err) => Err(err),
                 };
-                match w.step(res).await {
+                match writer.step(res).await {
                     Ok(Some(step)) => break step,
                     Ok(None) => {}
                     Err(err) => {
@@ -181,15 +182,16 @@ impl Store {
             let (_, commit) = self.cluster.layout.unpack_change_key(row.key())?;
             let change = ChangeRecord::decode(row.value())?;
             if !change.prev_tombstone && change.prev_commit != CommitVersion::ZERO {
-                let (vb, ve) = self
+                let (val_begin, val_end) = self
                     .cluster
                     .layout
                     .value_version_range(&change.key, change.prev_commit);
-                tx.clear_range(&vb, &ve);
+                tx.clear_range(&val_begin, &val_end);
             }
             if change.op == OP_DELETE {
-                let (vb, ve) = self.cluster.layout.value_version_range(&change.key, commit);
-                tx.clear_range(&vb, &ve);
+                let (val_begin, val_end) =
+                    self.cluster.layout.value_version_range(&change.key, commit);
+                tx.clear_range(&val_begin, &val_end);
                 delete_candidates.insert(change.key, commit);
             } else {
                 delete_candidates.remove(&change.key);
@@ -198,19 +200,22 @@ impl Store {
 
         let doomed = stream::iter(delete_candidates)
             .map(|(key, delete_commit)| async move {
-                let l_key = self.cluster.layout.pack_latest_key(&key);
-                let Some(raw) = tx.get(&l_key, false).await? else {
+                let latest_key = self.cluster.layout.pack_latest_key(&key);
+                let Some(raw) = tx.get(&latest_key, false).await? else {
                     return Ok::<_, Error>(None);
                 };
                 let latest = LatestRecord::decode(&raw)?;
-                Ok((latest.is_tombstone() && latest.mod_commit == delete_commit).then_some(l_key))
+                Ok(
+                    (latest.is_tombstone() && latest.mod_commit == delete_commit)
+                        .then_some(latest_key),
+                )
             })
             .buffered(self.config.scan_concurrency)
             .try_collect::<Vec<_>>()
             .await?;
 
-        for l_key in doomed.into_iter().flatten() {
-            tx.clear(&l_key);
+        for latest_key in doomed.into_iter().flatten() {
+            tx.clear(&latest_key);
         }
 
         let next = if batch.more() {
@@ -232,7 +237,7 @@ impl Store {
             self.fence_leader(tx),
             read_meta(tx, &self.cluster.layout, Meta::CompactRevision, false),
         )?;
-        let current = self.cluster.codec.rv_upper(read_version);
+        let current = self.cluster.codec.max_revision(read_version);
         if revision > current {
             return Err(Error::FutureRevision);
         }

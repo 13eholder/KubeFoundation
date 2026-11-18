@@ -24,7 +24,8 @@ async fn compact_loop(store: &Store) -> Result<(), Error> {
         let compact = store.compact_revision().await?;
         record_compact_revisions(compact, last_reclaimed);
         if compact > last_reclaimed {
-            last_reclaimed = store.reclaim_compacted().await?;
+            store.reclaim_compacted(compact).await?;
+            last_reclaimed = compact;
             record_compact_revisions(compact, last_reclaimed);
             continue;
         }

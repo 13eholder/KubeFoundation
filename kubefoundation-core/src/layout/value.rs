@@ -33,13 +33,18 @@ impl Layout {
         &self,
         key: &[u8],
     ) -> Result<(Bytes, CommitVersion, i64), Error> {
-        let (k, versionstamp, chunk) = self
+        let (raw_key, versionstamp, chunk) = self
             .value
             .unpack::<(Vec<u8>, Versionstamp, i64)>(key)
-            .map_err(|_| Error::data_loss("unparsable value key", &[]))?;
-        let mut vs10 = [0u8; 10];
-        vs10.copy_from_slice(versionstamp.transaction_version());
-        Ok((Bytes::from(k), CommitVersion::from_vs10(&vs10), chunk))
+            .map_err(|_| Error::data_loss("unparsable value key", key))?;
+        if versionstamp.user_version() != VERSIONSTAMP_USER_VERSION {
+            return Err(Error::data_loss("bad value versionstamp", key));
+        }
+        let vs10 = versionstamp
+            .transaction_version()
+            .try_into()
+            .expect("versionstamp is 10 bytes");
+        Ok((Bytes::from(raw_key), CommitVersion::from_vs10(&vs10), chunk))
     }
 
     pub(crate) fn value_range(&self, key: &[u8]) -> (Vec<u8>, Vec<u8>) {
@@ -81,16 +86,20 @@ pub(crate) struct ValueHeader {
 
 impl ValueHeader {
     pub(crate) fn encode(&self) -> [u8; VALUE_HEADER_LEN] {
-        let mut b = [0u8; VALUE_HEADER_LEN];
-        bincode::serde::encode_into_slice(self, &mut b, VALUE_CODEC)
+        let mut buf = [0u8; VALUE_HEADER_LEN];
+        bincode::serde::encode_into_slice(self, &mut buf, VALUE_CODEC)
             .expect("value header fits VALUE_HEADER_LEN");
-        b
+        buf
     }
 
     pub(crate) fn decode(bytes: &[u8]) -> Result<Self, Error> {
-        bincode::serde::decode_from_slice(bytes, VALUE_CODEC)
-            .map(|(record, _)| record)
-            .map_err(|_| Error::data_loss("bad value header", &[]))
+        let (record, used): (Self, usize) =
+            bincode::serde::decode_from_slice(bytes, VALUE_CODEC)
+                .map_err(|_| Error::data_loss("bad value header", &[]))?;
+        if used != bytes.len() {
+            return Err(Error::data_loss("bad value header length", &[]));
+        }
+        Ok(record)
     }
 
     pub(crate) fn tombstone() -> Self {

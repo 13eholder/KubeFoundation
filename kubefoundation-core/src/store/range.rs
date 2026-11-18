@@ -17,23 +17,23 @@ async fn historical_visible_at(
     layout: &Layout,
     codec: RevisionCodec,
     key: &Bytes,
-    r: i64,
+    revision: i64,
 ) -> Result<Option<KeyValueMeta>, Error> {
     let (begin, _) = layout.value_range(key);
-    let (_, end) = layout.value_version_range(key, codec.versionstamp(r));
+    let (_, end) = layout.value_version_range(key, codec.versionstamp(revision));
 
     let selected = tx.get_key(&KeySelector::last_less_than(end), true).await?;
     if selected.as_ref() < begin.as_slice() {
         return Ok(None);
     }
 
-    let (_, cv, _) = layout.unpack_value_key(selected.as_ref())?;
+    let (_, commit, _) = layout.unpack_value_key(selected.as_ref())?;
     let raw = tx
-        .get(&layout.pack_value_key(key, cv, 0), true)
+        .get(&layout.pack_value_key(key, commit, 0), true)
         .await?
         .ok_or_else(|| Error::data_loss("missing chunk0", key))?;
 
-    Ok(ValueHeader::decode(&raw)?.view(cv, codec.to_revision(cv)))
+    Ok(ValueHeader::decode(&raw)?.view(commit, codec.to_revision(commit)))
 }
 
 async fn visible_at(
@@ -41,14 +41,14 @@ async fn visible_at(
     layout: &Layout,
     codec: RevisionCodec,
     key: &Bytes,
-    l: &LatestRecord,
-    r: i64,
+    latest: &LatestRecord,
+    revision: i64,
 ) -> Result<Option<KeyValueMeta>, Error> {
-    let l_rev = codec.to_revision(l.mod_commit);
-    if l_rev <= r {
-        Ok(l.view(l_rev))
+    let latest_rev = codec.to_revision(latest.mod_commit);
+    if latest_rev <= revision {
+        Ok(latest.view(latest_rev))
     } else {
-        historical_visible_at(tx, layout, codec, key, r).await
+        historical_visible_at(tx, layout, codec, key, revision).await
     }
 }
 
@@ -89,7 +89,7 @@ impl Store {
             kvs: vec![],
             more: false,
             count,
-            revision: self.cluster.codec.rv_upper(rv),
+            revision: self.cluster.codec.max_revision(rv),
         })
     }
 
@@ -151,7 +151,7 @@ impl Store {
         let (read_revision, header_revision) = match revisions {
             Some(fixed) => fixed,
             None => {
-                let current = self.cluster.codec.rv_upper(rv);
+                let current = self.cluster.codec.max_revision(rv);
                 let resolved = if query.revision > 0 {
                     if query.revision > current {
                         return Err(Error::FutureRevision);
@@ -166,6 +166,15 @@ impl Store {
         let compact = read_meta(tx, &self.cluster.layout, Meta::CompactRevision, true).await?;
         if read_revision < compact {
             return Err(Error::Compacted);
+        }
+        if bounds.0 >= bounds.1 {
+            return Ok(ScanPage {
+                read_revision,
+                header_revision,
+                values: Vec::new(),
+                count: 0,
+                next_cursor: None,
+            });
         }
 
         let batch = tx
@@ -184,13 +193,13 @@ impl Store {
                 let batch = &batch;
                 async move {
                     let key = self.cluster.layout.unpack_latest_key(batch[index].key())?;
-                    let l = LatestRecord::decode(batch[index].value())?;
+                    let latest = LatestRecord::decode(batch[index].value())?;
                     let visible = visible_at(
                         tx,
                         &self.cluster.layout,
                         self.cluster.codec,
                         &key,
-                        &l,
+                        &latest,
                         read_revision,
                     )
                     .await?;

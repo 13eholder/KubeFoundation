@@ -24,7 +24,7 @@ async fn reap_loop(store: &Store) -> Result<(), Error> {
         ticks.tick().await;
         receipts.step(store).await?;
         let cutoff = now_ms();
-        let page = store.expired_leases(cursor.as_deref(), cutoff).await?;
+        let page = store.scan_expired_leases(cursor.as_deref(), cutoff).await?;
         for (expire_at_ms, commit) in page.leases {
             store.reap_lease(expire_at_ms, commit, cutoff).await?;
         }

@@ -28,7 +28,10 @@ impl Store {
         self.cluster
             .db
             .read(TxOp::WatchHead, |tx| async move {
-                let current = self.cluster.codec.rv_upper(tx.get_read_version().await?);
+                let current = self
+                    .cluster
+                    .codec
+                    .max_revision(tx.get_read_version().await?);
                 let compact =
                     read_meta(&tx, &self.cluster.layout, Meta::CompactRevision, true).await?;
                 Ok((current, compact))
@@ -60,7 +63,10 @@ impl Store {
         filter: Option<&KeyFilter>,
         limit: WatchPageLimit,
     ) -> Result<WatchPage, Error> {
-        let current = self.cluster.codec.rv_upper(tx.get_read_version().await?);
+        let current = self
+            .cluster
+            .codec
+            .max_revision(tx.get_read_version().await?);
         let compact = read_meta(tx, &self.cluster.layout, Meta::CompactRevision, true).await?;
         let target = target.min(current);
         let mut page = WatchPage {
@@ -105,7 +111,7 @@ impl Store {
                 let frontier = if batch.more() {
                     self.cluster
                         .codec
-                        .to_revision(rows.last().expect("nonempty C page with more").0)
+                        .to_revision(rows.last().expect("nonempty change page with more").0)
                 } else {
                     target
                 };

@@ -4,14 +4,6 @@ mod lease;
 mod maintenance;
 mod watch;
 
-#[cfg(test)]
-#[path = "../tests/unit/error.rs"]
-mod error_tests;
-
-#[cfg(test)]
-#[path = "../tests/unit/service.rs"]
-mod service_tests;
-
 use error::{into_status, to_status};
 use kubefoundation_proto::etcdserverpb::ResponseHeader;
 use kubefoundation_proto::mvccpb;
@@ -30,11 +22,11 @@ pub(crate) struct HeaderCtx {
 }
 
 impl HeaderCtx {
-    pub(crate) fn new(cluster_id: u64, member_id: u64, raft_term: u64) -> Self {
+    pub(crate) fn new(cluster_id: u64, epoch: u64) -> Self {
         Self {
             cluster_id,
-            member_id,
-            raft_term,
+            member_id: epoch,
+            raft_term: epoch,
         }
     }
 
@@ -62,3 +54,11 @@ pub(super) fn into_proto_kv(kv: KeyValue) -> mvccpb::KeyValue {
         lease: kv.lease,
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/error.rs"]
+mod error_tests;
+
+#[cfg(test)]
+#[path = "../tests/unit/service.rs"]
+mod service_tests;

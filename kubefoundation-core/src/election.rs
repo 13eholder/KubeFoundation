@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 pub(crate) use campaign::campaign_until_leader;
-#[allow(unused_imports)]
+#[cfg(all(test, feature = "fdb-tests"))]
 pub(crate) use campaign::try_campaign;
 pub(crate) use renew::confirm_leader;
 use renew::renew_once;

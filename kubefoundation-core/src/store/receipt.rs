@@ -15,7 +15,10 @@ impl<'a> ReceiptWitness<'a> {
     pub(super) fn new(store: &'a Store, recovery_kind: RecoveryKind, seq: u64) -> Self {
         Self {
             store,
-            key: store.cluster.layout.pack_req_key(store.fence.epoch(), seq),
+            key: store
+                .cluster
+                .layout
+                .pack_receipt_key(store.fence.epoch(), seq),
             recovery_kind,
         }
     }
@@ -68,10 +71,10 @@ impl ReceiptGc {
     }
 
     pub(super) async fn step(&mut self, store: &Store) -> Result<(), Error> {
-        record_req_receipt_inflight(store.req_inflight());
-        let safe = store.req_safe_seq();
+        record_req_receipt_inflight(store.receipt_inflight());
+        let safe = store.receipt_safe_seq();
         if self.last_cleared != Some(safe) {
-            store.clear_req_receipts(safe).await?;
+            store.clear_receipts(safe).await?;
             self.last_cleared = Some(safe);
         }
         Ok(())
@@ -93,15 +96,15 @@ pub(super) async fn find_receipt_by_key(
 }
 
 impl Store {
-    pub(crate) async fn clear_req_receipts(&self, safe_seq: u64) -> Result<(), Error> {
+    pub(crate) async fn clear_receipts(&self, safe_seq: u64) -> Result<(), Error> {
         let (begin, end) = self
             .cluster
             .layout
-            .req_clear_range(self.fence.epoch(), safe_seq);
-        let mut w = self.cluster.db.write_tx(TxOp::ReceiptGc)?;
+            .receipt_clear_range(self.fence.epoch(), safe_seq);
+        let mut writer = self.cluster.db.write_tx(TxOp::ReceiptGc)?;
         loop {
             let res = {
-                let tx = w.tx();
+                let tx = writer.tx();
                 async {
                     self.fence_leader(tx).await?;
                     tx.clear_range(&begin, &end);
@@ -109,7 +112,7 @@ impl Store {
                 }
                 .await
             };
-            if let Some(()) = w.step(res).await? {
+            if let Some(()) = writer.step(res).await? {
                 return Ok(());
             }
         }

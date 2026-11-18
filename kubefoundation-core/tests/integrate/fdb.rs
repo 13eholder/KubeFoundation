@@ -1,6 +1,3 @@
-#[path = "watch.rs"]
-mod watch_tests;
-
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -19,6 +16,7 @@ use tokio::join;
 use tonic::{Code, Request};
 
 use super::compact::CompactWitness;
+use super::lease::ReapStep;
 use super::receipt::{ReceiptWitness, find_receipt_by_key};
 use super::seq::SeqGuard;
 use super::value::read_value;
@@ -27,14 +25,11 @@ use crate::command::{CasTxn, Compare, Mutation, RangeQuery, TxnOutcome};
 use crate::config::{ElectionConfig, FdbConfig, StoreConfig, WatchConfig};
 use crate::error::NOT_COMMITTED;
 use crate::fdb::{CommitResolution, Fdb, RangeOption, StreamingMode, Tx};
-use crate::layout::lease::LEASE_KEY_RECORD;
-use crate::layout::meta::{
-    LEADER_EPOCH_RECORD_LEN, LEADER_HEARTBEAT_RECORD_LEN, LEADER_STATE_ACTIVE, LEADER_STATE_VACANT,
-    LeaderEpochRecord, LeaderHeartbeatRecord,
-};
-use crate::layout::value::VALUE_HEADER_LEN;
 use crate::layout::{
-    CHUNK_SIZE, ChangeRecord, Layout, LeaseRecord, Meta, OP_DELETE, OP_PUT, decode_i64, encode_u64,
+    CHUNK_SIZE, ChangeRecord, LEADER_EPOCH_RECORD_LEN, LEADER_HEARTBEAT_RECORD_LEN,
+    LEADER_STATE_ACTIVE, LEADER_STATE_VACANT, LEASE_KEY_RECORD, Layout, LeaderEpochRecord,
+    LeaderHeartbeatRecord, LeaseRecord, Meta, OP_DELETE, OP_PUT, VALUE_HEADER_LEN, decode_i64,
+    encode_u64,
 };
 use crate::metrics::{RecoveryKind, TxOp};
 use crate::rev::CommitVersion;
@@ -1135,7 +1130,7 @@ async fn test_fdb_read_error() {
 }
 
 async fn prepare_pending<'a>(store: &'a Store, request: &CasTxn) -> (Tx, SeqGuard<'a>, TxnOutcome) {
-    let guard = store.req_seq.acquire();
+    let guard = store.receipt_seq.acquire();
     let witness = ReceiptWitness::new(store, RecoveryKind::Cas, guard.seq());
     let tx = store.cluster.db.tx(TxOp::TxnCas).unwrap();
     let (result, wrote) = store.prepare_cas(&tx, request, &witness).await.unwrap();
@@ -1221,7 +1216,7 @@ async fn test_pending_history() {
         .await,
         Some(commit)
     );
-    let unused = store.req_seq.acquire();
+    let unused = store.receipt_seq.acquire();
     assert_eq!(
         resolve_receipt(
             &store,
@@ -1446,7 +1441,7 @@ async fn test_lease_grant() {
     let cluster_id = random_cluster();
     let store = Arc::new(shared_store(cluster_id).await);
     let epoch = store.fence.epoch();
-    let service = LeaseService::new(Arc::clone(&store), HeaderCtx::new(cluster_id, epoch, epoch));
+    let service = LeaseService::new(Arc::clone(&store), HeaderCtx::new(cluster_id, epoch));
     let response = service
         .lease_grant(Request::new(LeaseGrantRequest { ttl: -1, id: 0 }))
         .await
@@ -1475,7 +1470,7 @@ async fn test_lease_grant() {
     );
     assert!(
         store
-            .expired_leases(None, record.expire_at_ms - 1)
+            .scan_expired_leases(None, record.expire_at_ms - 1)
             .await
             .unwrap()
             .leases
@@ -1483,7 +1478,7 @@ async fn test_lease_grant() {
     );
     assert_eq!(
         store
-            .expired_leases(None, record.expire_at_ms)
+            .scan_expired_leases(None, record.expire_at_ms)
             .await
             .unwrap()
             .leases,
@@ -1613,11 +1608,12 @@ async fn test_lease_expiry_conflicts() {
     let (old_put, _old_guard, _) =
         prepare_pending(&store, &leased_put(a, b"late", ra.revision, id)).await;
     let marker = store.cluster.db.tx(TxOp::TxnCas).unwrap();
-    assert!(
-        !store
+    assert_eq!(
+        store
             .prepare_reap(&marker, record.expire_at_ms, commit, cutoff)
             .await
-            .unwrap()
+            .unwrap(),
+        ReapStep::Continue
     );
     marker.commit().await.unwrap();
     assert_eq!(old_put.commit().await.unwrap_err().code(), NOT_COMMITTED);
@@ -1626,11 +1622,12 @@ async fn test_lease_expiry_conflicts() {
         Err(Error::LeaseNotFound)
     ));
     let old_delete = store.cluster.db.tx(TxOp::TxnCas).unwrap();
-    assert!(
-        !store
+    assert_eq!(
+        store
             .prepare_reap(&old_delete, record.expire_at_ms, commit, cutoff)
             .await
-            .unwrap()
+            .unwrap(),
+        ReapStep::Deleted
     );
     store
         .cas_txn(leased_put(a, b"new-a", ra.revision, replacement))
@@ -1638,11 +1635,12 @@ async fn test_lease_expiry_conflicts() {
         .unwrap();
     assert_eq!(old_delete.commit().await.unwrap_err().code(), NOT_COMMITTED);
     let old_delete = store.cluster.db.tx(TxOp::TxnCas).unwrap();
-    assert!(
-        !store
+    assert_eq!(
+        store
             .prepare_reap(&old_delete, record.expire_at_ms, commit, cutoff)
             .await
-            .unwrap()
+            .unwrap(),
+        ReapStep::Deleted
     );
     store.cas_txn(delete_txn(b, rb.revision)).await.unwrap();
     store.cas_txn(put_txn(b, b"reborn", 0)).await.unwrap();
@@ -1780,7 +1778,7 @@ async fn test_lessor_shared_lease() {
     assert_eq!(store.range(pods_query(true, 1)).await.unwrap().count, 0);
     assert!(
         store
-            .expired_leases(None, now_ms())
+            .scan_expired_leases(None, now_ms())
             .await
             .unwrap()
             .leases
@@ -1856,7 +1854,7 @@ async fn test_lessor_shared_lease() {
 }
 
 async fn prepare_pending_grant<'a>(store: &'a Store, ttl: i64) -> (Tx, SeqGuard<'a>, i64) {
-    let guard = store.req_seq.acquire();
+    let guard = store.receipt_seq.acquire();
     let witness = ReceiptWitness::new(store, RecoveryKind::Grant, guard.seq());
     let tx = store.cluster.db.tx(TxOp::TxnCas).unwrap();
     let ttl = store.prepare_grant(&tx, ttl, &witness).await.unwrap();
@@ -1903,7 +1901,7 @@ async fn test_pending_lease_grant() {
                 &store
                     .cluster
                     .layout
-                    .pack_req_key(store.fence.epoch(), guard.seq()),
+                    .pack_receipt_key(store.fence.epoch(), guard.seq()),
                 true,
             )
             .await
@@ -2031,7 +2029,7 @@ async fn test_pending_lease_fence_conflict() {
     let fence = store
         .cluster
         .layout
-        .pack_req_key(store.fence.epoch(), guard.seq());
+        .pack_receipt_key(store.fence.epoch(), guard.seq());
     assert_eq!(find_receipt_by_key(&probe, &fence).await.unwrap(), None);
     let stamp = old.get_versionstamp();
     old.commit().await.unwrap();
@@ -2080,8 +2078,8 @@ async fn test_req_receipt_reclaim() {
         .unwrap();
 
     async fn receipt_count(store: &Store, member_id: u64) -> usize {
-        let (_, begin) = store.cluster.layout.req_clear_range(member_id, 0);
-        let (_, end) = store.cluster.layout.req_clear_range(member_id + 1, 0);
+        let (_, begin) = store.cluster.layout.receipt_clear_range(member_id, 0);
+        let (_, end) = store.cluster.layout.receipt_clear_range(member_id + 1, 0);
         store
             .cluster
             .db
@@ -2098,18 +2096,18 @@ async fn test_req_receipt_reclaim() {
     }
 
     assert_eq!(receipt_count(&store1, 1).await, 4);
-    assert_eq!(store1.req_safe_seq(), 0);
-    store1.clear_req_receipts(0).await.unwrap();
+    assert_eq!(store1.receipt_safe_seq(), 0);
+    store1.clear_receipts(0).await.unwrap();
     assert_eq!(receipt_count(&store1, 1).await, 4);
 
     drop(inflight_grant_guard);
-    assert_eq!(store1.req_safe_seq(), 1);
-    store1.clear_req_receipts(1).await.unwrap();
+    assert_eq!(store1.receipt_safe_seq(), 1);
+    store1.clear_receipts(1).await.unwrap();
     assert_eq!(receipt_count(&store1, 1).await, 3);
 
     drop(inflight_cas_guard);
-    assert_eq!(store1.req_safe_seq(), 4);
-    store1.clear_req_receipts(4).await.unwrap();
+    assert_eq!(store1.receipt_safe_seq(), 4);
+    store1.clear_receipts(4).await.unwrap();
     assert_eq!(receipt_count(&store1, 1).await, 0);
 
     let (orphan_cas_tx, orphan_cas_guard, _) =
@@ -3096,7 +3094,7 @@ async fn test_leader_fencing() {
     let err = old_store.compact(written.revision, true).await.unwrap_err();
     assert!(matches!(err, Error::LeadershipLost));
 
-    let err = old_store.clear_req_receipts(0).await.unwrap_err();
+    let err = old_store.clear_receipts(0).await.unwrap_err();
     assert!(matches!(err, Error::LeadershipLost));
 
     assert_eq!(
@@ -3160,3 +3158,6 @@ async fn test_raft_term_tracks_epoch() {
     assert_eq!(status.header.unwrap().raft_term, 2);
     b2.shutdown().await.unwrap();
 }
+
+#[path = "watch.rs"]
+mod watch_tests;

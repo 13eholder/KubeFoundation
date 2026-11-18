@@ -10,14 +10,6 @@ mod txn;
 mod value;
 mod watch;
 
-#[cfg(test)]
-#[path = "../tests/unit/range.rs"]
-mod range_tests;
-
-#[cfg(all(test, feature = "fdb-tests"))]
-#[path = "../tests/integrate/fdb.rs"]
-mod fdb_tests;
-
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -66,7 +58,7 @@ impl StorageStatus {
                         tx.get_read_version(),
                         tx.get_estimated_range_size_bytes(begin, end),
                     )?;
-                    Ok((codec.rv_upper(rv), size))
+                    Ok((codec.max_revision(rv), size))
                 }
             })
             .await?;
@@ -81,7 +73,7 @@ pub(crate) struct Store {
     config: StoreConfig,
     changes: Notify,
     compacted: Notify,
-    req_seq: SeqTracker,
+    receipt_seq: SeqTracker,
 }
 
 impl Store {
@@ -96,7 +88,7 @@ impl Store {
             config,
             changes: Notify::new(),
             compacted: Notify::new(),
-            req_seq: SeqTracker::new(),
+            receipt_seq: SeqTracker::new(),
         }
     }
 
@@ -116,12 +108,12 @@ impl Store {
         Duration::from_millis(self.config.reap_interval_ms)
     }
 
-    pub(crate) fn req_safe_seq(&self) -> u64 {
-        self.req_seq.safe_seq()
+    pub(crate) fn receipt_safe_seq(&self) -> u64 {
+        self.receipt_seq.safe_seq()
     }
 
-    pub(crate) fn req_inflight(&self) -> usize {
-        self.req_seq.inflight_len()
+    pub(crate) fn receipt_inflight(&self) -> usize {
+        self.receipt_seq.inflight_len()
     }
 
     pub(crate) fn notify_changes(&self) {
@@ -140,3 +132,11 @@ async fn read_meta(tx: &Tx, layout: &Layout, name: Meta, snapshot: bool) -> Resu
         .ok_or_else(|| Error::data_loss(&format!("missing {}", name.name()), b""))?;
     decode_i64(&raw)
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/range.rs"]
+mod range_tests;
+
+#[cfg(all(test, feature = "fdb-tests"))]
+#[path = "../tests/integrate/fdb.rs"]
+mod fdb_tests;

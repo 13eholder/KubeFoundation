@@ -21,7 +21,7 @@ impl CommitVersion {
         &self.0
     }
 
-    pub(crate) fn cv(&self) -> i64 {
+    pub(crate) fn commit_version(&self) -> i64 {
         i64::from_be_bytes(self.0[..8].try_into().expect("commit version is 8 bytes"))
     }
 
@@ -43,26 +43,23 @@ impl RevisionCodec {
         Self { base }
     }
 
-    fn shift(&self, cv: i64, low: u16) -> i64 {
-        (cv - self.base) << 16 | low as i64
+    fn shift(&self, commit_version: i64, low: u16) -> i64 {
+        (commit_version - self.base) << 16 | low as i64
     }
 
-    pub(crate) fn to_revision(self, cv: CommitVersion) -> i64 {
-        self.shift(cv.cv(), cv.batch())
+    pub(crate) fn to_revision(self, commit: CommitVersion) -> i64 {
+        self.shift(commit.commit_version(), commit.batch())
     }
 
     pub(crate) fn versionstamp(&self, revision: i64) -> CommitVersion {
-        let cv = self.base + (revision >> 16);
+        let commit_version = self.base + (revision >> 16);
         let mut vs = [0u8; COMMIT_VERSION_LEN];
-        vs[..8].copy_from_slice(&cv.to_be_bytes());
+        vs[..8].copy_from_slice(&commit_version.to_be_bytes());
         vs[8..].copy_from_slice(&(revision as u16).to_be_bytes());
         CommitVersion::from_vs10(&vs)
     }
 
-    pub(crate) fn rv_upper(&self, rv: i64) -> i64 {
-        if rv == self.base {
-            return 0xFFFF;
-        }
-        self.shift(rv, 0xFFFF)
+    pub(crate) fn max_revision(&self, read_version: i64) -> i64 {
+        self.shift(read_version, 0xFFFF)
     }
 }

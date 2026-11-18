@@ -1,6 +1,6 @@
 use crate::Error;
 use crate::fdb::{Fdb, WriteStep, not_committed_error};
-use crate::layout::{Layout, Meta, SCHEMA_VERSION, decode_i64, encode_i64, encode_u64};
+use crate::layout::{Layout, Meta, SCHEMA_VERSION, decode_i64, decode_u64, encode_i64, encode_u64};
 use crate::metrics::TxOp;
 use crate::rev::RevisionCodec;
 
@@ -35,9 +35,9 @@ impl ClusterDb {
 }
 
 pub(crate) async fn ensure_cluster_meta(db: &Fdb, layout: &Layout) -> Result<i64, Error> {
-    let mut w = db.write_tx(TxOp::ElectionMeta)?;
+    let mut writer = db.write_tx(TxOp::ClusterMeta)?;
     let existing = loop {
-        let tx = w.tx();
+        let tx = writer.tx();
         let res = match tx.get(&layout.pack_meta_key(Meta::Base), false).await {
             Ok(None) => match tx.get_read_version().await {
                 Ok(base) => {
@@ -52,8 +52,8 @@ pub(crate) async fn ensure_cluster_meta(db: &Fdb, layout: &Layout) -> Result<i64
                 Err(err) => Err(Error::from(err)),
             },
             Ok(Some(base)) => match tx.get(&layout.pack_meta_key(Meta::Schema), false).await {
-                Ok(Some(schema_raw)) => match decode_i64(&schema_raw) {
-                    Ok(schema) if schema == SCHEMA_VERSION as i64 => {
+                Ok(Some(schema_raw)) => match decode_u64(&schema_raw) {
+                    Ok(schema) if schema == SCHEMA_VERSION => {
                         decode_i64(&base).map(|b| WriteStep::Done(Some(b)))
                     }
                     Ok(schema) => {
@@ -71,7 +71,7 @@ pub(crate) async fn ensure_cluster_meta(db: &Fdb, layout: &Layout) -> Result<i64
             },
             Err(err) => Err(Error::from(err)),
         };
-        if let Some(done) = w.step(res).await? {
+        if let Some(done) = writer.step(res).await? {
             break done;
         }
     };
@@ -79,7 +79,7 @@ pub(crate) async fn ensure_cluster_meta(db: &Fdb, layout: &Layout) -> Result<i64
         Some(base) => Ok(base),
         None => {
             let base = db
-                .read(TxOp::ElectionMeta, |tx| async move {
+                .read(TxOp::ClusterMeta, |tx| async move {
                     let raw = tx
                         .get(&layout.pack_meta_key(Meta::Base), false)
                         .await?
