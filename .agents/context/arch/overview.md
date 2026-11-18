@@ -28,10 +28,10 @@
 
 ### 3.1 Revision 编解码（[rev.rs](../../../kubefoundation-core/src/rev.rs)）
 
-- FDB 10 字节 `CommitVersion` 由 8 字节大端 `commit_version`（`cv`）与 2 字节大端批内序号 `batch` 组成。
+- FDB 10 字节 `CommitVersion` 由 8 字节大端 `commit_version` 与 2 字节大端批内序号 `batch` 组成。
 - 集群首次启动时将 FDB `get_read_version()` 持久化为 `Meta::Base`，之后所有 `revision` 与 `CommitVersion` 按以下公式双向映射：
-  - `revision = (cv - base) << 16 | batch`
-  - `rv_upper(rv) = (rv - base) << 16 | 0xFFFF`（当 `rv == base` 时为 `0xFFFF`）
+  - `revision = (commit_version - base) << 16 | batch`
+  - `max_revision(rv) = (rv - base) << 16 | 0xFFFF`
 - 效果：集群首次启动时 `revision` 从低位开始单调增长，且全局无需独立自增发号 key 即可获得严格单调有序的全局 revision（同时用于 KV revision 与 `LeaseGrant` ID）。
 
 ### 3.2 FDB 子空间布局（[layout.rs](../../../kubefoundation-core/src/layout.rs) 与 `layout/*.rs`）
@@ -43,10 +43,10 @@
 | `SUB_LATEST`  | `1` | `(key,)`                         | `LatestRecord`（41B 定长 `bincode`，内嵌 `mod_commit` Versionstamp 占位并由 FDB 原子回填与 `ValueHeader`），记录最新状态与墓碑标记 |
 | `SUB_VALUE`   | `2` | `(key, Versionstamp, chunk_idx)` | `chunk_idx = 0` 存 `ValueHeader`（31B 定长 `bincode`，无 payload）；`chunk_idx >= 1` 存每块最多 `CHUNK_SIZE = 1024` 字节的切片   |
 | `SUB_CHANGE`  | `3` | `(bucket, Versionstamp)`         | 按 `fnv1a32(key) % 128` 分桶记录 `ChangeRecord`（`op`、`prev_tombstone`、`prev_commit`、`key`），支撑 Watch 扫描与增量物理压缩   |
-| `SUB_COUNTER` | `4` | `(4, prefix)`                    | 仅针对 `/registry/<prefix>/...` 键使用 FDB `MutationType::Add` 原子维护层级计数，支撑无过滤当前态 `count_only` O(1) 读取         |
+| `SUB_COUNTER` | `4` | `(prefix,)`                      | 仅针对 `/registry/<prefix>/...` 键使用 FDB `MutationType::Add` 原子维护层级计数，支撑无过滤当前态 `count_only` O(1) 读取         |
 | `SUB_META`    | `5` | `(name,)`                        | `schema`、`base`、`compact_revision`、`leader_epoch`（33B）、`leader_heartbeat`（16B）                                           |
 | `SUB_LEASE`   | `6` | `(kind, ...)`                    | `1`: 租约记录 `LeaseRecord`（9B）；`2`: `(expire_at_ms, vs)` 过期索引；`3`: `(vs, key)` 绑定键集合                               |
-| `SUB_REQ`     | `7` | `(epoch, seq)`                   | 存 10B `CommitVersion` 凭证，用于 `maybe_committed` 恢复并由 `lessor` 周期清理                                                   |
+| `SUB_RECEIPT` | `7` | `(epoch, seq)`                   | 存 10B `CommitVersion` 凭证，用于 `maybe_committed` 恢复并由 `lessor` 周期清理                                                   |
 
 ## 4. 关键设计取舍与已知缺口
 

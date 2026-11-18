@@ -59,7 +59,7 @@ kubefoundation (bin)
 ### 3.2 线性一致写路径（CAS Txn & Lease Grant）
 
 1. `KvService::txn` / `LeaseService::lease_grant` 经 `to_cas` 与参数校验进入 `Store::cas_txn` / `Store::grant_lease`。
-2. `Store` 从单一 `SeqTracker` 获取单调请求序号 `seq`，通过 `WriteTx::step_idempotent` 驱动 `prepare_*`：
+2. `Store` 从单一 `SeqTracker` 获取单调请求序号 `seq`，通过 `WriteTx::step_witnessed` 驱动 `prepare_*`：
    - 并发读取 `get_read_version`、`fence_leader`（经 `LeaderFence::check` 校验 FDB 中 `LeaderEpoch` 仍为当前 `epoch` + `owner` + `ACTIVE`）及目标状态。
    - 调用 `prepare_receipt` 为 `(epoch, seq)` 写入带 read conflict range 的版本戳凭证（`SetVersionstampedValue`）。
    - 通过 `SetVersionstampedKey` / `SetVersionstampedValue` 原子写入 `LatestRecord`（内嵌 `ValueHeader`）、`ValueHeader`（chunk 0）+ 分块 payload（`CHUNK_SIZE = 1024`）、分桶 `ChangeRecord`（`CHANGE_BUCKETS = 128`）以及 `Add` 原子递增 `/registry/` 前缀计数器。

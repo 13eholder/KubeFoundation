@@ -31,14 +31,14 @@
 | 路径                   | 入口                                                                                                     | 预处理 / 读取错误                                                                                                   | 提交错误                                                                                                                                                                                                |
 | ---------------------- | -------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | 只读事务               | `Fdb::read`（[fdb.rs](../../../kubefoundation-core/src/fdb.rs)）                                         | `e.is_retryable()` 且 `attempts < MAX_ATTEMPTS` 时重建事务重试                                                      | 无提交                                                                                                                                                                                                  |
-| 幂等可重放写           | `election::ensure_cluster_meta` / `renew_once` / `step_down`、`Store::clear_req_receipts` / `reap_lease` | `retry_write`：仅对 `Error::Fdb(e)` 且 `e.is_retryable()` 调用 `tx.on_error(e)`，第 6 次仍失败返回 `Error::Timeout` | `retry_commit`：仅对 `error.is_retryable()` 调用 `error.on_error()`                                                                                                                                     |
+| 幂等可重放写           | `cluster_meta::ensure_cluster_meta` / `election::{renew_once, step_down}`、`Store::clear_receipts` / `reap_lease` | `retry_write`：仅对 `Error::Fdb(e)` 且 `e.is_retryable()` 调用 `tx.on_error(e)`，第 6 次仍失败返回 `Error::Timeout` | `retry_commit`：仅对 `error.is_retryable()` 调用 `error.on_error()`                                                                                                                                     |
 | 非幂等写（禁止盲重放） | `Store::cas_txn`、`Store::grant_lease`、`Store::compact`、`election::try_campaign`                       | `retry_write` 同上                                                                                                  | `is_retryable_not_committed()` 走 `retry_commit`；`is_maybe_committed()`（或已提交但 `get_versionstamp()` 失败）**禁止重放业务写**，必须转入 `resolve_receipt` / `resolve_compact` / `resolve_campaign` |
 
 ### 2.3 未知提交收敛（[store.rs](../../../kubefoundation-core/src/store.rs)）
 
-- 在写入端，`prepare_receipt` 对 `SUB_REQ` 凭证 key 施加 `ConflictRangeType::Read` 并原子写入版本戳（`SetVersionstampedValue`）。
+- 在写入端，`prepare_receipt` 对 `SUB_RECEIPT` 凭证 key 施加 `ConflictRangeType::Read` 并原子写入版本戳（`SetVersionstampedValue`）。
 - 在恢复端，`resolve_receipt` 先以普通读查询凭证 key；未命中时先 `fence_leader`，再对该凭证 key 施加 `ConflictRangeType::Write` 并提交空屏障事务阻断在途旧事务提交，仅当空屏障提交成功且仍未查到凭证时才允许进入下一轮重试。
-- `lessor` 清理 `SUB_REQ` 凭证时必须读取 `SeqTracker::safe_seq()`（当前活跃在途事务的最小序号），禁止提前回收仍在途或未决请求的凭证。
+- `lessor` 清理 `SUB_RECEIPT` 凭证时必须读取 `SeqTracker::safe_seq()`（当前活跃在途事务的最小序号），禁止提前回收仍在途或未决请求的凭证。
 
 ### 2.4 选主与自围栏错误传播
 
