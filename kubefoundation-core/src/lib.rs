@@ -9,16 +9,18 @@ mod error;
 mod fdb;
 mod layout;
 mod lessor;
+mod metrics;
 mod rev;
 mod service;
 mod store;
 mod watcher;
 
-pub use backend::{Backend, ClusterSession};
+pub use backend::{AdminProbe, Backend, ClusterSession};
 use bytes::Bytes;
 pub use command::{CasTxn, Compare, Mutation, RangeQuery};
 pub use config::{Config, ElectionConfig, FdbConfig, ServerConfig, StoreConfig, WatchConfig};
 pub use error::Error;
+pub use metrics::register_metric_descriptions;
 pub use service::{KvService, LeaseService, MaintenanceService, WatchService, to_cas, to_query};
 pub use store::fast_path_counter;
 

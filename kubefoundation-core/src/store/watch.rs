@@ -1,12 +1,12 @@
 use bytes::Bytes;
-use foundationdb::options::StreamingMode;
-use foundationdb::{RangeOption, Transaction};
 use futures::{StreamExt, TryStreamExt, stream};
 
 use super::{Store, read_meta, read_value};
 use crate::Error;
 use crate::command::{Event, EventType, KeyValue};
+use crate::fdb::{RangeOption, StreamingMode, Tx};
 use crate::layout::{CHANGE_BUCKETS, ChangeRecord, Meta, OP_PUT, ValueHeader, change_bucket};
+use crate::metrics::TxOp;
 use crate::rev::CommitVersion;
 
 #[derive(Debug)]
@@ -29,14 +29,12 @@ pub(crate) fn matches_key(key: &[u8], start: &[u8], end: &[u8]) -> bool {
 impl Store {
     pub(crate) async fn watch_head(&self) -> Result<(i64, i64), Error> {
         self.db
-            .read(|tx| async move {
+            .read(TxOp::WatchHead, |tx| async move {
                 let current = self.codec.rv_upper(tx.get_read_version().await?);
-                match read_meta(&tx, &self.layout, Meta::CompactRevision, true).await {
-                    Err(Error::Fdb(error)) => Err(error),
-                    result => Ok(result.map(|compact| (current, compact))),
-                }
+                let compact = read_meta(&tx, &self.layout, Meta::CompactRevision, true).await?;
+                Ok((current, compact))
             })
-            .await?
+            .await
     }
 
     pub(crate) async fn watch_page(
@@ -46,18 +44,15 @@ impl Store {
         filter: Option<(&[u8], &[u8])>,
     ) -> Result<WatchPage, Error> {
         self.db
-            .read(|tx| async move {
-                match self.read_watch_page(&tx, start, target, filter).await {
-                    Err(Error::Fdb(error)) => Err(error),
-                    result => Ok(result),
-                }
+            .read(TxOp::WatchPage, |tx| async move {
+                self.read_watch_page(&tx, start, target, filter).await
             })
-            .await?
+            .await
     }
 
     async fn read_watch_page(
         &self,
-        tx: &Transaction,
+        tx: &Tx,
         start: i64,
         target: i64,
         filter: Option<(&[u8], &[u8])>,
@@ -153,7 +148,7 @@ impl Store {
 
     async fn read_watch_event(
         &self,
-        tx: &Transaction,
+        tx: &Tx,
         commit: CommitVersion,
         change: ChangeRecord,
     ) -> Result<Event, Error> {
@@ -192,7 +187,7 @@ impl Store {
 
     async fn read_watch_value(
         &self,
-        tx: &Transaction,
+        tx: &Tx,
         key: &Bytes,
         commit: CommitVersion,
     ) -> Result<KeyValue, Error> {

@@ -1,12 +1,16 @@
 use bytes::Bytes;
-use foundationdb::Transaction;
-use foundationdb::options::MutationType;
 
-use super::{CommitState, PendingCommit, Store, read_value, retry_commit, retry_write};
+use super::{
+    CommitState, PendingCommit, ReceiptOutcome, Store, read_value, retry_commit, retry_write,
+};
 use crate::command::{KeyValue, TxnOutcome};
+use crate::fdb::{MutationType, Tx};
 use crate::layout::{
     CHUNK_SIZE, ChangeRecord, LatestRecord, OP_DELETE, OP_PUT, REQUEST_KIND_CAS, ValueHeader,
     change_bucket, counter_prefix_parent, encode_i64,
+};
+use crate::metrics::{
+    RecoveryKind, RetryReason, TxOp, record_commit_unknown, record_revision_current,
 };
 use crate::rev::CommitVersion;
 use crate::{CasTxn, Compare, Error, Mutation};
@@ -15,17 +19,19 @@ impl Store {
     pub(crate) async fn cas_txn(&self, txn: CasTxn) -> Result<TxnOutcome, Error> {
         let guard = self.cas_seq.acquire();
         let max_attempts = self.db.max_attempts();
-        let mut tx = self.db.transaction()?;
+        let mut tx = self.db.tx(TxOp::TxnCas)?;
 
         for attempt in 1..=max_attempts {
             let (result, wrote) = match self.prepare_cas(&tx, &txn, guard.seq()).await {
                 Ok(prepared) => prepared,
                 Err(error) => {
-                    tx = retry_write(tx, error, attempt, max_attempts).await?;
+                    tx = retry_write(tx, error, attempt, max_attempts, RetryReason::Retryable)
+                        .await?;
                     continue;
                 }
             };
             if !wrote {
+                tx.ok();
                 return Ok(result);
             }
 
@@ -44,9 +50,11 @@ impl Store {
                             .expect("committed versionstamp must contain 10 bytes");
                         pending.result.revision =
                             self.codec.to_revision(CommitVersion::from_vs10(vs10));
+                        record_revision_current(pending.result.revision);
                         self.changes.notify_one();
                         return Ok(pending.result);
                     }
+                    record_commit_unknown(RecoveryKind::Cas);
                     tx = committed.reset();
                 }
                 Err(error) if error.is_retryable_not_committed() => {
@@ -54,36 +62,44 @@ impl Store {
                     continue;
                 }
                 Err(error) if error.is_maybe_committed() => {
+                    record_commit_unknown(RecoveryKind::Cas);
                     tx = error.on_error().await?;
                 }
-                Err(error) => return Err((*error).into()),
+                Err(error) => return Err(error.into_error()),
             }
 
-            if let Some(commit) = self
+            match self
                 .resolve_receipt(
                     tx,
                     REQUEST_KIND_CAS,
+                    RecoveryKind::Cas,
                     guard.seq(),
                     pending.state,
                     "committed request missing from req receipts",
                 )
                 .await?
             {
-                pending.result.revision = self.codec.to_revision(commit);
-                self.changes.notify_one();
-                return Ok(pending.result);
+                ReceiptOutcome::Committed(commit) => {
+                    pending.result.revision = self.codec.to_revision(commit);
+                    record_revision_current(pending.result.revision);
+                    self.changes.notify_one();
+                    return Ok(pending.result);
+                }
+                ReceiptOutcome::Aborted(committed) => {
+                    if attempt == max_attempts {
+                        committed.timeout();
+                        return Err(Error::Timeout);
+                    }
+                    tx = self.db.reopen_committed(committed)?;
+                }
             }
-            if attempt == max_attempts {
-                return Err(Error::Timeout);
-            }
-            tx = self.db.transaction()?;
         }
         unreachable!()
     }
 
     pub(super) async fn prepare_cas(
         &self,
-        tx: &Transaction,
+        tx: &Tx,
         txn: &CasTxn,
         seq: u64,
     ) -> Result<(TxnOutcome, bool), Error> {
@@ -163,7 +179,7 @@ impl Store {
 
     fn write_put(
         &self,
-        tx: &Transaction,
+        tx: &Tx,
         key: &Bytes,
         value: &Bytes,
         lease: i64,
@@ -241,7 +257,7 @@ impl Store {
 
     pub(super) fn write_delete(
         &self,
-        tx: &Transaction,
+        tx: &Tx,
         key: &Bytes,
         old: &LatestRecord,
     ) -> Result<(), Error> {
@@ -275,7 +291,7 @@ impl Store {
 
     fn write_records(
         &self,
-        tx: &Transaction,
+        tx: &Tx,
         key: &[u8],
         record: &LatestRecord,
         change: &ChangeRecord,
@@ -293,7 +309,7 @@ impl Store {
         Ok(())
     }
 
-    fn write_chunks(&self, tx: &Transaction, key: &[u8], value: &[u8], header: &ValueHeader) {
+    fn write_chunks(&self, tx: &Tx, key: &[u8], value: &[u8], header: &ValueHeader) {
         let param = self.layout.pack_value_versionstamped_key(key, 0);
         tx.atomic_op(&param, &header.encode(), MutationType::SetVersionstampedKey);
         for chunk in 0..value.len().div_ceil(CHUNK_SIZE) {
@@ -310,7 +326,7 @@ impl Store {
         }
     }
 
-    fn counter_add(&self, tx: &Transaction, key: &[u8], delta: i64) -> Result<(), Error> {
+    fn counter_add(&self, tx: &Tx, key: &[u8], delta: i64) -> Result<(), Error> {
         let Some(parent) = counter_prefix_parent(key) else {
             return Ok(());
         };

@@ -10,6 +10,9 @@ use tonic::Status;
 use crate::Error;
 use crate::command::{Event, KeyValue, WatchCreateRequest};
 use crate::config::WatchConfig;
+use crate::metrics::{
+    record_watch_events_sent, record_watch_session_killed, record_watch_snapshot,
+};
 use crate::store::{Store, WatchPage, matches_key};
 
 pub(crate) enum StreamMsg {
@@ -209,7 +212,42 @@ impl Watcher {
                 next = page.revision + 1;
                 self.publish(page);
             }
+            self.record_snapshot();
         }
+    }
+
+    fn record_snapshot(&self) {
+        let (sessions, syncing, synced, cache_bytes, cache_entries, head, compacted) = {
+            let inner = self.inner.lock().expect("watcher lock poisoned");
+            let mut syncing = 0;
+            let mut synced = 0;
+            for entry in inner.sessions.values() {
+                for handle in entry.handles.values() {
+                    match handle {
+                        Handle::Syncing(_) => syncing += 1,
+                        Handle::Synced(_) => synced += 1,
+                    }
+                }
+            }
+            (
+                inner.sessions.len(),
+                syncing,
+                synced,
+                inner.cache.bytes,
+                inner.cache.entries.len(),
+                inner.cache.head,
+                inner.cache.compacted,
+            )
+        };
+        record_watch_snapshot(
+            sessions,
+            syncing,
+            synced,
+            cache_bytes,
+            cache_entries,
+            head,
+            compacted,
+        );
     }
 
     fn publish(&self, page: WatchPage) {
@@ -304,7 +342,7 @@ fn remove_session(inner: &mut Inner, id: u64) {
     }
 }
 
-fn kill_session(inner: &mut Inner, id: u64, status: Status) {
+fn kill_session(inner: &mut Inner, id: u64, status: Status, reason: &'static str) {
     if let Some(entry) = inner.sessions.remove(&id) {
         if let Some(forwarder) = entry.forwarder {
             forwarder.abort();
@@ -315,6 +353,7 @@ fn kill_session(inner: &mut Inner, id: u64, status: Status) {
             }
         }
         *entry.killed.lock().expect("watcher lock poisoned") = Some(status);
+        record_watch_session_killed(reason);
     }
 }
 
@@ -424,32 +463,36 @@ async fn forward(watcher: Arc<Watcher>, sid: u64, tx: mpsc::Sender<StreamMsg>) {
             out
         };
         for msg in out.drain(..) {
-            let msg = match msg {
-                Out::Msg(msg) => msg,
+            let (sent_events, msg) = match msg {
+                Out::Msg(msg) => (0, msg),
                 Out::Events {
                     id,
                     revision,
                     matched,
-                } => StreamMsg::Event {
-                    id,
-                    revision,
-                    events: matched
-                        .into_iter()
-                        .map(|(event, strip)| {
-                            let mut event = (*event).clone();
-                            if strip {
-                                event.prev_kv = None;
-                            }
-                            event
-                        })
-                        .collect(),
-                },
+                } => (
+                    matched.len(),
+                    StreamMsg::Event {
+                        id,
+                        revision,
+                        events: matched
+                            .into_iter()
+                            .map(|(event, strip)| {
+                                let mut event = (*event).clone();
+                                if strip {
+                                    event.prev_kv = None;
+                                }
+                                event
+                            })
+                            .collect(),
+                    },
+                ),
             };
             if tx.send(msg).await.is_err() {
                 let mut inner = watcher.inner.lock().expect("watcher lock poisoned");
                 remove_session(&mut inner, sid);
                 return;
             }
+            record_watch_events_sent(sent_events);
         }
         tokio::select! {
             _ = changed => {},
@@ -518,7 +561,7 @@ async fn sync_task(
             Ok(page) => page,
             Err(error) => {
                 let mut inner = watcher.inner.lock().expect("watcher lock poisoned");
-                kill_session(&mut inner, sid, Status::from(error));
+                kill_session(&mut inner, sid, Status::from(error), "sync_error");
                 return;
             }
         };
@@ -555,9 +598,10 @@ async fn sync_task(
             })
             .collect();
 
+        let event_count = events.len();
         next = page.revision + 1;
-        if !events.is_empty()
-            && tx
+        if !events.is_empty() {
+            if tx
                 .send(StreamMsg::Event {
                     id,
                     revision: page.revision,
@@ -565,8 +609,10 @@ async fn sync_task(
                 })
                 .await
                 .is_err()
-        {
-            return;
+            {
+                return;
+            }
+            record_watch_events_sent(event_count);
         }
 
         let progress = {

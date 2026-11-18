@@ -1,14 +1,17 @@
 use std::collections::HashMap;
 
 use bytes::Bytes;
-use foundationdb::options::{ConflictRangeType, StreamingMode};
-use foundationdb::{RangeOption, Transaction};
 use futures::{StreamExt, TryStreamExt, stream};
 
 use super::{
     CommitState, PendingCommit, Store, read_meta, retry_commit, retry_recovery, retry_write,
 };
+use crate::fdb::{RangeOption, StreamingMode, Tx, TxCommitted};
 use crate::layout::{CHANGE_BUCKETS, ChangeRecord, LatestRecord, Meta, OP_DELETE, encode_i64};
+use crate::metrics::{
+    RecoveryKind, RecoveryOutcome, RetryReason, TxOp, record_commit_recovery,
+    record_commit_unknown, record_compactor_batch,
+};
 use crate::rev::CommitVersion;
 use crate::{Error, continue_key};
 
@@ -17,18 +20,24 @@ enum BucketStep {
     Cleared(Option<Vec<u8>>),
 }
 
+pub(super) enum CompactOutcome {
+    Committed,
+    Aborted(TxCommitted),
+}
+
 impl Store {
     pub(crate) async fn compact(&self, revision: i64, physical: bool) -> Result<i64, Error> {
         if revision <= 0 {
             return Err(Error::Invalid("revision must be positive"));
         }
         let max_attempts = self.db.max_attempts();
-        let mut tx = self.db.transaction()?;
+        let mut tx = self.db.tx(TxOp::Compact)?;
         for attempt in 1..=max_attempts {
             let pending = match self.prepare_compact(&tx, revision).await {
                 Ok(pending) => pending,
                 Err(error) => {
-                    tx = retry_write(tx, error, attempt, max_attempts).await?;
+                    tx = retry_write(tx, error, attempt, max_attempts, RetryReason::Retryable)
+                        .await?;
                     continue;
                 }
             };
@@ -44,33 +53,36 @@ impl Store {
                     continue;
                 }
                 Err(error) if error.is_maybe_committed() => {
+                    record_commit_unknown(RecoveryKind::Compact);
                     tx = error.on_error().await?;
                 }
-                Err(error) => return Err((*error).into()),
+                Err(error) => return Err(error.into_error()),
             }
-            if self.resolve_compact(tx, revision, &pending).await? {
-                if physical {
-                    self.compacted.notify_one();
+            match self.resolve_compact(tx, revision, &pending).await? {
+                CompactOutcome::Committed => {
+                    if physical {
+                        self.compacted.notify_one();
+                    }
+                    return Ok(pending.result);
                 }
-                return Ok(pending.result);
+                CompactOutcome::Aborted(committed) => {
+                    if attempt == max_attempts {
+                        committed.timeout();
+                        return Err(Error::Timeout);
+                    }
+                    tx = self.db.reopen_committed(committed)?;
+                }
             }
-            if attempt == max_attempts {
-                return Err(Error::Timeout);
-            }
-            tx = self.db.transaction()?;
         }
         unreachable!()
     }
 
     pub(crate) async fn compact_revision(&self) -> Result<i64, Error> {
         self.db
-            .read(|tx| async move {
-                match read_meta(&tx, &self.layout, Meta::CompactRevision, true).await {
-                    Err(Error::Fdb(error)) => Err(error),
-                    result => Ok(result),
-                }
+            .read(TxOp::Compact, |tx| async move {
+                read_meta(&tx, &self.layout, Meta::CompactRevision, true).await
             })
-            .await?
+            .await
     }
 
     pub(crate) async fn reclaim_compacted(&self) -> Result<i64, Error> {
@@ -91,26 +103,50 @@ impl Store {
         let (mut cursor, end) = self.layout.change_bucket_compact_range(bucket, end_commit);
         let max_attempts = self.db.max_attempts();
         loop {
-            let mut tx = self.db.transaction()?;
+            let mut tx = self.db.tx(TxOp::CompactReclaim)?;
             for attempt in 1..=max_attempts {
                 let step = match self.prepare_reclaim_bucket(&tx, &cursor, &end).await {
                     Ok(step) => step,
                     Err(error) => {
-                        tx = retry_write(tx, error, attempt, max_attempts).await?;
-                        continue;
+                        match retry_write(tx, error, attempt, max_attempts, RetryReason::Retryable)
+                            .await
+                        {
+                            Ok(next) => {
+                                tx = next;
+                                continue;
+                            }
+                            Err(err) => {
+                                record_compactor_batch("error");
+                                return Err(err);
+                            }
+                        }
                     }
                 };
                 match step {
-                    BucketStep::Done => return Ok(()),
+                    BucketStep::Done => {
+                        tx.ok();
+                        return Ok(());
+                    }
                     BucketStep::Cleared(next) => match tx.commit().await {
-                        Ok(_) => match next {
-                            Some(next) => {
-                                cursor = next;
-                                break;
+                        Ok(_) => {
+                            record_compactor_batch("ok");
+                            match next {
+                                Some(next) => {
+                                    cursor = next;
+                                    break;
+                                }
+                                None => return Ok(()),
                             }
-                            None => return Ok(()),
-                        },
-                        Err(error) => tx = retry_commit(error, attempt, max_attempts).await?,
+                        }
+                        Err(error) => {
+                            tx = match retry_commit(error, attempt, max_attempts).await {
+                                Ok(next) => next,
+                                Err(err) => {
+                                    record_compactor_batch("error");
+                                    return Err(err);
+                                }
+                            };
+                        }
                     },
                 }
             }
@@ -119,7 +155,7 @@ impl Store {
 
     async fn prepare_reclaim_bucket(
         &self,
-        tx: &Transaction,
+        tx: &Tx,
         cursor: &[u8],
         end: &[u8],
     ) -> Result<BucketStep, Error> {
@@ -190,7 +226,7 @@ impl Store {
 
     pub(super) async fn prepare_compact(
         &self,
-        tx: &Transaction,
+        tx: &Tx,
         revision: i64,
     ) -> Result<PendingCommit<i64>, Error> {
         let (read_version, (), compact) = futures::try_join!(
@@ -217,38 +253,79 @@ impl Store {
 
     pub(super) async fn resolve_compact(
         &self,
-        mut tx: Transaction,
+        mut tx: Tx,
         revision: i64,
         pending: &PendingCommit<i64>,
-    ) -> Result<bool, Error> {
+    ) -> Result<CompactOutcome, Error> {
         let key = self.layout.pack_meta_key(Meta::CompactRevision);
         loop {
             match read_meta(&tx, &self.layout, Meta::CompactRevision, false).await {
-                Ok(compact) if compact >= revision => return Ok(true),
+                Ok(compact) if compact >= revision => {
+                    tx.ok();
+                    record_commit_recovery(RecoveryKind::Compact, RecoveryOutcome::Committed);
+                    return Ok(CompactOutcome::Committed);
+                }
                 Ok(_) => {}
                 Err(error) => {
-                    tx = retry_recovery(tx, error).await?;
+                    tx = match retry_recovery(tx, error).await {
+                        Ok(tx) => tx,
+                        Err(err) => {
+                            record_commit_recovery(RecoveryKind::Compact, RecoveryOutcome::Error);
+                            return Err(err);
+                        }
+                    };
                     continue;
                 }
             }
             if let Err(error) = self.fence_leader(&tx).await {
                 match error {
                     Error::Fdb(fdb_err) => {
-                        tx = tx.on_error(fdb_err).await?;
+                        tx = match tx.on_error(fdb_err, RetryReason::FenceRetry).await {
+                            Ok(tx) => tx,
+                            Err(err) => {
+                                record_commit_recovery(
+                                    RecoveryKind::Compact,
+                                    RecoveryOutcome::Error,
+                                );
+                                return Err(err.into());
+                            }
+                        };
                         continue;
                     }
-                    other => return Err(other),
+                    other => {
+                        let outcome = if matches!(other, Error::LeadershipLost) {
+                            RecoveryOutcome::LeadershipLost
+                        } else {
+                            RecoveryOutcome::Error
+                        };
+                        record_commit_recovery(RecoveryKind::Compact, outcome);
+                        tx.fail(&other);
+                        return Err(other);
+                    }
                 }
             }
             match pending.state {
                 CommitState::Committed => panic!("committed compaction watermark missing"),
                 CommitState::Unknown => {}
             }
-            tx.add_conflict_range(&key, &continue_key(&key), ConflictRangeType::Write)?;
+            if let Err(error) = tx.add_write_conflict(&key) {
+                record_commit_recovery(RecoveryKind::Compact, RecoveryOutcome::Error);
+                tx.fail(&error);
+                return Err(error);
+            }
             match tx.commit().await {
-                Ok(_) => return Ok(false),
+                Ok(committed) => {
+                    record_commit_recovery(RecoveryKind::Compact, RecoveryOutcome::Aborted);
+                    return Ok(CompactOutcome::Aborted(committed));
+                }
                 Err(error) => {
-                    tx = error.on_error().await?;
+                    tx = match error.on_error().await {
+                        Ok(tx) => tx,
+                        Err(err) => {
+                            record_commit_recovery(RecoveryKind::Compact, RecoveryOutcome::Error);
+                            return Err(err.into());
+                        }
+                    };
                 }
             }
         }

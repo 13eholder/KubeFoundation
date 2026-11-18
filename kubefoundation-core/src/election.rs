@@ -1,17 +1,20 @@
 use std::time::Duration;
 
-use foundationdb::options::ConflictRangeType;
-use foundationdb::{FdbError, Transaction, TransactionCommitError};
 use tokio::sync::watch;
 use tokio::time::Instant;
 
+use crate::Error;
 use crate::config::ElectionConfig;
-use crate::fdb::Fdb;
+use crate::fdb::{Fdb, Tx, TxCommitError, not_committed_error};
 use crate::layout::{
     LEADER_STATE_ACTIVE, LEADER_STATE_VACANT, Layout, LeaderEpochRecord, LeaderHeartbeatRecord,
     Meta, SCHEMA_VERSION, decode_i64, encode_i64, encode_u64,
 };
-use crate::{Error, continue_key};
+use crate::metrics::{
+    LeaderTransition, RecoveryKind, RecoveryOutcome, RenewOutcome, RetryReason, TxOp,
+    record_commit_recovery, record_commit_unknown, record_leader_renew, record_leader_state,
+    record_leader_transition,
+};
 
 #[derive(Clone)]
 pub(crate) struct Leadership {
@@ -21,9 +24,16 @@ pub(crate) struct Leadership {
     pub(crate) lost: watch::Sender<bool>,
 }
 
+pub(crate) fn mark_leadership_lost(lost: &watch::Sender<bool>, epoch: u64) {
+    if !lost.send_replace(true) {
+        record_leader_state(false, epoch);
+        record_leader_transition(LeaderTransition::Lost);
+    }
+}
+
 impl Leadership {
     pub(crate) fn mark_lost(&self) {
-        self.lost.send_replace(true);
+        mark_leadership_lost(&self.lost, self.epoch);
     }
 
     pub(crate) fn is_lost(&self) -> bool {
@@ -45,7 +55,7 @@ enum ObserveOutcome<W1, W2> {
 
 pub(crate) async fn ensure_cluster_meta(db: &Fdb, layout: &Layout) -> Result<i64, Error> {
     let max_attempts = db.max_attempts();
-    let mut tx = db.transaction()?;
+    let mut tx = db.tx(TxOp::ElectionMeta)?;
     for attempt in 1..=max_attempts {
         let existing = match prepare_cluster_meta(&tx, layout).await {
             Ok(result) => result,
@@ -55,15 +65,18 @@ pub(crate) async fn ensure_cluster_meta(db: &Fdb, layout: &Layout) -> Result<i64
             }
         };
         match existing {
-            Some(base) => return Ok(base),
+            Some(base) => {
+                tx.ok();
+                return Ok(base);
+            }
             None => match tx.commit().await {
                 Ok(_) => {
                     let base = db
-                        .read(|tx| async move {
+                        .read(TxOp::ElectionMeta, |tx| async move {
                             let raw = tx
                                 .get(&layout.pack_meta_key(Meta::Base), false)
                                 .await?
-                                .ok_or_else(|| FdbError::from_code(1020))?;
+                                .ok_or_else(not_committed_error)?;
                             Ok(raw)
                         })
                         .await?;
@@ -76,7 +89,7 @@ pub(crate) async fn ensure_cluster_meta(db: &Fdb, layout: &Layout) -> Result<i64
     unreachable!()
 }
 
-async fn prepare_cluster_meta(tx: &Transaction, layout: &Layout) -> Result<Option<i64>, Error> {
+async fn prepare_cluster_meta(tx: &Tx, layout: &Layout) -> Result<Option<i64>, Error> {
     match tx.get(&layout.pack_meta_key(Meta::Base), false).await? {
         None => {
             let base = tx.get_read_version().await?;
@@ -118,6 +131,7 @@ pub(crate) async fn campaign_until_leader(
 
     let mut observed: Option<(u64, u64)> = None;
     let mut last_progress = Instant::now();
+    record_leader_state(false, 0);
 
     loop {
         if *stop.borrow() {
@@ -175,7 +189,11 @@ pub(crate) async fn campaign_until_leader(
                     }
                 };
                 match campaign_result {
-                    Ok(Some(leadership)) => return Ok(Some(leadership)),
+                    Ok(Some(leadership)) => {
+                        record_leader_state(true, leadership.epoch);
+                        record_leader_transition(LeaderTransition::Acquired);
+                        return Ok(Some(leadership));
+                    }
                     Ok(None) => {
                         observed = None;
                         let jitter = Duration::from_millis(5 + u64::from(owner[0] % 32));
@@ -205,15 +223,23 @@ async fn observe_and_watch(
     last_progress: &mut Instant,
 ) -> Result<
     ObserveOutcome<
-        impl std::future::Future<Output = Result<(), FdbError>> + Send + Sync + Unpin + use<>,
-        impl std::future::Future<Output = Result<(), FdbError>> + Send + Sync + Unpin + use<>,
+        impl std::future::Future<Output = Result<(), crate::fdb::FdbError>>
+        + Send
+        + Sync
+        + Unpin
+        + use<>,
+        impl std::future::Future<Output = Result<(), crate::fdb::FdbError>>
+        + Send
+        + Sync
+        + Unpin
+        + use<>,
     >,
     Error,
 > {
     let epoch_key = layout.pack_meta_key(Meta::LeaderEpoch);
     let hb_key = layout.pack_meta_key(Meta::LeaderHeartbeat);
     let max_attempts = db.max_attempts();
-    let mut tx = db.transaction()?;
+    let mut tx = db.tx(TxOp::ElectionObserve)?;
 
     for attempt in 1..=max_attempts {
         let (epoch_raw, hb_raw) =
@@ -235,17 +261,21 @@ async fn observe_and_watch(
             .transpose()?;
 
         let Some(epoch_rec) = epoch_rec else {
+            record_leader_state(false, 0);
+            tx.ok();
             return Ok(ObserveOutcome::Campaign {
                 prev_epoch: 0,
                 prev_seq: 0,
             });
         };
 
+        record_leader_state(false, epoch_rec.epoch);
         let hb_seq = hb_rec
             .filter(|hb| hb.epoch == epoch_rec.epoch)
             .map_or(0, |hb| hb.seq);
 
         if epoch_rec.state == LEADER_STATE_VACANT {
+            tx.ok();
             return Ok(ObserveOutcome::Campaign {
                 prev_epoch: epoch_rec.epoch,
                 prev_seq: hb_seq,
@@ -260,6 +290,7 @@ async fn observe_and_watch(
 
         let lease = Duration::from_millis(cfg.lease_ms.max(epoch_rec.lease_ms));
         if last_progress.elapsed() >= lease {
+            tx.ok();
             return Ok(ObserveOutcome::Campaign {
                 prev_epoch: epoch_rec.epoch,
                 prev_seq: hb_seq,
@@ -294,7 +325,7 @@ pub(crate) async fn try_campaign(
     let hb_key = layout.pack_meta_key(Meta::LeaderHeartbeat);
     let max_attempts = db.max_attempts();
 
-    let mut tx = db.transaction()?;
+    let mut tx = db.tx(TxOp::ElectionCampaign)?;
     for attempt in 1..=max_attempts {
         let attempt_started = Instant::now();
         let prepared = match prepare_campaign(
@@ -310,6 +341,7 @@ pub(crate) async fn try_campaign(
         };
 
         let Some(target_epoch) = prepared else {
+            tx.ok();
             return Ok(None);
         };
 
@@ -326,18 +358,19 @@ pub(crate) async fn try_campaign(
                 tx = retry_commit(error, attempt, max_attempts).await?;
             }
             Err(error) if error.is_maybe_committed() => {
+                record_commit_unknown(RecoveryKind::Campaign);
                 tx = error.on_error().await?;
                 return resolve_campaign(tx, &epoch_key, owner, target_epoch, attempt_started)
                     .await;
             }
-            Err(error) => return Err(FdbError::from(error).into()),
+            Err(error) => return Err(error.into_error()),
         }
     }
     unreachable!()
 }
 
 async fn prepare_campaign(
-    tx: &Transaction,
+    tx: &Tx,
     epoch_key: &[u8],
     hb_key: &[u8],
     cfg: ElectionConfig,
@@ -392,7 +425,7 @@ async fn prepare_campaign(
 }
 
 async fn resolve_campaign(
-    mut tx: Transaction,
+    mut tx: Tx,
     epoch_key: &[u8],
     owner: [u8; 16],
     target_epoch: u64,
@@ -402,13 +435,28 @@ async fn resolve_campaign(
         let epoch_raw = match tx.get(epoch_key, false).await {
             Ok(raw) => raw,
             Err(error) => {
-                tx = tx.on_error(error).await?;
+                tx = match tx.on_error(error, RetryReason::Retryable).await {
+                    Ok(tx) => tx,
+                    Err(err) => {
+                        record_commit_recovery(RecoveryKind::Campaign, RecoveryOutcome::Error);
+                        return Err(err.into());
+                    }
+                };
                 continue;
             }
         };
         if let Some(raw) = epoch_raw {
-            let rec = LeaderEpochRecord::decode(&raw)?;
+            let rec = match LeaderEpochRecord::decode(&raw) {
+                Ok(rec) => rec,
+                Err(err) => {
+                    record_commit_recovery(RecoveryKind::Campaign, RecoveryOutcome::Error);
+                    tx.fail(&err);
+                    return Err(err);
+                }
+            };
             if rec.epoch == target_epoch && rec.owner == owner && rec.state == LEADER_STATE_ACTIVE {
+                tx.ok();
+                record_commit_recovery(RecoveryKind::Campaign, RecoveryOutcome::Committed);
                 return Ok(Some(Leadership {
                     epoch: target_epoch,
                     owner,
@@ -417,17 +465,30 @@ async fn resolve_campaign(
                 }));
             }
             if rec.epoch >= target_epoch {
+                tx.ok();
+                record_commit_recovery(RecoveryKind::Campaign, RecoveryOutcome::Aborted);
                 return Ok(None);
             }
         }
-        tx.add_conflict_range(
-            epoch_key,
-            &continue_key(epoch_key),
-            ConflictRangeType::Write,
-        )?;
+        if let Err(err) = tx.add_write_conflict(epoch_key) {
+            record_commit_recovery(RecoveryKind::Campaign, RecoveryOutcome::Error);
+            tx.fail(&err);
+            return Err(err);
+        }
         match tx.commit().await {
-            Ok(_) => return Ok(None),
-            Err(error) => tx = error.on_error().await?,
+            Ok(_) => {
+                record_commit_recovery(RecoveryKind::Campaign, RecoveryOutcome::Aborted);
+                return Ok(None);
+            }
+            Err(error) => {
+                tx = match error.on_error().await {
+                    Ok(tx) => tx,
+                    Err(err) => {
+                        record_commit_recovery(RecoveryKind::Campaign, RecoveryOutcome::Error);
+                        return Err(err.into());
+                    }
+                };
+            }
         }
     }
 }
@@ -447,25 +508,47 @@ pub(crate) async fn confirm_leader(
         let attempt_started = Instant::now();
         match tokio::time::timeout(remaining, renew_once(db, layout, leadership)).await {
             Ok(Ok(())) => {
-                if remaining_lease(attempt_started, self_fence).is_none() {
+                let Some(rem) = remaining_lease(attempt_started, self_fence) else {
+                    record_leader_renew(
+                        attempt_started.elapsed(),
+                        RenewOutcome::Lost,
+                        Duration::ZERO,
+                    );
                     leadership.mark_lost();
                     return Err(Error::LeadershipLost);
-                }
+                };
+                record_leader_renew(attempt_started.elapsed(), RenewOutcome::Ok, rem);
                 return Ok(attempt_started);
             }
             Ok(Err(Error::LeadershipLost)) | Err(_) => {
+                record_leader_renew(
+                    attempt_started.elapsed(),
+                    RenewOutcome::Lost,
+                    remaining_lease(leadership.lease_anchor, self_fence).unwrap_or(Duration::ZERO),
+                );
                 leadership.mark_lost();
                 return Err(Error::LeadershipLost);
             }
             Ok(Err(error)) if is_transient(&error) => {
                 tracing::warn!("leader startup renew failed, retrying: {error}");
                 let Some(rem) = remaining_lease(leadership.lease_anchor, self_fence) else {
+                    record_leader_renew(
+                        attempt_started.elapsed(),
+                        RenewOutcome::Lost,
+                        Duration::ZERO,
+                    );
                     leadership.mark_lost();
                     return Err(Error::LeadershipLost);
                 };
+                record_leader_renew(attempt_started.elapsed(), RenewOutcome::Transient, rem);
                 tokio::time::sleep(Duration::from_millis(50).min(rem)).await;
             }
             Ok(Err(error)) => {
+                record_leader_renew(
+                    attempt_started.elapsed(),
+                    RenewOutcome::Lost,
+                    remaining_lease(leadership.lease_anchor, self_fence).unwrap_or(Duration::ZERO),
+                );
                 leadership.mark_lost();
                 return Err(error);
             }
@@ -526,24 +609,46 @@ pub(crate) async fn renew_loop(
             Ok(Ok(())) => {
                 last_ok = attempt_started;
                 next_renew = last_ok + renew_interval;
-                if remaining_lease(last_ok, self_fence).is_none() {
+                let Some(rem) = remaining_lease(last_ok, self_fence) else {
+                    record_leader_renew(
+                        attempt_started.elapsed(),
+                        RenewOutcome::Lost,
+                        Duration::ZERO,
+                    );
                     leadership.mark_lost();
                     return Err(Error::LeadershipLost);
-                }
+                };
+                record_leader_renew(attempt_started.elapsed(), RenewOutcome::Ok, rem);
             }
             Ok(Err(Error::LeadershipLost)) | Err(_) => {
+                record_leader_renew(
+                    attempt_started.elapsed(),
+                    RenewOutcome::Lost,
+                    remaining_lease(last_ok, self_fence).unwrap_or(Duration::ZERO),
+                );
                 leadership.mark_lost();
                 return Err(Error::LeadershipLost);
             }
             Ok(Err(error)) if is_transient(&error) => {
                 tracing::warn!("leader heartbeat renew failed: {error}");
-                if remaining_lease(last_ok, self_fence).is_none() {
+                let Some(rem) = remaining_lease(last_ok, self_fence) else {
+                    record_leader_renew(
+                        attempt_started.elapsed(),
+                        RenewOutcome::Lost,
+                        Duration::ZERO,
+                    );
                     leadership.mark_lost();
                     return Err(Error::LeadershipLost);
-                }
+                };
+                record_leader_renew(attempt_started.elapsed(), RenewOutcome::Transient, rem);
                 next_renew = Instant::now() + retry_backoff;
             }
             Ok(Err(error)) => {
+                record_leader_renew(
+                    attempt_started.elapsed(),
+                    RenewOutcome::Lost,
+                    remaining_lease(last_ok, self_fence).unwrap_or(Duration::ZERO),
+                );
                 leadership.mark_lost();
                 return Err(error);
             }
@@ -555,7 +660,7 @@ async fn renew_once(db: &Fdb, layout: &Layout, leadership: &Leadership) -> Resul
     let epoch_key = layout.pack_meta_key(Meta::LeaderEpoch);
     let hb_key = layout.pack_meta_key(Meta::LeaderHeartbeat);
     let max_attempts = db.max_attempts();
-    let mut tx = db.transaction()?;
+    let mut tx = db.tx(TxOp::ElectionRenew)?;
 
     for attempt in 1..=max_attempts {
         if let Err(error) = prepare_renew(&tx, &epoch_key, &hb_key, leadership).await {
@@ -572,7 +677,7 @@ async fn renew_once(db: &Fdb, layout: &Layout, leadership: &Leadership) -> Resul
 }
 
 async fn prepare_renew(
-    tx: &Transaction,
+    tx: &Tx,
     epoch_key: &[u8],
     hb_key: &[u8],
     leadership: &Leadership,
@@ -615,25 +720,37 @@ pub(crate) async fn step_down(
 ) -> Result<(), Error> {
     let epoch_key = layout.pack_meta_key(Meta::LeaderEpoch);
     let max_attempts = db.max_attempts();
-    let mut tx = db.transaction()?;
+    let mut tx = db.tx(TxOp::ElectionStepDown)?;
     for attempt in 1..=max_attempts {
         let active = match tx.get(&epoch_key, false).await {
-            Ok(raw) => raw.as_deref().map(LeaderEpochRecord::decode).transpose()?,
+            Ok(raw) => match raw.as_deref().map(LeaderEpochRecord::decode).transpose() {
+                Ok(rec) => rec,
+                Err(err) => {
+                    tx.fail(&err);
+                    return Err(err);
+                }
+            },
             Err(error) => {
                 tx = retry_write(tx, Error::Fdb(error), attempt, max_attempts).await?;
                 continue;
             }
         };
         let Some(mut rec) = active else {
+            tx.ok();
             return Ok(());
         };
         if rec.epoch != epoch || rec.owner != owner || rec.state != LEADER_STATE_ACTIVE {
+            tx.ok();
             return Ok(());
         }
         rec.state = LEADER_STATE_VACANT;
         tx.set(&epoch_key, &rec.encode());
         match tx.commit().await {
-            Ok(_) => return Ok(()),
+            Ok(_) => {
+                record_leader_state(false, epoch);
+                record_leader_transition(LeaderTransition::StepDown);
+                return Ok(());
+            }
             Err(error) => tx = retry_commit(error, attempt, max_attempts).await?,
         }
     }
@@ -672,31 +789,36 @@ async fn sleep_or_stop(duration: Duration, stop: &mut watch::Receiver<bool>) -> 
 }
 
 async fn retry_write(
-    tx: Transaction,
+    tx: Tx,
     error: Error,
     attempt: usize,
     max_attempts: usize,
-) -> Result<Transaction, Error> {
+) -> Result<Tx, Error> {
     match error {
         Error::Fdb(error) if error.is_retryable() => {
             if attempt == max_attempts {
+                tx.timeout();
                 return Err(Error::Timeout);
             }
-            Ok(tx.on_error(error).await?)
+            Ok(tx.on_error(error, RetryReason::Retryable).await?)
         }
-        error => Err(error),
+        error => {
+            tx.fail(&error);
+            Err(error)
+        }
     }
 }
 
 async fn retry_commit(
-    error: TransactionCommitError,
+    error: TxCommitError,
     attempt: usize,
     max_attempts: usize,
-) -> Result<Transaction, Error> {
+) -> Result<Tx, Error> {
     if !error.is_retryable() {
-        return Err(FdbError::from(error).into());
+        return Err(error.into_error());
     }
     if attempt == max_attempts {
+        error.timeout();
         return Err(Error::Timeout);
     }
     Ok(error.on_error().await?)

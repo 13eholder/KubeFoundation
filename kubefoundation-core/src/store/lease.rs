@@ -1,11 +1,14 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
-use foundationdb::options::{MutationType, StreamingMode};
-use foundationdb::{RangeOption, Transaction};
 
-use super::{CommitState, PendingCommit, Store, retry_commit, retry_write};
+use super::{CommitState, PendingCommit, ReceiptOutcome, Store, retry_commit, retry_write};
+use crate::fdb::{MutationType, RangeOption, StreamingMode, Tx};
 use crate::layout::{LatestRecord, LeaseRecord, REQUEST_KIND_GRANT};
+use crate::metrics::{
+    RecoveryKind, RetryReason, TxOp, record_commit_unknown, record_lessor_reap,
+    record_revision_current,
+};
 use crate::rev::CommitVersion;
 use crate::{Error, continue_key};
 
@@ -31,12 +34,13 @@ impl Store {
         let ttl = ttl.max(5);
         let guard = self.grant_seq.acquire();
         let max_attempts = self.db.max_attempts();
-        let mut tx = self.db.transaction()?;
+        let mut tx = self.db.tx(TxOp::LeaseGrant)?;
         for attempt in 1..=max_attempts {
             let mut pending = match self.prepare_grant(&tx, ttl, guard.seq()).await {
                 Ok(pending) => pending,
                 Err(error) => {
-                    tx = retry_write(tx, error, attempt, max_attempts).await?;
+                    tx = retry_write(tx, error, attempt, max_attempts, RetryReason::Retryable)
+                        .await?;
                     continue;
                 }
             };
@@ -51,8 +55,11 @@ impl Store {
                                 .try_into()
                                 .expect("committed versionstamp contains 10 bytes"),
                         );
-                        return Ok((self.codec.to_revision(commit), pending.result));
+                        let revision = self.codec.to_revision(commit);
+                        record_revision_current(revision);
+                        return Ok((revision, pending.result));
                     }
+                    record_commit_unknown(RecoveryKind::Grant);
                     tx = committed.reset();
                 }
                 Err(error) if error.is_retryable_not_committed() => {
@@ -60,33 +67,42 @@ impl Store {
                     continue;
                 }
                 Err(error) if error.is_maybe_committed() => {
+                    record_commit_unknown(RecoveryKind::Grant);
                     tx = error.on_error().await?;
                 }
-                Err(error) => return Err((*error).into()),
+                Err(error) => return Err(error.into_error()),
             }
-            if let Some(commit) = self
+            match self
                 .resolve_receipt(
                     tx,
                     REQUEST_KIND_GRANT,
+                    RecoveryKind::Grant,
                     guard.seq(),
                     pending.state,
                     "committed grant missing from req receipts",
                 )
                 .await?
             {
-                return Ok((self.codec.to_revision(commit), pending.result));
+                ReceiptOutcome::Committed(commit) => {
+                    let revision = self.codec.to_revision(commit);
+                    record_revision_current(revision);
+                    return Ok((revision, pending.result));
+                }
+                ReceiptOutcome::Aborted(committed) => {
+                    if attempt == max_attempts {
+                        committed.timeout();
+                        return Err(Error::Timeout);
+                    }
+                    tx = self.db.reopen_committed(committed)?;
+                }
             }
-            if attempt == max_attempts {
-                return Err(Error::Timeout);
-            }
-            tx = self.db.transaction()?;
         }
         unreachable!()
     }
 
     pub(super) async fn prepare_grant(
         &self,
-        tx: &Transaction,
+        tx: &Tx,
         ttl: i64,
         seq: u64,
     ) -> Result<PendingCommit<i64>, Error> {
@@ -121,7 +137,7 @@ impl Store {
         })
     }
 
-    pub(super) async fn check_lease(&self, tx: &Transaction, id: i64) -> Result<(), Error> {
+    pub(super) async fn check_lease(&self, tx: &Tx, id: i64) -> Result<(), Error> {
         if id == 0 {
             return Ok(());
         }
@@ -158,7 +174,7 @@ impl Store {
         }
         let rows = self
             .db
-            .read(|tx| {
+            .read(TxOp::LeaseExpiredScan, |tx| {
                 let end = end.as_slice();
                 async move {
                     tx.get_range(
@@ -171,6 +187,7 @@ impl Store {
                         true,
                     )
                     .await
+                    .map_err(Error::from)
                 }
             })
             .await?;
@@ -196,24 +213,43 @@ impl Store {
     ) -> Result<(), Error> {
         let max_attempts = self.db.max_attempts();
         for _ in 0..self.config.scan_batch {
-            let mut tx = self.db.transaction()?;
+            let mut tx = self.db.tx(TxOp::LeaseReap)?;
             for attempt in 1..=max_attempts {
                 let done = match self.prepare_reap(&tx, expire_at_ms, commit, cutoff).await {
                     Ok(done) => done,
                     Err(error) => {
-                        tx = retry_write(tx, error, attempt, max_attempts).await?;
-                        continue;
+                        match retry_write(tx, error, attempt, max_attempts, RetryReason::Retryable)
+                            .await
+                        {
+                            Ok(next) => {
+                                tx = next;
+                                continue;
+                            }
+                            Err(err) => {
+                                record_lessor_reap("error");
+                                return Err(err);
+                            }
+                        }
                     }
                 };
                 match tx.commit().await {
                     Ok(_) => {
                         self.changes.notify_one();
                         if done {
+                            record_lessor_reap("ok");
                             return Ok(());
                         }
                         break;
                     }
-                    Err(error) => tx = retry_commit(error, attempt, max_attempts).await?,
+                    Err(error) => {
+                        tx = match retry_commit(error, attempt, max_attempts).await {
+                            Ok(next) => next,
+                            Err(err) => {
+                                record_lessor_reap("error");
+                                return Err(err);
+                            }
+                        };
+                    }
                 }
             }
         }
@@ -222,7 +258,7 @@ impl Store {
 
     pub(super) async fn prepare_reap(
         &self,
-        tx: &Transaction,
+        tx: &Tx,
         expire_at_ms: i64,
         commit: CommitVersion,
         cutoff: i64,

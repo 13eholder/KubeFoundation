@@ -8,11 +8,52 @@ use crate::config::{ElectionConfig, StoreConfig, WatchConfig};
 use crate::election::{self, Leadership};
 use crate::fdb::{self, Fdb};
 use crate::layout::Layout;
+use crate::metrics::{TxOp, record_main_thread_busyness, record_storage_status};
+use crate::rev::RevisionCodec;
 use crate::store::Store;
 use crate::watcher::Watcher;
 use crate::{
     Config, Error, KvService, LeaseService, MaintenanceService, WatchService, compactor, lessor,
 };
+
+#[derive(Clone)]
+pub struct AdminProbe {
+    db: Fdb,
+    layout: Layout,
+    codec: RevisionCodec,
+}
+
+impl AdminProbe {
+    pub async fn health_check(&self) -> Result<(), Error> {
+        self.db.health_check().await.map_err(Error::from)
+    }
+
+    pub async fn sample_client_metrics(&self) {
+        if let Ok(busyness) = self.db.main_thread_busyness().await {
+            record_main_thread_busyness(busyness);
+        }
+    }
+
+    pub async fn sample_storage_metrics(&self) {
+        let (begin, end) = self.layout.cluster_range();
+        let res = self
+            .db
+            .read(TxOp::StorageStatus, |tx| {
+                let (begin, end) = (&begin, &end);
+                async move {
+                    let (rv, size) = futures::try_join!(
+                        tx.get_read_version(),
+                        tx.get_estimated_range_size_bytes(begin, end),
+                    )?;
+                    Ok((self.codec.rv_upper(rv), size))
+                }
+            })
+            .await;
+        if let Ok((revision, size)) = res {
+            record_storage_status(revision, size);
+        }
+    }
+}
 
 pub struct ClusterSession {
     db: Fdb,
@@ -25,6 +66,14 @@ pub struct ClusterSession {
 }
 
 impl ClusterSession {
+    pub fn admin_probe(&self) -> AdminProbe {
+        AdminProbe {
+            db: self.db.clone(),
+            layout: self.layout.clone(),
+            codec: RevisionCodec::new(self.base),
+        }
+    }
+
     pub async fn open(config: &Config) -> Result<Self, Error> {
         let (network, database) = fdb::start(&config.cluster_file)?;
         let db = Fdb::new(database, Arc::new(network), config.fdb.max_attempts);

@@ -4,6 +4,7 @@ use tokio::sync::watch;
 use tokio::time::{MissedTickBehavior, interval};
 
 use crate::Error;
+use crate::metrics::record_req_receipt_inflight;
 use crate::store::{Store, now_ms};
 
 pub(crate) async fn run(store: Arc<Store>, mut stop: watch::Receiver<bool>) -> Result<(), Error> {
@@ -21,6 +22,9 @@ async fn reap_loop(store: &Store) -> Result<(), Error> {
     let mut cursor = None;
     loop {
         ticks.tick().await;
+        let (grant_inflight, cas_inflight) = store.req_inflight();
+        record_req_receipt_inflight("grant", grant_inflight);
+        record_req_receipt_inflight("cas", cas_inflight);
         let safes = store.req_safe_seqs();
         if last_cleared != Some(safes) {
             store.clear_req_receipts(safes.0, safes.1).await?;

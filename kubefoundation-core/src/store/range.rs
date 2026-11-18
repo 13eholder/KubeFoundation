@@ -1,14 +1,14 @@
 use bytes::{Bytes, BytesMut};
-use foundationdb::options::StreamingMode;
-use foundationdb::{KeySelector, RangeOption, Transaction};
 use futures::{StreamExt, TryStreamExt, stream};
 
 use super::{Store, read_meta};
 use crate::command::{KeyValue, RangeResult};
+use crate::fdb::{KeySelector, RangeOption, StreamingMode, Tx};
 use crate::layout::{
     CHUNK_SIZE, KeyValueMeta, LatestRecord, Layout, Meta, REGISTRY_PREFIX, ValueHeader, decode_i64,
     valid_counter_prefix,
 };
+use crate::metrics::TxOp;
 use crate::rev::{CommitVersion, RevisionCodec};
 use crate::{Error, RangeQuery, continue_key};
 
@@ -27,7 +27,7 @@ pub fn fast_path_counter(query: &RangeQuery) -> Option<&str> {
 }
 
 pub(super) async fn read_value(
-    tx: &Transaction,
+    tx: &Tx,
     layout: &Layout,
     key: &Bytes,
     cv: CommitVersion,
@@ -89,7 +89,7 @@ pub(super) async fn read_value(
 }
 
 async fn historical_visible_at(
-    tx: &Transaction,
+    tx: &Tx,
     layout: &Layout,
     codec: RevisionCodec,
     key: &Bytes,
@@ -113,7 +113,7 @@ async fn historical_visible_at(
 }
 
 async fn visible_at(
-    tx: &Transaction,
+    tx: &Tx,
     layout: &Layout,
     codec: RevisionCodec,
     key: &Bytes,
@@ -149,7 +149,7 @@ impl Store {
 
         let (rv, raw) = self
             .db
-            .read(|tx| {
+            .read(TxOp::RangeCounter, |tx| {
                 let key = key.clone();
                 async move {
                     let rv = tx.get_read_version().await?;
@@ -187,16 +187,11 @@ impl Store {
                 let stop = stop.as_slice();
                 let query = &query;
                 self.db
-                    .read(|tx| async move {
-                        match self
-                            .read_page(&tx, query, (cursor, stop), revisions, remaining)
+                    .read(TxOp::Range, |tx| async move {
+                        self.read_page(&tx, query, (cursor, stop), revisions, remaining)
                             .await
-                        {
-                            Err(Error::Fdb(e)) => Err(e),
-                            result => Ok(result),
-                        }
                     })
-                    .await??
+                    .await?
             };
             revisions = Some((page.read_revision, page.header_revision));
             count += page.count;
@@ -217,7 +212,7 @@ impl Store {
 
     pub(super) async fn read_page(
         &self,
-        tx: &Transaction,
+        tx: &Tx,
         query: &RangeQuery,
         bounds: (&[u8], &[u8]),
         revisions: Option<(i64, i64)>,

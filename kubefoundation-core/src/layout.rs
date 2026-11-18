@@ -54,6 +54,7 @@ pub(crate) fn encode_u64(value: u64) -> [u8; 8] {
 
 #[derive(Debug, Clone)]
 pub(crate) struct Layout {
+    root: Subspace,
     latest: Subspace,
     value: Subspace,
     pub(crate) change: Subspace,
@@ -74,7 +75,12 @@ impl Layout {
             meta: root.subspace(&(SUB_META,)),
             lease: root.subspace(&(SUB_LEASE,)),
             request: root.subspace(&(SUB_REQ,)),
+            root,
         }
+    }
+
+    pub(crate) fn cluster_range(&self) -> (Vec<u8>, Vec<u8>) {
+        self.root.range()
     }
 }
 

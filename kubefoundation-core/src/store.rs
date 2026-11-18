@@ -12,24 +12,24 @@ use std::collections::BTreeSet;
 use std::sync::Mutex;
 use std::time::Duration;
 
-use foundationdb::options::{ConflictRangeType, MutationType};
-use foundationdb::tuple::Subspace;
-use foundationdb::{FdbError, Transaction, TransactionCommitError};
 pub(crate) use lease::now_ms;
 pub use range::fast_path_counter;
 use range::read_value;
 use tokio::sync::{Notify, watch as sync_watch};
 pub(crate) use watch::{WatchPage, matches_key};
 
+use crate::Error;
 use crate::config::{ElectionConfig, StoreConfig, WatchConfig};
 use crate::election::{self, Leadership};
-use crate::fdb::Fdb;
+use crate::fdb::{Fdb, MutationType, Tx, TxCommitError, TxCommitted};
 use crate::layout::{
     LEADER_STATE_ACTIVE, Layout, LeaderEpochRecord, Meta, REQUEST_KIND_CAS, REQUEST_KIND_GRANT,
     REQUEST_RECEIPT_LEN, decode_i64,
 };
+use crate::metrics::{
+    RecoveryKind, RecoveryOutcome, RetryReason, TxOp, record_commit_recovery, record_storage_status,
+};
 use crate::rev::{CommitVersion, RevisionCodec};
-use crate::{Error, continue_key};
 
 struct SeqState {
     next_seq: u64,
@@ -61,6 +61,14 @@ impl SeqTracker {
     pub(crate) fn safe_seq(&self) -> u64 {
         let state = self.state.lock().expect("seq tracker mutex poisoned");
         state.inflight.first().copied().unwrap_or(state.next_seq)
+    }
+
+    pub(crate) fn inflight_len(&self) -> usize {
+        self.state
+            .lock()
+            .expect("seq tracker mutex poisoned")
+            .inflight
+            .len()
     }
 
     fn release(&self, seq: u64) {
@@ -106,6 +114,11 @@ pub(crate) struct Store {
 enum CommitState {
     Unknown,
     Committed,
+}
+
+enum ReceiptOutcome {
+    Committed(CommitVersion),
+    Aborted(TxCommitted),
 }
 
 struct PendingCommit<T> {
@@ -163,12 +176,12 @@ impl Store {
         election::step_down(&self.db, &self.layout, self.epoch, self.owner).await
     }
 
-    pub(crate) async fn fence_leader(&self, tx: &Transaction) -> Result<(), Error> {
+    pub(crate) async fn fence_leader(&self, tx: &Tx) -> Result<(), Error> {
         let Some(raw) = tx
             .get(&self.layout.pack_meta_key(Meta::LeaderEpoch), false)
             .await?
         else {
-            self.leadership_lost.send_replace(true);
+            election::mark_leadership_lost(&self.leadership_lost, self.epoch);
             return Err(Error::LeadershipLost);
         };
         let record = LeaderEpochRecord::decode(&raw)?;
@@ -176,16 +189,17 @@ impl Store {
             || record.epoch != self.epoch
             || record.owner != self.owner
         {
-            self.leadership_lost.send_replace(true);
+            election::mark_leadership_lost(&self.leadership_lost, self.epoch);
             return Err(Error::LeadershipLost);
         }
         Ok(())
     }
 
     pub(crate) async fn storage_status(&self) -> Result<(i64, i64), Error> {
-        let (begin, end) = Subspace::from(self.cluster_id).range();
-        self.db
-            .read(|tx| {
+        let (begin, end) = self.layout.cluster_range();
+        let (revision, size) = self
+            .db
+            .read(TxOp::StorageStatus, |tx| {
                 let (begin, end) = (&begin, &end);
                 async move {
                     let (rv, size) = futures::try_join!(
@@ -195,8 +209,9 @@ impl Store {
                     Ok((self.codec.rv_upper(rv), size))
                 }
             })
-            .await
-            .map_err(Error::from)
+            .await?;
+        record_storage_status(revision, size);
+        Ok((revision, size))
     }
 
     pub(crate) fn member_id(&self) -> u64 {
@@ -219,6 +234,10 @@ impl Store {
         (self.grant_seq.safe_seq(), self.cas_seq.safe_seq())
     }
 
+    pub(crate) fn req_inflight(&self) -> (usize, usize) {
+        (self.grant_seq.inflight_len(), self.cas_seq.inflight_len())
+    }
+
     pub(crate) async fn clear_req_receipts(
         &self,
         grant_safe: u64,
@@ -231,10 +250,10 @@ impl Store {
             self.layout
                 .req_clear_range(REQUEST_KIND_CAS, self.epoch, cas_safe);
         let max_attempts = self.db.max_attempts();
-        let mut tx = self.db.transaction()?;
+        let mut tx = self.db.tx(TxOp::ReceiptGc)?;
         for attempt in 1..=max_attempts {
             if let Err(error) = self.fence_leader(&tx).await {
-                tx = retry_write(tx, error, attempt, max_attempts).await?;
+                tx = retry_write(tx, error, attempt, max_attempts, RetryReason::FenceRetry).await?;
                 continue;
             }
             tx.clear_range(&grant_begin, &grant_end);
@@ -247,9 +266,9 @@ impl Store {
         unreachable!()
     }
 
-    fn prepare_receipt(&self, tx: &Transaction, kind: i64, seq: u64) -> Result<(), Error> {
+    fn prepare_receipt(&self, tx: &Tx, kind: i64, seq: u64) -> Result<(), Error> {
         let key = self.layout.pack_req_key(kind, self.epoch, seq);
-        tx.add_conflict_range(&key, &continue_key(&key), ConflictRangeType::Read)?;
+        tx.add_read_conflict(&key)?;
         let mut param = [0xFFu8; REQUEST_RECEIPT_LEN + 4];
         param[REQUEST_RECEIPT_LEN..].copy_from_slice(&0u32.to_le_bytes());
         tx.atomic_op(&key, &param, MutationType::SetVersionstampedValue);
@@ -258,7 +277,7 @@ impl Store {
 
     async fn find_receipt(
         &self,
-        tx: &Transaction,
+        tx: &Tx,
         kind: i64,
         seq: u64,
     ) -> Result<Option<CommitVersion>, Error> {
@@ -275,50 +294,86 @@ impl Store {
 
     async fn resolve_receipt(
         &self,
-        mut tx: Transaction,
+        mut tx: Tx,
         kind: i64,
+        recovery_kind: RecoveryKind,
         seq: u64,
         state: CommitState,
         missing_msg: &str,
-    ) -> Result<Option<CommitVersion>, Error> {
+    ) -> Result<ReceiptOutcome, Error> {
         let key = self.layout.pack_req_key(kind, self.epoch, seq);
         loop {
             match self.find_receipt(&tx, kind, seq).await {
-                Ok(Some(commit)) => return Ok(Some(commit)),
+                Ok(Some(commit)) => {
+                    tx.ok();
+                    record_commit_recovery(recovery_kind, RecoveryOutcome::Committed);
+                    return Ok(ReceiptOutcome::Committed(commit));
+                }
                 Ok(None) => {}
                 Err(error) => {
-                    tx = retry_recovery(tx, error).await?;
+                    tx = match retry_recovery(tx, error).await {
+                        Ok(tx) => tx,
+                        Err(err) => {
+                            record_commit_recovery(recovery_kind, RecoveryOutcome::Error);
+                            return Err(err);
+                        }
+                    };
                     continue;
                 }
             }
             if let Err(error) = self.fence_leader(&tx).await {
                 match error {
                     Error::Fdb(fdb_err) => {
-                        tx = tx.on_error(fdb_err).await?;
+                        tx = match tx.on_error(fdb_err, RetryReason::FenceRetry).await {
+                            Ok(tx) => tx,
+                            Err(err) => {
+                                record_commit_recovery(recovery_kind, RecoveryOutcome::Error);
+                                return Err(err.into());
+                            }
+                        };
                         continue;
                     }
-                    other => return Err(other),
+                    other => {
+                        let outcome = if matches!(other, Error::LeadershipLost) {
+                            RecoveryOutcome::LeadershipLost
+                        } else {
+                            RecoveryOutcome::Error
+                        };
+                        record_commit_recovery(recovery_kind, outcome);
+                        tx.fail(&other);
+                        return Err(other);
+                    }
                 }
             }
             match state {
                 CommitState::Committed => panic!("{missing_msg}"),
                 CommitState::Unknown => {}
             }
-            tx.add_conflict_range(&key, &continue_key(&key), ConflictRangeType::Write)?;
+            if let Err(error) = tx.add_write_conflict(&key) {
+                record_commit_recovery(recovery_kind, RecoveryOutcome::Error);
+                tx.fail(&error);
+                return Err(error);
+            }
             match tx.commit().await {
-                Ok(_) => return Ok(None),
-                Err(error) => tx = error.on_error().await?,
+                Ok(committed) => {
+                    record_commit_recovery(recovery_kind, RecoveryOutcome::Aborted);
+                    return Ok(ReceiptOutcome::Aborted(committed));
+                }
+                Err(error) => {
+                    tx = match error.on_error().await {
+                        Ok(tx) => tx,
+                        Err(err) => {
+                            record_commit_recovery(recovery_kind, RecoveryOutcome::Error);
+                            return Err(err.into());
+                        }
+                    };
+                }
             }
         }
     }
 }
 
-async fn read_meta(
-    tx: &Transaction,
-    layout: &Layout,
-    name: Meta,
-    snapshot: bool,
-) -> Result<i64, Error> {
+async fn read_meta(tx: &Tx, layout: &Layout, name: Meta, snapshot: bool) -> Result<i64, Error> {
     let raw = tx
         .get(&layout.pack_meta_key(name), snapshot)
         .await?
@@ -327,39 +382,48 @@ async fn read_meta(
 }
 
 async fn retry_write(
-    tx: Transaction,
+    tx: Tx,
     error: Error,
     attempt: usize,
     max_attempts: usize,
-) -> Result<Transaction, Error> {
+    reason: RetryReason,
+) -> Result<Tx, Error> {
     match error {
         Error::Fdb(error) if error.is_retryable() => {
             if attempt == max_attempts {
+                tx.timeout();
                 return Err(Error::Timeout);
             }
-            Ok(tx.on_error(error).await?)
+            Ok(tx.on_error(error, reason).await?)
         }
-        error => Err(error),
+        error => {
+            tx.fail(&error);
+            Err(error)
+        }
     }
 }
 
 async fn retry_commit(
-    error: TransactionCommitError,
+    error: TxCommitError,
     attempt: usize,
     max_attempts: usize,
-) -> Result<Transaction, Error> {
+) -> Result<Tx, Error> {
     if !error.is_retryable() {
-        return Err(FdbError::from(error).into());
+        return Err(error.into_error());
     }
     if attempt == max_attempts {
+        error.timeout();
         return Err(Error::Timeout);
     }
     Ok(error.on_error().await?)
 }
 
-async fn retry_recovery(tx: Transaction, error: Error) -> Result<Transaction, Error> {
+async fn retry_recovery(tx: Tx, error: Error) -> Result<Tx, Error> {
     match error {
-        Error::Fdb(error) => Ok(tx.on_error(error).await?),
-        error => Err(error),
+        Error::Fdb(error) => Ok(tx.on_error(error, RetryReason::Retryable).await?),
+        error => {
+            tx.fail(&error);
+            Err(error)
+        }
     }
 }
