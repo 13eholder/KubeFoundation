@@ -47,6 +47,7 @@ struct ConfigFile {
 #[serde(deny_unknown_fields)]
 struct ListenFile {
     client: SocketAddr,
+    admin: Option<SocketAddr>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -189,6 +190,7 @@ impl Default for ServerConfig {
 pub struct Config {
     pub cluster_id: u64,
     pub listen_client: SocketAddr,
+    pub listen_admin: Option<SocketAddr>,
     pub cluster_file: String,
     pub fdb: FdbConfig,
     pub election: ElectionConfig,
@@ -209,6 +211,7 @@ impl Config {
         let cfg = Self {
             cluster_id: file.cluster_id,
             listen_client: file.listen.client,
+            listen_admin: file.listen.admin,
             cluster_file: file.fdb.cluster_file,
             fdb: FdbConfig {
                 max_attempts: file.fdb.max_attempts.unwrap_or(fdb_defaults.max_attempts),
@@ -279,6 +282,11 @@ impl Config {
     fn validate(&self) -> Result<(), Error> {
         if self.cluster_id == 0 {
             return Err(Error::Invalid("cluster_id must not be zero"));
+        }
+        if self.listen_admin == Some(self.listen_client) {
+            return Err(Error::Invalid(
+                "listen.admin must differ from listen.client",
+            ));
         }
         if self.cluster_file.trim().is_empty() {
             return Err(Error::Invalid("fdb.clusterFile must not be empty"));

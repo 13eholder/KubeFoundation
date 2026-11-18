@@ -1,4 +1,8 @@
+mod admin;
+
 use std::process::ExitCode;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use kubefoundation_core::{ClusterSession, Config};
@@ -6,6 +10,8 @@ use kubefoundation_proto::etcdserverpb::kv_server::KvServer;
 use kubefoundation_proto::etcdserverpb::lease_server::LeaseServer;
 use kubefoundation_proto::etcdserverpb::maintenance_server::MaintenanceServer;
 use kubefoundation_proto::etcdserverpb::watch_server::WatchServer;
+use metrics_exporter_prometheus::PrometheusHandle;
+use tokio::net::TcpListener;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -53,18 +59,20 @@ fn run(config_path: &str) -> Result<(), String> {
         .with_writer(std::io::stderr)
         .init();
 
+    let metrics_handle = admin::init_metrics()?;
+
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
         .map_err(|e| format!("failed to start runtime: {e}"))?;
 
-    let result = runtime.block_on(serve(config));
+    let result = runtime.block_on(serve(config, metrics_handle));
 
     drop(runtime);
     result
 }
 
-async fn serve(config: Config) -> Result<(), String> {
+async fn serve(config: Config, metrics_handle: PrometheusHandle) -> Result<(), String> {
     let listen = config.listen_client;
     let cluster_id = config.cluster_id;
     let loss_drain_timeout = Duration::from_millis(config.server.loss_drain_timeout_ms);
@@ -101,6 +109,31 @@ async fn serve(config: Config) -> Result<(), String> {
         }
     };
 
+    let probe = session.admin_probe();
+    let ready = Arc::new(AtomicBool::new(false));
+    let admin_task = match config.listen_admin {
+        Some(addr) => {
+            let listener = TcpListener::bind(addr)
+                .await
+                .map_err(|e| format!("failed to bind admin {addr}: {e}"))?;
+            tracing::info!(cluster_id, admin = %addr, "kubefoundation admin listening");
+            Some(tokio::spawn(admin::serve(
+                listener,
+                metrics_handle.clone(),
+                probe.clone(),
+                Arc::clone(&ready),
+                shutdown_rx.clone(),
+            )))
+        }
+        None => None,
+    };
+    let sampler_task = tokio::spawn(admin::run_sampler(
+        metrics_handle,
+        probe,
+        Arc::clone(&ready),
+        shutdown_rx.clone(),
+    ));
+
     tracing::info!(cluster_id, "kubefoundation campaigning for leadership");
 
     let Some(mut backend) = session
@@ -108,6 +141,11 @@ async fn serve(config: Config) -> Result<(), String> {
         .await
         .map_err(|e| format!("election failed: {}", e.to_status().message()))?
     else {
+        shutdown_tx.send_replace(true);
+        let _ = sampler_task.await;
+        if let Some(task) = admin_task {
+            let _ = task.await;
+        }
         tracing::info!(
             cluster_id,
             "kubefoundation stopped before acquiring leadership"
@@ -115,6 +153,7 @@ async fn serve(config: Config) -> Result<(), String> {
         return Ok(());
     };
 
+    ready.store(true, Ordering::Release);
     tracing::info!(cluster_id, listen = %listen, "kubefoundation started as leader");
 
     let shutdown = wait_shutdown(&mut shutdown_rx);
@@ -131,8 +170,12 @@ async fn serve(config: Config) -> Result<(), String> {
     let result = {
         tokio::pin!(server);
         tokio::select! {
-            result = &mut server => result.map_err(|e| format!("server error: {e}")),
+            result = &mut server => {
+                ready.store(false, Ordering::Release);
+                result.map_err(|e| format!("server error: {e}"))
+            },
             result = backend.wait() => {
+                ready.store(false, Ordering::Release);
                 backend.request_shutdown();
                 let _ = stop.send(());
                 let server_result = match tokio::time::timeout(loss_drain_timeout, &mut server).await {
@@ -147,6 +190,7 @@ async fn serve(config: Config) -> Result<(), String> {
                     .and(server_result)
             },
             _ = shutdown => {
+                ready.store(false, Ordering::Release);
                 backend.request_shutdown();
                 let _ = stop.send(());
                 match tokio::time::timeout(graceful_drain_timeout, &mut server).await {
@@ -159,10 +203,15 @@ async fn serve(config: Config) -> Result<(), String> {
             },
         }
     };
+    shutdown_tx.send_replace(true);
     let stopped = backend
         .shutdown()
         .await
         .map_err(|e| format!("shutdown failed: {}", e.to_status().message()));
+    let _ = sampler_task.await;
+    if let Some(task) = admin_task {
+        let _ = task.await;
+    }
     tracing::info!("kubefoundation stopped");
     result.and(stopped)
 }

@@ -11,6 +11,7 @@ fn test_config_load() {
     let cfg = Config::load(&config("cluster_id = 42", "")).unwrap();
     assert_eq!(cfg.cluster_id, 42);
     assert_eq!(cfg.listen_client.to_string(), "127.0.0.1:12379");
+    assert_eq!(cfg.listen_admin, None);
     assert_eq!(cfg.cluster_file, "var/fdb.cluster");
     assert_eq!(cfg.fdb.max_attempts, 6);
     assert_eq!(cfg.election.lease_ms, 6000);
@@ -33,7 +34,7 @@ fn test_config_load() {
 
     let custom = Config::load(
         "cluster_id = 42\n\
-         [listen]\nclient = '127.0.0.1:12379'\n\
+         [listen]\nclient = '127.0.0.1:12379'\nadmin = '127.0.0.1:12380'\n\
          [fdb]\nclusterFile = 'var/fdb.cluster'\nmax_attempts = 10\n\
          [election]\nlease_ms = 9000\nrenew_interval_ms = 2000\nself_fence_ms = 7000\nstep_down_timeout_ms = 2000\n\
          [store]\nscan_batch = 512\nscan_concurrency = 16\ncompact_batch = 128\nreap_interval_ms = 1000\n\
@@ -41,6 +42,7 @@ fn test_config_load() {
          [server]\nloss_drain_timeout_ms = 500\ngraceful_drain_timeout_ms = 10000",
     )
     .unwrap();
+    assert_eq!(custom.listen_admin.unwrap().to_string(), "127.0.0.1:12380");
     assert_eq!(custom.fdb.max_attempts, 10);
     assert_eq!(custom.election.lease_ms, 9000);
     assert_eq!(custom.election.renew_interval_ms, 2000);
@@ -101,7 +103,7 @@ fn test_unknown_key() {
     );
     assert!(
         Config::load(
-            "cluster_id = 42\n[listen]\nclient = '127.0.0.1:1'\nadmin = '127.0.0.1:2'\n[fdb]\nclusterFile = 'var/fdb.cluster'"
+            "cluster_id = 42\n[listen]\nclient = '127.0.0.1:1'\nextra = '127.0.0.1:2'\n[fdb]\nclusterFile = 'var/fdb.cluster'"
         )
         .is_err()
     );
@@ -138,6 +140,12 @@ fn test_invalid_values() {
     assert!(
         Config::load(
             "cluster_id = 42\n[listen]\nclient = '127.0.0.1:12379'\n[fdb]\nclusterFile = 'var/fdb.cluster'\nmax_attempts = 0"
+        )
+        .is_err()
+    );
+    assert!(
+        Config::load(
+            "cluster_id = 42\n[listen]\nclient = '127.0.0.1:12379'\nadmin = '127.0.0.1:12379'\n[fdb]\nclusterFile = 'var/fdb.cluster'"
         )
         .is_err()
     );
