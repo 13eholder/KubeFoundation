@@ -9,8 +9,8 @@ use crate::metrics::record_watch_events_sent;
 
 pub(super) async fn sync_task(
     watcher: Arc<Watcher>,
-    sid: u64,
-    id: i64,
+    session_id: u64,
+    watch_id: i64,
     filter: WatchFilter,
     progress_notify: bool,
     start: i64,
@@ -34,12 +34,12 @@ pub(super) async fn sync_task(
                     drop(inner);
                     continue;
                 }
-                let Some(entry) = sessions.get_mut(&sid) else {
+                let Some(entry) = sessions.get_mut(&session_id) else {
                     return;
                 };
-                if let Some(Handle::Syncing(syncing)) = entry.handles.get(&id) {
+                if let Some(Handle::Syncing(syncing)) = entry.handles.get(&watch_id) {
                     entry.handles.insert(
-                        id,
+                        watch_id,
                         Handle::Synced(Synced {
                             start: syncing.start,
                             replayed: next - 1,
@@ -66,7 +66,7 @@ pub(super) async fn sync_task(
             Ok(page) => page,
             Err(error) => {
                 let mut inner = watcher.inner.lock().expect("watcher lock poisoned");
-                kill_session(&mut inner, sid, error, "sync_error");
+                kill_session(&mut inner, session_id, error, "sync_error");
                 return;
             }
         };
@@ -74,14 +74,14 @@ pub(super) async fn sync_task(
         if next < page.compact_revision {
             let _ = tx
                 .send(StreamMsg::Canceled {
-                    id,
+                    id: watch_id,
                     revision: page.revision,
                     compact_revision: page.compact_revision,
                 })
                 .await;
             let mut inner = watcher.inner.lock().expect("watcher lock poisoned");
-            if let Some(entry) = inner.sessions.get_mut(&sid) {
-                entry.handles.remove(&id);
+            if let Some(entry) = inner.sessions.get_mut(&session_id) {
+                entry.handles.remove(&watch_id);
             }
             return;
         }
@@ -98,7 +98,7 @@ pub(super) async fn sync_task(
         if !events.is_empty() {
             if tx
                 .send(StreamMsg::Event {
-                    id,
+                    id: watch_id,
                     revision: page.revision,
                     events,
                 })
@@ -112,10 +112,10 @@ pub(super) async fn sync_task(
 
         let progress = {
             let mut inner = watcher.inner.lock().expect("watcher lock poisoned");
-            let Some(entry) = inner.sessions.get_mut(&sid) else {
+            let Some(entry) = inner.sessions.get_mut(&session_id) else {
                 return;
             };
-            if let Some(Handle::Syncing(syncing)) = entry.handles.get_mut(&id) {
+            if let Some(Handle::Syncing(syncing)) = entry.handles.get_mut(&watch_id) {
                 syncing.delivered = next - 1;
             }
             maybe_progress(entry)

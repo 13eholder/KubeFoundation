@@ -60,11 +60,12 @@ impl WatchCache {
             }
         }
         for event in page.events {
+            let entry_revision = event.kv.mod_revision;
             let size = event_bytes(&event);
             self.bytes += size;
             self.seq += 1;
             self.entries.push_back(Entry {
-                revision,
+                revision: entry_revision,
                 size,
                 event: Arc::new(event),
             });

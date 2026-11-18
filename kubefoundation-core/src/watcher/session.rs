@@ -69,12 +69,12 @@ impl Watcher {
     pub(crate) fn session(self: &Arc<Self>, capacity: usize) -> Session {
         let (tx, rx) = mpsc::channel(capacity);
         let killed = Arc::new(Mutex::new(None));
-        let id = {
+        let session_id = {
             let mut inner = self.inner.lock().expect("watcher lock poisoned");
-            let id = inner.next_session;
+            let session_id = inner.next_session;
             inner.next_session += 1;
             inner.sessions.insert(
-                id,
+                session_id,
                 SessionEntry {
                     tx: tx.clone(),
                     handles: HashMap::new(),
@@ -84,11 +84,11 @@ impl Watcher {
                     killed: Arc::clone(&killed),
                 },
             );
-            id
+            session_id
         };
-        let task = tokio::spawn(forward(Arc::clone(self), id, tx));
+        let task = tokio::spawn(forward(Arc::clone(self), session_id, tx));
         let mut inner = self.inner.lock().expect("watcher lock poisoned");
-        if let Some(entry) = inner.sessions.get_mut(&id) {
+        if let Some(entry) = inner.sessions.get_mut(&session_id) {
             entry.forwarder = Some(task.abort_handle());
         } else {
             task.abort();
@@ -97,15 +97,18 @@ impl Watcher {
 
         Session {
             watcher: Arc::clone(self),
-            id,
+            session_id,
             rx,
             killed,
         }
     }
 }
 
-pub(super) fn remove_session(inner: &mut Inner, id: u64) -> Option<Arc<Mutex<Option<Error>>>> {
-    let entry = inner.sessions.remove(&id)?;
+pub(super) fn remove_session(
+    inner: &mut Inner,
+    session_id: u64,
+) -> Option<Arc<Mutex<Option<Error>>>> {
+    let entry = inner.sessions.remove(&session_id)?;
     if let Some(forwarder) = entry.forwarder {
         forwarder.abort();
     }
@@ -117,8 +120,8 @@ pub(super) fn remove_session(inner: &mut Inner, id: u64) -> Option<Arc<Mutex<Opt
     Some(entry.killed)
 }
 
-pub(super) fn kill_session(inner: &mut Inner, id: u64, error: Error, reason: &'static str) {
-    if let Some(killed) = remove_session(inner, id) {
+pub(super) fn kill_session(inner: &mut Inner, session_id: u64, error: Error, reason: &'static str) {
+    if let Some(killed) = remove_session(inner, session_id) {
         *killed.lock().expect("watcher lock poisoned") = Some(error);
         record_watch_session_killed(reason);
     }
@@ -139,7 +142,7 @@ pub(super) fn maybe_progress(entry: &mut SessionEntry) -> Option<StreamMsg> {
 
 pub(crate) struct Session {
     watcher: Arc<Watcher>,
-    id: u64,
+    session_id: u64,
     rx: mpsc::Receiver<StreamMsg>,
     killed: Arc<Mutex<Option<Error>>>,
 }
@@ -152,18 +155,18 @@ impl Session {
         } else {
             request.start_revision
         };
-        let (id, tx) = {
+        let (watch_id, tx) = {
             let mut inner = self.watcher.inner.lock().expect("watcher lock poisoned");
             let entry = inner
                 .sessions
-                .get_mut(&self.id)
+                .get_mut(&self.session_id)
                 .ok_or_else(|| self.killed_reason())?;
-            let id = entry.next_watch_id;
+            let watch_id = entry.next_watch_id;
             entry.next_watch_id += 1;
-            (id, entry.tx.clone())
+            (watch_id, entry.tx.clone())
         };
         tx.send(StreamMsg::Created {
-            id,
+            id: watch_id,
             revision: current,
         })
         .await
@@ -171,7 +174,7 @@ impl Session {
 
         if start < compact {
             tx.send(StreamMsg::Canceled {
-                id,
+                id: watch_id,
                 revision: current,
                 compact_revision: compact,
             })
@@ -183,12 +186,12 @@ impl Session {
         let Inner {
             cache, sessions, ..
         } = &mut *inner;
-        let Some(entry) = sessions.get_mut(&self.id) else {
+        let Some(entry) = sessions.get_mut(&self.session_id) else {
             return Err(self.killed_reason());
         };
         if start > cache.head {
             entry.handles.insert(
-                id,
+                watch_id,
                 Handle::Synced(Synced {
                     start,
                     replayed: start - 1,
@@ -202,15 +205,15 @@ impl Session {
             let progress_notify = request.progress_notify;
             let task = tokio::spawn(sync_task(
                 Arc::clone(&self.watcher),
-                self.id,
-                id,
+                self.session_id,
+                watch_id,
                 request.filter,
                 progress_notify,
                 start,
                 entry.tx.clone(),
             ));
             entry.handles.insert(
-                id,
+                watch_id,
                 Handle::Syncing(Syncing {
                     task: task.abort_handle(),
                     start,
@@ -229,7 +232,7 @@ impl Session {
                 cache, sessions, ..
             } = &mut *inner;
 
-            sessions.get_mut(&self.id).map(|entry| {
+            sessions.get_mut(&self.session_id).map(|entry| {
                 if let Some(handle) = entry.handles.remove(&watch_id)
                     && let Handle::Syncing(syncing) = handle
                 {
@@ -256,7 +259,7 @@ impl Session {
         self.watcher.store.notify_changes();
         let Some((tx, msg)) = ({
             let mut inner = self.watcher.inner.lock().expect("watcher lock poisoned");
-            inner.sessions.get_mut(&self.id).and_then(|entry| {
+            inner.sessions.get_mut(&self.session_id).and_then(|entry| {
                 entry.pending_progress = Some(target);
                 maybe_progress(entry).map(|msg| (entry.tx.clone(), msg))
             })
@@ -289,6 +292,6 @@ impl Session {
 impl Drop for Session {
     fn drop(&mut self) {
         let mut inner = self.watcher.inner.lock().expect("watcher lock poisoned");
-        remove_session(&mut inner, self.id);
+        remove_session(&mut inner, self.session_id);
     }
 }
