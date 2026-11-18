@@ -1,7 +1,5 @@
 mod kv;
+mod watch;
 
-pub use kv::{CasTxn, Compare, Mutation, RangeQuery};
-pub(crate) use kv::{
-    Event, EventType, KeyValue, RangeResult, TxnOutcome, WatchCreateRequest, event_bytes,
-    matches_key,
-};
+pub(crate) use kv::{CasTxn, Compare, KeyValue, Mutation, RangeQuery, RangeResult, TxnOutcome};
+pub(crate) use watch::{Event, EventType, KeyFilter, WatchCreate, WatchFilter, event_bytes};

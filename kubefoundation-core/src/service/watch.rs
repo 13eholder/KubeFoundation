@@ -4,13 +4,14 @@ use async_stream::try_stream;
 use futures::stream::BoxStream;
 use kubefoundation_proto::etcdserverpb::watch_request::RequestUnion;
 use kubefoundation_proto::etcdserverpb::watch_server::Watch;
-use kubefoundation_proto::etcdserverpb::{WatchRequest, WatchResponse};
+use kubefoundation_proto::etcdserverpb::{WatchCreateRequest, WatchRequest, WatchResponse};
+use kubefoundation_proto::mvccpb;
 use tokio::sync::mpsc;
 use tonic::{Request, Response, Status, Streaming};
 
-use super::HeaderCtx;
+use super::{HeaderCtx, into_proto_kv, into_status};
 use crate::Error;
-use crate::command::WatchCreateRequest;
+use crate::command::{Event, EventType, KeyFilter, WatchCreate, WatchFilter};
 use crate::watcher::{StreamMsg, Watcher};
 
 pub struct WatchService {
@@ -56,7 +57,7 @@ impl Watch for WatchService {
                         running = false;
                         result.map(|()| None)
                     },
-                    Some(response) = receiver.recv() => response.map(Some).map_err(Status::from),
+                    Some(response) = receiver.recv() => response.map(Some).map_err(into_status),
                     else => break,
                 };
                 if let Some(response) = response? {
@@ -76,7 +77,7 @@ fn stopped(require_leader: bool) -> Status {
     }
 }
 
-fn validate(request: &WatchCreateRequest) -> Result<(), Error> {
+pub(super) fn to_watch(request: WatchCreateRequest) -> Result<WatchCreate, Error> {
     if request.key.is_empty() {
         return Err(Error::Invalid("key is not provided"));
     }
@@ -88,7 +89,26 @@ fn validate(request: &WatchCreateRequest) -> Result<(), Error> {
             "custom watch IDs, filters and fragmentation are not supported",
         ));
     }
-    Ok(())
+    Ok(WatchCreate {
+        filter: WatchFilter {
+            keys: KeyFilter::from_bounds(request.key, request.range_end),
+            prev_kv: request.prev_kv,
+        },
+        start_revision: request.start_revision,
+        progress_notify: request.progress_notify,
+    })
+}
+
+fn into_proto_event(event: Event) -> mvccpb::Event {
+    let kind = match event.kind {
+        EventType::Put => mvccpb::event::EventType::Put,
+        EventType::Delete => mvccpb::event::EventType::Delete,
+    };
+    mvccpb::Event {
+        r#type: kind as i32,
+        kv: Some(into_proto_kv(event.kv)),
+        prev_kv: event.prev_kv.map(into_proto_kv),
+    }
 }
 
 fn response(header: HeaderCtx, msg: StreamMsg) -> WatchResponse {
@@ -106,7 +126,7 @@ fn response(header: HeaderCtx, msg: StreamMsg) -> WatchResponse {
         } => WatchResponse {
             header: Some(header.header(revision)),
             watch_id: id,
-            events,
+            events: events.into_iter().map(into_proto_event).collect(),
             ..Default::default()
         },
         StreamMsg::Progress { id, revision } => WatchResponse {
@@ -154,23 +174,26 @@ async fn run_stream(
                 };
                 match request.request_union {
                     Some(RequestUnion::CreateRequest(request)) => {
-                        if let Err(error) = validate(&request) {
-                            let _ = watch_resp_tx.send(Err(error)).await;
-                            return Ok(());
-                        }
-                        session.create(request).await?;
+                        let create = match to_watch(request) {
+                            Ok(create) => create,
+                            Err(error) => {
+                                let _ = watch_resp_tx.send(Err(error)).await;
+                                return Ok(());
+                            }
+                        };
+                        session.create(create).await.map_err(into_status)?;
                     },
                     Some(RequestUnion::CancelRequest(request)) => {
-                        session.cancel(request.watch_id).await?;
+                        session.cancel(request.watch_id).await.map_err(into_status)?;
                     },
                     Some(RequestUnion::ProgressRequest(_)) => {
-                        session.progress().await?;
+                        session.progress().await.map_err(into_status)?;
                     },
                     None => return Err(Status::invalid_argument("watch request is empty")),
                 }
             },
             msg = session.recv() => {
-                let msg = msg?;
+                let msg = msg.map_err(into_status)?;
                 if watch_resp_tx.send(Ok(response(header, msg))).await.is_err() {
                     return Ok(());
                 }

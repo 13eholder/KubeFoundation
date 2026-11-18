@@ -1,93 +1,16 @@
-use bytes::{Bytes, BytesMut};
+use bytes::Bytes;
 use futures::{StreamExt, TryStreamExt, stream};
 
+use super::counter::fast_path_counter;
+use super::value::read_kv;
 use super::{Store, read_meta};
-use crate::command::{KeyValue, RangeResult};
+use crate::Error;
+use crate::command::{KeyValue, RangeQuery, RangeResult};
 use crate::fdb::{KeySelector, RangeOption, StreamingMode, Tx};
-use crate::layout::{
-    CHUNK_SIZE, KeyValueMeta, LatestRecord, Layout, Meta, REGISTRY_PREFIX, ValueHeader, decode_i64,
-    valid_counter_prefix,
-};
+use crate::layout::{KeyValueMeta, LatestRecord, Layout, Meta, ValueHeader, decode_i64};
 use crate::metrics::TxOp;
-use crate::rev::{CommitVersion, RevisionCodec};
+use crate::rev::RevisionCodec;
 use crate::util::continue_key;
-use crate::{Error, RangeQuery};
-
-pub fn fast_path_counter(query: &RangeQuery) -> Option<&str> {
-    if query.revision != 0 || !query.count_only {
-        return None;
-    }
-    let start = query.start.as_ref();
-    let end = query.end.as_deref()?;
-    let prefix = start.strip_suffix(b"/")?;
-    if end.strip_suffix(&[b'/' + 1])? != prefix {
-        return None;
-    }
-    let target = std::str::from_utf8(prefix.strip_prefix(REGISTRY_PREFIX)?).ok()?;
-    valid_counter_prefix(target).then_some(target)
-}
-
-pub(super) async fn read_value(
-    tx: &Tx,
-    layout: &Layout,
-    key: &Bytes,
-    cv: CommitVersion,
-    raw_len: usize,
-    chunks: usize,
-) -> Result<Bytes, Error> {
-    if chunks == 0 {
-        return Ok(Bytes::new());
-    }
-
-    if chunks == 1 {
-        let chunk = tx
-            .get(&layout.pack_value_key(key, cv, 1), true)
-            .await?
-            .ok_or_else(|| Error::data_loss("missing value chunk", key))?;
-        if chunk.len() != raw_len {
-            return Err(Error::data_loss("invalid chunk length", key));
-        }
-        return Ok(Bytes::from_owner(chunk));
-    }
-
-    let mut buffer = BytesMut::with_capacity(raw_len);
-    let mut remaining = chunks;
-    let (mut cursor, stop) = layout.value_chunks_range(key, cv, 1);
-    loop {
-        let batch = tx
-            .get_range(
-                &RangeOption {
-                    limit: Some(remaining),
-                    mode: StreamingMode::WantAll,
-                    ..RangeOption::from((cursor.as_slice(), stop.as_slice()))
-                },
-                1,
-                true,
-            )
-            .await?;
-
-        if batch.is_empty() {
-            break;
-        }
-
-        for row in batch.iter() {
-            buffer.extend_from_slice(row.value());
-        }
-
-        remaining -= batch.len();
-        if remaining == 0 || !batch.more() {
-            break;
-        }
-
-        cursor = continue_key(batch.last().expect("nonempty value batch").key()).to_vec();
-    }
-
-    if buffer.len() != raw_len {
-        return Err(Error::data_loss("missing value chunk", key));
-    }
-
-    Ok(buffer.freeze())
-}
 
 async fn historical_visible_at(
     tx: &Tx,
@@ -146,9 +69,10 @@ impl Store {
     }
 
     async fn range_fast_count(&self, target: &str) -> Result<RangeResult, Error> {
-        let key = self.layout.pack_counter_key(target);
+        let key = self.cluster.layout.pack_counter_key(target);
 
         let (rv, raw) = self
+            .cluster
             .db
             .read(TxOp::RangeCounter, |tx| {
                 let key = key.clone();
@@ -165,12 +89,15 @@ impl Store {
             kvs: vec![],
             more: false,
             count,
-            revision: self.codec.rv_upper(rv),
+            revision: self.cluster.codec.rv_upper(rv),
         })
     }
 
     async fn range_scan(&self, query: RangeQuery) -> Result<RangeResult, Error> {
-        let (mut cursor, stop) = self.layout.latest_range(&query.start, query.end.as_deref());
+        let (mut cursor, stop) = self
+            .cluster
+            .layout
+            .latest_range(&query.start, query.end.as_deref());
         let mut revisions = None;
         let mut kvs = Vec::new();
         let mut count = 0;
@@ -187,7 +114,8 @@ impl Store {
                 let cursor = cursor.as_slice();
                 let stop = stop.as_slice();
                 let query = &query;
-                self.db
+                self.cluster
+                    .db
                     .read(TxOp::Range, |tx| async move {
                         self.read_page(&tx, query, (cursor, stop), revisions, remaining)
                             .await
@@ -223,7 +151,7 @@ impl Store {
         let (read_revision, header_revision) = match revisions {
             Some(fixed) => fixed,
             None => {
-                let current = self.codec.rv_upper(rv);
+                let current = self.cluster.codec.rv_upper(rv);
                 let resolved = if query.revision > 0 {
                     if query.revision > current {
                         return Err(Error::FutureRevision);
@@ -235,7 +163,7 @@ impl Store {
                 (resolved, current)
             }
         };
-        let compact = read_meta(tx, &self.layout, Meta::CompactRevision, true).await?;
+        let compact = read_meta(tx, &self.cluster.layout, Meta::CompactRevision, true).await?;
         if read_revision < compact {
             return Err(Error::Compacted);
         }
@@ -255,10 +183,17 @@ impl Store {
             .map(|index| {
                 let batch = &batch;
                 async move {
-                    let key = self.layout.unpack_latest_key(batch[index].key())?;
+                    let key = self.cluster.layout.unpack_latest_key(batch[index].key())?;
                     let l = LatestRecord::decode(batch[index].value())?;
-                    let visible =
-                        visible_at(tx, &self.layout, self.codec, &key, &l, read_revision).await?;
+                    let visible = visible_at(
+                        tx,
+                        &self.cluster.layout,
+                        self.cluster.codec,
+                        &key,
+                        &l,
+                        read_revision,
+                    )
+                    .await?;
                     Ok::<_, Error>(visible.map(|visible| (key, visible)))
                 }
             })
@@ -271,27 +206,9 @@ impl Store {
                 if index as i64 >= remaining {
                     return Ok::<_, Error>(None);
                 }
-                let value = if query.keys_only {
-                    Bytes::new()
-                } else {
-                    read_value(
-                        tx,
-                        &self.layout,
-                        &key,
-                        visible.commit,
-                        visible.raw_len as usize,
-                        (visible.raw_len as usize).div_ceil(CHUNK_SIZE),
-                    )
-                    .await?
-                };
-                Ok(Some(KeyValue {
-                    key,
-                    value,
-                    mod_revision: visible.mod_rev,
-                    create_revision: visible.create_rev,
-                    version: visible.version,
-                    lease: visible.lease,
-                }))
+                let kv =
+                    read_kv(tx, &self.cluster.layout, &key, &visible, !query.keys_only).await?;
+                Ok(Some(kv))
             })
             .buffered(self.config.scan_concurrency);
         let mut rows = std::pin::pin!(rows);

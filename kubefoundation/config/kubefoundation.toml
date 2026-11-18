@@ -17,7 +17,9 @@ step_down_timeout_ms = 1000
 scan_batch = 256
 scan_concurrency = 8
 compact_batch = 64
+compact_interval_ms = 300000
 reap_interval_ms = 500
+reap_batch = 1000
 
 [watch]
 cache_bytes = 1073741824

@@ -6,7 +6,7 @@ use tokio::time::MissedTickBehavior;
 
 use super::session::{Handle, maybe_progress, remove_session};
 use super::{Inner, StreamMsg, Watcher};
-use crate::command::{Event, matches_key};
+use crate::command::Event;
 use crate::metrics::record_watch_events_sent;
 
 enum Out {
@@ -44,13 +44,20 @@ pub(super) async fn forward(watcher: Arc<Watcher>, sid: u64, tx: mpsc::Sender<St
                 let Handle::Synced(synced) = handle else {
                     continue;
                 };
-                if synced.cursor < frontier
-                    || (synced.start < cache.skipped && synced.delivered + 1 < cache.skipped)
-                {
+                if synced.start < cache.skipped && synced.delivered + 1 < cache.skipped {
                     out.push(Out::Msg(StreamMsg::Canceled {
                         id,
                         revision: cache.head,
-                        compact_revision: cache.compacted,
+                        compact_revision: cache.skipped,
+                    }));
+                    doomed.push(id);
+                    continue;
+                }
+                if synced.cursor < frontier {
+                    out.push(Out::Msg(StreamMsg::Canceled {
+                        id,
+                        revision: cache.head,
+                        compact_revision: cache.compacted(),
                     }));
                     doomed.push(id);
                     continue;
@@ -59,15 +66,8 @@ pub(super) async fn forward(watcher: Arc<Watcher>, sid: u64, tx: mpsc::Sender<St
                 while synced.cursor < cache.seq {
                     let entry_ref = &cache.entries[(synced.cursor - frontier) as usize];
                     synced.cursor += 1;
-                    let kv = entry_ref
-                        .event
-                        .kv
-                        .as_ref()
-                        .expect("stored event contains KV");
-                    if kv.mod_revision > synced.replayed
-                        && matches_key(&kv.key, &synced.key, &synced.range_end)
-                    {
-                        matched.push((Arc::clone(&entry_ref.event), !synced.prev_kv));
+                    if synced.filter.matches(&entry_ref.event, synced.replayed + 1) {
+                        matched.push((Arc::clone(&entry_ref.event), !synced.filter.prev_kv));
                     }
                 }
                 synced.delivered = cache.head;

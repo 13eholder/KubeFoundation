@@ -4,14 +4,15 @@ use tokio::sync::mpsc;
 
 use super::session::{Handle, Synced, kill_session, maybe_progress};
 use super::{Inner, StreamMsg, Watcher};
-use crate::command::{Event, WatchCreateRequest, matches_key};
+use crate::command::{Event, WatchFilter};
 use crate::metrics::record_watch_events_sent;
 
 pub(super) async fn sync_task(
     watcher: Arc<Watcher>,
     sid: u64,
     id: i64,
-    request: WatchCreateRequest,
+    filter: WatchFilter,
+    progress_notify: bool,
     start: i64,
     tx: mpsc::Sender<StreamMsg>,
 ) {
@@ -44,10 +45,8 @@ pub(super) async fn sync_task(
                             replayed: next - 1,
                             delivered: next - 1,
                             cursor: cache.seq,
-                            key: request.key.clone(),
-                            range_end: request.range_end.clone(),
-                            prev_kv: request.prev_kv,
-                            progress_notify: syncing.progress_notify,
+                            filter: filter.clone(),
+                            progress_notify,
                         }),
                     );
                 }
@@ -61,12 +60,7 @@ pub(super) async fn sync_task(
         // 追赶进度,读取的数据不进缓存
         let page = match watcher
             .store
-            .watch_page(
-                next,
-                target,
-                Some((&request.key, &request.range_end)),
-                watcher.config,
-            )
+            .watch_page(next, target, Some(&filter.keys), watcher.page_limit())
             .await
         {
             Ok(page) => page,
@@ -95,18 +89,8 @@ pub(super) async fn sync_task(
         let events: Vec<Event> = page
             .events
             .iter()
-            .filter_map(|event| {
-                let kv = event.kv.as_ref().expect("stored event contains KV");
-                if kv.mod_revision < next || !matches_key(&kv.key, &request.key, &request.range_end)
-                {
-                    return None;
-                }
-                let mut event = event.clone();
-                if !request.prev_kv {
-                    event.prev_kv = None;
-                }
-                Some(event)
-            })
+            .filter(|event| filter.matches(event, next))
+            .map(|event| filter.project(event))
             .collect();
 
         let event_count = events.len();

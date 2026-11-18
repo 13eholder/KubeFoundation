@@ -1,12 +1,18 @@
 mod compact;
 mod compactor;
+mod counter;
 mod lease;
 mod lessor;
 mod range;
 mod receipt;
 mod seq;
 mod txn;
+mod value;
 mod watch;
+
+#[cfg(test)]
+#[path = "../tests/unit/range.rs"]
+mod range_tests;
 
 #[cfg(all(test, feature = "fdb-tests"))]
 #[path = "../tests/integrate/fdb.rs"]
@@ -18,26 +24,60 @@ use std::time::Duration;
 pub(crate) use compactor::run as run_compactor;
 pub(crate) use lease::now_ms;
 pub(crate) use lessor::run as run_lessor;
-pub use range::fast_path_counter;
-use range::read_value;
 use receipt::ReceiptWitness;
 use seq::SeqTracker;
 use tokio::sync::Notify;
-pub(crate) use watch::WatchPage;
+pub(crate) use watch::{WatchPage, WatchPageLimit};
 
 use crate::Error;
+use crate::cluster_meta::ClusterDb;
 use crate::config::StoreConfig;
-use crate::fdb::{Fdb, Tx};
+use crate::fdb::Tx;
 use crate::fence::LeaderFence;
 use crate::layout::{Layout, Meta, decode_i64};
 use crate::metrics::{TxOp, record_storage_status};
-use crate::rev::RevisionCodec;
+
+#[derive(Clone)]
+pub(crate) struct StorageStatus(ClusterDb);
+
+impl StorageStatus {
+    pub(crate) fn new(cluster: ClusterDb) -> Self {
+        Self(cluster)
+    }
+
+    pub(crate) async fn health_check(&self) -> Result<(), Error> {
+        self.0.db.health_check().await.map_err(Error::from)
+    }
+
+    pub(crate) async fn main_thread_busyness(&self) -> Result<f64, Error> {
+        self.0.db.main_thread_busyness().await.map_err(Error::from)
+    }
+
+    pub(crate) async fn status(&self) -> Result<(i64, i64), Error> {
+        let (begin, end) = self.0.layout.cluster_range();
+        let codec = self.0.codec;
+        let (revision, size) = self
+            .0
+            .db
+            .read(TxOp::StorageStatus, |tx| {
+                let (begin, end) = (&begin, &end);
+                async move {
+                    let (rv, size) = futures::try_join!(
+                        tx.get_read_version(),
+                        tx.get_estimated_range_size_bytes(begin, end),
+                    )?;
+                    Ok((codec.rv_upper(rv), size))
+                }
+            })
+            .await?;
+        record_storage_status(revision, size);
+        Ok((revision, size))
+    }
+}
 
 pub(crate) struct Store {
     fence: Arc<LeaderFence>,
-    db: Fdb,
-    layout: Layout,
-    codec: RevisionCodec,
+    cluster: ClusterDb,
     config: StoreConfig,
     changes: Notify,
     compacted: Notify,
@@ -46,17 +86,13 @@ pub(crate) struct Store {
 
 impl Store {
     pub(crate) fn open_leader(
-        db: Fdb,
-        cluster_id: u64,
-        base: i64,
+        cluster: ClusterDb,
         fence: Arc<LeaderFence>,
         config: StoreConfig,
     ) -> Self {
         Self {
             fence,
-            db,
-            layout: Layout::new(cluster_id),
-            codec: RevisionCodec::new(base),
+            cluster,
             config,
             changes: Notify::new(),
             compacted: Notify::new(),
@@ -64,8 +100,16 @@ impl Store {
         }
     }
 
+    pub(crate) fn status_handle(&self) -> StorageStatus {
+        StorageStatus(self.cluster.clone())
+    }
+
     pub(crate) async fn fence_leader(&self, tx: &Tx) -> Result<(), Error> {
-        self.fence.check(tx, &self.layout).await
+        self.fence.check(tx, &self.cluster.layout).await
+    }
+
+    pub(crate) fn compact_interval(&self) -> Duration {
+        Duration::from_millis(self.config.compact_interval_ms)
     }
 
     pub(crate) fn reap_interval(&self) -> Duration {
@@ -87,28 +131,6 @@ impl Store {
     pub(crate) async fn wait_changes(&self) {
         self.changes.notified().await;
     }
-}
-
-pub(crate) async fn storage_status(
-    db: &Fdb,
-    layout: &Layout,
-    codec: &RevisionCodec,
-) -> Result<(i64, i64), Error> {
-    let (begin, end) = layout.cluster_range();
-    let (revision, size) = db
-        .read(TxOp::StorageStatus, |tx| {
-            let (begin, end) = (&begin, &end);
-            async move {
-                let (rv, size) = futures::try_join!(
-                    tx.get_read_version(),
-                    tx.get_estimated_range_size_bytes(begin, end),
-                )?;
-                Ok((codec.rv_upper(rv), size))
-            }
-        })
-        .await?;
-    record_storage_status(revision, size);
-    Ok((revision, size))
 }
 
 async fn read_meta(tx: &Tx, layout: &Layout, name: Meta, snapshot: bool) -> Result<i64, Error> {

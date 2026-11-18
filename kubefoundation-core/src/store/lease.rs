@@ -34,16 +34,16 @@ impl Store {
         let ttl = ttl.max(5);
         let guard = self.req_seq.acquire();
         let witness = ReceiptWitness::new(self, RecoveryKind::Grant, guard.seq());
-        let mut w = self.db.write_tx(TxOp::LeaseGrant)?;
+        let mut w = self.cluster.db.write_tx(TxOp::LeaseGrant)?;
         loop {
             let res = self
-                .prepare_grant(w.tx(), ttl, guard.seq())
+                .prepare_grant(w.tx(), ttl, &witness)
                 .await
                 .map(IdempotentPlan::Commit);
             match w.step_idempotent(&witness, res).await? {
                 IdempotentStep::Done(res) => return Ok(res),
                 IdempotentStep::Committed(ttl, commit) => {
-                    let revision = self.codec.to_revision(commit);
+                    let revision = self.cluster.codec.to_revision(commit);
                     record_revision_current(revision);
                     return Ok((revision, ttl));
                 }
@@ -52,7 +52,12 @@ impl Store {
         }
     }
 
-    pub(super) async fn prepare_grant(&self, tx: &Tx, ttl: i64, seq: u64) -> Result<i64, Error> {
+    pub(super) async fn prepare_grant(
+        &self,
+        tx: &Tx,
+        ttl: i64,
+        receipt: &ReceiptWitness<'_>,
+    ) -> Result<i64, Error> {
         futures::try_join!(
             async { tx.get_read_version().await.map_err(Error::from) },
             self.fence_leader(tx),
@@ -61,18 +66,19 @@ impl Store {
         let expire_at_ms = now_ms()
             .checked_add(ttl_ms)
             .ok_or(Error::LeaseTtlTooLarge)?;
-        self.prepare_receipt(tx, seq)?;
+        receipt.prepare(tx)?;
         let record = LeaseRecord {
             expire_at_ms,
             expiring: false,
         };
         tx.atomic_op(
-            &self.layout.pack_lease_record_versionstamped_key(),
+            &self.cluster.layout.pack_lease_record_versionstamped_key(),
             &record.encode(),
             MutationType::SetVersionstampedKey,
         );
         tx.atomic_op(
             &self
+                .cluster
                 .layout
                 .pack_lease_expire_versionstamped_key(expire_at_ms),
             &[],
@@ -91,8 +97,9 @@ impl Store {
         let raw = tx
             .get(
                 &self
+                    .cluster
                     .layout
-                    .pack_lease_record_key(self.codec.versionstamp(id)),
+                    .pack_lease_record_key(self.cluster.codec.versionstamp(id)),
                 false,
             )
             .await?
@@ -108,7 +115,7 @@ impl Store {
         cursor: Option<&[u8]>,
         cutoff: i64,
     ) -> Result<LeasePage, Error> {
-        let (begin, end) = self.layout.lease_expire_range(cutoff);
+        let (begin, end) = self.cluster.layout.lease_expire_range(cutoff);
         let begin = cursor.unwrap_or(&begin);
         if begin >= end.as_slice() {
             return Ok(LeasePage {
@@ -117,6 +124,7 @@ impl Store {
             });
         }
         let rows = self
+            .cluster
             .db
             .read(TxOp::LeaseExpiredScan, |tx| {
                 let end = end.as_slice();
@@ -144,7 +152,7 @@ impl Store {
         };
         let leases = rows
             .iter()
-            .map(|row| self.layout.unpack_lease_expire_key(row.key()))
+            .map(|row| self.cluster.layout.unpack_lease_expire_key(row.key()))
             .collect::<Result<_, _>>()?;
         Ok(LeasePage { leases, next })
     }
@@ -155,8 +163,8 @@ impl Store {
         commit: CommitVersion,
         cutoff: i64,
     ) -> Result<(), Error> {
-        for _ in 0..self.config.scan_batch {
-            let mut w = match self.db.write_tx(TxOp::LeaseReap) {
+        for _ in 0..self.config.reap_batch {
+            let mut w = match self.cluster.db.write_tx(TxOp::LeaseReap) {
                 Ok(w) => w,
                 Err(err) => {
                     record_lessor_reap("error");
@@ -194,8 +202,11 @@ impl Store {
         cutoff: i64,
     ) -> Result<bool, Error> {
         self.fence_leader(tx).await?;
-        let lease_key = self.layout.pack_lease_record_key(commit);
-        let expiry_key = self.layout.pack_lease_expire_key(expire_at_ms, commit);
+        let lease_key = self.cluster.layout.pack_lease_record_key(commit);
+        let expiry_key = self
+            .cluster
+            .layout
+            .pack_lease_expire_key(expire_at_ms, commit);
         let Some(raw) = tx.get(&lease_key, false).await? else {
             tx.clear(&expiry_key);
             return Ok(true);
@@ -213,7 +224,7 @@ impl Store {
             return Ok(false);
         }
         let key = {
-            let bounds = self.layout.lease_attachment_range(commit);
+            let bounds = self.cluster.layout.lease_attachment_range(commit);
             let rows = tx
                 .get_range(
                     &RangeOption {
@@ -226,7 +237,11 @@ impl Store {
                 )
                 .await?;
             match rows.first() {
-                Some(row) => Some(self.layout.unpack_lease_attachment_key(commit, row.key())?),
+                Some(row) => Some(
+                    self.cluster
+                        .layout
+                        .unpack_lease_attachment_key(commit, row.key())?,
+                ),
                 None => None,
             }
         };
@@ -237,18 +252,18 @@ impl Store {
         };
 
         let current = tx
-            .get(&self.layout.pack_latest_key(&key), false)
+            .get(&self.cluster.layout.pack_latest_key(&key), false)
             .await?
             .as_deref()
             .map(LatestRecord::decode)
             .transpose()?;
         if let Some(record) = current
             && !record.is_tombstone()
-            && record.header.lease == self.codec.to_revision(commit)
+            && record.header.lease == self.cluster.codec.to_revision(commit)
         {
             self.write_delete(tx, &key, &record)?;
         } else {
-            tx.clear(&self.layout.pack_lease_attachment_key(commit, &key));
+            tx.clear(&self.cluster.layout.pack_lease_attachment_key(commit, &key));
         }
         Ok(false)
     }

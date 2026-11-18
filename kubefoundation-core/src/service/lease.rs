@@ -8,7 +8,7 @@ use kubefoundation_proto::etcdserverpb::{
 };
 use tonic::{Request, Response, Status, Streaming};
 
-use super::HeaderCtx;
+use super::{HeaderCtx, into_status, to_status};
 use crate::Error;
 use crate::store::Store;
 
@@ -33,9 +33,15 @@ impl Lease for LeaseService {
     ) -> Result<Response<LeaseGrantResponse>, Status> {
         let request = request.into_inner();
         if request.id != 0 {
-            return Err(Error::Unsupported("explicit lease ID is not supported").into());
+            return Err(to_status(&Error::Unsupported(
+                "explicit lease ID is not supported",
+            )));
         }
-        let (id, ttl) = self.store.grant_lease(request.ttl).await?;
+        let (id, ttl) = self
+            .store
+            .grant_lease(request.ttl)
+            .await
+            .map_err(into_status)?;
         Ok(Response::new(LeaseGrantResponse {
             header: Some(self.header.header(id)),
             id,
@@ -48,27 +54,35 @@ impl Lease for LeaseService {
         &self,
         _request: Request<LeaseRevokeRequest>,
     ) -> Result<Response<LeaseRevokeResponse>, Status> {
-        Err(Error::Unsupported("LeaseRevoke is not supported").into())
+        Err(to_status(&Error::Unsupported(
+            "LeaseRevoke is not supported",
+        )))
     }
 
     async fn lease_keep_alive(
         &self,
         _request: Request<Streaming<LeaseKeepAliveRequest>>,
     ) -> Result<Response<Self::LeaseKeepAliveStream>, Status> {
-        Err(Error::Unsupported("LeaseKeepAlive is not supported").into())
+        Err(to_status(&Error::Unsupported(
+            "LeaseKeepAlive is not supported",
+        )))
     }
 
     async fn lease_time_to_live(
         &self,
         _request: Request<LeaseTimeToLiveRequest>,
     ) -> Result<Response<LeaseTimeToLiveResponse>, Status> {
-        Err(Error::Unsupported("LeaseTimeToLive is not supported").into())
+        Err(to_status(&Error::Unsupported(
+            "LeaseTimeToLive is not supported",
+        )))
     }
 
     async fn lease_leases(
         &self,
         _request: Request<LeaseLeasesRequest>,
     ) -> Result<Response<LeaseLeasesResponse>, Status> {
-        Err(Error::Unsupported("LeaseLeases is not supported").into())
+        Err(to_status(&Error::Unsupported(
+            "LeaseLeases is not supported",
+        )))
     }
 }

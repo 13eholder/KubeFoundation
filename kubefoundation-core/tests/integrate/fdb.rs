@@ -19,10 +19,11 @@ use tokio::join;
 use tonic::{Code, Request};
 
 use super::compact::CompactWitness;
-use super::read_value;
 use super::receipt::{ReceiptWitness, find_receipt_by_key};
 use super::seq::SeqGuard;
-use crate::command::TxnOutcome;
+use super::value::read_value;
+use crate::cluster_meta::{self, ClusterDb};
+use crate::command::{CasTxn, Compare, Mutation, RangeQuery, TxnOutcome};
 use crate::config::{ElectionConfig, FdbConfig, StoreConfig, WatchConfig};
 use crate::error::NOT_COMMITTED;
 use crate::fdb::{CommitResolution, Fdb, RangeOption, StreamingMode, Tx};
@@ -38,11 +39,9 @@ use crate::layout::{
 use crate::metrics::{RecoveryKind, TxOp};
 use crate::rev::CommitVersion;
 use crate::service::HeaderCtx;
-use crate::store::{Store, now_ms};
+use crate::store::{Store, WatchPageLimit, now_ms};
 use crate::util::continue_key;
-use crate::{
-    Backend, CasTxn, Compare, Error, LeaseService, Mutation, RangeQuery, cluster_meta, election,
-};
+use crate::{Backend, Error, LeaseService, election};
 
 const CLUSTER_FILE: &str = "../var/fdb.cluster";
 
@@ -64,12 +63,12 @@ async fn resolve_receipt(
     seq: u64,
 ) -> Option<CommitVersion> {
     let witness = ReceiptWitness::new(store, recovery_kind, seq);
-    receipt_commit(store.db.resolve_commit(tx, &witness).await.unwrap())
+    receipt_commit(store.cluster.db.resolve_commit(tx, &witness).await.unwrap())
 }
 
 async fn resolve_compact(store: &Store, tx: Tx, revision: i64) -> bool {
     let witness = CompactWitness::new(store, revision);
-    compact_committed(store.db.resolve_commit(tx, &witness).await.unwrap())
+    compact_committed(store.cluster.db.resolve_commit(tx, &witness).await.unwrap())
 }
 
 fn random_cluster() -> u64 {
@@ -89,38 +88,38 @@ fn fdb() -> Fdb {
 }
 
 async fn bootstrap_store(db: Fdb, cluster_id: u64) -> Result<Store, Error> {
-    let layout = Layout::new(cluster_id);
-    let base = cluster_meta::ensure_cluster_meta(&db, &layout).await?;
+    let cluster = ClusterDb::open(db, cluster_id).await?;
     let (_stop_tx, stop_rx) = tokio::sync::watch::channel(false);
-    let leadership =
-        election::campaign_until_leader(&db, &layout, ElectionConfig::default(), stop_rx)
-            .await?
-            .ok_or_else(|| Error::Internal("election canceled during bootstrap".into()))?;
+    let leadership = election::campaign_until_leader(
+        &cluster.db,
+        &cluster.layout,
+        ElectionConfig::default(),
+        stop_rx,
+    )
+    .await?
+    .ok_or_else(|| Error::Internal("election canceled during bootstrap".into()))?;
     Ok(Store::open_leader(
-        db,
-        cluster_id,
-        base,
+        cluster,
         Arc::clone(&leadership.fence),
         StoreConfig::default(),
     ))
 }
 
 async fn step_down_store(store: &Store) -> Result<(), Error> {
-    election::step_down(&store.db, &store.layout, &store.fence).await
+    election::step_down(&store.cluster.db, &store.cluster.layout, &store.fence).await
 }
 
 pub(super) async fn bootstrap_backend(db: Fdb, cluster_id: u64) -> Result<Backend, Error> {
-    let layout = Layout::new(cluster_id);
-    let base = cluster_meta::ensure_cluster_meta(&db, &layout).await?;
+    let cluster = ClusterDb::open(db, cluster_id).await?;
     let (_stop_tx, stop_rx) = tokio::sync::watch::channel(false);
     let election = ElectionConfig::default();
-    let leadership = election::campaign_until_leader(&db, &layout, election, stop_rx)
-        .await?
-        .ok_or_else(|| Error::Internal("election canceled during bootstrap".into()))?;
+    let leadership =
+        election::campaign_until_leader(&cluster.db, &cluster.layout, election, stop_rx)
+            .await?
+            .ok_or_else(|| Error::Internal("election canceled during bootstrap".into()))?;
     Backend::open_leader(
-        db,
+        cluster,
         cluster_id,
-        base,
         leadership,
         election,
         StoreConfig::default(),
@@ -219,15 +218,18 @@ async fn test_bootstrap_member_seq() {
     step_down_store(&first).await.unwrap();
     let second = shared_store(cluster_id).await;
     assert_eq!(second.fence.epoch(), 2);
-    assert_eq!(first.codec.base, second.codec.base);
+    assert_eq!(first.cluster.codec.base, second.cluster.codec.base);
 }
 
 #[tokio::test]
 async fn test_bootstrap_schema_mismatch() {
     let cluster_id = random_cluster();
     let store = shared_store(cluster_id).await;
-    let tx = store.db.tx(TxOp::TxnCas).expect("transaction");
-    tx.set(&store.layout.pack_meta_key(Meta::Schema), &encode_u64(3));
+    let tx = store.cluster.db.tx(TxOp::TxnCas).expect("transaction");
+    tx.set(
+        &store.cluster.layout.pack_meta_key(Meta::Schema),
+        &encode_u64(3),
+    );
     tx.commit().await.expect("schema overwrite");
     let error = bootstrap_store(fdb(), cluster_id)
         .await
@@ -302,12 +304,12 @@ async fn test_kv_roundtrip() {
     assert!(out.succeeded);
     assert_eq!(out.deleted, 0);
 
-    let tx = store.db.tx(TxOp::TxnCas).expect("transaction");
+    let tx = store.cluster.db.tx(TxOp::TxnCas).expect("transaction");
     let rows = tx
         .get_range(
             &RangeOption {
                 mode: StreamingMode::WantAll,
-                ..RangeOption::from(store.layout.change.range())
+                ..RangeOption::from(store.cluster.layout.change.range())
             },
             1,
             true,
@@ -328,8 +330,8 @@ async fn test_kv_roundtrip() {
         .collect();
     let expected = [
         (OP_PUT, CommitVersion::ZERO),
-        (OP_PUT, store.codec.versionstamp(rev1)),
-        (OP_DELETE, store.codec.versionstamp(rev2)),
+        (OP_PUT, store.cluster.codec.versionstamp(rev1)),
+        (OP_DELETE, store.cluster.codec.versionstamp(rev2)),
     ]
     .map(|(op, prev_commit)| ChangeRecord {
         op,
@@ -418,40 +420,52 @@ async fn test_counter() {
         store.cas_txn(put_txn(key, b"x", 0)).await.unwrap();
     }
 
-    let tx = store.db.tx(TxOp::TxnCas).expect("transaction");
+    let tx = store.cluster.db.tx(TxOp::TxnCas).expect("transaction");
     let pods = tx
-        .get(&store.layout.pack_counter_key("pods"), false)
+        .get(&store.cluster.layout.pack_counter_key("pods"), false)
         .await
         .unwrap()
         .unwrap();
     assert_eq!(decode_i64(&pods).unwrap(), 3);
     let pods_default = tx
-        .get(&store.layout.pack_counter_key("pods/default"), false)
+        .get(
+            &store.cluster.layout.pack_counter_key("pods/default"),
+            false,
+        )
         .await
         .unwrap()
         .unwrap();
     assert_eq!(decode_i64(&pods_default).unwrap(), 2);
     let pods_kube_system = tx
-        .get(&store.layout.pack_counter_key("pods/kube-system"), false)
+        .get(
+            &store.cluster.layout.pack_counter_key("pods/kube-system"),
+            false,
+        )
         .await
         .unwrap()
         .unwrap();
     assert_eq!(decode_i64(&pods_kube_system).unwrap(), 1);
     let namespaces = tx
-        .get(&store.layout.pack_counter_key("namespaces"), false)
+        .get(&store.cluster.layout.pack_counter_key("namespaces"), false)
         .await
         .unwrap()
         .unwrap();
     assert_eq!(decode_i64(&namespaces).unwrap(), 1);
     assert!(
-        tx.get(&store.layout.pack_counter_key("namespaces/default"), false)
-            .await
-            .unwrap()
-            .is_none()
+        tx.get(
+            &store.cluster.layout.pack_counter_key("namespaces/default"),
+            false
+        )
+        .await
+        .unwrap()
+        .is_none()
     );
     let services_default = tx
         .get(
-            &store.layout.pack_counter_key("services/specs/default"),
+            &store
+                .cluster
+                .layout
+                .pack_counter_key("services/specs/default"),
             false,
         )
         .await
@@ -460,7 +474,10 @@ async fn test_counter() {
     assert_eq!(decode_i64(&services_default).unwrap(), 1);
     let widgets = tx
         .get(
-            &store.layout.pack_counter_key("apps.example.com/widgets"),
+            &store
+                .cluster
+                .layout
+                .pack_counter_key("apps.example.com/widgets"),
             false,
         )
         .await
@@ -470,6 +487,7 @@ async fn test_counter() {
     let widgets_default = tx
         .get(
             &store
+                .cluster
                 .layout
                 .pack_counter_key("apps.example.com/widgets/default"),
             false,
@@ -479,7 +497,7 @@ async fn test_counter() {
         .unwrap();
     assert_eq!(decode_i64(&widgets_default).unwrap(), 1);
     assert!(
-        tx.get(&store.layout.pack_counter_key("empty"), false)
+        tx.get(&store.cluster.layout.pack_counter_key("empty"), false)
             .await
             .unwrap()
             .is_none()
@@ -688,7 +706,7 @@ async fn test_fast_path_count() {
             .count,
         2
     );
-    let commit = store.codec.versionstamp(lease_id);
+    let commit = store.cluster.codec.versionstamp(lease_id);
     store
         .reap_lease(
             lease_record(&store, lease_id).await.unwrap().expire_at_ms,
@@ -790,11 +808,11 @@ async fn test_single_chunk_length() {
     let key = Bytes::from_static(b"/registry/pods/single-chunk");
     let value = b"value";
     let written = store.cas_txn(put_txn(&key, value, 0)).await.unwrap();
-    let commit = store.codec.versionstamp(written.revision);
-    let tx = store.db.tx(TxOp::TxnCas).unwrap();
+    let commit = store.cluster.codec.versionstamp(written.revision);
+    let tx = store.cluster.db.tx(TxOp::TxnCas).unwrap();
     for expected in [value.len() - 1, value.len() + 1] {
         assert!(matches!(
-            read_value(&tx, &store.layout, &key, commit, expected, 1).await,
+            read_value(&tx, &store.cluster.layout, &key, commit, expected, 1).await,
             Err(Error::DataLoss(_))
         ));
     }
@@ -1030,28 +1048,28 @@ async fn test_value_chunking() {
     let got = store.range(point_query(key)).await.unwrap();
     assert_eq!(got.kvs[0].value.to_vec(), value);
 
-    let cv = store.codec.versionstamp(out.revision);
-    let tx = store.db.tx(TxOp::TxnCas).expect("transaction");
+    let cv = store.cluster.codec.versionstamp(out.revision);
+    let tx = store.cluster.db.tx(TxOp::TxnCas).expect("transaction");
     let header = tx
-        .get(&store.layout.pack_value_key(key, cv, 0), false)
+        .get(&store.cluster.layout.pack_value_key(key, cv, 0), false)
         .await
         .unwrap()
         .unwrap();
     assert_eq!(header.len(), VALUE_HEADER_LEN);
     let first = tx
-        .get(&store.layout.pack_value_key(key, cv, 1), false)
+        .get(&store.cluster.layout.pack_value_key(key, cv, 1), false)
         .await
         .unwrap()
         .unwrap();
     assert_eq!(first.len(), CHUNK_SIZE);
     let last = tx
-        .get(&store.layout.pack_value_key(key, cv, 9), false)
+        .get(&store.cluster.layout.pack_value_key(key, cv, 9), false)
         .await
         .unwrap()
         .unwrap();
     assert_eq!(last.len(), 3);
     assert!(
-        tx.get(&store.layout.pack_value_key(key, cv, 10), false)
+        tx.get(&store.cluster.layout.pack_value_key(key, cv, 10), false)
             .await
             .unwrap()
             .is_none()
@@ -1062,19 +1080,25 @@ async fn test_value_chunking() {
     let got = store.range(point_query(empty_key)).await.unwrap();
     assert_eq!(got.kvs[0].value, Bytes::new());
     assert_eq!(got.kvs[0].version, 1);
-    let cv = store.codec.versionstamp(out.revision);
-    let tx = store.db.tx(TxOp::TxnCas).expect("transaction");
+    let cv = store.cluster.codec.versionstamp(out.revision);
+    let tx = store.cluster.db.tx(TxOp::TxnCas).expect("transaction");
     let header = tx
-        .get(&store.layout.pack_value_key(empty_key, cv, 0), false)
+        .get(
+            &store.cluster.layout.pack_value_key(empty_key, cv, 0),
+            false,
+        )
         .await
         .unwrap()
         .unwrap();
     assert_eq!(header.len(), VALUE_HEADER_LEN);
     assert!(
-        tx.get(&store.layout.pack_value_key(empty_key, cv, 1), false)
-            .await
-            .unwrap()
-            .is_none()
+        tx.get(
+            &store.cluster.layout.pack_value_key(empty_key, cv, 1),
+            false
+        )
+        .await
+        .unwrap()
+        .is_none()
     );
 }
 
@@ -1099,6 +1123,7 @@ async fn test_two_instances() {
 async fn test_fdb_read_error() {
     let store = new_store().await;
     let error = store
+        .cluster
         .db
         .read(TxOp::Range, |tx| async move {
             tx.get(b"\xff\x01invalid", false).await.map_err(Error::from)
@@ -1111,8 +1136,9 @@ async fn test_fdb_read_error() {
 
 async fn prepare_pending<'a>(store: &'a Store, request: &CasTxn) -> (Tx, SeqGuard<'a>, TxnOutcome) {
     let guard = store.req_seq.acquire();
-    let tx = store.db.tx(TxOp::TxnCas).unwrap();
-    let (result, wrote) = store.prepare_cas(&tx, request, guard.seq()).await.unwrap();
+    let witness = ReceiptWitness::new(store, RecoveryKind::Cas, guard.seq());
+    let tx = store.cluster.db.tx(TxOp::TxnCas).unwrap();
+    let (result, wrote) = store.prepare_cas(&tx, request, &witness).await.unwrap();
     assert!(wrote);
     (tx, guard, result)
 }
@@ -1138,7 +1164,7 @@ async fn test_pending_latest() {
 
     let recovered = resolve_receipt(
         &store,
-        store.db.tx(TxOp::TxnCas).unwrap(),
+        store.cluster.db.tx(TxOp::TxnCas).unwrap(),
         RecoveryKind::Cas,
         guard.seq(),
     )
@@ -1146,17 +1172,21 @@ async fn test_pending_latest() {
     assert_eq!(recovered, Some(commit));
     let got = store.range(point_query(key)).await.unwrap();
     assert_eq!(got.kvs[0].value.as_ref(), value);
-    assert_eq!(got.kvs[0].mod_revision, store.codec.to_revision(commit));
+    assert_eq!(
+        got.kvs[0].mod_revision,
+        store.cluster.codec.to_revision(commit)
+    );
     assert_eq!(got.kvs[0].version, 1);
     assert_eq!(store.range(pods_query(true, 0)).await.unwrap().count, 1);
     let changes = store
+        .cluster
         .db
         .tx(TxOp::TxnCas)
         .unwrap()
         .get_range(
             &RangeOption {
                 mode: StreamingMode::WantAll,
-                ..RangeOption::from(store.layout.change.range())
+                ..RangeOption::from(store.cluster.layout.change.range())
             },
             1,
             true,
@@ -1173,14 +1203,18 @@ async fn test_pending_history() {
     let (guard, _, commit) =
         commit_pending(&store, &put_txn(key, &vec![3; CHUNK_SIZE * 4], 0)).await;
     let latest = store
-        .cas_txn(put_txn(key, b"newer", store.codec.to_revision(commit)))
+        .cas_txn(put_txn(
+            key,
+            b"newer",
+            store.cluster.codec.to_revision(commit),
+        ))
         .await
         .unwrap();
     store.compact(latest.revision, false).await.unwrap();
     assert_eq!(
         resolve_receipt(
             &store,
-            store.db.tx(TxOp::TxnCas).unwrap(),
+            store.cluster.db.tx(TxOp::TxnCas).unwrap(),
             RecoveryKind::Cas,
             guard.seq(),
         )
@@ -1191,7 +1225,7 @@ async fn test_pending_history() {
     assert_eq!(
         resolve_receipt(
             &store,
-            store.db.tx(TxOp::TxnCas).unwrap(),
+            store.cluster.db.tx(TxOp::TxnCas).unwrap(),
             RecoveryKind::Cas,
             unused.seq(),
         )
@@ -1215,7 +1249,7 @@ async fn test_pending_delete_recreate() {
     assert_eq!(
         resolve_receipt(
             &store,
-            store.db.tx(TxOp::TxnCas).unwrap(),
+            store.cluster.db.tx(TxOp::TxnCas).unwrap(),
             RecoveryKind::Cas,
             guard.seq(),
         )
@@ -1240,7 +1274,7 @@ async fn test_pending_fence() {
     assert_eq!(
         resolve_receipt(
             &store,
-            store.db.tx(TxOp::TxnCas).unwrap(),
+            store.cluster.db.tx(TxOp::TxnCas).unwrap(),
             RecoveryKind::Cas,
             guard.seq(),
         )
@@ -1253,13 +1287,14 @@ async fn test_pending_fence() {
     assert!(created.succeeded);
     assert_eq!(store.range(pods_query(true, 0)).await.unwrap().count, 1);
     let changes = store
+        .cluster
         .db
         .tx(TxOp::TxnCas)
         .unwrap()
         .get_range(
             &RangeOption {
                 mode: StreamingMode::WantAll,
-                ..RangeOption::from(store.layout.change.range())
+                ..RangeOption::from(store.cluster.layout.change.range())
             },
             1,
             true,
@@ -1274,7 +1309,7 @@ async fn test_pending_fence_conflict() {
     let store = new_store().await;
     let key = b"/registry/pods/pending-race";
     let (old, guard, _) = prepare_pending(&store, &put_txn(key, b"value", 0)).await;
-    let recovery = store.db.tx(TxOp::TxnCas).unwrap();
+    let recovery = store.cluster.db.tx(TxOp::TxnCas).unwrap();
     recovery.get_read_version().await.unwrap();
     let stamp = old.get_versionstamp();
     old.commit().await.unwrap();
@@ -1286,7 +1321,10 @@ async fn test_pending_fence_conflict() {
     );
     let got = store.range(point_query(key)).await.unwrap();
     assert_eq!(got.kvs[0].value, Bytes::from_static(b"value"));
-    assert_eq!(got.kvs[0].mod_revision, store.codec.to_revision(commit));
+    assert_eq!(
+        got.kvs[0].mod_revision,
+        store.cluster.codec.to_revision(commit)
+    );
     assert_eq!(store.range(pods_query(true, 0)).await.unwrap().count, 1);
 }
 
@@ -1298,9 +1336,9 @@ async fn test_pending_compact() {
         .await
         .unwrap()
         .revision;
-    let old = store.db.tx(TxOp::TxnCas).unwrap();
+    let old = store.cluster.db.tx(TxOp::TxnCas).unwrap();
     let _ = store.prepare_compact(&old, revision).await.unwrap();
-    let recovery = store.db.tx(TxOp::TxnCas).unwrap();
+    let recovery = store.cluster.db.tx(TxOp::TxnCas).unwrap();
     recovery.get_read_version().await.unwrap();
     old.commit().await.unwrap();
     assert!(resolve_compact(&store, recovery, revision).await);
@@ -1318,9 +1356,9 @@ async fn test_pending_compact_fence() {
         .await
         .unwrap()
         .revision;
-    let old = store.db.tx(TxOp::TxnCas).unwrap();
+    let old = store.cluster.db.tx(TxOp::TxnCas).unwrap();
     let _ = store.prepare_compact(&old, revision).await.unwrap();
-    assert!(!resolve_compact(&store, store.db.tx(TxOp::TxnCas).unwrap(), revision).await);
+    assert!(!resolve_compact(&store, store.cluster.db.tx(TxOp::TxnCas).unwrap(), revision).await);
     assert_eq!(old.commit().await.unwrap_err().code(), NOT_COMMITTED);
     assert!(store.compact(revision, false).await.unwrap() >= revision);
     assert!(matches!(
@@ -1343,13 +1381,15 @@ fn leased_put(key: &[u8], value: &[u8], revision: i64, lease: i64) -> CasTxn {
 
 async fn lease_record(store: &Store, id: i64) -> Option<LeaseRecord> {
     store
+        .cluster
         .db
         .tx(TxOp::TxnCas)
         .unwrap()
         .get(
             &store
+                .cluster
                 .layout
-                .pack_lease_record_key(store.codec.versionstamp(id)),
+                .pack_lease_record_key(store.cluster.codec.versionstamp(id)),
             true,
         )
         .await
@@ -1362,13 +1402,15 @@ async fn lease_pending_reap(store: &Store, id: i64) -> bool {
         return false;
     };
     store
+        .cluster
         .db
         .tx(TxOp::TxnCas)
         .unwrap()
         .get(
             &store
+                .cluster
                 .layout
-                .pack_lease_expire_key(record.expire_at_ms, store.codec.versionstamp(id)),
+                .pack_lease_expire_key(record.expire_at_ms, store.cluster.codec.versionstamp(id)),
             true,
         )
         .await
@@ -1378,13 +1420,15 @@ async fn lease_pending_reap(store: &Store, id: i64) -> bool {
 
 async fn attachment_exists(store: &Store, id: i64, key: &[u8]) -> bool {
     store
+        .cluster
         .db
         .tx(TxOp::TxnCas)
         .unwrap()
         .get(
             &store
+                .cluster
                 .layout
-                .pack_lease_attachment_key(store.codec.versionstamp(id), key),
+                .pack_lease_attachment_key(store.cluster.codec.versionstamp(id), key),
             true,
         )
         .await
@@ -1416,12 +1460,13 @@ async fn test_lease_grant() {
     assert_eq!(header.member_id, epoch);
     let record = lease_record(&store, response.id).await.unwrap();
     assert!(!record.expiring);
-    let tx = store.db.tx(TxOp::TxnCas).unwrap();
+    let tx = store.cluster.db.tx(TxOp::TxnCas).unwrap();
     assert!(
         tx.get(
-            &store
-                .layout
-                .pack_lease_expire_key(record.expire_at_ms, store.codec.versionstamp(response.id),),
+            &store.cluster.layout.pack_lease_expire_key(
+                record.expire_at_ms,
+                store.cluster.codec.versionstamp(response.id),
+            ),
             true,
         )
         .await
@@ -1442,14 +1487,21 @@ async fn test_lease_grant() {
             .await
             .unwrap()
             .leases,
-        vec![(record.expire_at_ms, store.codec.versionstamp(response.id))]
+        vec![(
+            record.expire_at_ms,
+            store.cluster.codec.versionstamp(response.id)
+        )]
     );
     assert_eq!(store.range(pods_query(true, 1)).await.unwrap().count, 0);
     assert!(
-        tx.get_range(&RangeOption::from(store.layout.change.range()), 1, true)
-            .await
-            .unwrap()
-            .is_empty()
+        tx.get_range(
+            &RangeOption::from(store.cluster.layout.change.range()),
+            1,
+            true
+        )
+        .await
+        .unwrap()
+        .is_empty()
     );
     for (ttl, id, code) in [
         (5, 1, Code::Unimplemented),
@@ -1555,12 +1607,12 @@ async fn test_lease_expiry_conflicts() {
     let rb = store.cas_txn(leased_put(b, b"old-b", 0, id)).await.unwrap();
     let (guard, _, committed) = commit_pending(&store, &leased_put(c, b"old-c", 0, id)).await;
     let record = lease_record(&store, id).await.unwrap();
-    let commit = store.codec.versionstamp(id);
+    let commit = store.cluster.codec.versionstamp(id);
     await_expiry(record).await;
     let cutoff = now_ms();
     let (old_put, _old_guard, _) =
         prepare_pending(&store, &leased_put(a, b"late", ra.revision, id)).await;
-    let marker = store.db.tx(TxOp::TxnCas).unwrap();
+    let marker = store.cluster.db.tx(TxOp::TxnCas).unwrap();
     assert!(
         !store
             .prepare_reap(&marker, record.expire_at_ms, commit, cutoff)
@@ -1573,7 +1625,7 @@ async fn test_lease_expiry_conflicts() {
         store.cas_txn(leased_put(a, b"late", ra.revision, id)).await,
         Err(Error::LeaseNotFound)
     ));
-    let old_delete = store.db.tx(TxOp::TxnCas).unwrap();
+    let old_delete = store.cluster.db.tx(TxOp::TxnCas).unwrap();
     assert!(
         !store
             .prepare_reap(&old_delete, record.expire_at_ms, commit, cutoff)
@@ -1585,7 +1637,7 @@ async fn test_lease_expiry_conflicts() {
         .await
         .unwrap();
     assert_eq!(old_delete.commit().await.unwrap_err().code(), NOT_COMMITTED);
-    let old_delete = store.db.tx(TxOp::TxnCas).unwrap();
+    let old_delete = store.cluster.db.tx(TxOp::TxnCas).unwrap();
     assert!(
         !store
             .prepare_reap(&old_delete, record.expire_at_ms, commit, cutoff)
@@ -1620,7 +1672,7 @@ async fn test_lease_expiry_conflicts() {
     assert_eq!(
         resolve_receipt(
             &store,
-            store.db.tx(TxOp::TxnCas).unwrap(),
+            store.cluster.db.tx(TxOp::TxnCas).unwrap(),
             RecoveryKind::Cas,
             guard.seq(),
         )
@@ -1629,7 +1681,7 @@ async fn test_lease_expiry_conflicts() {
     );
     let history = store
         .range(RangeQuery {
-            revision: store.codec.to_revision(committed),
+            revision: store.cluster.codec.to_revision(committed),
             ..point_query(c)
         })
         .await
@@ -1736,24 +1788,26 @@ async fn test_lessor_shared_lease() {
     );
     assert!(
         store
+            .cluster
             .db
             .tx(TxOp::TxnCas)
             .unwrap()
             .get(
-                &store
-                    .layout
-                    .pack_lease_expire_key(record.expire_at_ms, store.codec.versionstamp(id)),
+                &store.cluster.layout.pack_lease_expire_key(
+                    record.expire_at_ms,
+                    store.cluster.codec.versionstamp(id)
+                ),
                 true,
             )
             .await
             .unwrap()
             .is_none()
     );
-    let (mut begin, end) = store.layout.change.range();
+    let (mut begin, end) = store.cluster.layout.change.range();
     let mut puts = std::collections::BTreeMap::new();
     let mut deletes = std::collections::BTreeMap::new();
     loop {
-        let tx = store.db.tx(TxOp::TxnCas).unwrap();
+        let tx = store.cluster.db.tx(TxOp::TxnCas).unwrap();
         let rows = tx
             .get_range(
                 &RangeOption {
@@ -1790,7 +1844,7 @@ async fn test_lessor_shared_lease() {
         assert!(puts.contains_key(&key));
         let value = store
             .range(RangeQuery {
-                revision: store.codec.to_revision(previous),
+                revision: store.cluster.codec.to_revision(previous),
                 ..point_query(&key)
             })
             .await
@@ -1803,8 +1857,9 @@ async fn test_lessor_shared_lease() {
 
 async fn prepare_pending_grant<'a>(store: &'a Store, ttl: i64) -> (Tx, SeqGuard<'a>, i64) {
     let guard = store.req_seq.acquire();
-    let tx = store.db.tx(TxOp::TxnCas).unwrap();
-    let ttl = store.prepare_grant(&tx, ttl, guard.seq()).await.unwrap();
+    let witness = ReceiptWitness::new(store, RecoveryKind::Grant, guard.seq());
+    let tx = store.cluster.db.tx(TxOp::TxnCas).unwrap();
+    let ttl = store.prepare_grant(&tx, ttl, &witness).await.unwrap();
     (tx, guard, ttl)
 }
 
@@ -1826,25 +1881,29 @@ async fn test_pending_lease_grant() {
     assert_eq!(
         resolve_receipt(
             &store,
-            store.db.tx(TxOp::TxnCas).unwrap(),
+            store.cluster.db.tx(TxOp::TxnCas).unwrap(),
             RecoveryKind::Grant,
             guard.seq(),
         )
         .await,
         Some(commit)
     );
-    let id = store.codec.to_revision(commit);
+    let id = store.cluster.codec.to_revision(commit);
     let record = lease_record(&store, id).await.unwrap();
     assert_eq!(ttl, 60);
     assert!(!record.expiring);
     assert!(lease_pending_reap(&store, id).await);
     assert_eq!(
         store
+            .cluster
             .db
             .tx(TxOp::TxnCas)
             .unwrap()
             .get(
-                &store.layout.pack_req_key(store.fence.epoch(), guard.seq()),
+                &store
+                    .cluster
+                    .layout
+                    .pack_req_key(store.fence.epoch(), guard.seq()),
                 true,
             )
             .await
@@ -1862,7 +1921,7 @@ async fn test_pending_lease_expired() {
     let stamp = tx.get_versionstamp();
     tx.commit().await.unwrap();
     let commit = CommitVersion::from_vs10(stamp.await.unwrap().as_ref().try_into().unwrap());
-    let id = store.codec.to_revision(commit);
+    let id = store.cluster.codec.to_revision(commit);
     let key = b"/registry/pods/expired-grant";
     store.cas_txn(leased_put(key, b"v", 0, id)).await.unwrap();
     let record = lease_record(&store, id).await.unwrap();
@@ -1877,7 +1936,7 @@ async fn test_pending_lease_expired() {
     assert_eq!(
         resolve_receipt(
             &store,
-            store.db.tx(TxOp::TxnCas).unwrap(),
+            store.cluster.db.tx(TxOp::TxnCas).unwrap(),
             RecoveryKind::Grant,
             guard.seq(),
         )
@@ -1902,7 +1961,7 @@ async fn test_pending_lease_fence() {
     assert_eq!(
         resolve_receipt(
             &store,
-            store.db.tx(TxOp::TxnCas).unwrap(),
+            store.cluster.db.tx(TxOp::TxnCas).unwrap(),
             RecoveryKind::Grant,
             guard.seq(),
         )
@@ -1917,15 +1976,16 @@ async fn test_pending_lease_fence() {
     assert_eq!(
         resolve_receipt(
             &store,
-            store.db.tx(TxOp::TxnCas).unwrap(),
+            store.cluster.db.tx(TxOp::TxnCas).unwrap(),
             RecoveryKind::Grant,
             unrelated_guard.seq(),
         )
         .await,
         Some(unrelated_commit)
     );
-    let retry = store.db.tx(TxOp::TxnCas).unwrap();
-    let _ = store.prepare_grant(&retry, ttl, guard.seq()).await.unwrap();
+    let retry = store.cluster.db.tx(TxOp::TxnCas).unwrap();
+    let witness = ReceiptWitness::new(&store, RecoveryKind::Grant, guard.seq());
+    let _ = store.prepare_grant(&retry, ttl, &witness).await.unwrap();
     let stamp = retry.get_versionstamp();
     retry.commit().await.unwrap();
     let commit = CommitVersion::from_vs10(stamp.await.unwrap().as_ref().try_into().unwrap());
@@ -1933,7 +1993,7 @@ async fn test_pending_lease_fence() {
     assert_eq!(
         resolve_receipt(
             &store,
-            store.db.tx(TxOp::TxnCas).unwrap(),
+            store.cluster.db.tx(TxOp::TxnCas).unwrap(),
             RecoveryKind::Grant,
             guard.seq(),
         )
@@ -1941,11 +2001,19 @@ async fn test_pending_lease_fence() {
         Some(commit)
     );
     let rows = store
+        .cluster
         .db
         .tx(TxOp::TxnCas)
         .unwrap()
         .get_range(
-            &RangeOption::from(store.layout.lease.subspace(&(LEASE_KEY_RECORD,)).range()),
+            &RangeOption::from(
+                store
+                    .cluster
+                    .layout
+                    .lease
+                    .subspace(&(LEASE_KEY_RECORD,))
+                    .range(),
+            ),
             1,
             true,
         )
@@ -1959,8 +2027,11 @@ async fn test_pending_lease_fence() {
 async fn test_pending_lease_fence_conflict() {
     let store = new_store().await;
     let (old, guard, _) = prepare_pending_grant(&store, 60).await;
-    let probe = store.db.tx(TxOp::TxnCas).unwrap();
-    let fence = store.layout.pack_req_key(store.fence.epoch(), guard.seq());
+    let probe = store.cluster.db.tx(TxOp::TxnCas).unwrap();
+    let fence = store
+        .cluster
+        .layout
+        .pack_req_key(store.fence.epoch(), guard.seq());
     assert_eq!(find_receipt_by_key(&probe, &fence).await.unwrap(), None);
     let stamp = old.get_versionstamp();
     old.commit().await.unwrap();
@@ -1978,7 +2049,7 @@ async fn test_pending_lease_fence_conflict() {
         .await,
         Some(commit)
     );
-    let id = store.codec.to_revision(commit);
+    let id = store.cluster.codec.to_revision(commit);
     let key = b"/registry/pods/recovered-grant";
     assert!(
         store
@@ -2009,9 +2080,10 @@ async fn test_req_receipt_reclaim() {
         .unwrap();
 
     async fn receipt_count(store: &Store, member_id: u64) -> usize {
-        let (_, begin) = store.layout.req_clear_range(member_id, 0);
-        let (_, end) = store.layout.req_clear_range(member_id + 1, 0);
+        let (_, begin) = store.cluster.layout.req_clear_range(member_id, 0);
+        let (_, end) = store.cluster.layout.req_clear_range(member_id + 1, 0);
         store
+            .cluster
             .db
             .tx(TxOp::TxnCas)
             .unwrap()
@@ -2123,10 +2195,11 @@ async fn test_maintenance_status_after_shutdown() {
 
 async fn latest_exists(store: &Store, key: &[u8]) -> bool {
     store
+        .cluster
         .db
         .tx(TxOp::TxnCas)
         .unwrap()
-        .get(&store.layout.pack_latest_key(key), true)
+        .get(&store.cluster.layout.pack_latest_key(key), true)
         .await
         .unwrap()
         .is_some()
@@ -2134,9 +2207,11 @@ async fn latest_exists(store: &Store, key: &[u8]) -> bool {
 
 async fn value_version_exists(store: &Store, key: &[u8], revision: i64) -> bool {
     let (begin, end) = store
+        .cluster
         .layout
-        .value_version_range(key, store.codec.versionstamp(revision));
+        .value_version_range(key, store.cluster.codec.versionstamp(revision));
     !store
+        .cluster
         .db
         .tx(TxOp::TxnCas)
         .unwrap()
@@ -2151,11 +2226,14 @@ async fn value_version_exists(store: &Store, key: &[u8], revision: i64) -> bool 
 }
 
 async fn changes_before_count(store: &Store, revision: i64) -> usize {
-    let tx = store.db.tx(TxOp::TxnCas).unwrap();
-    let end_commit = store.codec.versionstamp(revision);
+    let tx = store.cluster.db.tx(TxOp::TxnCas).unwrap();
+    let end_commit = store.cluster.codec.versionstamp(revision);
     let mut count = 0;
     for bucket in 0..crate::layout::CHANGE_BUCKETS as i64 {
-        let (begin, end) = store.layout.change_bucket_compact_range(bucket, end_commit);
+        let (begin, end) = store
+            .cluster
+            .layout
+            .change_bucket_compact_range(bucket, end_commit);
         count += tx
             .get_range(
                 &RangeOption {
@@ -2322,7 +2400,15 @@ async fn test_physical_compact() {
 
     let head = store.watch_head().await.unwrap().0;
     let watch = store
-        .watch_page(r_b2, head, None, WatchConfig::default())
+        .watch_page(
+            r_b2,
+            head,
+            None,
+            WatchPageLimit {
+                page_bytes: WatchConfig::default().page_bytes,
+                bucket_page: WatchConfig::default().bucket_page,
+            },
+        )
         .await
         .unwrap();
     assert_eq!(watch.events.len(), 2);
@@ -2354,7 +2440,10 @@ async fn test_physical_compact() {
             r_bd2,
             store.watch_head().await.unwrap().0,
             None,
-            WatchConfig::default(),
+            WatchPageLimit {
+                page_bytes: WatchConfig::default().page_bytes,
+                bucket_page: WatchConfig::default().bucket_page,
+            },
         )
         .await
         .unwrap();
@@ -2424,6 +2513,60 @@ async fn test_physical_compact_batch() {
 }
 
 #[tokio::test]
+async fn test_compact_timer() {
+    let cluster_id = random_cluster();
+    let cluster = ClusterDb::open(fdb(), cluster_id).await.unwrap();
+    let (_stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    let election = ElectionConfig::default();
+    let leadership =
+        election::campaign_until_leader(&cluster.db, &cluster.layout, election, stop_rx)
+            .await
+            .unwrap()
+            .unwrap();
+    let backend = Backend::open_leader(
+        cluster,
+        cluster_id,
+        leadership,
+        election,
+        StoreConfig {
+            compact_interval_ms: 50,
+            ..StoreConfig::default()
+        },
+        WatchConfig::default(),
+    )
+    .await
+    .unwrap();
+    let kv = backend.kv_service();
+    let store = Arc::clone(&backend.store);
+    let key = b"/registry/pods/timer-compact";
+    let r1 = store
+        .cas_txn(put_txn(key, b"v1", 0))
+        .await
+        .unwrap()
+        .revision;
+    let r2 = store
+        .cas_txn(put_txn(key, b"v2", r1))
+        .await
+        .unwrap()
+        .revision;
+    let sentinel = store
+        .cas_txn(put_txn(b"/registry/pods/timer-sentinel", b"ok", 0))
+        .await
+        .unwrap()
+        .revision;
+    kv.compact(Request::new(CompactionRequest {
+        revision: sentinel,
+        physical: false,
+    }))
+    .await
+    .unwrap();
+    await_reclaimed(&store, sentinel).await;
+    assert!(!value_version_exists(&store, key, r1).await);
+    assert!(value_version_exists(&store, key, r2).await);
+    backend.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn test_physical_compact_mid_range() {
     let cluster_id = random_cluster();
     let backend = bootstrap_backend(fdb(), cluster_id).await.unwrap();
@@ -2439,9 +2582,10 @@ async fn test_physical_compact_mid_range() {
             .revision;
     }
     let (begin, end) = store
+        .cluster
         .layout
         .latest_range(b"/registry/pods/", Some(b"/registry/pods0"));
-    let tx = store.db.tx(TxOp::TxnCas).unwrap();
+    let tx = store.cluster.db.tx(TxOp::TxnCas).unwrap();
     let page = store
         .read_page(
             &tx,
@@ -2472,7 +2616,7 @@ async fn test_physical_compact_mid_range() {
     .await
     .unwrap();
     await_reclaimed(&store, r2).await;
-    let tx2 = store.db.tx(TxOp::TxnCas).unwrap();
+    let tx2 = store.cluster.db.tx(TxOp::TxnCas).unwrap();
     let err = store
         .read_page(
             &tx2,
@@ -2712,9 +2856,7 @@ async fn test_election_step_down() {
     assert!(!standby.is_finished());
 
     let store = Store::open_leader(
-        db.clone(),
-        cluster_id,
-        base,
+        ClusterDb::new(db.clone(), cluster_id, base),
         Arc::clone(&first.fence),
         StoreConfig::default(),
     );
@@ -2816,9 +2958,8 @@ async fn test_startup_expired_lease() {
     tokio::time::sleep(Duration::from_millis(240)).await;
 
     let err = match Backend::open_leader(
-        db,
+        ClusterDb::new(db, cluster_id, base),
         cluster_id,
-        base,
         first.clone(),
         cfg,
         StoreConfig::default(),
@@ -2855,9 +2996,8 @@ async fn test_startup_preempted() {
     assert_eq!(second.fence.epoch(), 2);
 
     let err = match Backend::open_leader(
-        db,
+        ClusterDb::new(db, cluster_id, base),
         cluster_id,
-        base,
         first.clone(),
         cfg,
         StoreConfig::default(),
@@ -2892,9 +3032,7 @@ async fn test_leader_fencing() {
         .unwrap()
         .unwrap();
     let old_store = Store::open_leader(
-        db.clone(),
-        cluster_id,
-        base,
+        ClusterDb::new(db.clone(), cluster_id, base),
         Arc::clone(&first.fence),
         StoreConfig::default(),
     );
@@ -2905,9 +3043,8 @@ async fn test_leader_fencing() {
     assert!(written.succeeded);
 
     let mut backend = Backend::open_leader(
-        db.clone(),
+        ClusterDb::new(db.clone(), cluster_id, base),
         cluster_id,
-        base,
         first.clone(),
         cfg,
         StoreConfig::default(),
@@ -2935,9 +3072,7 @@ async fn test_leader_fencing() {
     };
     assert_eq!(second.fence.epoch(), 2);
     let new_store = Store::open_leader(
-        db.clone(),
-        cluster_id,
-        base,
+        ClusterDb::new(db.clone(), cluster_id, base),
         Arc::clone(&second.fence),
         StoreConfig::default(),
     );

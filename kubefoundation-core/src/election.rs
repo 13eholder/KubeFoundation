@@ -26,6 +26,12 @@ pub(crate) struct Leadership {
     pub(crate) lease_anchor: Instant,
 }
 
+impl Leadership {
+    pub(crate) fn remaining_or_lost(&self, self_fence: Duration) -> Result<Duration, Error> {
+        remaining_lease_or_lost(self.lease_anchor, self_fence, &self.fence)
+    }
+}
+
 pub(crate) async fn step_down(db: &Fdb, layout: &Layout, fence: &LeaderFence) -> Result<(), Error> {
     let epoch_key = layout.pack_meta_key(Meta::LeaderEpoch);
     let mut w = db.write_tx(TxOp::ElectionStepDown)?;
@@ -61,6 +67,17 @@ fn remaining_lease(anchor: Instant, self_fence: Duration) -> Option<Duration> {
     self_fence
         .checked_sub(anchor.elapsed())
         .filter(|d| !d.is_zero())
+}
+
+fn remaining_lease_or_lost(
+    anchor: Instant,
+    self_fence: Duration,
+    fence: &LeaderFence,
+) -> Result<Duration, Error> {
+    remaining_lease(anchor, self_fence).ok_or_else(|| {
+        fence.mark_lost();
+        Error::LeadershipLost
+    })
 }
 
 fn is_transient(error: &Error) -> bool {

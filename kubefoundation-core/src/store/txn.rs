@@ -1,23 +1,24 @@
 use bytes::Bytes;
 
-use super::{ReceiptWitness, Store, read_value};
-use crate::command::{KeyValue, TxnOutcome};
+use super::counter::counter_add;
+use super::value::read_kv;
+use super::{ReceiptWitness, Store};
+use crate::Error;
+use crate::command::{CasTxn, Compare, Mutation, TxnOutcome};
 use crate::fdb::{IdempotentPlan, IdempotentStep, MutationType, Tx};
 use crate::layout::{
     CHUNK_SIZE, ChangeRecord, LatestRecord, OP_DELETE, OP_PUT, ValueHeader, change_bucket,
-    counter_prefix_parent, encode_i64,
 };
 use crate::metrics::{RecoveryKind, TxOp, record_revision_current};
 use crate::rev::CommitVersion;
-use crate::{CasTxn, Compare, Error, Mutation};
 
 impl Store {
     pub(crate) async fn cas_txn(&self, txn: CasTxn) -> Result<TxnOutcome, Error> {
         let guard = self.req_seq.acquire();
         let witness = ReceiptWitness::new(self, RecoveryKind::Cas, guard.seq());
-        let mut w = self.db.write_tx(TxOp::TxnCas)?;
+        let mut w = self.cluster.db.write_tx(TxOp::TxnCas)?;
         loop {
-            let res = match self.prepare_cas(w.tx(), &txn, guard.seq()).await {
+            let res = match self.prepare_cas(w.tx(), &txn, &witness).await {
                 Ok((result, true)) => Ok(IdempotentPlan::Commit(result)),
                 Ok((result, false)) => Ok(IdempotentPlan::Done(result)),
                 Err(error) => Err(error),
@@ -25,7 +26,7 @@ impl Store {
             match w.step_idempotent(&witness, res).await? {
                 IdempotentStep::Done(result) => return Ok(result),
                 IdempotentStep::Committed(mut result, commit) => {
-                    result.revision = self.codec.to_revision(commit);
+                    result.revision = self.cluster.codec.to_revision(commit);
                     record_revision_current(result.revision);
                     self.notify_changes();
                     return Ok(result);
@@ -39,13 +40,13 @@ impl Store {
         &self,
         tx: &Tx,
         txn: &CasTxn,
-        seq: u64,
+        receipt: &ReceiptWitness<'_>,
     ) -> Result<(TxnOutcome, bool), Error> {
         let (rv, (), latest_raw) = futures::try_join!(
             async { tx.get_read_version().await.map_err(Error::from) },
             self.fence_leader(tx),
             async {
-                tx.get(&self.layout.pack_latest_key(&txn.key), false)
+                tx.get(&self.cluster.layout.pack_latest_key(&txn.key), false)
                     .await
                     .map_err(Error::from)
             },
@@ -57,7 +58,9 @@ impl Store {
         let live = latest.as_ref().filter(|record| !record.is_tombstone());
         let matched = match txn.compare {
             Compare::Mod(expected) => {
-                live.map_or(0, |record| self.codec.to_revision(record.mod_commit)) == expected
+                live.map_or(0, |record| {
+                    self.cluster.codec.to_revision(record.mod_commit)
+                }) == expected
             }
             Compare::Version(expected) => {
                 live.map_or(0, |record| record.header.version) == expected
@@ -65,7 +68,7 @@ impl Store {
         };
         let mut outcome = TxnOutcome {
             succeeded: matched,
-            revision: self.codec.rv_upper(rv),
+            revision: self.cluster.codec.rv_upper(rv),
             deleted: 0,
             kv: None,
         };
@@ -74,27 +77,12 @@ impl Store {
             if txn.get_on_failure
                 && let Some(record) = live
             {
-                let mod_rev = self.codec.to_revision(record.mod_commit);
+                let mod_rev = self.cluster.codec.to_revision(record.mod_commit);
                 let visible = record
                     .view(mod_rev)
                     .ok_or_else(|| Error::data_loss("live record without view", &txn.key))?;
-                let value = read_value(
-                    tx,
-                    &self.layout,
-                    &txn.key,
-                    visible.commit,
-                    visible.raw_len as usize,
-                    (visible.raw_len as usize).div_ceil(CHUNK_SIZE),
-                )
-                .await?;
-                outcome.kv = Some(KeyValue {
-                    key: txn.key.clone(),
-                    value,
-                    mod_revision: visible.mod_rev,
-                    create_revision: visible.create_rev,
-                    version: visible.version,
-                    lease: visible.lease,
-                });
+                outcome.kv =
+                    Some(read_kv(tx, &self.cluster.layout, &txn.key, &visible, true).await?);
             }
             return Ok((outcome, false));
         }
@@ -104,13 +92,13 @@ impl Store {
                 let Some(record) = live else {
                     return Ok((outcome, false));
                 };
-                self.prepare_receipt(tx, seq)?;
+                receipt.prepare(tx)?;
                 self.write_delete(tx, &txn.key, record)?;
                 outcome.deleted = 1;
             }
             Mutation::Put { value, lease } => {
                 self.check_lease(tx, *lease).await?;
-                self.prepare_receipt(tx, seq)?;
+                receipt.prepare(tx)?;
                 self.write_put(tx, &txn.key, value, *lease, latest.as_ref())?;
             }
         }
@@ -134,7 +122,7 @@ impl Store {
         let create_rev = match old {
             Some(o) if !o.is_tombstone() => {
                 if o.header.create_self {
-                    self.codec.to_revision(o.mod_commit)
+                    self.cluster.codec.to_revision(o.mod_commit)
                 } else {
                     o.header.create_rev
                 }
@@ -173,21 +161,23 @@ impl Store {
             if old_lease != 0 {
                 tx.clear(
                     &self
+                        .cluster
                         .layout
-                        .pack_lease_attachment_key(self.codec.versionstamp(old_lease), key),
+                        .pack_lease_attachment_key(self.cluster.codec.versionstamp(old_lease), key),
                 );
             }
             if lease != 0 {
                 tx.set(
                     &self
+                        .cluster
                         .layout
-                        .pack_lease_attachment_key(self.codec.versionstamp(lease), key),
+                        .pack_lease_attachment_key(self.cluster.codec.versionstamp(lease), key),
                     &[],
                 );
             }
         }
         if create {
-            self.counter_add(tx, key, 1)?;
+            counter_add(tx, &self.cluster.layout, key, 1)?;
         }
         Ok(())
     }
@@ -213,12 +203,13 @@ impl Store {
         self.write_records(tx, key, &record, &change)?;
         if old.header.lease != 0 {
             tx.clear(
-                &self
-                    .layout
-                    .pack_lease_attachment_key(self.codec.versionstamp(old.header.lease), key),
+                &self.cluster.layout.pack_lease_attachment_key(
+                    self.cluster.codec.versionstamp(old.header.lease),
+                    key,
+                ),
             );
         }
-        self.counter_add(tx, key, -1)
+        counter_add(tx, &self.cluster.layout, key, -1)
     }
 
     fn write_records(
@@ -228,13 +219,14 @@ impl Store {
         record: &LatestRecord,
         change: &ChangeRecord,
     ) -> Result<(), Error> {
-        let l_key = self.layout.pack_latest_key(key);
+        let l_key = self.cluster.layout.pack_latest_key(key);
         tx.atomic_op(
             &l_key,
             &record.encode_versionstamped(),
             MutationType::SetVersionstampedValue,
         );
         let c_key = self
+            .cluster
             .layout
             .pack_change_versionstamped_key(change_bucket(key));
         tx.atomic_op(&c_key, &change.encode(), MutationType::SetVersionstampedKey);
@@ -242,12 +234,13 @@ impl Store {
     }
 
     fn write_chunks(&self, tx: &Tx, key: &[u8], value: &[u8], header: &ValueHeader) {
-        let param = self.layout.pack_value_versionstamped_key(key, 0);
+        let param = self.cluster.layout.pack_value_versionstamped_key(key, 0);
         tx.atomic_op(&param, &header.encode(), MutationType::SetVersionstampedKey);
         for chunk in 0..value.len().div_ceil(CHUNK_SIZE) {
             let start = chunk * CHUNK_SIZE;
             let end = (start + CHUNK_SIZE).min(value.len());
             let param = self
+                .cluster
                 .layout
                 .pack_value_versionstamped_key(key, chunk as i64 + 1);
             tx.atomic_op(
@@ -256,19 +249,5 @@ impl Store {
                 MutationType::SetVersionstampedKey,
             );
         }
-    }
-
-    fn counter_add(&self, tx: &Tx, key: &[u8], delta: i64) -> Result<(), Error> {
-        let Some(parent) = counter_prefix_parent(key) else {
-            return Ok(());
-        };
-        let value = encode_i64(delta);
-        for (idx, _) in parent.match_indices('/') {
-            let key = self.layout.pack_counter_key(&parent[..idx]);
-            tx.atomic_op(&key, &value, MutationType::Add);
-        }
-        let key = self.layout.pack_counter_key(parent);
-        tx.atomic_op(&key, &value, MutationType::Add);
-        Ok(())
     }
 }

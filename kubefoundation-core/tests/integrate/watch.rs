@@ -8,20 +8,27 @@ use kubefoundation_proto::etcdserverpb::watch_client::WatchClient;
 use kubefoundation_proto::etcdserverpb::watch_request::RequestUnion;
 use kubefoundation_proto::etcdserverpb::watch_server::WatchServer;
 use kubefoundation_proto::etcdserverpb::{
-    StatusRequest, WatchCancelRequest, WatchProgressRequest, WatchRequest, WatchResponse,
+    StatusRequest, WatchCancelRequest, WatchCreateRequest, WatchProgressRequest, WatchRequest,
+    WatchResponse,
 };
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tonic::{Code, Request, Streaming};
 
-use super::{
-    bootstrap_backend, delete_txn, fdb, leased_put, new_store, pods_query, put_txn, random_cluster,
-};
+use super::{bootstrap_backend, fdb, leased_put, new_store, pods_query, put_txn, random_cluster};
 use crate::Backend;
-use crate::command::{EventType, WatchCreateRequest};
+use crate::command::{EventType, KeyFilter, WatchCreate, WatchFilter};
 use crate::config::WatchConfig;
-use crate::store::Store;
+use crate::store::{Store, WatchPageLimit};
 use crate::watcher::{StreamMsg, Watcher};
+
+fn page_limit() -> WatchPageLimit {
+    let cfg = WatchConfig::default();
+    WatchPageLimit {
+        page_bytes: cfg.page_bytes,
+        bucket_page: cfg.bucket_page,
+    }
+}
 
 struct Server {
     backend: Option<Backend>,
@@ -154,37 +161,34 @@ async fn test_watch_log_order() {
     let mut revisions = Vec::new();
     while next <= target {
         let page = store
-            .watch_page(next, target, None, WatchConfig::default())
+            .watch_page(next, target, None, page_limit())
             .await
             .unwrap();
         assert!(page.revision >= next);
         for event in page.events {
-            let kv = event.kv.unwrap();
-            assert!(kv.mod_revision <= page.revision);
-            revisions.push(kv.mod_revision);
+            assert!(event.kv.mod_revision <= page.revision);
+            revisions.push(event.kv.mod_revision);
         }
         next = page.revision + 1;
     }
     assert_eq!(revisions, expected);
+    let hot = KeyFilter::Point(Bytes::from_static(b"/registry/pods/hot"));
     let page = store
-        .watch_page(
-            initial + 1,
-            target,
-            Some((b"/registry/pods/hot", b"")),
-            WatchConfig::default(),
-        )
+        .watch_page(initial + 1, target, Some(&hot), page_limit())
         .await
         .unwrap();
     assert_eq!(page.events.len(), 16);
     assert!(
         page.events
             .iter()
-            .all(|e| e.kv.as_ref().unwrap().key == b"/registry/pods/hot"[..])
+            .all(|e| e.kv.key == b"/registry/pods/hot"[..])
     );
 }
 
 #[tokio::test]
 async fn test_watch_event_versions() {
+    use super::delete_txn;
+
     let store = new_store().await;
     let key = b"/registry/pods/events";
     let lease = store.grant_lease(60).await.unwrap().0;
@@ -222,12 +226,12 @@ async fn test_watch_event_versions() {
             first,
             store.watch_head().await.unwrap().0,
             None,
-            WatchConfig::default(),
+            page_limit(),
         )
         .await
         .unwrap();
     assert_eq!(page.events.len(), 4);
-    let initial = page.events[0].kv.as_ref().unwrap();
+    let initial = &page.events[0].kv;
     assert_eq!(
         (
             initial.create_revision,
@@ -240,10 +244,10 @@ async fn test_watch_event_versions() {
     assert!(initial.value.is_empty());
     assert!(page.events[0].prev_kv.is_none());
     assert_eq!(page.events[1].prev_kv.as_ref(), Some(initial));
-    assert_eq!(page.events[1].kv.as_ref().unwrap().value.as_ref(), value);
+    assert_eq!(page.events[1].kv.value.as_ref(), value);
     let deletion = &page.events[2];
-    assert_eq!(deletion.r#type, EventType::Delete as i32);
-    let kv = deletion.kv.as_ref().unwrap();
+    assert_eq!(deletion.kind, EventType::Delete);
+    let kv = &deletion.kv;
     assert_eq!(
         (kv.mod_revision, kv.version, kv.lease, kv.create_revision),
         (deleted, 0, 0, 0)
@@ -252,13 +256,7 @@ async fn test_watch_event_versions() {
     assert_eq!(deletion.prev_kv.as_ref().unwrap().mod_revision, second);
     let new = &page.events[3];
     assert!(new.prev_kv.is_none());
-    assert_eq!(
-        (
-            new.kv.as_ref().unwrap().create_revision,
-            new.kv.as_ref().unwrap().version
-        ),
-        (recreated, 1)
-    );
+    assert_eq!((new.kv.create_revision, new.kv.version), (recreated, 1));
 }
 
 #[tokio::test]
@@ -584,7 +582,10 @@ async fn test_watch_ttl_status() {
     let put = receive(&mut output).await.events.remove(0);
     assert_eq!(put.kv.as_ref().unwrap().lease, lease);
     let delete = receive(&mut output).await.events.remove(0);
-    assert_eq!(delete.r#type, EventType::Delete as i32);
+    assert_eq!(
+        delete.r#type,
+        kubefoundation_proto::mvccpb::event::EventType::Delete as i32
+    );
     assert_eq!(delete.prev_kv, put.kv);
     assert!(delete.kv.unwrap().mod_revision > written);
     server.finish().await;
@@ -610,9 +611,13 @@ async fn test_watch_cache_eviction() {
     let tailer = tokio::spawn(async move { crate::watcher::run_tailer(runtime).await });
     let mut session = watcher.session(1);
     session
-        .create(WatchCreateRequest {
-            key: Bytes::from_static(b"/registry/pods/evict"),
-            ..Default::default()
+        .create(WatchCreate {
+            filter: WatchFilter {
+                keys: KeyFilter::Point(Bytes::from_static(b"/registry/pods/evict")),
+                prev_kv: false,
+            },
+            start_revision: 0,
+            progress_notify: false,
         })
         .await
         .unwrap();

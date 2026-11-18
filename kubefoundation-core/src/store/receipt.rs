@@ -2,7 +2,7 @@ use super::Store;
 use crate::Error;
 use crate::fdb::{CommitWitness, MutationType, RecoveryPoll, Tx, WriteStep};
 use crate::layout::REQUEST_RECEIPT_LEN;
-use crate::metrics::{RecoveryKind, TxOp};
+use crate::metrics::{RecoveryKind, TxOp, record_req_receipt_inflight};
 use crate::rev::CommitVersion;
 
 pub(super) struct ReceiptWitness<'a> {
@@ -15,9 +15,17 @@ impl<'a> ReceiptWitness<'a> {
     pub(super) fn new(store: &'a Store, recovery_kind: RecoveryKind, seq: u64) -> Self {
         Self {
             store,
-            key: store.layout.pack_req_key(store.fence.epoch(), seq),
+            key: store.cluster.layout.pack_req_key(store.fence.epoch(), seq),
             recovery_kind,
         }
+    }
+
+    pub(super) fn prepare(&self, tx: &Tx) -> Result<(), Error> {
+        tx.add_read_conflict(&self.key)?;
+        let mut param = [0xFFu8; REQUEST_RECEIPT_LEN + 4];
+        param[REQUEST_RECEIPT_LEN..].copy_from_slice(&0u32.to_le_bytes());
+        tx.atomic_op(&self.key, &param, MutationType::SetVersionstampedValue);
+        Ok(())
     }
 }
 
@@ -50,6 +58,26 @@ impl CommitWitness for ReceiptWitness<'_> {
     }
 }
 
+pub(super) struct ReceiptGc {
+    last_cleared: Option<u64>,
+}
+
+impl ReceiptGc {
+    pub(super) fn new() -> Self {
+        Self { last_cleared: None }
+    }
+
+    pub(super) async fn step(&mut self, store: &Store) -> Result<(), Error> {
+        record_req_receipt_inflight(store.req_inflight());
+        let safe = store.req_safe_seq();
+        if self.last_cleared != Some(safe) {
+            store.clear_req_receipts(safe).await?;
+            self.last_cleared = Some(safe);
+        }
+        Ok(())
+    }
+}
+
 pub(super) async fn find_receipt_by_key(
     tx: &Tx,
     key: &[u8],
@@ -66,8 +94,11 @@ pub(super) async fn find_receipt_by_key(
 
 impl Store {
     pub(crate) async fn clear_req_receipts(&self, safe_seq: u64) -> Result<(), Error> {
-        let (begin, end) = self.layout.req_clear_range(self.fence.epoch(), safe_seq);
-        let mut w = self.db.write_tx(TxOp::ReceiptGc)?;
+        let (begin, end) = self
+            .cluster
+            .layout
+            .req_clear_range(self.fence.epoch(), safe_seq);
+        let mut w = self.cluster.db.write_tx(TxOp::ReceiptGc)?;
         loop {
             let res = {
                 let tx = w.tx();
@@ -82,14 +113,5 @@ impl Store {
                 return Ok(());
             }
         }
-    }
-
-    pub(super) fn prepare_receipt(&self, tx: &Tx, seq: u64) -> Result<(), Error> {
-        let key = self.layout.pack_req_key(self.fence.epoch(), seq);
-        tx.add_read_conflict(&key)?;
-        let mut param = [0xFFu8; REQUEST_RECEIPT_LEN + 4];
-        param[REQUEST_RECEIPT_LEN..].copy_from_slice(&0u32.to_le_bytes());
-        tx.atomic_op(&key, &param, MutationType::SetVersionstampedValue);
-        Ok(())
     }
 }

@@ -3,12 +3,12 @@ use std::time::Duration;
 use tokio::sync::watch;
 use tokio::time::Instant;
 
-use super::{Leadership, is_transient, remaining_lease, renew_once};
+use super::renew::classify_renew;
+use super::{Leadership, remaining_lease_or_lost, renew_once};
 use crate::Error;
 use crate::config::ElectionConfig;
 use crate::fdb::Fdb;
 use crate::layout::Layout;
-use crate::metrics::{RenewOutcome, record_leader_renew};
 use crate::util::wait_flag;
 
 pub(crate) async fn run(
@@ -32,10 +32,7 @@ pub(crate) async fn run(
         if *lost_rx.borrow() {
             return Err(Error::LeadershipLost);
         }
-        if remaining_lease(last_ok, self_fence).is_none() {
-            leadership.fence.mark_lost();
-            return Err(Error::LeadershipLost);
-        }
+        remaining_lease_or_lost(last_ok, self_fence, &leadership.fence)?;
 
         let deadline = next_renew.min(last_ok + self_fence);
         if Instant::now() < deadline {
@@ -47,11 +44,7 @@ pub(crate) async fn run(
             }
         }
 
-        let Some(remaining) = remaining_lease(last_ok, self_fence) else {
-            leadership.fence.mark_lost();
-            return Err(Error::LeadershipLost);
-        };
-
+        let remaining = remaining_lease_or_lost(last_ok, self_fence, &leadership.fence)?;
         let attempt_started = Instant::now();
         let renew_res = tokio::select! {
             biased;
@@ -60,52 +53,14 @@ pub(crate) async fn run(
             res = tokio::time::timeout(remaining, renew_once(&db, &layout, &leadership)) => res,
         };
 
-        match renew_res {
-            Ok(Ok(())) => {
+        match classify_renew(renew_res, attempt_started, last_ok, self_fence, &leadership)? {
+            None => {
                 last_ok = attempt_started;
                 next_renew = last_ok + renew_interval;
-                let Some(rem) = remaining_lease(last_ok, self_fence) else {
-                    record_leader_renew(
-                        attempt_started.elapsed(),
-                        RenewOutcome::Lost,
-                        Duration::ZERO,
-                    );
-                    leadership.fence.mark_lost();
-                    return Err(Error::LeadershipLost);
-                };
-                record_leader_renew(attempt_started.elapsed(), RenewOutcome::Ok, rem);
             }
-            Ok(Err(Error::LeadershipLost)) | Err(_) => {
-                record_leader_renew(
-                    attempt_started.elapsed(),
-                    RenewOutcome::Lost,
-                    remaining_lease(last_ok, self_fence).unwrap_or(Duration::ZERO),
-                );
-                leadership.fence.mark_lost();
-                return Err(Error::LeadershipLost);
-            }
-            Ok(Err(error)) if is_transient(&error) => {
+            Some((_, error)) => {
                 tracing::warn!("leader heartbeat renew failed: {error}");
-                let Some(rem) = remaining_lease(last_ok, self_fence) else {
-                    record_leader_renew(
-                        attempt_started.elapsed(),
-                        RenewOutcome::Lost,
-                        Duration::ZERO,
-                    );
-                    leadership.fence.mark_lost();
-                    return Err(Error::LeadershipLost);
-                };
-                record_leader_renew(attempt_started.elapsed(), RenewOutcome::Transient, rem);
                 next_renew = Instant::now() + retry_backoff;
-            }
-            Ok(Err(error)) => {
-                record_leader_renew(
-                    attempt_started.elapsed(),
-                    RenewOutcome::Lost,
-                    remaining_lease(last_ok, self_fence).unwrap_or(Duration::ZERO),
-                );
-                leadership.fence.mark_lost();
-                return Err(error);
             }
         }
     }

@@ -30,7 +30,7 @@ async fn tail(watcher: &Watcher) -> Result<(), Error> {
         while next <= target {
             let page = watcher
                 .store
-                .watch_page(next, target, None, watcher.config)
+                .watch_page(next, target, None, watcher.page_limit())
                 .await?;
             next = page.revision + 1;
             watcher.publish(page);

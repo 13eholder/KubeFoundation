@@ -8,7 +8,6 @@ pub(crate) mod value;
 
 use bytes::Buf;
 pub(crate) use change::{CHANGE_BUCKETS, ChangeRecord, OP_DELETE, OP_PUT, change_bucket};
-pub(crate) use counter::{REGISTRY_PREFIX, counter_prefix_parent, valid_counter_prefix};
 use foundationdb::tuple::Subspace;
 pub(crate) use latest::LatestRecord;
 pub(crate) use lease::LeaseRecord;
@@ -91,5 +90,6 @@ pub(crate) struct KeyValueMeta {
     pub(crate) create_rev: i64,
     pub(crate) version: i64,
     pub(crate) raw_len: u32,
+    pub(crate) chunks: u16,
     pub(crate) lease: i64,
 }

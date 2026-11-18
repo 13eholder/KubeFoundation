@@ -1,11 +1,14 @@
 use bytes::Bytes;
-use kubefoundation_core::{Compare, Error, Mutation, to_cas, to_query};
 use kubefoundation_proto::etcdserverpb::compare::{CompareResult, CompareTarget, TargetUnion};
 use kubefoundation_proto::etcdserverpb::request_op::Request as OpRequest;
 use kubefoundation_proto::etcdserverpb::{
     Compare as ProtoCompare, DeleteRangeRequest, PutRequest, RangeRequest, RequestOp, TxnRequest,
     range_request,
 };
+
+use super::kv::{to_cas, to_query};
+use crate::Error;
+use crate::command::{Compare, Mutation};
 
 fn range(key: &[u8], end: &[u8]) -> RangeRequest {
     RangeRequest {

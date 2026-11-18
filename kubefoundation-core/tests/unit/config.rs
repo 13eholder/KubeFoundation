@@ -21,7 +21,9 @@ fn test_config_load() {
     assert_eq!(cfg.store.scan_batch, 256);
     assert_eq!(cfg.store.scan_concurrency, 8);
     assert_eq!(cfg.store.compact_batch, 64);
+    assert_eq!(cfg.store.compact_interval_ms, 300_000);
     assert_eq!(cfg.store.reap_interval_ms, 500);
+    assert_eq!(cfg.store.reap_batch, 1000);
     assert_eq!(cfg.watch.cache_bytes, 1 << 30);
     assert_eq!(cfg.watch.page_bytes, 1024 * 1024);
     assert_eq!(cfg.watch.bucket_page, 16);
@@ -37,7 +39,7 @@ fn test_config_load() {
          [listen]\nclient = '127.0.0.1:12379'\nadmin = '127.0.0.1:12380'\n\
          [fdb]\nclusterFile = 'var/fdb.cluster'\nmax_attempts = 10\n\
          [election]\nlease_ms = 9000\nrenew_interval_ms = 2000\nself_fence_ms = 7000\nstep_down_timeout_ms = 2000\n\
-         [store]\nscan_batch = 512\nscan_concurrency = 16\ncompact_batch = 128\nreap_interval_ms = 1000\n\
+         [store]\nscan_batch = 512\nscan_concurrency = 16\ncompact_batch = 128\ncompact_interval_ms = 60000\nreap_interval_ms = 1000\nreap_batch = 500\n\
          [watch]\ncache_bytes = 67108864\npage_bytes = 262144\nbucket_page = 32\npoll_interval_ms = 50\nprogress_interval_ms = 5000\nevent_queue = 512\noutput_queue = 2048\n\
          [server]\nloss_drain_timeout_ms = 500\ngraceful_drain_timeout_ms = 10000",
     )
@@ -51,7 +53,9 @@ fn test_config_load() {
     assert_eq!(custom.store.scan_batch, 512);
     assert_eq!(custom.store.scan_concurrency, 16);
     assert_eq!(custom.store.compact_batch, 128);
+    assert_eq!(custom.store.compact_interval_ms, 60_000);
     assert_eq!(custom.store.reap_interval_ms, 1000);
+    assert_eq!(custom.store.reap_batch, 500);
     assert_eq!(custom.watch.cache_bytes, 67_108_864);
     assert_eq!(custom.watch.page_bytes, 262_144);
     assert_eq!(custom.watch.bucket_page, 32);
@@ -124,7 +128,9 @@ fn test_invalid_values() {
         "[store]\nscan_batch = 0",
         "[store]\nscan_concurrency = 0",
         "[store]\ncompact_batch = 0",
+        "[store]\ncompact_interval_ms = 0",
         "[store]\nreap_interval_ms = 0",
+        "[store]\nreap_batch = 0",
         "[watch]\ncache_bytes = 0",
         "[watch]\npage_bytes = 0",
         "[watch]\nbucket_page = 0",

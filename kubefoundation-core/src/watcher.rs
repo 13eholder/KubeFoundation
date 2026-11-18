@@ -17,7 +17,7 @@ use crate::Error;
 use crate::command::Event;
 use crate::config::WatchConfig;
 use crate::metrics::record_watch_snapshot;
-use crate::store::{Store, WatchPage};
+use crate::store::{Store, WatchPage, WatchPageLimit};
 
 pub(crate) enum StreamMsg {
     Created {
@@ -82,6 +82,13 @@ impl Watcher {
         self.config.output_queue
     }
 
+    pub(crate) fn page_limit(&self) -> WatchPageLimit {
+        WatchPageLimit {
+            page_bytes: self.config.page_bytes,
+            bucket_page: self.config.bucket_page,
+        }
+    }
+
     pub(crate) fn is_stopped(&self) -> bool {
         *self.stop.borrow()
     }
@@ -118,7 +125,7 @@ impl Watcher {
                 inner.cache.bytes,
                 inner.cache.entries.len(),
                 inner.cache.head,
-                inner.cache.compacted,
+                inner.cache.compacted(),
             )
         };
         record_watch_snapshot(

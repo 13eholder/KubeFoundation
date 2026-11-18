@@ -4,7 +4,7 @@
 
 ## 1. 错误类型与 gRPC 状态映射（已确立实现）
 
-全部领域错误收敛于 [error.rs](../../../kubefoundation-core/src/error.rs) 的 `pub enum Error`（`thiserror::Error`），对外信息对标 etcd v3.6.5 错误文案并由 [tests/unit/error.rs](../../../kubefoundation-core/tests/unit/error.rs) 校验：
+全部领域错误收敛于 [error.rs](../../../kubefoundation-core/src/error.rs) 的 `pub enum Error`（`thiserror::Error`）；向 `tonic::Status` 的映射收敛于 [service/error.rs](../../../kubefoundation-core/src/service/error.rs)（`to_status`），对外信息对标 etcd v3.6.5 错误文案并由 [tests/unit/error.rs](../../../kubefoundation-core/tests/unit/error.rs) 校验；二进制入口直接通过 `Error` 的 `Display` 格式化非 RPC 错误：
 
 | `Error` 变体                                        | `tonic::Code`                          | 脱敏 / 映射规则                                                                                              |
 | --------------------------------------------------- | -------------------------------------- | ------------------------------------------------------------------------------------------------------------ |

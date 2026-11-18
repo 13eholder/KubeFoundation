@@ -1,7 +1,6 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use bytes::Bytes;
 use tokio::sync::mpsc;
 use tokio::task::AbortHandle;
 
@@ -9,7 +8,7 @@ use super::forward::forward;
 use super::sync::sync_task;
 use super::{Inner, StreamMsg, Watcher};
 use crate::Error;
-use crate::command::WatchCreateRequest;
+use crate::command::{WatchCreate, WatchFilter};
 use crate::metrics::record_watch_session_killed;
 
 pub(super) struct Syncing {
@@ -24,9 +23,7 @@ pub(super) struct Synced {
     pub(super) replayed: i64,
     pub(super) delivered: i64,
     pub(super) cursor: u64,
-    pub(super) key: Bytes,
-    pub(super) range_end: Bytes,
-    pub(super) prev_kv: bool,
+    pub(super) filter: WatchFilter,
     pub(super) progress_notify: bool,
 }
 
@@ -148,7 +145,7 @@ pub(crate) struct Session {
 }
 
 impl Session {
-    pub(crate) async fn create(&self, request: WatchCreateRequest) -> Result<(), Error> {
+    pub(crate) async fn create(&self, request: WatchCreate) -> Result<(), Error> {
         let (current, compact) = self.watcher.store.watch_head().await?;
         let start = if request.start_revision == 0 {
             current + 1
@@ -197,9 +194,7 @@ impl Session {
                     replayed: start - 1,
                     delivered: cache.head,
                     cursor: cache.seq,
-                    key: request.key,
-                    range_end: request.range_end,
-                    prev_kv: request.prev_kv,
+                    filter: request.filter,
                     progress_notify: request.progress_notify,
                 }),
             );
@@ -209,7 +204,8 @@ impl Session {
                 Arc::clone(&self.watcher),
                 self.id,
                 id,
-                request,
+                request.filter,
+                progress_notify,
                 start,
                 entry.tx.clone(),
             ));

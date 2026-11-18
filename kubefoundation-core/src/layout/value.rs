@@ -118,6 +118,7 @@ impl ValueHeader {
             },
             version: self.version,
             raw_len: self.raw_len,
+            chunks: self.chunks,
             lease: self.lease,
         })
     }

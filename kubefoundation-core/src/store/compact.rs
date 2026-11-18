@@ -29,7 +29,7 @@ impl<'a> CompactWitness<'a> {
     pub(super) fn new(store: &'a Store, revision: i64) -> Self {
         Self {
             store,
-            key: store.layout.pack_meta_key(Meta::CompactRevision),
+            key: store.cluster.layout.pack_meta_key(Meta::CompactRevision),
             revision,
         }
     }
@@ -51,7 +51,8 @@ impl CommitWitness for CompactWitness<'_> {
     fn from_versionstamp(_: Option<CommitVersion>) -> Self::Committed {}
 
     async fn probe(&self, tx: &Tx) -> Result<RecoveryPoll<Self::Committed>, Error> {
-        let compact = read_meta(tx, &self.store.layout, Meta::CompactRevision, false).await?;
+        let compact =
+            read_meta(tx, &self.store.cluster.layout, Meta::CompactRevision, false).await?;
         if compact >= self.revision {
             Ok(RecoveryPoll::Committed(()))
         } else {
@@ -70,7 +71,7 @@ impl Store {
             return Err(Error::Invalid("revision must be positive"));
         }
         let witness = CompactWitness::new(self, revision);
-        let mut w = self.db.write_tx(TxOp::Compact)?;
+        let mut w = self.cluster.db.write_tx(TxOp::Compact)?;
         loop {
             let res = self
                 .prepare_compact(w.tx(), revision)
@@ -90,9 +91,10 @@ impl Store {
     }
 
     pub(crate) async fn compact_revision(&self) -> Result<i64, Error> {
-        self.db
+        self.cluster
+            .db
             .read(TxOp::Compact, |tx| async move {
-                read_meta(&tx, &self.layout, Meta::CompactRevision, true).await
+                read_meta(&tx, &self.cluster.layout, Meta::CompactRevision, true).await
             })
             .await
     }
@@ -102,7 +104,7 @@ impl Store {
         if compact <= 0 {
             return Ok(compact);
         }
-        let end_commit = self.codec.versionstamp(compact);
+        let end_commit = self.cluster.codec.versionstamp(compact);
         stream::iter(0..CHANGE_BUCKETS as i64)
             .map(|bucket| self.reclaim_bucket(bucket, end_commit))
             .buffer_unordered(self.config.scan_concurrency)
@@ -112,9 +114,12 @@ impl Store {
     }
 
     async fn reclaim_bucket(&self, bucket: i64, end_commit: CommitVersion) -> Result<(), Error> {
-        let (mut cursor, end) = self.layout.change_bucket_compact_range(bucket, end_commit);
+        let (mut cursor, end) = self
+            .cluster
+            .layout
+            .change_bucket_compact_range(bucket, end_commit);
         loop {
-            let mut w = match self.db.write_tx(TxOp::CompactReclaim) {
+            let mut w = match self.cluster.db.write_tx(TxOp::CompactReclaim) {
                 Ok(w) => w,
                 Err(err) => {
                     record_compactor_batch("error");
@@ -173,16 +178,17 @@ impl Store {
 
         let mut delete_candidates: HashMap<Bytes, CommitVersion> = HashMap::new();
         for row in batch.iter() {
-            let (_, commit) = self.layout.unpack_change_key(row.key())?;
+            let (_, commit) = self.cluster.layout.unpack_change_key(row.key())?;
             let change = ChangeRecord::decode(row.value())?;
             if !change.prev_tombstone && change.prev_commit != CommitVersion::ZERO {
                 let (vb, ve) = self
+                    .cluster
                     .layout
                     .value_version_range(&change.key, change.prev_commit);
                 tx.clear_range(&vb, &ve);
             }
             if change.op == OP_DELETE {
-                let (vb, ve) = self.layout.value_version_range(&change.key, commit);
+                let (vb, ve) = self.cluster.layout.value_version_range(&change.key, commit);
                 tx.clear_range(&vb, &ve);
                 delete_candidates.insert(change.key, commit);
             } else {
@@ -192,7 +198,7 @@ impl Store {
 
         let doomed = stream::iter(delete_candidates)
             .map(|(key, delete_commit)| async move {
-                let l_key = self.layout.pack_latest_key(&key);
+                let l_key = self.cluster.layout.pack_latest_key(&key);
                 let Some(raw) = tx.get(&l_key, false).await? else {
                     return Ok::<_, Error>(None);
                 };
@@ -224,9 +230,9 @@ impl Store {
         let (read_version, (), compact) = futures::try_join!(
             async { tx.get_read_version().await.map_err(Error::from) },
             self.fence_leader(tx),
-            read_meta(tx, &self.layout, Meta::CompactRevision, false),
+            read_meta(tx, &self.cluster.layout, Meta::CompactRevision, false),
         )?;
-        let current = self.codec.rv_upper(read_version);
+        let current = self.cluster.codec.rv_upper(read_version);
         if revision > current {
             return Err(Error::FutureRevision);
         }
@@ -234,7 +240,7 @@ impl Store {
             return Err(Error::Compacted);
         }
         tx.set(
-            &self.layout.pack_meta_key(Meta::CompactRevision),
+            &self.cluster.layout.pack_meta_key(Meta::CompactRevision),
             &encode_i64(revision),
         );
         Ok(current)

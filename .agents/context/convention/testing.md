@@ -3,8 +3,8 @@
 ## 边界
 
 - 当前阶段不做注入测试与冒烟测试。
-- 禁止在生产逻辑中加入 `#[cfg(test)]` 测试分支、埋点或注入钩子。
-- 测试只挂在 `tests/unit/` 独立测试目标，或 `tests/integrate/fdb.rs` 经 `#[path]` 的 in-crate 模块；源文件内不放 `#[cfg(test)] mod tests` 内联测试块。
+- 禁止在生产逻辑中加入 `#[cfg(test)]` 测试分支、埋点或注入钩子；仅为测试开放内部入口时须使用独立的 `#[cfg(test)] impl ...` 块。
+- 公开门面黑盒测试挂在 `tests/unit/main.rs`（`config.rs`）；内部纯逻辑测试（`tests/unit/{error,range,service}.rs`）与集成测试（`tests/integrate/fdb.rs`）通过 `#[cfg(test)] #[path = "..."]` 挂载在对应模块下；源文件内不放 `#[cfg(test)] mod tests` 内联测试块。
 - 测试代码同受仓库规则约束：不新增注释。
 
 ## 命名
@@ -52,7 +52,7 @@ Rust 测试函数统一命名为 `test_<场景>_<行为>`：
 
 ## 分层
 
-- `tests/unit/`：单一测试目标，`main.rs` 声明 `mod`，每模块一个文件。。
+- `tests/unit/`：`main.rs` 运行纯公开门面单元测试（`config.rs`），内部纯逻辑单元测试文件（`error.rs`、`range.rs`、`service.rs`）由对应 crate 内模块经 `#[cfg(test)] #[path = "..."]` 引入，不为此扩大 `lib.rs` 公开接口。
 - `tests/integrate/fdb.rs`：in-crate 编译，可访问私有项（`Store::bootstrap`、`layout`/`codec` 等内部字段），但不扩大公开接口；两类测试不得混放。
 - FDB 用例以随机 `cluster_id` 建独立根子空间隔离；禁止清空或复用共享数据目录。
 - 缺 FDB 后端时测试失败而非 skip（beta fail-fast）。

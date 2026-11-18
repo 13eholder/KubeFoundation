@@ -2,6 +2,37 @@ use crate::Error;
 use crate::fdb::{Fdb, WriteStep, not_committed_error};
 use crate::layout::{Layout, Meta, SCHEMA_VERSION, decode_i64, encode_i64, encode_u64};
 use crate::metrics::TxOp;
+use crate::rev::RevisionCodec;
+
+#[derive(Clone)]
+pub(crate) struct ClusterDb {
+    pub(crate) db: Fdb,
+    pub(crate) layout: Layout,
+    pub(crate) codec: RevisionCodec,
+}
+
+impl ClusterDb {
+    pub(crate) async fn open(db: Fdb, cluster_id: u64) -> Result<Self, Error> {
+        let layout = Layout::new(cluster_id);
+        let base = ensure_cluster_meta(&db, &layout).await?;
+        Ok(Self {
+            db,
+            layout,
+            codec: RevisionCodec::new(base),
+        })
+    }
+}
+
+#[cfg(all(test, feature = "fdb-tests"))]
+impl ClusterDb {
+    pub(crate) fn new(db: Fdb, cluster_id: u64, base: i64) -> Self {
+        Self {
+            db,
+            layout: Layout::new(cluster_id),
+            codec: RevisionCodec::new(base),
+        }
+    }
+}
 
 pub(crate) async fn ensure_cluster_meta(db: &Fdb, layout: &Layout) -> Result<i64, Error> {
     let mut w = db.write_tx(TxOp::ElectionMeta)?;

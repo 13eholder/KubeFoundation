@@ -51,8 +51,7 @@ fn main() -> ExitCode {
 fn run(config_path: &str) -> Result<(), String> {
     let text = std::fs::read_to_string(config_path)
         .map_err(|e| format!("failed to read config {config_path}: {e}"))?;
-    let config =
-        Config::load(&text).map_err(|e| format!("invalid config: {}", e.to_status().message()))?;
+    let config = Config::load(&text).map_err(|e| format!("invalid config: {e}"))?;
 
     tracing_subscriber::fmt()
         .json()
@@ -104,7 +103,7 @@ async fn serve(config: Config, metrics_handle: PrometheusHandle) -> Result<(), S
                 return Ok(());
             }
             res = ClusterSession::open(&config) => {
-                res.map_err(|e| format!("bootstrap failed: {}", e.to_status().message()))?
+                res.map_err(|e| format!("bootstrap failed: {e}"))?
             }
         }
     };
@@ -139,7 +138,7 @@ async fn serve(config: Config, metrics_handle: PrometheusHandle) -> Result<(), S
     let Some(mut backend) = session
         .campaign(shutdown_rx.clone())
         .await
-        .map_err(|e| format!("election failed: {}", e.to_status().message()))?
+        .map_err(|e| format!("election failed: {e}"))?
     else {
         shutdown_tx.send_replace(true);
         let _ = sampler_task.await;
@@ -186,7 +185,7 @@ async fn serve(config: Config, metrics_handle: PrometheusHandle) -> Result<(), S
                     }
                 };
                 result
-                    .map_err(|e| format!("background error: {}", e.to_status().message()))
+                    .map_err(|e| format!("background error: {e}"))
                     .and(server_result)
             },
             _ = shutdown => {
@@ -207,7 +206,7 @@ async fn serve(config: Config, metrics_handle: PrometheusHandle) -> Result<(), S
     let stopped = backend
         .shutdown()
         .await
-        .map_err(|e| format!("shutdown failed: {}", e.to_status().message()));
+        .map_err(|e| format!("shutdown failed: {e}"));
     let _ = sampler_task.await;
     if let Some(task) = admin_task {
         let _ = task.await;

@@ -14,7 +14,9 @@ const DEFAULT_STEP_DOWN_TIMEOUT_MS: u64 = 1000;
 const DEFAULT_SCAN_BATCH: usize = 256;
 const DEFAULT_SCAN_CONCURRENCY: usize = 8;
 const DEFAULT_COMPACT_BATCH: usize = 64;
+const DEFAULT_COMPACT_INTERVAL_MS: u64 = 300_000;
 const DEFAULT_REAP_INTERVAL_MS: u64 = 500;
+const DEFAULT_REAP_BATCH: usize = 1000;
 
 const DEFAULT_WATCH_CACHE_BYTES: usize = 1 << 30;
 const DEFAULT_WATCH_PAGE_BYTES: usize = 1024 * 1024;
@@ -34,13 +36,13 @@ struct ConfigFile {
     listen: ListenFile,
     fdb: FdbFile,
     #[serde(default)]
-    election: ElectionFile,
+    election: ElectionConfig,
     #[serde(default)]
-    store: StoreFile,
+    store: StoreConfig,
     #[serde(default)]
-    watch: WatchFile,
+    watch: WatchConfig,
     #[serde(default)]
-    server: ServerFile,
+    server: ServerConfig,
 }
 
 #[derive(Debug, Deserialize)]
@@ -58,43 +60,6 @@ struct FdbFile {
     max_attempts: Option<usize>,
 }
 
-#[derive(Debug, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ElectionFile {
-    lease_ms: Option<u64>,
-    renew_interval_ms: Option<u64>,
-    self_fence_ms: Option<u64>,
-    step_down_timeout_ms: Option<u64>,
-}
-
-#[derive(Debug, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct StoreFile {
-    scan_batch: Option<usize>,
-    scan_concurrency: Option<usize>,
-    compact_batch: Option<usize>,
-    reap_interval_ms: Option<u64>,
-}
-
-#[derive(Debug, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct WatchFile {
-    cache_bytes: Option<usize>,
-    page_bytes: Option<usize>,
-    bucket_page: Option<usize>,
-    poll_interval_ms: Option<u64>,
-    progress_interval_ms: Option<u64>,
-    event_queue: Option<usize>,
-    output_queue: Option<usize>,
-}
-
-#[derive(Debug, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ServerFile {
-    loss_drain_timeout_ms: Option<u64>,
-    graceful_drain_timeout_ms: Option<u64>,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FdbConfig {
     pub max_attempts: usize,
@@ -108,7 +73,8 @@ impl Default for FdbConfig {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct ElectionConfig {
     pub lease_ms: u64,
     pub renew_interval_ms: u64,
@@ -127,12 +93,15 @@ impl Default for ElectionConfig {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct StoreConfig {
     pub scan_batch: usize,
     pub scan_concurrency: usize,
     pub compact_batch: usize,
+    pub compact_interval_ms: u64,
     pub reap_interval_ms: u64,
+    pub reap_batch: usize,
 }
 
 impl Default for StoreConfig {
@@ -141,12 +110,15 @@ impl Default for StoreConfig {
             scan_batch: DEFAULT_SCAN_BATCH,
             scan_concurrency: DEFAULT_SCAN_CONCURRENCY,
             compact_batch: DEFAULT_COMPACT_BATCH,
+            compact_interval_ms: DEFAULT_COMPACT_INTERVAL_MS,
             reap_interval_ms: DEFAULT_REAP_INTERVAL_MS,
+            reap_batch: DEFAULT_REAP_BATCH,
         }
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct WatchConfig {
     pub cache_bytes: usize,
     pub page_bytes: usize,
@@ -171,7 +143,8 @@ impl Default for WatchConfig {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct ServerConfig {
     pub loss_drain_timeout_ms: u64,
     pub graceful_drain_timeout_ms: u64,
@@ -204,10 +177,6 @@ impl Config {
         let file: ConfigFile =
             toml::from_str(text).map_err(|e| Error::Invalid(invalid_config(e)))?;
         let fdb_defaults = FdbConfig::default();
-        let election_defaults = ElectionConfig::default();
-        let store_defaults = StoreConfig::default();
-        let watch_defaults = WatchConfig::default();
-        let server_defaults = ServerConfig::default();
         let cfg = Self {
             cluster_id: file.cluster_id,
             listen_client: file.listen.client,
@@ -216,64 +185,10 @@ impl Config {
             fdb: FdbConfig {
                 max_attempts: file.fdb.max_attempts.unwrap_or(fdb_defaults.max_attempts),
             },
-            election: ElectionConfig {
-                lease_ms: file.election.lease_ms.unwrap_or(election_defaults.lease_ms),
-                renew_interval_ms: file
-                    .election
-                    .renew_interval_ms
-                    .unwrap_or(election_defaults.renew_interval_ms),
-                self_fence_ms: file
-                    .election
-                    .self_fence_ms
-                    .unwrap_or(election_defaults.self_fence_ms),
-                step_down_timeout_ms: file
-                    .election
-                    .step_down_timeout_ms
-                    .unwrap_or(election_defaults.step_down_timeout_ms),
-            },
-            store: StoreConfig {
-                scan_batch: file.store.scan_batch.unwrap_or(store_defaults.scan_batch),
-                scan_concurrency: file
-                    .store
-                    .scan_concurrency
-                    .unwrap_or(store_defaults.scan_concurrency),
-                compact_batch: file
-                    .store
-                    .compact_batch
-                    .unwrap_or(store_defaults.compact_batch),
-                reap_interval_ms: file
-                    .store
-                    .reap_interval_ms
-                    .unwrap_or(store_defaults.reap_interval_ms),
-            },
-            watch: WatchConfig {
-                cache_bytes: file.watch.cache_bytes.unwrap_or(watch_defaults.cache_bytes),
-                page_bytes: file.watch.page_bytes.unwrap_or(watch_defaults.page_bytes),
-                bucket_page: file.watch.bucket_page.unwrap_or(watch_defaults.bucket_page),
-                poll_interval_ms: file
-                    .watch
-                    .poll_interval_ms
-                    .unwrap_or(watch_defaults.poll_interval_ms),
-                progress_interval_ms: file
-                    .watch
-                    .progress_interval_ms
-                    .unwrap_or(watch_defaults.progress_interval_ms),
-                event_queue: file.watch.event_queue.unwrap_or(watch_defaults.event_queue),
-                output_queue: file
-                    .watch
-                    .output_queue
-                    .unwrap_or(watch_defaults.output_queue),
-            },
-            server: ServerConfig {
-                loss_drain_timeout_ms: file
-                    .server
-                    .loss_drain_timeout_ms
-                    .unwrap_or(server_defaults.loss_drain_timeout_ms),
-                graceful_drain_timeout_ms: file
-                    .server
-                    .graceful_drain_timeout_ms
-                    .unwrap_or(server_defaults.graceful_drain_timeout_ms),
-            },
+            election: file.election,
+            store: file.store,
+            watch: file.watch,
+            server: file.server,
         };
         cfg.validate()?;
         Ok(cfg)
@@ -328,8 +243,14 @@ impl Config {
         if self.store.compact_batch == 0 {
             return Err(Error::Invalid("store.compact_batch must be positive"));
         }
+        if self.store.compact_interval_ms == 0 {
+            return Err(Error::Invalid("store.compact_interval_ms must be positive"));
+        }
         if self.store.reap_interval_ms == 0 {
             return Err(Error::Invalid("store.reap_interval_ms must be positive"));
+        }
+        if self.store.reap_batch == 0 {
+            return Err(Error::Invalid("store.reap_batch must be positive"));
         }
         if self.watch.cache_bytes == 0 {
             return Err(Error::Invalid("watch.cache_bytes must be positive"));

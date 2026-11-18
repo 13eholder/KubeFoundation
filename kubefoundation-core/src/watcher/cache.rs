@@ -20,8 +20,8 @@ pub(super) struct WatchCache {
     pub(super) head: i64,
     pub(super) bytes: usize,
     pub(super) budget: usize,
-    /// syncing watcher的可见性水位,低于compacted的watch entry被丢弃
-    pub(super) compacted: i64,
+    pub(super) evicted: i64,
+    /// syncing watcher的可见性水位,低于skipped的watch entry已被持久压缩跳过
     pub(super) skipped: i64,
 }
 
@@ -33,7 +33,7 @@ impl WatchCache {
             head,
             bytes: 0,
             budget,
-            compacted: 0,
+            evicted: 0,
             skipped: 0,
         }
     }
@@ -42,11 +42,14 @@ impl WatchCache {
         self.seq - self.entries.len() as u64
     }
 
+    pub(super) fn compacted(&self) -> i64 {
+        self.skipped.max(self.evicted)
+    }
+
     pub(super) fn publish(&mut self, page: WatchPage) {
         let revision = page.revision;
         if self.head + 1 < page.compact_revision {
             self.skipped = self.skipped.max(page.compact_revision);
-            self.compacted = self.compacted.max(page.compact_revision);
             while let Some(front) = self.entries.front() {
                 if front.revision >= page.compact_revision {
                     break;
@@ -72,7 +75,7 @@ impl WatchCache {
             while self.bytes > low_water {
                 if let Some(entry) = self.entries.pop_front() {
                     self.bytes -= entry.size;
-                    self.compacted = entry.revision;
+                    self.evicted = entry.revision;
                 }
             }
         }

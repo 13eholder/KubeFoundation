@@ -19,6 +19,7 @@ pub(crate) async fn run(store: Arc<Store>, mut stop: watch::Receiver<bool>) -> R
 
 async fn compact_loop(store: &Store) -> Result<(), Error> {
     let mut last_reclaimed = 0;
+    let interval = store.compact_interval();
     loop {
         let compact = store.compact_revision().await?;
         record_compact_revisions(compact, last_reclaimed);
@@ -27,6 +28,9 @@ async fn compact_loop(store: &Store) -> Result<(), Error> {
             record_compact_revisions(compact, last_reclaimed);
             continue;
         }
-        store.compacted.notified().await;
+        tokio::select! {
+            _ = store.compacted.notified() => {}
+            _ = tokio::time::sleep(interval) => {}
+        }
     }
 }

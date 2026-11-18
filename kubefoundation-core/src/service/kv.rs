@@ -14,10 +14,11 @@ use kubefoundation_proto::etcdserverpb::{
 use tonic::codegen::async_trait;
 use tonic::{Request, Response, Status};
 
-use super::HeaderCtx;
+use super::{HeaderCtx, into_proto_kv, into_status, to_status};
+use crate::Error;
+use crate::command::{CasTxn, Compare, Mutation, RangeQuery};
 use crate::store::Store;
 use crate::util::continue_key;
-use crate::{CasTxn, Compare, Error, Mutation, RangeQuery};
 
 pub struct KvService {
     store: Arc<Store>,
@@ -34,7 +35,7 @@ impl KvService {
     }
 }
 
-pub fn to_query(req: &RangeRequest) -> Result<RangeQuery, Error> {
+pub(super) fn to_query(req: &RangeRequest) -> Result<RangeQuery, Error> {
     if req.key.is_empty() {
         return Err(Error::Invalid("key is not provided"));
     }
@@ -90,7 +91,7 @@ pub fn to_query(req: &RangeRequest) -> Result<RangeQuery, Error> {
     })
 }
 
-pub fn to_cas(req: &TxnRequest) -> Result<CasTxn, Error> {
+pub(super) fn to_cas(req: &TxnRequest) -> Result<CasTxn, Error> {
     if req.compare.len() != 1 {
         return Err(Error::Unsupported("txn requires exactly one compare"));
     }
@@ -223,34 +224,38 @@ impl Kv for KvService {
         request: Request<RangeRequest>,
     ) -> Result<Response<RangeResponse>, Status> {
         let inner = request.into_inner();
-        let query = to_query(&inner).map_err(Status::from)?;
-        let result = self.store.range(query).await.map_err(Status::from)?;
+        let query = to_query(&inner).map_err(into_status)?;
+        let result = self.store.range(query).await.map_err(into_status)?;
         let header = self.header(result.revision);
         Ok(Response::new(RangeResponse {
             header: Some(header),
-            kvs: result.kvs,
+            kvs: result.kvs.into_iter().map(into_proto_kv).collect(),
             more: result.more,
             count: result.count,
         }))
     }
 
     async fn put(&self, _request: Request<PutRequest>) -> Result<Response<PutResponse>, Status> {
-        Err(Error::Unsupported("KV.Put is not supported, use KV.Txn").to_status())
+        Err(to_status(&Error::Unsupported(
+            "KV.Put is not supported, use KV.Txn",
+        )))
     }
 
     async fn delete_range(
         &self,
         _request: Request<DeleteRangeRequest>,
     ) -> Result<Response<DeleteRangeResponse>, Status> {
-        Err(Error::Unsupported("KV.DeleteRange is not supported, use KV.Txn").to_status())
+        Err(to_status(&Error::Unsupported(
+            "KV.DeleteRange is not supported, use KV.Txn",
+        )))
     }
 
     async fn txn(&self, request: Request<TxnRequest>) -> Result<Response<TxnResponse>, Status> {
         let inner = request.into_inner();
-        let cas = to_cas(&inner).map_err(Status::from)?;
+        let cas = to_cas(&inner).map_err(into_status)?;
         let get_on_failure = cas.get_on_failure;
         let is_put = matches!(cas.then, Mutation::Put { .. });
-        let outcome = self.store.cas_txn(cas).await.map_err(Status::from)?;
+        let outcome = self.store.cas_txn(cas).await.map_err(into_status)?;
         let header = self.header(outcome.revision);
         let inner_header = header;
         let responses = if outcome.succeeded {
@@ -271,7 +276,10 @@ impl Kv for KvService {
                 }]
             }
         } else if get_on_failure {
-            let kvs = outcome.kv.map(|kv| vec![kv]).unwrap_or_default();
+            let kvs = outcome
+                .kv
+                .map(|kv| vec![into_proto_kv(kv)])
+                .unwrap_or_default();
             let count = kvs.len() as i64;
             vec![ResponseOp {
                 response: Some(OpResponse::ResponseRange(RangeResponse {
@@ -300,7 +308,7 @@ impl Kv for KvService {
             .store
             .compact(req.revision, req.physical)
             .await
-            .map_err(Status::from)?;
+            .map_err(into_status)?;
         Ok(Response::new(CompactionResponse {
             header: Some(self.header(revision)),
         }))
