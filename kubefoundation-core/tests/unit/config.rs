@@ -18,12 +18,13 @@ fn test_config_load() {
     assert_eq!(cfg.election.renew_interval_ms, 1500);
     assert_eq!(cfg.election.self_fence_ms, 4500);
     assert_eq!(cfg.election.step_down_timeout_ms, 1000);
-    assert_eq!(cfg.store.scan_batch, 256);
-    assert_eq!(cfg.store.scan_concurrency, 8);
-    assert_eq!(cfg.store.compact_batch, 64);
-    assert_eq!(cfg.store.compact_interval_ms, 300_000);
-    assert_eq!(cfg.store.reap_interval_ms, 500);
-    assert_eq!(cfg.store.reap_batch, 1000);
+    assert_eq!(cfg.mvcc.scan_batch, 256);
+    assert_eq!(cfg.mvcc.scan_concurrency, 8);
+    assert_eq!(cfg.mvcc.compact_batch, 64);
+    assert_eq!(cfg.compactor.interval_ms, 300_000);
+    assert_eq!(cfg.lease.revoke_batch, 256);
+    assert_eq!(cfg.lease.reconcile_interval_ms, 60_000);
+    assert_eq!(cfg.receipt.gc_interval_ms, 500);
     assert_eq!(cfg.watch.cache_bytes, 1 << 30);
     assert_eq!(cfg.watch.page_bytes, 1024 * 1024);
     assert_eq!(cfg.watch.bucket_page, 16);
@@ -39,7 +40,10 @@ fn test_config_load() {
          [listen]\nclient = '127.0.0.1:12379'\nadmin = '127.0.0.1:12380'\n\
          [fdb]\nclusterFile = 'var/fdb.cluster'\nmax_attempts = 10\n\
          [election]\nlease_ms = 9000\nrenew_interval_ms = 2000\nself_fence_ms = 7000\nstep_down_timeout_ms = 2000\n\
-         [store]\nscan_batch = 512\nscan_concurrency = 16\ncompact_batch = 128\ncompact_interval_ms = 60000\nreap_interval_ms = 1000\nreap_batch = 500\n\
+         [mvcc]\nscan_batch = 512\nscan_concurrency = 16\ncompact_batch = 128\n\
+         [compactor]\ninterval_ms = 60000\n\
+         [lease]\nrevoke_batch = 500\nreconcile_interval_ms = 30000\n\
+         [receipt]\ngc_interval_ms = 1000\n\
          [watch]\ncache_bytes = 67108864\npage_bytes = 262144\nbucket_page = 32\npoll_interval_ms = 50\nprogress_interval_ms = 5000\nevent_queue = 512\noutput_queue = 2048\n\
          [server]\nloss_drain_timeout_ms = 500\ngraceful_drain_timeout_ms = 10000",
     )
@@ -50,12 +54,13 @@ fn test_config_load() {
     assert_eq!(custom.election.renew_interval_ms, 2000);
     assert_eq!(custom.election.self_fence_ms, 7000);
     assert_eq!(custom.election.step_down_timeout_ms, 2000);
-    assert_eq!(custom.store.scan_batch, 512);
-    assert_eq!(custom.store.scan_concurrency, 16);
-    assert_eq!(custom.store.compact_batch, 128);
-    assert_eq!(custom.store.compact_interval_ms, 60_000);
-    assert_eq!(custom.store.reap_interval_ms, 1000);
-    assert_eq!(custom.store.reap_batch, 500);
+    assert_eq!(custom.mvcc.scan_batch, 512);
+    assert_eq!(custom.mvcc.scan_concurrency, 16);
+    assert_eq!(custom.mvcc.compact_batch, 128);
+    assert_eq!(custom.compactor.interval_ms, 60_000);
+    assert_eq!(custom.lease.revoke_batch, 500);
+    assert_eq!(custom.lease.reconcile_interval_ms, 30_000);
+    assert_eq!(custom.receipt.gc_interval_ms, 1000);
     assert_eq!(custom.watch.cache_bytes, 67_108_864);
     assert_eq!(custom.watch.page_bytes, 262_144);
     assert_eq!(custom.watch.bucket_page, 32);
@@ -87,7 +92,28 @@ fn test_unknown_key() {
     assert!(
         Config::load(&config(
             "cluster_id = 42",
-            "[store]\nscan_batch = 256\nextra = 1"
+            "[mvcc]\nscan_batch = 256\nextra = 1"
+        ))
+        .is_err()
+    );
+    assert!(
+        Config::load(&config(
+            "cluster_id = 42",
+            "[compactor]\ninterval_ms = 1000\nextra = 1"
+        ))
+        .is_err()
+    );
+    assert!(
+        Config::load(&config(
+            "cluster_id = 42",
+            "[lease]\nrevoke_batch = 256\nextra = 1"
+        ))
+        .is_err()
+    );
+    assert!(
+        Config::load(&config(
+            "cluster_id = 42",
+            "[receipt]\ngc_interval_ms = 500\nextra = 1"
         ))
         .is_err()
     );
@@ -125,12 +151,13 @@ fn test_invalid_values() {
         "[election]\nlease_ms = 6000\nrenew_interval_ms = 1500\nself_fence_ms = 6000",
         "[election]\nlease_ms = 4000\nrenew_interval_ms = 1500\nself_fence_ms = 3500",
         "[election]\nstep_down_timeout_ms = 0",
-        "[store]\nscan_batch = 0",
-        "[store]\nscan_concurrency = 0",
-        "[store]\ncompact_batch = 0",
-        "[store]\ncompact_interval_ms = 0",
-        "[store]\nreap_interval_ms = 0",
-        "[store]\nreap_batch = 0",
+        "[mvcc]\nscan_batch = 0",
+        "[mvcc]\nscan_concurrency = 0",
+        "[mvcc]\ncompact_batch = 0",
+        "[compactor]\ninterval_ms = 0",
+        "[lease]\nrevoke_batch = 0",
+        "[lease]\nreconcile_interval_ms = 0",
+        "[receipt]\ngc_interval_ms = 0",
         "[watch]\ncache_bytes = 0",
         "[watch]\npage_bytes = 0",
         "[watch]\nbucket_page = 0",

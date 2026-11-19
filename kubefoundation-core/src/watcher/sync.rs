@@ -43,8 +43,8 @@ pub(super) async fn sync_task(
             }
         }
         let page = match watcher
-            .store
-            .watch_page(next, target, Some(&filter.keys), watcher.page_limit())
+            .mvcc
+            .change_page(next, target, Some(&filter.keys), watcher.page_limit())
             .await
         {
             Ok(page) => page,

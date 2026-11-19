@@ -16,27 +16,31 @@ use tokio::join;
 use tonic::{Code, Request};
 
 use super::compact::CompactWitness;
-use super::lease::ReapStep;
-use super::receipt::{ReceiptWitness, find_receipt_by_key};
-use super::seq::SeqGuard;
+use super::receipt::{ReceiptWitness, SeqGuard, find_receipt_by_key};
 use super::value::read_value;
+use super::write::Plan;
+use crate::apply::Applier;
+use crate::backend::BackendConfig;
 use crate::cluster_meta::{self, ClusterDb};
 use crate::command::{CasTxn, Compare, Mutation, RangeQuery, TxnOutcome};
-use crate::config::{ElectionConfig, FdbConfig, StoreConfig, WatchConfig};
+use crate::config::{
+    CompactorConfig, ElectionConfig, FdbConfig, LeaseConfig, MvccConfig, WatchConfig,
+};
 use crate::error::NOT_COMMITTED;
 use crate::fdb::{CommitResolution, Fdb, RangeOption, StreamingMode, Tx};
 use crate::layout::{
     CHUNK_SIZE, ChangeRecord, LEADER_EPOCH_RECORD_LEN, LEADER_HEARTBEAT_RECORD_LEN,
-    LEADER_STATE_ACTIVE, LEADER_STATE_VACANT, LEASE_KEY_RECORD, Layout, LeaderEpochRecord,
-    LeaderHeartbeatRecord, LeaseRecord, Meta, OP_DELETE, OP_PUT, VALUE_HEADER_LEN, decode_i64,
-    encode_u64,
+    LEADER_STATE_ACTIVE, LEADER_STATE_VACANT, LEASE_KEY_RECORD, LEASE_RECORD_LEN, Layout,
+    LeaderEpochRecord, LeaderHeartbeatRecord, LeaseRecord, Meta, OP_DELETE, OP_PUT,
+    VALUE_HEADER_LEN, decode_i64, encode_u64,
 };
+use crate::lessor::{Lessor, run_reaper};
 use crate::metrics::{RecoveryKind, TxOp};
+use crate::mvcc::{Mvcc, RevokeStep, WatchPageLimit, now_ms};
 use crate::rev::CommitVersion;
 use crate::service::HeaderCtx;
-use crate::store::{Store, WatchPageLimit, now_ms};
 use crate::util::continue_key;
-use crate::{Backend, Error, LeaseService, election};
+use crate::{Backend, Error, LeaseService, compactor, election};
 
 const CLUSTER_FILE: &str = "../var/fdb.cluster";
 
@@ -52,7 +56,7 @@ fn compact_committed(outcome: CommitResolution<()>) -> bool {
 }
 
 async fn resolve_receipt(
-    store: &Store,
+    store: &Mvcc,
     tx: Tx,
     recovery_kind: RecoveryKind,
     seq: u64,
@@ -61,7 +65,7 @@ async fn resolve_receipt(
     receipt_commit(store.cluster.db.resolve_commit(tx, &witness).await.unwrap())
 }
 
-async fn resolve_compact(store: &Store, tx: Tx, revision: i64) -> bool {
+async fn resolve_compact(store: &Mvcc, tx: Tx, revision: i64) -> bool {
     let witness = CompactWitness::new(store, revision);
     compact_committed(store.cluster.db.resolve_commit(tx, &witness).await.unwrap())
 }
@@ -82,7 +86,7 @@ fn fdb() -> Fdb {
     Fdb::new(db, net, FdbConfig::default().max_attempts)
 }
 
-async fn bootstrap_store(db: Fdb, cluster_id: u64) -> Result<Store, Error> {
+async fn bootstrap_store(db: Fdb, cluster_id: u64) -> Result<Mvcc, Error> {
     let cluster = ClusterDb::open(db, cluster_id).await?;
     let (_stop_tx, stop_rx) = tokio::sync::watch::channel(false);
     let leadership = election::campaign_until_leader(
@@ -93,14 +97,14 @@ async fn bootstrap_store(db: Fdb, cluster_id: u64) -> Result<Store, Error> {
     )
     .await?
     .ok_or_else(|| Error::Internal("election canceled during bootstrap".into()))?;
-    Ok(Store::open_leader(
+    Ok(Mvcc::open_leader(
         cluster,
         Arc::clone(&leadership.fence),
-        StoreConfig::default(),
+        MvccConfig::default(),
     ))
 }
 
-async fn step_down_store(store: &Store) -> Result<(), Error> {
+async fn step_down_store(store: &Mvcc) -> Result<(), Error> {
     election::step_down(&store.cluster.db, &store.cluster.layout, &store.fence).await
 }
 
@@ -124,20 +128,34 @@ pub(super) async fn bootstrap_backend_with_watch(
         cluster,
         cluster_id,
         leadership,
-        election,
-        StoreConfig::default(),
-        watch,
+        BackendConfig {
+            election,
+            watch,
+            ..BackendConfig::default()
+        },
     )
     .await
 }
 
-async fn new_store() -> Store {
+async fn new_applier(store: Arc<Mvcc>) -> (Arc<Lessor>, Arc<Applier>) {
+    let lessor = Lessor::recover(Arc::clone(&store), LeaseConfig::default())
+        .await
+        .unwrap();
+    let applier = Arc::new(Applier::new(
+        store,
+        Arc::clone(&lessor),
+        compactor::wake_channel(),
+    ));
+    (lessor, applier)
+}
+
+async fn new_store() -> Mvcc {
     bootstrap_store(fdb(), random_cluster())
         .await
         .expect("bootstrap")
 }
 
-async fn shared_store(cluster_id: u64) -> Store {
+async fn shared_store(cluster_id: u64) -> Mvcc {
     bootstrap_store(fdb(), cluster_id).await.expect("bootstrap")
 }
 
@@ -258,7 +276,7 @@ async fn test_fresh_store() {
         .await
         .unwrap();
     assert_eq!(empty.count, 0);
-    let head = store.compact(1, false).await.unwrap();
+    let head = store.compact(1).await.unwrap();
     assert!(head >= empty.revision);
 }
 
@@ -686,9 +704,11 @@ async fn test_fast_path_count() {
         2
     );
 
-    let (lease_id, _) = store.grant_lease(5).await.unwrap();
-    store
-        .cas_txn(leased_put(
+    let store = Arc::new(store);
+    let (_, applier) = new_applier(Arc::clone(&store)).await;
+    let (lease_id, _) = applier.grant(5).await.unwrap();
+    applier
+        .txn(leased_put(
             b"/registry/pods/default/leased",
             b"lv",
             0,
@@ -709,15 +729,8 @@ async fn test_fast_path_count() {
             .count,
         2
     );
-    let commit = store.cluster.codec.versionstamp(lease_id);
-    store
-        .reap_lease(
-            lease_record(&store, lease_id).await.unwrap().expire_at_ms,
-            commit,
-            i64::MAX,
-        )
-        .await
-        .unwrap();
+    while store.revoke_page(lease_id, 256).await.unwrap() == RevokeStep::Continue {}
+    store.delete_lease(lease_id).await.unwrap();
     assert_eq!(store.range(pods_query(true, 0)).await.unwrap().count, 2);
     assert_eq!(
         store
@@ -1010,19 +1023,19 @@ async fn test_compact() {
         Error::FutureRevision
     ));
     assert!(matches!(
-        store.compact(i64::MAX, false).await.unwrap_err(),
+        store.compact(i64::MAX).await.unwrap_err(),
         Error::FutureRevision
     ));
     assert!(matches!(
-        store.compact(0, false).await.unwrap_err(),
+        store.compact(0).await.unwrap_err(),
         Error::Invalid(_)
     ));
 
-    let head = store.compact(rev1, false).await.unwrap();
+    let head = store.compact(rev1).await.unwrap();
     assert!(head >= rev1);
 
     assert!(matches!(
-        store.compact(rev1, false).await.unwrap_err(),
+        store.compact(rev1).await.unwrap_err(),
         Error::Compacted
     ));
 
@@ -1137,17 +1150,20 @@ async fn test_fdb_read_error() {
     assert!(matches!(error, Error::Fdb(e) if e.code() == 2004));
 }
 
-async fn prepare_pending<'a>(store: &'a Store, request: &CasTxn) -> (Tx, SeqGuard<'a>, TxnOutcome) {
+async fn prepare_pending<'a>(store: &'a Mvcc, request: &CasTxn) -> (Tx, SeqGuard<'a>, TxnOutcome) {
     let guard = store.receipt_seq.acquire();
     let witness = ReceiptWitness::new(store, RecoveryKind::Cas, guard.seq());
     let tx = store.cluster.db.tx(TxOp::TxnCas).unwrap();
-    let (result, wrote) = store.prepare_cas(&tx, request, &witness).await.unwrap();
-    assert!(wrote);
+    let mtxn = store.new_txn(&tx);
+    let Plan::Commit(result) = store.prepare_cas(&mtxn, request).await.unwrap() else {
+        panic!("expected committed cas plan");
+    };
+    witness.prepare(&tx).unwrap();
     (tx, guard, result)
 }
 
 async fn commit_pending<'a>(
-    store: &'a Store,
+    store: &'a Mvcc,
     request: &CasTxn,
 ) -> (SeqGuard<'a>, TxnOutcome, CommitVersion) {
     let (tx, guard, result) = prepare_pending(store, request).await;
@@ -1213,7 +1229,7 @@ async fn test_pending_history() {
         ))
         .await
         .unwrap();
-    store.compact(latest.revision, false).await.unwrap();
+    store.compact(latest.revision).await.unwrap();
     assert_eq!(
         resolve_receipt(
             &store,
@@ -1346,7 +1362,7 @@ async fn test_pending_compact() {
     old.commit().await.unwrap();
     assert!(resolve_compact(&store, recovery, revision).await);
     assert!(matches!(
-        store.compact(revision, false).await.unwrap_err(),
+        store.compact(revision).await.unwrap_err(),
         Error::Compacted
     ));
 }
@@ -1363,9 +1379,9 @@ async fn test_pending_compact_fence() {
     let _ = store.prepare_compact(&old, revision).await.unwrap();
     assert!(!resolve_compact(&store, store.cluster.db.tx(TxOp::TxnCas).unwrap(), revision).await);
     assert_eq!(old.commit().await.unwrap_err().code(), NOT_COMMITTED);
-    assert!(store.compact(revision, false).await.unwrap() >= revision);
+    assert!(store.compact(revision).await.unwrap() >= revision);
     assert!(matches!(
-        store.compact(revision, false).await.unwrap_err(),
+        store.compact(revision).await.unwrap_err(),
         Error::Compacted
     ));
 }
@@ -1382,7 +1398,7 @@ fn leased_put(key: &[u8], value: &[u8], revision: i64, lease: i64) -> CasTxn {
     }
 }
 
-async fn lease_record(store: &Store, id: i64) -> Option<LeaseRecord> {
+async fn lease_record(store: &Mvcc, id: i64) -> Option<LeaseRecord> {
     store
         .cluster
         .db
@@ -1400,28 +1416,7 @@ async fn lease_record(store: &Store, id: i64) -> Option<LeaseRecord> {
         .map(|raw| LeaseRecord::decode(&raw).unwrap())
 }
 
-async fn lease_pending_reap(store: &Store, id: i64) -> bool {
-    let Some(record) = lease_record(store, id).await else {
-        return false;
-    };
-    store
-        .cluster
-        .db
-        .tx(TxOp::TxnCas)
-        .unwrap()
-        .get(
-            &store
-                .cluster
-                .layout
-                .pack_lease_expire_key(record.expire_at_ms, store.cluster.codec.versionstamp(id)),
-            true,
-        )
-        .await
-        .unwrap()
-        .is_some()
-}
-
-async fn attachment_exists(store: &Store, id: i64, key: &[u8]) -> bool {
+async fn attachment_exists(store: &Mvcc, id: i64, key: &[u8]) -> bool {
     store
         .cluster
         .db
@@ -1445,11 +1440,28 @@ async fn await_expiry(record: LeaseRecord) {
 }
 
 #[tokio::test]
+async fn test_lease_record_codec() {
+    assert_eq!(LEASE_RECORD_LEN, 16);
+    let record = LeaseRecord {
+        ttl_secs: 60,
+        expire_at_ms: 1_700_000_060_000,
+    };
+    let encoded = record.encode();
+    let mut expected = [0u8; 16];
+    expected[..8].copy_from_slice(&60i64.to_le_bytes());
+    expected[8..16].copy_from_slice(&1_700_000_060_000i64.to_le_bytes());
+    assert_eq!(encoded, expected);
+    assert_eq!(LeaseRecord::decode(&encoded).unwrap(), record);
+    assert!(LeaseRecord::decode(&[0u8; 9]).is_err());
+}
+
+#[tokio::test]
 async fn test_lease_grant() {
     let cluster_id = random_cluster();
     let store = Arc::new(shared_store(cluster_id).await);
+    let (_, applier) = new_applier(Arc::clone(&store)).await;
     let epoch = store.fence.epoch();
-    let service = LeaseService::new(Arc::clone(&store), HeaderCtx::new(cluster_id, epoch));
+    let service = LeaseService::new(Arc::clone(&applier), HeaderCtx::new(cluster_id, epoch));
     let response = service
         .lease_grant(Request::new(LeaseGrantRequest { ttl: -1, id: 0 }))
         .await
@@ -1462,40 +1474,11 @@ async fn test_lease_grant() {
     assert_eq!(header.cluster_id, cluster_id);
     assert_eq!(header.member_id, epoch);
     let record = lease_record(&store, response.id).await.unwrap();
-    assert!(!record.expiring);
-    let tx = store.cluster.db.tx(TxOp::TxnCas).unwrap();
-    assert!(
-        tx.get(
-            &store.cluster.layout.pack_lease_expire_key(
-                record.expire_at_ms,
-                store.cluster.codec.versionstamp(response.id),
-            ),
-            true,
-        )
-        .await
-        .unwrap()
-        .is_some()
-    );
-    assert!(
-        store
-            .scan_expired_leases(None, record.expire_at_ms - 1)
-            .await
-            .unwrap()
-            .leases
-            .is_empty()
-    );
-    assert_eq!(
-        store
-            .scan_expired_leases(None, record.expire_at_ms)
-            .await
-            .unwrap()
-            .leases,
-        vec![(
-            record.expire_at_ms,
-            store.cluster.codec.versionstamp(response.id)
-        )]
-    );
+    assert_eq!(record.ttl_secs, 5);
+    let loaded = store.load_leases(None).await.unwrap();
+    assert_eq!(loaded.leases, vec![(response.id, record)]);
     assert_eq!(store.range(pods_query(true, 1)).await.unwrap().count, 0);
+    let tx = store.cluster.db.tx(TxOp::TxnCas).unwrap();
     assert!(
         tx.get_range(
             &RangeOption::from(store.cluster.layout.change.range()),
@@ -1520,42 +1503,44 @@ async fn test_lease_grant() {
             code
         );
     }
-    let (a, b) = join!(store.grant_lease(30), store.grant_lease(30));
+    let (a, b) = join!(applier.grant(30), applier.grant(30));
     let (a, b) = (a.unwrap().0, b.unwrap().0);
     assert_ne!(a, b);
     assert!(lease_record(&store, a).await.is_some());
     assert!(lease_record(&store, b).await.is_some());
-    assert_eq!(
-        store.grant_lease(9_000_000_000).await.unwrap().1,
-        9_000_000_000
-    );
+    assert_eq!(applier.grant(9_000_000_000).await.unwrap().1, 9_000_000_000);
 }
 
 #[tokio::test]
 async fn test_lease_attachment() {
-    let store = new_store().await;
-    let a = store.grant_lease(60).await.unwrap().0;
-    let b = store.grant_lease(60).await.unwrap().0;
+    let store = Arc::new(new_store().await);
+    let (_, applier) = new_applier(Arc::clone(&store)).await;
+    let a = applier.grant(60).await.unwrap().0;
+    let b = applier.grant(60).await.unwrap().0;
     let key = b"/registry/pods/leased";
     let original = lease_record(&store, a).await.unwrap();
-    let first = store.cas_txn(leased_put(key, b"v1", 0, a)).await.unwrap();
+    let first = applier.txn(leased_put(key, b"v1", 0, a)).await.unwrap();
     assert!(attachment_exists(&store, a, key).await);
-    let second = store
-        .cas_txn(leased_put(key, b"v2", first.revision, a))
+    let second = applier
+        .txn(leased_put(key, b"v2", first.revision, a))
         .await
         .unwrap();
     assert_eq!(lease_record(&store, a).await.unwrap(), original);
-    let failed = store
-        .cas_txn(CasTxn {
+    assert!(matches!(
+        applier.txn(leased_put(key, b"never", 0, -1)).await,
+        Err(Error::LeaseNotFound)
+    ));
+    let failed = applier
+        .txn(CasTxn {
             get_on_failure: true,
-            ..leased_put(key, b"never", 0, -1)
+            ..put_txn(key, b"never", 0)
         })
         .await
         .unwrap();
     assert!(!failed.succeeded);
     assert_eq!(failed.kv.unwrap().lease, a);
-    let third = store
-        .cas_txn(leased_put(key, b"v3", second.revision, b))
+    let third = applier
+        .txn(leased_put(key, b"v3", second.revision, b))
         .await
         .unwrap();
     assert!(!attachment_exists(&store, a, key).await);
@@ -1572,26 +1557,26 @@ async fn test_lease_attachment() {
         .unwrap();
     assert_eq!(historical.kvs[0].lease, a);
     assert!(historical.kvs[0].value.is_empty());
-    let detached = store
-        .cas_txn(leased_put(key, b"v4", third.revision, 0))
+    let detached = applier
+        .txn(leased_put(key, b"v4", third.revision, 0))
         .await
         .unwrap();
     assert!(!attachment_exists(&store, b, key).await);
     assert_eq!(store.range(point_query(key)).await.unwrap().kvs[0].lease, 0);
     for id in [-1, 1] {
         assert!(matches!(
-            store
-                .cas_txn(leased_put(key, b"bad", detached.revision, id))
+            applier
+                .txn(leased_put(key, b"bad", detached.revision, id))
                 .await,
             Err(Error::LeaseNotFound)
         ));
     }
-    let attached = store
-        .cas_txn(leased_put(key, b"v5", detached.revision, a))
+    let attached = applier
+        .txn(leased_put(key, b"v5", detached.revision, a))
         .await
         .unwrap();
-    store
-        .cas_txn(delete_txn(key, attached.revision))
+    applier
+        .txn(delete_txn(key, attached.revision))
         .await
         .unwrap();
     assert!(!attachment_exists(&store, a, key).await);
@@ -1600,69 +1585,40 @@ async fn test_lease_attachment() {
 
 #[tokio::test]
 async fn test_lease_expiry_conflicts() {
-    let store = new_store().await;
-    let id = store.grant_lease(5).await.unwrap().0;
-    let replacement = store.grant_lease(60).await.unwrap().0;
+    let store = Arc::new(new_store().await);
+    let (lessor, applier) = new_applier(Arc::clone(&store)).await;
+    let id = applier.grant(5).await.unwrap().0;
+    let replacement = applier.grant(60).await.unwrap().0;
     let a = b"/registry/pods/a";
     let b = b"/registry/pods/b";
     let c = b"/registry/pods/c";
-    let ra = store.cas_txn(leased_put(a, b"old-a", 0, id)).await.unwrap();
-    let rb = store.cas_txn(leased_put(b, b"old-b", 0, id)).await.unwrap();
+    let ra = applier.txn(leased_put(a, b"old-a", 0, id)).await.unwrap();
+    let rb = applier.txn(leased_put(b, b"old-b", 0, id)).await.unwrap();
     let (guard, _, committed) = commit_pending(&store, &leased_put(c, b"old-c", 0, id)).await;
-    let record = lease_record(&store, id).await.unwrap();
-    let commit = store.cluster.codec.versionstamp(id);
-    await_expiry(record).await;
-    let cutoff = now_ms();
-    let (old_put, _old_guard, _) =
-        prepare_pending(&store, &leased_put(a, b"late", ra.revision, id)).await;
-    let marker = store.cluster.db.tx(TxOp::TxnCas).unwrap();
-    assert_eq!(
-        store
-            .prepare_reap(&marker, record.expire_at_ms, commit, cutoff)
-            .await
-            .unwrap(),
-        ReapStep::Continue
-    );
-    marker.commit().await.unwrap();
-    assert_eq!(old_put.commit().await.unwrap_err().code(), NOT_COMMITTED);
+
+    applier
+        .txn(leased_put(a, b"new-a", ra.revision, replacement))
+        .await
+        .unwrap();
+    applier.txn(delete_txn(b, rb.revision)).await.unwrap();
+    applier.txn(put_txn(b, b"reborn", 0)).await.unwrap();
+
+    let (_stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    let reaper = tokio::spawn(run_reaper(Arc::clone(&lessor), stop_rx));
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while lease_record(&store, id).await.is_some() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap();
+    drop(_stop_tx);
+    reaper.await.unwrap().unwrap();
+
     assert!(matches!(
-        store.cas_txn(leased_put(a, b"late", ra.revision, id)).await,
+        applier.txn(leased_put(a, b"late", ra.revision, id)).await,
         Err(Error::LeaseNotFound)
     ));
-    let old_delete = store.cluster.db.tx(TxOp::TxnCas).unwrap();
-    assert_eq!(
-        store
-            .prepare_reap(&old_delete, record.expire_at_ms, commit, cutoff)
-            .await
-            .unwrap(),
-        ReapStep::Deleted
-    );
-    store
-        .cas_txn(leased_put(a, b"new-a", ra.revision, replacement))
-        .await
-        .unwrap();
-    assert_eq!(old_delete.commit().await.unwrap_err().code(), NOT_COMMITTED);
-    let old_delete = store.cluster.db.tx(TxOp::TxnCas).unwrap();
-    assert_eq!(
-        store
-            .prepare_reap(&old_delete, record.expire_at_ms, commit, cutoff)
-            .await
-            .unwrap(),
-        ReapStep::Deleted
-    );
-    store.cas_txn(delete_txn(b, rb.revision)).await.unwrap();
-    store.cas_txn(put_txn(b, b"reborn", 0)).await.unwrap();
-    assert_eq!(old_delete.commit().await.unwrap_err().code(), NOT_COMMITTED);
-    store
-        .reap_lease(record.expire_at_ms, commit, cutoff)
-        .await
-        .unwrap();
-    store
-        .reap_lease(record.expire_at_ms, commit, cutoff)
-        .await
-        .unwrap();
-    assert!(lease_record(&store, id).await.is_none());
-    assert!(!lease_pending_reap(&store, id).await);
     assert_eq!(
         store.range(point_query(a)).await.unwrap().kvs[0].lease,
         replacement
@@ -1700,7 +1656,7 @@ async fn test_lease_expiry_conflicts() {
 async fn test_backend_restart() {
     let cluster_id = random_cluster();
     let mut backend = bootstrap_backend(fdb(), cluster_id).await.unwrap();
-    let store = Arc::clone(&backend.store);
+    let store = Arc::clone(&backend.mvcc);
     let granted = backend
         .lease_service()
         .lease_grant(Request::new(LeaseGrantRequest { ttl: 5, id: 0 }))
@@ -1708,8 +1664,9 @@ async fn test_backend_restart() {
         .unwrap()
         .into_inner();
     let key = b"/registry/pods/restart";
-    store
-        .cas_txn(leased_put(key, b"survives-stop", 0, granted.id))
+    backend
+        .applier
+        .txn(leased_put(key, b"survives-stop", 0, granted.id))
         .await
         .unwrap();
     let record = lease_record(&store, granted.id).await.unwrap();
@@ -1723,7 +1680,7 @@ async fn test_backend_restart() {
     assert_eq!(store.range(point_query(key)).await.unwrap().count, 1);
     let backend = bootstrap_backend(fdb(), cluster_id).await.unwrap();
     tokio::time::timeout(Duration::from_secs(15), async {
-        while lease_pending_reap(&store, granted.id).await {
+        while lease_record(&store, granted.id).await.is_some() {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
     })
@@ -1747,8 +1704,9 @@ async fn test_lessor_shared_lease() {
     use futures::{StreamExt, TryStreamExt, stream};
 
     let cluster_id = random_cluster();
-    let store = shared_store(cluster_id).await;
-    let id = store.grant_lease(5).await.unwrap().0;
+    let store = Arc::new(shared_store(cluster_id).await);
+    let expire = now_ms() + 5000;
+    let id = store.put_lease(5, expire).await.unwrap();
     let record = lease_record(&store, id).await.unwrap();
     stream::iter(0..1000)
         .map(|index| {
@@ -1762,20 +1720,20 @@ async fn test_lessor_shared_lease() {
         .try_collect::<Vec<_>>()
         .await
         .unwrap();
-    let empty = store.grant_lease(5).await.unwrap().0;
-    let small = store.grant_lease(5).await.unwrap().0;
+    let empty = store.put_lease(5, now_ms() + 5000).await.unwrap();
+    let small = store.put_lease(5, now_ms() + 5000).await.unwrap();
     store
         .cas_txn(leased_put(b"/registry/pods/small", b"v", 0, small))
         .await
         .unwrap();
-    await_expiry(lease_record(&store, small).await.unwrap()).await;
+    await_expiry(record).await;
     step_down_store(&store).await.unwrap();
     let started = std::time::Instant::now();
     let backend = bootstrap_backend(fdb(), cluster_id).await.unwrap();
     tokio::time::timeout(Duration::from_secs(30), async {
-        while lease_pending_reap(&store, id).await
-            || lease_pending_reap(&store, empty).await
-            || lease_pending_reap(&store, small).await
+        while lease_record(&store, id).await.is_some()
+            || lease_record(&store, empty).await.is_some()
+            || lease_record(&store, small).await.is_some()
         {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
@@ -1784,31 +1742,7 @@ async fn test_lessor_shared_lease() {
     .unwrap();
     eprintln!("1000-key shared lease reclaimed in {:?}", started.elapsed());
     assert_eq!(store.range(pods_query(true, 1)).await.unwrap().count, 0);
-    assert!(
-        store
-            .scan_expired_leases(None, now_ms())
-            .await
-            .unwrap()
-            .leases
-            .is_empty()
-    );
-    assert!(
-        store
-            .cluster
-            .db
-            .tx(TxOp::TxnCas)
-            .unwrap()
-            .get(
-                &store.cluster.layout.pack_lease_expire_key(
-                    record.expire_at_ms,
-                    store.cluster.codec.versionstamp(id)
-                ),
-                true,
-            )
-            .await
-            .unwrap()
-            .is_none()
-    );
+    assert!(store.load_leases(None).await.unwrap().leases.is_empty());
     let (mut begin, end) = store.cluster.layout.change.range();
     let mut puts = std::collections::BTreeMap::new();
     let mut deletes = std::collections::BTreeMap::new();
@@ -1861,11 +1795,20 @@ async fn test_lessor_shared_lease() {
     backend.shutdown().await.unwrap();
 }
 
-async fn prepare_pending_grant<'a>(store: &'a Store, ttl: i64) -> (Tx, SeqGuard<'a>, i64) {
+async fn prepare_pending_grant<'a>(store: &'a Mvcc, ttl: i64) -> (Tx, SeqGuard<'a>, i64) {
     let guard = store.receipt_seq.acquire();
     let witness = ReceiptWitness::new(store, RecoveryKind::Grant, guard.seq());
     let tx = store.cluster.db.tx(TxOp::TxnCas).unwrap();
-    let ttl = store.prepare_grant(&tx, ttl, &witness).await.unwrap();
+    let mtxn = store.new_txn(&tx);
+    let expire_at_ms = now_ms() + ttl * 1000;
+    let Plan::Commit(()) = store
+        .prepare_put_lease(&mtxn, ttl, expire_at_ms)
+        .await
+        .unwrap()
+    else {
+        panic!("expected committed grant plan");
+    };
+    witness.prepare(&tx).unwrap();
     (tx, guard, ttl)
 }
 
@@ -1875,8 +1818,9 @@ async fn test_pending_lease_grant() {
 
     let store = new_store().await;
     let (tx, guard, ttl) = prepare_pending_grant(&store, 60).await;
+    let expire = now_ms() + 60_000;
     stream::iter(0..257)
-        .map(|_| store.grant_lease(60))
+        .map(|_| store.put_lease(60, expire))
         .buffered(8)
         .try_collect::<Vec<_>>()
         .await
@@ -1897,8 +1841,7 @@ async fn test_pending_lease_grant() {
     let id = store.cluster.codec.to_revision(commit);
     let record = lease_record(&store, id).await.unwrap();
     assert_eq!(ttl, 60);
-    assert!(!record.expiring);
-    assert!(lease_pending_reap(&store, id).await);
+    assert_eq!(record.ttl_secs, 60);
     assert_eq!(
         store
             .cluster
@@ -1922,7 +1865,7 @@ async fn test_pending_lease_grant() {
 #[tokio::test]
 async fn test_pending_lease_expired() {
     let cluster_id = random_cluster();
-    let store = shared_store(cluster_id).await;
+    let store = Arc::new(shared_store(cluster_id).await);
     let (tx, guard, ttl) = prepare_pending_grant(&store, 5).await;
     let stamp = tx.get_versionstamp();
     tx.commit().await.unwrap();
@@ -1932,13 +1875,19 @@ async fn test_pending_lease_expired() {
     store.cas_txn(leased_put(key, b"v", 0, id)).await.unwrap();
     let record = lease_record(&store, id).await.unwrap();
     await_expiry(record).await;
-    store
-        .reap_lease(record.expire_at_ms, commit, now_ms())
-        .await
-        .unwrap();
+    let (lessor, applier) = new_applier(Arc::clone(&store)).await;
+    let (_stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    let reaper = tokio::spawn(run_reaper(Arc::clone(&lessor), stop_rx));
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while lease_record(&store, id).await.is_some() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    drop(_stop_tx);
+    reaper.await.unwrap().unwrap();
     assert_eq!(store.range(point_query(key)).await.unwrap().count, 0);
-    assert!(!lease_pending_reap(&store, id).await);
-    assert!(lease_record(&store, id).await.is_none());
     assert_eq!(
         resolve_receipt(
             &store,
@@ -1950,13 +1899,10 @@ async fn test_pending_lease_expired() {
         Some(commit)
     );
     assert!(matches!(
-        store
-            .cas_txn(leased_put(key, b"cannot-revive", 0, id))
-            .await,
+        applier.txn(leased_put(key, b"cannot-revive", 0, id)).await,
         Err(Error::LeaseNotFound)
     ));
     assert_eq!(ttl, 5);
-    assert!(!lease_pending_reap(&store, id).await);
 }
 
 #[tokio::test]
@@ -1991,7 +1937,12 @@ async fn test_pending_lease_fence() {
     );
     let retry = store.cluster.db.tx(TxOp::TxnCas).unwrap();
     let witness = ReceiptWitness::new(&store, RecoveryKind::Grant, guard.seq());
-    let _ = store.prepare_grant(&retry, ttl, &witness).await.unwrap();
+    let mtxn = store.new_txn(&retry);
+    let _ = store
+        .prepare_put_lease(&mtxn, ttl, now_ms() + ttl * 1000)
+        .await
+        .unwrap();
+    witness.prepare(&retry).unwrap();
     let stamp = retry.get_versionstamp();
     retry.commit().await.unwrap();
     let commit = CommitVersion::from_vs10(stamp.await.unwrap().as_ref().try_into().unwrap());
@@ -2079,13 +2030,13 @@ async fn test_req_receipt_reclaim() {
     let (inflight_cas_tx, inflight_cas_guard, _) =
         prepare_pending(&store1, &put_txn(b"/registry/pods/inflight", b"v0", 0)).await;
     inflight_cas_tx.commit().await.unwrap();
-    store1.grant_lease(60).await.unwrap();
+    store1.put_lease(60, now_ms() + 60_000).await.unwrap();
     store1
         .cas_txn(put_txn(b"/registry/pods/done", b"v1", 0))
         .await
         .unwrap();
 
-    async fn receipt_count(store: &Store, member_id: u64) -> usize {
+    async fn receipt_count(store: &Mvcc, member_id: u64) -> usize {
         let (_, begin) = store.cluster.layout.receipt_clear_range(member_id, 0);
         let (_, end) = store.cluster.layout.receipt_clear_range(member_id + 1, 0);
         store
@@ -2105,17 +2056,17 @@ async fn test_req_receipt_reclaim() {
 
     assert_eq!(receipt_count(&store1, 1).await, 4);
     assert_eq!(store1.receipt_safe_seq(), 0);
-    store1.clear_receipts(0).await.unwrap();
+    store1.clear_receipts().await.unwrap();
     assert_eq!(receipt_count(&store1, 1).await, 4);
 
     drop(inflight_grant_guard);
     assert_eq!(store1.receipt_safe_seq(), 1);
-    store1.clear_receipts(1).await.unwrap();
+    store1.clear_receipts().await.unwrap();
     assert_eq!(receipt_count(&store1, 1).await, 3);
 
     drop(inflight_cas_guard);
     assert_eq!(store1.receipt_safe_seq(), 4);
-    store1.clear_receipts(4).await.unwrap();
+    store1.clear_receipts().await.unwrap();
     assert_eq!(receipt_count(&store1, 1).await, 0);
 
     let (orphan_cas_tx, orphan_cas_guard, _) =
@@ -2199,7 +2150,7 @@ async fn test_maintenance_status_after_shutdown() {
     assert!(header.revision > before.header.unwrap().revision);
 }
 
-async fn latest_exists(store: &Store, key: &[u8]) -> bool {
+async fn latest_exists(store: &Mvcc, key: &[u8]) -> bool {
     store
         .cluster
         .db
@@ -2211,7 +2162,7 @@ async fn latest_exists(store: &Store, key: &[u8]) -> bool {
         .is_some()
 }
 
-async fn value_version_exists(store: &Store, key: &[u8], revision: i64) -> bool {
+async fn value_version_exists(store: &Mvcc, key: &[u8], revision: i64) -> bool {
     let (begin, end) = store
         .cluster
         .layout
@@ -2231,7 +2182,7 @@ async fn value_version_exists(store: &Store, key: &[u8], revision: i64) -> bool 
         .is_empty()
 }
 
-async fn changes_before_count(store: &Store, revision: i64) -> usize {
+async fn changes_before_count(store: &Mvcc, revision: i64) -> usize {
     let tx = store.cluster.db.tx(TxOp::TxnCas).unwrap();
     let end_commit = store.cluster.codec.versionstamp(revision);
     let mut count = 0;
@@ -2256,7 +2207,7 @@ async fn changes_before_count(store: &Store, revision: i64) -> usize {
     count
 }
 
-async fn await_reclaimed(store: &Store, revision: i64) {
+async fn await_reclaimed(store: &Mvcc, revision: i64) {
     tokio::time::timeout(Duration::from_secs(10), async {
         while changes_before_count(store, revision).await > 0 {
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -2271,7 +2222,7 @@ async fn test_physical_compact() {
     let cluster_id = random_cluster();
     let backend = bootstrap_backend(fdb(), cluster_id).await.unwrap();
     let kv = backend.kv_service();
-    let store = Arc::clone(&backend.store);
+    let store = Arc::clone(&backend.mvcc);
 
     let k_multi = b"/registry/pods/compact-multi";
     let v1 = vec![1u8; CHUNK_SIZE * 2 + 5];
@@ -2404,9 +2355,9 @@ async fn test_physical_compact() {
         Error::Compacted
     ));
 
-    let head = store.watch_head().await.unwrap().0;
+    let head = store.change_head().await.unwrap().0;
     let watch = store
-        .watch_page(
+        .change_page(
             r_b2,
             head,
             None,
@@ -2442,9 +2393,9 @@ async fn test_physical_compact() {
     assert!(value_version_exists(&store, k_bdel, r_bd2).await);
     assert!(latest_exists(&store, k_bdel).await);
     let watch_del = store
-        .watch_page(
+        .change_page(
             r_bd2,
-            store.watch_head().await.unwrap().0,
+            store.change_head().await.unwrap().0,
             None,
             WatchPageLimit {
                 page_bytes: WatchConfig::default().page_bytes,
@@ -2483,7 +2434,7 @@ async fn test_physical_compact_batch() {
     let cluster_id = random_cluster();
     let backend = bootstrap_backend(fdb(), cluster_id).await.unwrap();
     let kv = backend.kv_service();
-    let store = Arc::clone(&backend.store);
+    let store = Arc::clone(&backend.mvcc);
     let key = b"/registry/pods/batch-churn";
     let mut revs = Vec::new();
     let mut prev = 0;
@@ -2533,17 +2484,16 @@ async fn test_compact_timer() {
         cluster,
         cluster_id,
         leadership,
-        election,
-        StoreConfig {
-            compact_interval_ms: 50,
-            ..StoreConfig::default()
+        BackendConfig {
+            election,
+            compactor: CompactorConfig { interval_ms: 50 },
+            ..BackendConfig::default()
         },
-        WatchConfig::default(),
     )
     .await
     .unwrap();
     let kv = backend.kv_service();
-    let store = Arc::clone(&backend.store);
+    let store = Arc::clone(&backend.mvcc);
     let key = b"/registry/pods/timer-compact";
     let r1 = store
         .cas_txn(put_txn(key, b"v1", 0))
@@ -2577,7 +2527,7 @@ async fn test_physical_compact_mid_range() {
     let cluster_id = random_cluster();
     let backend = bootstrap_backend(fdb(), cluster_id).await.unwrap();
     let kv = backend.kv_service();
-    let store = Arc::clone(&backend.store);
+    let store = Arc::clone(&backend.mvcc);
     let mut r1 = 0;
     for i in 0..4 {
         let key = format!("/registry/pods/mid-{i:02}");
@@ -2663,13 +2613,13 @@ async fn test_background_compactor() {
         .await
         .unwrap()
         .revision;
-    store.compact(r_head1, false).await.unwrap();
+    store.compact(r_head1).await.unwrap();
     assert!(latest_exists(&store, k2).await);
     assert!(value_version_exists(&store, k1, r1).await);
 
     step_down_store(&store).await.unwrap();
     let backend = bootstrap_backend(fdb(), cluster_id).await.unwrap();
-    let store = Arc::clone(&backend.store);
+    let store = Arc::clone(&backend.mvcc);
     tokio::time::timeout(Duration::from_secs(10), async {
         while changes_before_count(&store, r_head1).await > 0
             || latest_exists(&store, k2).await
@@ -2863,10 +2813,10 @@ async fn test_election_step_down() {
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert!(!standby.is_finished());
 
-    let store = Store::open_leader(
+    let store = Mvcc::open_leader(
         ClusterDb::new(db.clone(), cluster_id, base),
         Arc::clone(&first.fence),
-        StoreConfig::default(),
+        MvccConfig::default(),
     );
     assert_eq!(store.fence.epoch(), 1);
     step_down_store(&store).await.unwrap();
@@ -2969,9 +2919,10 @@ async fn test_startup_expired_lease() {
         ClusterDb::new(db, cluster_id, base),
         cluster_id,
         first.clone(),
-        cfg,
-        StoreConfig::default(),
-        WatchConfig::default(),
+        BackendConfig {
+            election: cfg,
+            ..BackendConfig::default()
+        },
     )
     .await
     {
@@ -3007,9 +2958,10 @@ async fn test_startup_preempted() {
         ClusterDb::new(db, cluster_id, base),
         cluster_id,
         first.clone(),
-        cfg,
-        StoreConfig::default(),
-        WatchConfig::default(),
+        BackendConfig {
+            election: cfg,
+            ..BackendConfig::default()
+        },
     )
     .await
     {
@@ -3039,10 +2991,10 @@ async fn test_leader_fencing() {
         .await
         .unwrap()
         .unwrap();
-    let old_store = Store::open_leader(
+    let old_store = Mvcc::open_leader(
         ClusterDb::new(db.clone(), cluster_id, base),
         Arc::clone(&first.fence),
-        StoreConfig::default(),
+        MvccConfig::default(),
     );
     let written = old_store
         .cas_txn(put_txn(b"/registry/pods/fence-keep", b"v1", 0))
@@ -3054,9 +3006,10 @@ async fn test_leader_fencing() {
         ClusterDb::new(db.clone(), cluster_id, base),
         cluster_id,
         first.clone(),
-        cfg,
-        StoreConfig::default(),
-        WatchConfig::default(),
+        BackendConfig {
+            election: cfg,
+            ..BackendConfig::default()
+        },
     )
     .await
     .unwrap();
@@ -3079,10 +3032,10 @@ async fn test_leader_fencing() {
         }
     };
     assert_eq!(second.fence.epoch(), 2);
-    let new_store = Store::open_leader(
+    let new_store = Mvcc::open_leader(
         ClusterDb::new(db.clone(), cluster_id, base),
         Arc::clone(&second.fence),
-        StoreConfig::default(),
+        MvccConfig::default(),
     );
 
     let lost = tokio::time::timeout(Duration::from_secs(2), backend.wait())
@@ -3098,13 +3051,16 @@ async fn test_leader_fencing() {
         .unwrap_err();
     assert!(matches!(err, Error::LeadershipLost));
 
-    let err = old_store.grant_lease(10).await.unwrap_err();
+    let err = old_store
+        .put_lease(10, now_ms() + 10_000)
+        .await
+        .unwrap_err();
     assert!(matches!(err, Error::LeadershipLost));
 
-    let err = old_store.compact(written.revision, true).await.unwrap_err();
+    let err = old_store.compact(written.revision).await.unwrap_err();
     assert!(matches!(err, Error::LeadershipLost));
 
-    let err = old_store.clear_receipts(0).await.unwrap_err();
+    let err = old_store.clear_receipts().await.unwrap_err();
     assert!(matches!(err, Error::LeadershipLost));
 
     assert_eq!(
@@ -3191,10 +3147,10 @@ async fn test_local_lost_fence() {
         .unwrap_err();
     assert!(matches!(err, Error::LeadershipLost));
 
-    let err = store.grant_lease(10).await.unwrap_err();
+    let err = store.put_lease(10, now_ms() + 10_000).await.unwrap_err();
     assert!(matches!(err, Error::LeadershipLost));
 
-    let err = store.compact(written.revision, false).await.unwrap_err();
+    let err = store.compact(written.revision).await.unwrap_err();
     assert!(matches!(err, Error::LeadershipLost));
 
     let got = store
@@ -3266,10 +3222,511 @@ async fn test_pagination_cache() {
     assert_eq!(tail_res.kvs.len(), 100);
     assert!(!tail_res.more);
 
-    let compact_target = store.watch_head().await.unwrap().0;
-    store.compact(compact_target, false).await.unwrap();
+    let compact_target = store.change_head().await.unwrap().0;
+    store.compact(compact_target).await.unwrap();
     let err = store.range(tail).await.unwrap_err();
     assert!(matches!(err, Error::Compacted));
+}
+
+pub(super) async fn write_multi_put(store: &Mvcc, entries: &[(&[u8], &[u8])]) -> i64 {
+    let items: Vec<(Bytes, Bytes)> = entries
+        .iter()
+        .map(|(k, v)| (Bytes::copy_from_slice(k), Bytes::copy_from_slice(v)))
+        .collect();
+    store
+        .write(
+            TxOp::TxnCas,
+            crate::mvcc::write::Protocol::Witnessed {
+                kind: RecoveryKind::Cas,
+                notify_committed: true,
+            },
+            &items,
+            |mvcc, items, txn| {
+                Box::pin(async move {
+                    let tx = txn.tx();
+                    mvcc.fence_leader(tx).await?;
+                    for (key, value) in items {
+                        let latest_raw = tx
+                            .get(&mvcc.cluster.layout.pack_latest_key(key), false)
+                            .await?;
+                        let old = latest_raw
+                            .as_deref()
+                            .map(crate::layout::LatestRecord::decode)
+                            .transpose()?;
+                        txn.put(key, value, 0, old.as_ref())?;
+                    }
+                    Ok(Plan::Commit(()))
+                })
+            },
+        )
+        .await
+        .unwrap()
+        .revision
+        .unwrap()
+}
+
+fn keys_in_bucket(prefix: &str, target_bucket: i64, count: usize) -> Vec<Vec<u8>> {
+    let mut keys = Vec::with_capacity(count);
+    let mut idx = 0usize;
+    while keys.len() < count {
+        let candidate = format!("{prefix}{idx}").into_bytes();
+        if crate::layout::change_bucket(&candidate) == target_bucket {
+            keys.push(candidate);
+        }
+        idx += 1;
+    }
+    keys
+}
+
+#[tokio::test]
+async fn test_change_page_revision_alignment() {
+    let store = new_store().await;
+    let same_bucket = keys_in_bucket("/registry/pods/align-", 0, 7);
+    let other_bucket = keys_in_bucket("/registry/pods/other-", 1, 1);
+
+    let r1 = store
+        .cas_txn(put_txn(&same_bucket[0], b"early-1", 0))
+        .await
+        .unwrap()
+        .revision;
+    let r_multi = write_multi_put(
+        &store,
+        &[
+            (&same_bucket[1], b"m1"),
+            (&same_bucket[2], b"m2"),
+            (&same_bucket[3], b"m3"),
+            (&same_bucket[4], b"m4"),
+            (&other_bucket[0], b"m5"),
+        ],
+    )
+    .await;
+    let r_late = store
+        .cas_txn(put_txn(&same_bucket[5], b"late-1", 0))
+        .await
+        .unwrap()
+        .revision;
+
+    let head = store.change_head().await.unwrap().0;
+    let mut seen = Vec::new();
+    let mut next = r1;
+    while next <= head {
+        let page = store
+            .change_page(
+                next,
+                head,
+                None,
+                WatchPageLimit {
+                    page_bytes: usize::MAX,
+                    bucket_page: 2,
+                },
+            )
+            .await
+            .unwrap();
+        let multi_on_page = page
+            .events
+            .iter()
+            .filter(|e| e.kv.mod_revision == r_multi)
+            .count();
+        assert!(multi_on_page == 0 || multi_on_page == 5);
+        seen.extend(page.events);
+        next = page.revision + 1;
+    }
+    assert_eq!(seen.len(), 7);
+    assert_eq!(seen[0].kv.mod_revision, r1);
+    let multi_keys: Vec<&[u8]> = seen[1..6].iter().map(|e| e.kv.key.as_ref()).collect();
+    assert_eq!(
+        multi_keys,
+        vec![
+            same_bucket[1].as_slice(),
+            same_bucket[2].as_slice(),
+            same_bucket[3].as_slice(),
+            same_bucket[4].as_slice(),
+            other_bucket[0].as_slice(),
+        ]
+    );
+    assert_eq!(seen[6].kv.mod_revision, r_late);
+
+    let capped = store
+        .change_page(
+            r_multi,
+            head,
+            None,
+            WatchPageLimit {
+                page_bytes: 1,
+                bucket_page: 64,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(capped.revision, r_multi);
+    assert_eq!(capped.events.len(), 5);
+    assert!(capped.events.iter().all(|e| e.kv.mod_revision == r_multi));
+
+    let rest = store
+        .change_page(
+            capped.revision + 1,
+            head,
+            None,
+            WatchPageLimit {
+                page_bytes: 1,
+                bucket_page: 64,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(rest.events.len(), 1);
+    assert_eq!(rest.events[0].kv.mod_revision, r_late);
+}
+
+#[tokio::test]
+async fn test_reclaim_step_mid_commit() {
+    let cluster_id = random_cluster();
+    let cfg = MvccConfig {
+        compact_batch: 2,
+        ..MvccConfig::default()
+    };
+    let cluster = ClusterDb::open(fdb(), cluster_id).await.unwrap();
+    let (_stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    let leadership = election::campaign_until_leader(
+        &cluster.db,
+        &cluster.layout,
+        ElectionConfig::default(),
+        stop_rx,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let store = Mvcc::open_leader(cluster, leadership.fence, cfg);
+
+    let keys = keys_in_bucket("/registry/pods/reclaim-same-", 0, 5);
+    let entries: Vec<(&[u8], &[u8])> = keys
+        .iter()
+        .map(|k| (k.as_slice(), b"v1".as_slice()))
+        .collect();
+    let r1 = write_multi_put(&store, &entries).await;
+    let r2 = store
+        .cas_txn(put_txn(&keys[0], b"v2", r1))
+        .await
+        .unwrap()
+        .revision;
+    let compact_rev = r2 + 1;
+    store.compact(compact_rev).await.unwrap();
+
+    let mut cursor = None;
+    let mut steps = 0usize;
+    while let Some(next) = store
+        .reclaim_step(0, cursor.as_deref(), compact_rev)
+        .await
+        .unwrap()
+    {
+        steps += 1;
+        cursor = Some(next);
+    }
+    assert!(steps >= 3);
+    assert_eq!(changes_before_count(&store, compact_rev).await, 0);
+    assert!(!value_version_exists(&store, &keys[0], r1).await);
+    assert!(value_version_exists(&store, &keys[0], r2).await);
+    assert_eq!(
+        store.range(point_query(&keys[1])).await.unwrap().kvs[0]
+            .value
+            .as_ref(),
+        b"v1"
+    );
+}
+
+#[tokio::test]
+async fn test_lessor_attach_guard_blocks_reaper() {
+    let store = Arc::new(new_store().await);
+    let (lessor, _) = new_applier(Arc::clone(&store)).await;
+    let (id, _) = lessor.grant(5).await.unwrap();
+    let record = lease_record(&store, id).await.unwrap();
+    let guard = lessor.attach(id).unwrap();
+
+    await_expiry(record).await;
+    let (_stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    let reaper = tokio::spawn(run_reaper(Arc::clone(&lessor), stop_rx));
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while lessor.attach(id).is_ok() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(matches!(lessor.attach(id), Err(Error::LeaseNotFound)));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(lease_record(&store, id).await.is_some());
+
+    drop(guard);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while lease_record(&store, id).await.is_some() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    drop(_stop_tx);
+    reaper.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn test_applier_txn_early_drop_preserves_attach_guard() {
+    let store = Arc::new(new_store().await);
+    let (lessor, applier) = new_applier(Arc::clone(&store)).await;
+    let (id, _) = applier.grant(5).await.unwrap();
+    let record = lease_record(&store, id).await.unwrap();
+    let key = b"/registry/pods/early-drop";
+
+    let timed_out = tokio::time::timeout(
+        Duration::from_micros(1),
+        applier.txn(leased_put(key, b"survived-drop", 0, id)),
+    )
+    .await;
+    assert!(timed_out.is_err());
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while store.range(point_query(key)).await.unwrap().count == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(attachment_exists(&store, id, key).await);
+
+    await_expiry(record).await;
+    let (_stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    let reaper = tokio::spawn(run_reaper(Arc::clone(&lessor), stop_rx));
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while lease_record(&store, id).await.is_some() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(store.range(point_query(key)).await.unwrap().count, 0);
+    drop(_stop_tx);
+    reaper.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn test_lessor_reconcile() {
+    use futures::{StreamExt, TryStreamExt, stream};
+
+    let store = Arc::new(new_store().await);
+    let (lessor, _) = new_applier(Arc::clone(&store)).await;
+    let (active_id, _) = lessor.grant(60).await.unwrap();
+
+    let missed_id = store.put_lease(5, now_ms() - 10).await.unwrap();
+    assert!(matches!(
+        lessor.attach(missed_id),
+        Err(Error::LeaseNotFound)
+    ));
+
+    lessor.reconcile().await.unwrap();
+    assert!(lessor.attach(missed_id).is_ok());
+
+    let (_stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    let reaper = tokio::spawn(run_reaper(Arc::clone(&lessor), stop_rx));
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while lease_record(&store, missed_id).await.is_some() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let reconcile_fut = async {
+        for _ in 0..10 {
+            lessor.reconcile().await?;
+        }
+        Ok::<_, Error>(())
+    };
+    let grant_fut = stream::iter(0..20)
+        .map(|_| lessor.grant(60))
+        .buffer_unordered(4)
+        .try_collect::<Vec<_>>();
+    let (rec_res, grant_res) = join!(reconcile_fut, grant_fut);
+    rec_res.unwrap();
+    assert_eq!(grant_res.unwrap().len(), 20);
+
+    lessor.reconcile().await.unwrap();
+    assert!(lease_record(&store, missed_id).await.is_none());
+
+    store.delete_lease(active_id).await.unwrap();
+    let err = lessor.reconcile().await.unwrap_err();
+    assert!(matches!(err, Error::DataLoss { .. }));
+
+    drop(_stop_tx);
+    reaper.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn test_revoke_page_batch() {
+    use futures::{StreamExt, TryStreamExt, stream};
+
+    let store = Arc::new(new_store().await);
+    let id = store.put_lease(60, now_ms() + 60_000).await.unwrap();
+    stream::iter(0..600)
+        .map(|i| {
+            let store = &store;
+            async move {
+                let key = format!("/registry/pods/batch-{i:04}");
+                store.cas_txn(leased_put(key.as_bytes(), b"v", 0, id)).await
+            }
+        })
+        .buffered(8)
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+
+    let mut steps = 0usize;
+    loop {
+        steps += 1;
+        if store.revoke_page(id, 256).await.unwrap() == RevokeStep::Done {
+            break;
+        }
+    }
+    store.delete_lease(id).await.unwrap();
+    assert_eq!(steps, 3);
+    assert_eq!(store.range(pods_query(true, 1)).await.unwrap().count, 0);
+    assert!(lease_record(&store, id).await.is_none());
+
+    let commit = store.cluster.codec.versionstamp(id);
+    let attach_bounds = store.cluster.layout.lease_attachment_range(commit);
+    assert!(
+        store
+            .cluster
+            .db
+            .tx(TxOp::TxnCas)
+            .unwrap()
+            .get_range(
+                &RangeOption::from((attach_bounds.0.as_slice(), attach_bounds.1.as_slice())),
+                1,
+                true,
+            )
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    let (mut begin, end) = store.cluster.layout.change.range();
+    let mut groups: std::collections::BTreeMap<CommitVersion, Vec<u16>> =
+        std::collections::BTreeMap::new();
+    loop {
+        let rows = store
+            .cluster
+            .db
+            .tx(TxOp::TxnCas)
+            .unwrap()
+            .get_range(
+                &RangeOption {
+                    limit: Some(256),
+                    mode: StreamingMode::WantAll,
+                    ..RangeOption::from((begin.as_slice(), end.as_slice()))
+                },
+                1,
+                true,
+            )
+            .await
+            .unwrap();
+        for row in rows.iter() {
+            let (_, rev_commit, seq) = store.cluster.layout.unpack_change_key(row.key()).unwrap();
+            let change = ChangeRecord::decode(row.value()).unwrap();
+            if change.op == OP_DELETE {
+                groups.entry(rev_commit).or_default().push(seq);
+            }
+        }
+        if !rows.more() {
+            break;
+        }
+        begin = continue_key(rows.last().unwrap().key()).to_vec();
+    }
+    assert_eq!(groups.len(), 3);
+    let mut total_deleted = 0usize;
+    for mut seqs in groups.into_values() {
+        seqs.sort_unstable();
+        let expected: Vec<u16> = (0..seqs.len() as u16).collect();
+        assert_eq!(seqs, expected);
+        total_deleted += seqs.len();
+    }
+    assert_eq!(total_deleted, 600);
+}
+
+#[tokio::test]
+async fn test_revoke_page_stale_attachments() {
+    let store = new_store().await;
+    let id = store.put_lease(5, now_ms() - 10).await.unwrap();
+    let replacement = store.put_lease(60, now_ms() + 60_000).await.unwrap();
+
+    let k_live = b"/registry/pods/stale-live";
+    let k_overwritten = b"/registry/pods/stale-overwritten";
+    let k_deleted = b"/registry/pods/stale-deleted";
+    let k_recreated = b"/registry/pods/stale-recreated";
+
+    store
+        .cas_txn(leased_put(k_live, b"live", 0, id))
+        .await
+        .unwrap();
+    store
+        .cas_txn(leased_put(k_overwritten, b"rep", 0, replacement))
+        .await
+        .unwrap();
+    let del_rev = store
+        .cas_txn(put_txn(k_deleted, b"gone", 0))
+        .await
+        .unwrap()
+        .revision;
+    store.cas_txn(delete_txn(k_deleted, del_rev)).await.unwrap();
+    store
+        .cas_txn(put_txn(k_recreated, b"free", 0))
+        .await
+        .unwrap();
+
+    let commit = store.cluster.codec.versionstamp(id);
+    let tx = store.cluster.db.tx(TxOp::TxnCas).unwrap();
+    for k in [
+        k_overwritten.as_slice(),
+        k_deleted.as_slice(),
+        k_recreated.as_slice(),
+    ] {
+        tx.set(
+            &store.cluster.layout.pack_lease_attachment_key(commit, k),
+            &[],
+        );
+    }
+    tx.commit().await.unwrap();
+
+    assert_eq!(store.revoke_page(id, 256).await.unwrap(), RevokeStep::Done);
+    store.delete_lease(id).await.unwrap();
+
+    assert_eq!(store.range(point_query(k_live)).await.unwrap().count, 0);
+    assert_eq!(
+        store.range(point_query(k_overwritten)).await.unwrap().kvs[0].lease,
+        replacement
+    );
+    assert_eq!(
+        store.range(point_query(k_recreated)).await.unwrap().kvs[0]
+            .value
+            .as_ref(),
+        b"free"
+    );
+    let bounds = store.cluster.layout.lease_attachment_range(commit);
+    assert!(
+        store
+            .cluster
+            .db
+            .tx(TxOp::TxnCas)
+            .unwrap()
+            .get_range(
+                &RangeOption::from((bounds.0.as_slice(), bounds.1.as_slice())),
+                1,
+                true,
+            )
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(store.range(pods_query(true, 0)).await.unwrap().count, 2);
 }
 
 #[path = "watch.rs"]

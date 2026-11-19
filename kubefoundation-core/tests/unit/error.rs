@@ -15,7 +15,7 @@ fn test_error_message() {
     );
     assert_eq!(
         msg(&Error::FutureRevision),
-        "etcdserver: required revision is a future revision"
+        "etcdserver: mvcc: required revision is a future revision"
     );
     assert_eq!(
         msg(&Error::RequestTooLarge),

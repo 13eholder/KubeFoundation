@@ -17,12 +17,13 @@ use tonic::{Code, Request, Streaming};
 
 use super::{
     bootstrap_backend, bootstrap_backend_with_watch, fdb, leased_put, new_store, pods_query,
-    put_txn, random_cluster,
+    put_txn, random_cluster, write_multi_put,
 };
 use crate::Backend;
+use crate::apply::Applier;
 use crate::command::{EventType, KeyFilter, WatchCreate, WatchFilter};
 use crate::config::WatchConfig;
-use crate::store::{Store, WatchPageLimit};
+use crate::mvcc::{Mvcc, WatchPageLimit, now_ms};
 use crate::watcher::{StreamMsg, Watcher};
 
 fn page_limit() -> WatchPageLimit {
@@ -37,7 +38,8 @@ struct Server {
     backend: Option<Backend>,
     task: JoinHandle<Result<(), tonic::transport::Error>>,
     stop: Option<oneshot::Sender<()>>,
-    store: Arc<Store>,
+    store: Arc<Mvcc>,
+    applier: Arc<Applier>,
     endpoint: String,
 }
 
@@ -57,7 +59,8 @@ impl Server {
     }
 
     async fn from_backend(backend: Backend) -> Self {
-        let store = Arc::clone(&backend.store);
+        let store = Arc::clone(&backend.mvcc);
+        let applier = Arc::clone(&backend.applier);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = format!("http://{}", listener.local_addr().unwrap());
         let incoming = futures::stream::unfold(listener, |listener| async {
@@ -76,6 +79,7 @@ impl Server {
             task,
             stop: Some(stop),
             store,
+            applier,
             endpoint,
         }
     }
@@ -150,7 +154,7 @@ async fn progress(sender: &mpsc::Sender<WatchRequest>) {
 #[tokio::test]
 async fn test_watch_log_order() {
     let store = new_store().await;
-    let initial = store.watch_head().await.unwrap().0;
+    let initial = store.change_head().await.unwrap().0;
     let mut expected = Vec::new();
     let mut revision = 0;
     for i in 0..40 {
@@ -171,12 +175,12 @@ async fn test_watch_log_order() {
             );
         }
     }
-    let target = store.watch_head().await.unwrap().0;
+    let target = store.change_head().await.unwrap().0;
     let mut next = initial + 1;
     let mut revisions = Vec::new();
     while next <= target {
         let page = store
-            .watch_page(next, target, None, page_limit())
+            .change_page(next, target, None, page_limit())
             .await
             .unwrap();
         assert!(page.revision >= next);
@@ -189,10 +193,10 @@ async fn test_watch_log_order() {
     assert_eq!(revisions, expected);
     let hot = KeyFilter::Point(Bytes::from_static(b"/registry/pods/hot"));
     let page = store
-        .watch_page(initial + 1, target, Some(&hot), page_limit())
+        .change_page(initial + 1, target, Some(&hot), page_limit())
         .await
         .unwrap();
-    assert_eq!(page.events.len(), 16);
+    assert_eq!(page.events.len(), 15);
     assert!(
         page.events
             .iter()
@@ -206,7 +210,7 @@ async fn test_watch_event_versions() {
 
     let store = new_store().await;
     let key = b"/registry/pods/events";
-    let lease = store.grant_lease(60).await.unwrap().0;
+    let lease = store.put_lease(60, now_ms() + 60_000).await.unwrap();
     let first = store
         .cas_txn(leased_put(key, b"", 0, lease))
         .await
@@ -237,9 +241,9 @@ async fn test_watch_event_versions() {
         .unwrap()
         .revision;
     let page = store
-        .watch_page(
+        .change_page(
             first,
-            store.watch_head().await.unwrap().0,
+            store.change_head().await.unwrap().0,
             None,
             page_limit(),
         )
@@ -382,7 +386,7 @@ async fn test_watch_compact_boundary() {
         .await
         .unwrap()
         .revision;
-    server.store.compact(revision, false).await.unwrap();
+    server.store.compact(revision).await.unwrap();
     let (sender, mut output) = server.stream().await;
     sender.send(create(key, b"", revision - 1)).await.unwrap();
     assert!(receive(&mut output).await.created);
@@ -588,10 +592,10 @@ async fn test_watch_ttl_status() {
     let (sender, mut output) = server.stream().await;
     sender.send(create(key, b"", 0)).await.unwrap();
     assert!(receive(&mut output).await.created);
-    let lease = server.store.grant_lease(5).await.unwrap().0;
+    let lease = server.applier.grant(5).await.unwrap().0;
     let written = server
-        .store
-        .cas_txn(leased_put(key, b"expires", 0, lease))
+        .applier
+        .txn(leased_put(key, b"expires", 0, lease))
         .await
         .unwrap()
         .revision;
@@ -729,7 +733,7 @@ async fn test_watch_minimal_queue_control() {
         .await
         .unwrap()
         .revision;
-    server.store.compact(compacted, false).await.unwrap();
+    server.store.compact(compacted).await.unwrap();
     let (sender, mut output) = server.stream().await;
     sender.send(create(key, b"", compacted - 1)).await.unwrap();
     let created = receive(&mut output).await;
@@ -935,5 +939,126 @@ async fn test_watch_future_progress() {
     let broadcast = receive(&mut output).await;
     assert!(broadcast.events.is_empty() && !broadcast.created && !broadcast.canceled);
     assert_eq!(broadcast.watch_id, -1);
+    server.finish().await;
+}
+
+#[tokio::test]
+async fn test_watch_idle_progress() {
+    let watch = WatchConfig {
+        poll_interval_ms: 10_000,
+        ..WatchConfig::default()
+    };
+    let server = Server::start_with_watch(watch).await;
+    let (sender, mut output) = server.stream().await;
+    sender
+        .send(create(b"/registry/pods/", b"/registry/pods0", 0))
+        .await
+        .unwrap();
+    let created = receive(&mut output).await;
+    assert!(created.created);
+    let start_rev = created.header.unwrap().revision;
+
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let reply = tokio::time::timeout(Duration::from_secs(1), async {
+        progress(&sender).await;
+        receive(&mut output).await
+    })
+    .await
+    .unwrap();
+    assert!(reply.events.is_empty() && !reply.created && !reply.canceled);
+    assert_eq!(reply.watch_id, -1);
+    assert!(reply.header.unwrap().revision > start_rev);
+    server.finish().await;
+}
+
+#[tokio::test]
+async fn test_watch_same_revision_order() {
+    let server = Server::start().await;
+    let (sender, mut output) = server.stream().await;
+    sender
+        .send(create(b"/registry/pods/", b"/registry/pods0", 0))
+        .await
+        .unwrap();
+    let created = receive(&mut output).await;
+    assert!(created.created);
+
+    let ordered: Vec<(&[u8], &[u8])> = vec![
+        (b"/registry/pods/ord-z", b"v0"),
+        (b"/registry/pods/ord-a", b"v1"),
+        (b"/registry/pods/ord-m", b"v2"),
+        (b"/registry/pods/ord-b", b"v3"),
+    ];
+    let rev = write_multi_put(&server.store, &ordered).await;
+
+    let mut received = Vec::new();
+    while received.len() < ordered.len() {
+        let msg = receive(&mut output).await;
+        for event in msg.events {
+            let kv = event.kv.unwrap();
+            assert_eq!(kv.mod_revision, rev);
+            received.push((kv.key.to_vec(), kv.value.to_vec()));
+        }
+    }
+    let expected: Vec<(Vec<u8>, Vec<u8>)> = ordered
+        .into_iter()
+        .map(|(k, v)| (k.to_vec(), v.to_vec()))
+        .collect();
+    assert_eq!(received, expected);
+    server.finish().await;
+}
+
+#[tokio::test]
+async fn test_watch_lease_revoke_batch_events() {
+    let server = Server::start().await;
+    let (sender, mut output) = server.stream().await;
+    sender
+        .send(create(b"/registry/pods/", b"/registry/pods0", 0))
+        .await
+        .unwrap();
+    assert!(receive(&mut output).await.created);
+
+    let lease = server.applier.grant(5).await.unwrap().0;
+    let total = 30usize;
+    let mut put_values = std::collections::HashMap::new();
+    for i in 0..total {
+        let key = format!("/registry/pods/batch-watch-{i:02}");
+        let val = format!("val-{i:02}");
+        server
+            .applier
+            .txn(leased_put(key.as_bytes(), val.as_bytes(), 0, lease))
+            .await
+            .unwrap();
+        put_values.insert(key.into_bytes(), val.into_bytes());
+    }
+
+    let mut puts_seen = 0usize;
+    while puts_seen < total {
+        let msg = receive(&mut output).await;
+        for event in msg.events {
+            if event.r#type == kubefoundation_proto::mvccpb::event::EventType::Put as i32 {
+                puts_seen += 1;
+            }
+        }
+    }
+
+    let mut delete_revs = Vec::new();
+    let mut deleted_keys = std::collections::HashMap::new();
+    while deleted_keys.len() < total {
+        let msg = receive(&mut output).await;
+        for event in msg.events {
+            assert_eq!(
+                event.r#type,
+                kubefoundation_proto::mvccpb::event::EventType::Delete as i32
+            );
+            let kv = event.kv.unwrap();
+            let prev = event.prev_kv.unwrap();
+            assert_eq!(prev.key, kv.key);
+            assert_eq!(prev.value.as_ref(), put_values[kv.key.as_ref()].as_slice());
+            delete_revs.push(kv.mod_revision);
+            deleted_keys.insert(kv.key.to_vec(), ());
+        }
+    }
+    assert_eq!(deleted_keys.len(), total);
+    assert!(delete_revs.windows(2).all(|w| w[0] == w[1]));
     server.finish().await;
 }

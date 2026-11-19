@@ -10,16 +10,16 @@ use tonic::{Request, Response, Status, Streaming};
 
 use super::{HeaderCtx, into_status, to_status};
 use crate::Error;
-use crate::store::Store;
+use crate::apply::Applier;
 
 pub struct LeaseService {
-    store: Arc<Store>,
+    applier: Arc<Applier>,
     header: HeaderCtx,
 }
 
 impl LeaseService {
-    pub(crate) fn new(store: Arc<Store>, header: HeaderCtx) -> Self {
-        Self { store, header }
+    pub(crate) fn new(applier: Arc<Applier>, header: HeaderCtx) -> Self {
+        Self { applier, header }
     }
 }
 
@@ -37,11 +37,7 @@ impl Lease for LeaseService {
                 "explicit lease ID is not supported",
             )));
         }
-        let (id, ttl) = self
-            .store
-            .grant_lease(request.ttl)
-            .await
-            .map_err(into_status)?;
+        let (id, ttl) = self.applier.grant(request.ttl).await.map_err(into_status)?;
         Ok(Response::new(LeaseGrantResponse {
             header: Some(self.header.header(id)),
             id,

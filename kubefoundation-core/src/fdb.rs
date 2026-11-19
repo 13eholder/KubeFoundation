@@ -99,6 +99,48 @@ impl WriteTx<'_> {
         }
     }
 
+    pub(crate) async fn step_idempotent<T>(
+        &mut self,
+        result: Result<WriteStep<T>, Error>,
+        fetch_versionstamp: bool,
+    ) -> Result<Option<(T, Option<CommitVersion>)>, Error> {
+        let tx = self.tx.take().expect("write transaction missing");
+        match result {
+            Ok(WriteStep::Done(value)) => {
+                tx.ok();
+                Ok(Some((value, None)))
+            }
+            Ok(WriteStep::Commit(value)) => {
+                let versionstamp = fetch_versionstamp.then(|| tx.get_versionstamp());
+                match tx.commit().await {
+                    Ok(_) => {
+                        let commit = match versionstamp {
+                            Some(vs) => vs
+                                .await
+                                .ok()
+                                .and_then(|stamp| <[u8; 10]>::try_from(stamp.as_ref()).ok())
+                                .map(|vs10| CommitVersion::from_vs10(&vs10)),
+                            None => None,
+                        };
+                        Ok(Some((value, commit)))
+                    }
+                    Err(error) => {
+                        let next = self.db.retry_commit(error, self.attempt).await?;
+                        self.attempt += 1;
+                        self.tx = Some(next);
+                        Ok(None)
+                    }
+                }
+            }
+            Err(error) => {
+                let next = self.db.retry_write(tx, error, self.attempt).await?;
+                self.attempt += 1;
+                self.tx = Some(next);
+                Ok(None)
+            }
+        }
+    }
+
     pub(crate) async fn step_witnessed<P, R, W: CommitWitness + Sync>(
         &mut self,
         witness: &W,

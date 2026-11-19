@@ -4,16 +4,33 @@ use std::time::Duration;
 
 use tokio::sync::watch;
 use tokio::task::{JoinError, JoinSet};
+use tokio::time::MissedTickBehavior;
 
+use crate::apply::Applier;
 use crate::cluster_meta::ClusterDb;
-use crate::config::{ElectionConfig, StoreConfig, WatchConfig};
+use crate::config::{
+    CompactorConfig, ElectionConfig, LeaseConfig, MvccConfig, ReceiptConfig, WatchConfig,
+};
 use crate::election::{self, Leadership};
 use crate::fdb::{self, Fdb};
+use crate::lessor::{self, Lessor};
 use crate::metrics::record_main_thread_busyness;
+use crate::mvcc::{Mvcc, StorageStatus};
 use crate::service::HeaderCtx;
-use crate::store::{self, StorageStatus, Store};
 use crate::watcher::Watcher;
-use crate::{Config, Error, KvService, LeaseService, MaintenanceService, WatchService, util};
+use crate::{
+    Config, Error, KvService, LeaseService, MaintenanceService, WatchService, compactor, util,
+};
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct BackendConfig {
+    pub(crate) election: ElectionConfig,
+    pub(crate) mvcc: MvccConfig,
+    pub(crate) compactor: CompactorConfig,
+    pub(crate) lease: LeaseConfig,
+    pub(crate) receipt: ReceiptConfig,
+    pub(crate) watch: WatchConfig,
+}
 
 #[derive(Clone)]
 pub struct AdminProbe {
@@ -39,9 +56,7 @@ impl AdminProbe {
 pub struct ClusterSession {
     cluster: ClusterDb,
     cluster_id: u64,
-    election: ElectionConfig,
-    store: StoreConfig,
-    watch: WatchConfig,
+    config: BackendConfig,
 }
 
 impl ClusterSession {
@@ -58,9 +73,14 @@ impl ClusterSession {
         Ok(Self {
             cluster,
             cluster_id: config.cluster_id,
-            election: config.election,
-            store: config.store,
-            watch: config.watch,
+            config: BackendConfig {
+                election: config.election,
+                mvcc: config.mvcc,
+                compactor: config.compactor,
+                lease: config.lease,
+                receipt: config.receipt,
+                watch: config.watch,
+            },
         })
     }
 
@@ -68,7 +88,7 @@ impl ClusterSession {
         let Some(leadership) = election::campaign_until_leader(
             &self.cluster.db,
             &self.cluster.layout,
-            self.election,
+            self.config.election,
             stop.clone(),
         )
         .await?
@@ -77,7 +97,7 @@ impl ClusterSession {
         };
         let cluster = self.cluster.clone();
         let fence = Arc::clone(&leadership.fence);
-        let step_down_timeout = Duration::from_millis(self.election.step_down_timeout_ms);
+        let step_down_timeout = Duration::from_millis(self.config.election.step_down_timeout_ms);
         tokio::select! {
             biased;
             _ = util::wait_flag(&mut stop) => {
@@ -92,9 +112,7 @@ impl ClusterSession {
                 self.cluster,
                 self.cluster_id,
                 leadership,
-                self.election,
-                self.store,
-                self.watch,
+                self.config,
             ) => res.map(Some),
         }
     }
@@ -171,7 +189,8 @@ impl Drop for TaskGroup {
 }
 
 pub struct Backend {
-    pub(crate) store: Arc<Store>,
+    pub(crate) mvcc: Arc<Mvcc>,
+    pub(crate) applier: Arc<Applier>,
     cluster: ClusterDb,
     header: HeaderCtx,
     leadership: Leadership,
@@ -185,28 +204,29 @@ impl Backend {
         cluster: ClusterDb,
         cluster_id: u64,
         mut leadership: Leadership,
-        election: ElectionConfig,
-        store_cfg: StoreConfig,
-        watch_cfg: WatchConfig,
+        config: BackendConfig,
     ) -> Result<Self, Error> {
         let epoch = leadership.fence.epoch();
         let header = HeaderCtx::new(cluster_id, epoch);
-        let self_fence = Duration::from_millis(election.self_fence_ms);
+        let self_fence = Duration::from_millis(config.election.self_fence_ms);
         let remaining = leadership.remaining_or_lost(self_fence)?;
 
-        let store = Arc::new(Store::open_leader(
+        let mvcc = Arc::new(Mvcc::open_leader(
             cluster.clone(),
             Arc::clone(&leadership.fence),
-            store_cfg,
+            config.mvcc,
         ));
         let (stop, receiver) = watch::channel(false);
-        let watcher = match tokio::time::timeout(
-            remaining,
-            Watcher::new(Arc::clone(&store), receiver.clone(), watch_cfg),
-        )
+        let (lessor, watcher) = match tokio::time::timeout(remaining, async {
+            futures::try_join!(
+                Lessor::recover(Arc::clone(&mvcc), config.lease),
+                Watcher::new(Arc::clone(&mvcc), receiver.clone(), config.watch),
+            )
+        })
         .await
         {
-            Ok(result) => Arc::new(result?),
+            Ok(Ok((lessor, watcher))) => (lessor, Arc::new(watcher)),
+            Ok(Err(err)) => return Err(err),
             Err(_) => {
                 leadership.fence.mark_lost();
                 return Err(Error::LeadershipLost);
@@ -217,15 +237,35 @@ impl Backend {
             election::confirm_leader(&cluster.db, &cluster.layout, &leadership, self_fence).await?;
         leadership.lease_anchor = anchor;
 
+        let compactor_wake = compactor::wake_channel();
+        let applier = Arc::new(Applier::new(
+            Arc::clone(&mvcc),
+            Arc::clone(&lessor),
+            compactor_wake.clone(),
+        ));
+
         let mut tasks = TaskGroup::new(stop);
         tasks.spawn("tailer", crate::watcher::run_tailer(Arc::clone(&watcher)));
         tasks.spawn(
-            "lessor",
-            store::run_lessor(Arc::clone(&store), receiver.clone()),
+            "reaper",
+            lessor::run_reaper(Arc::clone(&lessor), receiver.clone()),
+        );
+        tasks.spawn(
+            "reconcile",
+            lessor::run_reconcile(Arc::clone(&lessor), receiver.clone()),
         );
         tasks.spawn(
             "compactor",
-            store::run_compactor(Arc::clone(&store), receiver.clone()),
+            compactor::run(
+                Arc::clone(&mvcc),
+                compactor_wake,
+                config.compactor,
+                receiver.clone(),
+            ),
+        );
+        tasks.spawn(
+            "receipt_gc",
+            run_receipt_gc(Arc::clone(&mvcc), config.receipt, receiver.clone()),
         );
         tasks.spawn(
             "renewer",
@@ -233,28 +273,29 @@ impl Backend {
                 cluster.db.clone(),
                 cluster.layout.clone(),
                 leadership.clone(),
-                election,
+                config.election,
                 receiver,
             ),
         );
 
         Ok(Self {
-            store,
+            mvcc,
+            applier,
             cluster,
             header,
             leadership,
-            step_down_timeout: Duration::from_millis(election.step_down_timeout_ms),
+            step_down_timeout: Duration::from_millis(config.election.step_down_timeout_ms),
             watcher,
             tasks,
         })
     }
 
     pub fn kv_service(&self) -> KvService {
-        KvService::new(Arc::clone(&self.store), self.header)
+        KvService::new(Arc::clone(&self.applier), self.header)
     }
 
     pub fn lease_service(&self) -> LeaseService {
-        LeaseService::new(Arc::clone(&self.store), self.header)
+        LeaseService::new(Arc::clone(&self.applier), self.header)
     }
 
     pub fn watch_service(&self) -> WatchService {
@@ -262,7 +303,7 @@ impl Backend {
     }
 
     pub fn maintenance_service(&self) -> MaintenanceService {
-        MaintenanceService::new(self.store.status_handle(), self.header)
+        MaintenanceService::new(self.mvcc.status_handle(), self.header)
     }
 
     pub fn request_shutdown(&self) {
@@ -302,5 +343,26 @@ fn join_result<T>(result: Result<T, JoinError>) -> Result<T, Error> {
         Ok(result) => Ok(result),
         Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
         Err(error) => Err(Error::Internal(format!("background task failed: {error}"))),
+    }
+}
+
+async fn run_receipt_gc(
+    mvcc: Arc<Mvcc>,
+    config: ReceiptConfig,
+    mut stop: watch::Receiver<bool>,
+) -> Result<(), Error> {
+    tokio::select! {
+        biased;
+        _ = stop.changed() => Ok(()),
+        result = receipt_gc_loop(&mvcc, Duration::from_millis(config.gc_interval_ms)) => result,
+    }
+}
+
+async fn receipt_gc_loop(mvcc: &Mvcc, interval: Duration) -> Result<(), Error> {
+    let mut ticks = tokio::time::interval(interval);
+    ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    loop {
+        ticks.tick().await;
+        mvcc.clear_receipts().await?;
     }
 }

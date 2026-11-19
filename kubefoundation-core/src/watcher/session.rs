@@ -245,7 +245,7 @@ pub(crate) struct SessionControl {
 
 impl SessionControl {
     pub(crate) async fn create(&self, request: WatchCreate) -> Result<(), Error> {
-        let (current, compact) = self.watcher.store.watch_head().await?;
+        let (current, compact) = self.watcher.mvcc.change_head().await?;
         self.cmd_tx
             .send(SessionCmd::Create {
                 request,
@@ -264,8 +264,8 @@ impl SessionControl {
     }
 
     pub(crate) async fn progress(&self) -> Result<(), Error> {
-        let (target, _) = self.watcher.store.watch_head().await?;
-        self.watcher.store.notify_changes();
+        let (target, _) = self.watcher.mvcc.change_head().await?;
+        self.watcher.poke_progress();
         self.cmd_tx
             .send(SessionCmd::Progress { target })
             .await

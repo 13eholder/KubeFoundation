@@ -1,4 +1,5 @@
 mod campaign;
+mod fence;
 mod observe;
 mod renew;
 mod renewer;
@@ -9,6 +10,7 @@ use std::time::Duration;
 pub(crate) use campaign::campaign_until_leader;
 #[cfg(all(test, feature = "fdb-tests"))]
 pub(crate) use campaign::try_campaign;
+pub(crate) use fence::LeaderFence;
 pub(crate) use renew::confirm_leader;
 use renew::renew_once;
 pub(crate) use renewer::run as renew_loop;
@@ -16,7 +18,6 @@ use tokio::time::Instant;
 
 use crate::Error;
 use crate::fdb::{Fdb, WriteStep};
-use crate::fence::LeaderFence;
 use crate::layout::{LEADER_STATE_VACANT, Layout, LeaderEpochRecord, Meta};
 use crate::metrics::{LeaderTransition, TxOp, record_leader_state, record_leader_transition};
 

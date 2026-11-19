@@ -14,9 +14,10 @@ const DEFAULT_STEP_DOWN_TIMEOUT_MS: u64 = 1000;
 const DEFAULT_SCAN_BATCH: usize = 256;
 const DEFAULT_SCAN_CONCURRENCY: usize = 8;
 const DEFAULT_COMPACT_BATCH: usize = 64;
-const DEFAULT_COMPACT_INTERVAL_MS: u64 = 300_000;
-const DEFAULT_REAP_INTERVAL_MS: u64 = 500;
-const DEFAULT_REAP_BATCH: usize = 1000;
+const DEFAULT_COMPACTOR_INTERVAL_MS: u64 = 300_000;
+const DEFAULT_REVOKE_BATCH: usize = 256;
+const DEFAULT_RECONCILE_INTERVAL_MS: u64 = 60_000;
+const DEFAULT_RECEIPT_GC_INTERVAL_MS: u64 = 500;
 
 const DEFAULT_WATCH_CACHE_BYTES: usize = 1 << 30;
 const DEFAULT_WATCH_PAGE_BYTES: usize = 1024 * 1024;
@@ -38,7 +39,13 @@ struct ConfigFile {
     #[serde(default)]
     election: ElectionConfig,
     #[serde(default)]
-    store: StoreConfig,
+    mvcc: MvccConfig,
+    #[serde(default)]
+    compactor: CompactorConfig,
+    #[serde(default)]
+    lease: LeaseConfig,
+    #[serde(default)]
+    receipt: ReceiptConfig,
     #[serde(default)]
     watch: WatchConfig,
     #[serde(default)]
@@ -95,24 +102,62 @@ impl Default for ElectionConfig {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-pub struct StoreConfig {
+pub struct MvccConfig {
     pub scan_batch: usize,
     pub scan_concurrency: usize,
     pub compact_batch: usize,
-    pub compact_interval_ms: u64,
-    pub reap_interval_ms: u64,
-    pub reap_batch: usize,
 }
 
-impl Default for StoreConfig {
+impl Default for MvccConfig {
     fn default() -> Self {
         Self {
             scan_batch: DEFAULT_SCAN_BATCH,
             scan_concurrency: DEFAULT_SCAN_CONCURRENCY,
             compact_batch: DEFAULT_COMPACT_BATCH,
-            compact_interval_ms: DEFAULT_COMPACT_INTERVAL_MS,
-            reap_interval_ms: DEFAULT_REAP_INTERVAL_MS,
-            reap_batch: DEFAULT_REAP_BATCH,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct CompactorConfig {
+    pub interval_ms: u64,
+}
+
+impl Default for CompactorConfig {
+    fn default() -> Self {
+        Self {
+            interval_ms: DEFAULT_COMPACTOR_INTERVAL_MS,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct LeaseConfig {
+    pub revoke_batch: usize,
+    pub reconcile_interval_ms: u64,
+}
+
+impl Default for LeaseConfig {
+    fn default() -> Self {
+        Self {
+            revoke_batch: DEFAULT_REVOKE_BATCH,
+            reconcile_interval_ms: DEFAULT_RECONCILE_INTERVAL_MS,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ReceiptConfig {
+    pub gc_interval_ms: u64,
+}
+
+impl Default for ReceiptConfig {
+    fn default() -> Self {
+        Self {
+            gc_interval_ms: DEFAULT_RECEIPT_GC_INTERVAL_MS,
         }
     }
 }
@@ -167,7 +212,10 @@ pub struct Config {
     pub cluster_file: String,
     pub fdb: FdbConfig,
     pub election: ElectionConfig,
-    pub store: StoreConfig,
+    pub mvcc: MvccConfig,
+    pub compactor: CompactorConfig,
+    pub lease: LeaseConfig,
+    pub receipt: ReceiptConfig,
     pub watch: WatchConfig,
     pub server: ServerConfig,
 }
@@ -186,7 +234,10 @@ impl Config {
                 max_attempts: file.fdb.max_attempts.unwrap_or(fdb_defaults.max_attempts),
             },
             election: file.election,
-            store: file.store,
+            mvcc: file.mvcc,
+            compactor: file.compactor,
+            lease: file.lease,
+            receipt: file.receipt,
             watch: file.watch,
             server: file.server,
         };
@@ -234,23 +285,28 @@ impl Config {
                 "election.step_down_timeout_ms must be positive",
             ));
         }
-        if self.store.scan_batch == 0 {
-            return Err(Error::Invalid("store.scan_batch must be positive"));
+        if self.mvcc.scan_batch == 0 {
+            return Err(Error::Invalid("mvcc.scan_batch must be positive"));
         }
-        if self.store.scan_concurrency == 0 {
-            return Err(Error::Invalid("store.scan_concurrency must be positive"));
+        if self.mvcc.scan_concurrency == 0 {
+            return Err(Error::Invalid("mvcc.scan_concurrency must be positive"));
         }
-        if self.store.compact_batch == 0 {
-            return Err(Error::Invalid("store.compact_batch must be positive"));
+        if self.mvcc.compact_batch == 0 {
+            return Err(Error::Invalid("mvcc.compact_batch must be positive"));
         }
-        if self.store.compact_interval_ms == 0 {
-            return Err(Error::Invalid("store.compact_interval_ms must be positive"));
+        if self.compactor.interval_ms == 0 {
+            return Err(Error::Invalid("compactor.interval_ms must be positive"));
         }
-        if self.store.reap_interval_ms == 0 {
-            return Err(Error::Invalid("store.reap_interval_ms must be positive"));
+        if self.lease.revoke_batch == 0 {
+            return Err(Error::Invalid("lease.revoke_batch must be positive"));
         }
-        if self.store.reap_batch == 0 {
-            return Err(Error::Invalid("store.reap_batch must be positive"));
+        if self.lease.reconcile_interval_ms == 0 {
+            return Err(Error::Invalid(
+                "lease.reconcile_interval_ms must be positive",
+            ));
+        }
+        if self.receipt.gc_interval_ms == 0 {
+            return Err(Error::Invalid("receipt.gc_interval_ms must be positive"));
         }
         if self.watch.cache_bytes == 0 {
             return Err(Error::Invalid("watch.cache_bytes must be positive"));

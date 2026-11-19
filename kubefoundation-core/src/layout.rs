@@ -9,9 +9,9 @@ mod value;
 pub(crate) use change::{CHANGE_BUCKETS, ChangeRecord, OP_DELETE, OP_PUT, change_bucket};
 use foundationdb::tuple::Subspace;
 pub(crate) use latest::LatestRecord;
-#[cfg(all(test, feature = "fdb-tests"))]
-pub(crate) use lease::LEASE_KEY_RECORD;
 pub(crate) use lease::LeaseRecord;
+#[cfg(all(test, feature = "fdb-tests"))]
+pub(crate) use lease::{LEASE_KEY_RECORD, LEASE_RECORD_LEN};
 #[cfg(all(test, feature = "fdb-tests"))]
 pub(crate) use meta::{LEADER_EPOCH_RECORD_LEN, LEADER_HEARTBEAT_RECORD_LEN};
 pub(crate) use meta::{

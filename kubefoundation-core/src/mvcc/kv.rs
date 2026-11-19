@@ -1,0 +1,94 @@
+use super::Mvcc;
+use super::value::read_kv;
+use super::write::{MvccTxn, Plan, Protocol};
+use crate::Error;
+use crate::command::{CasTxn, Compare, Mutation, TxnOutcome};
+use crate::layout::LatestRecord;
+use crate::metrics::{RecoveryKind, TxOp};
+
+impl Mvcc {
+    pub(crate) async fn cas_txn(&self, cas: CasTxn) -> Result<TxnOutcome, Error> {
+        let committed = self
+            .write(
+                TxOp::TxnCas,
+                Protocol::Witnessed {
+                    kind: RecoveryKind::Cas,
+                    notify_committed: true,
+                },
+                &cas,
+                |mvcc, cas, txn| Box::pin(mvcc.prepare_cas(txn, cas)),
+            )
+            .await?;
+        let mut outcome = committed.value;
+        if let Some(revision) = committed.revision {
+            outcome.revision = revision;
+        }
+        Ok(outcome)
+    }
+
+    pub(super) async fn prepare_cas(
+        &self,
+        txn: &MvccTxn<'_>,
+        cas: &CasTxn,
+    ) -> Result<Plan<TxnOutcome>, Error> {
+        let tx = txn.tx();
+        let (rv, (), latest_raw) = futures::try_join!(
+            async { tx.get_read_version().await.map_err(Error::from) },
+            self.fence_leader(tx),
+            async {
+                tx.get(&self.cluster.layout.pack_latest_key(&cas.key), false)
+                    .await
+                    .map_err(Error::from)
+            },
+        )?;
+        let latest = latest_raw
+            .as_deref()
+            .map(LatestRecord::decode)
+            .transpose()?;
+        let live = latest.as_ref().filter(|record| !record.is_tombstone());
+        let matched = match cas.compare {
+            Compare::Mod(expected) => {
+                live.map_or(0, |record| {
+                    self.cluster.codec.to_revision(record.mod_commit)
+                }) == expected
+            }
+            Compare::Version(expected) => {
+                live.map_or(0, |record| record.header.version) == expected
+            }
+        };
+        let mut outcome = TxnOutcome {
+            succeeded: matched,
+            revision: self.cluster.codec.max_revision(rv),
+            deleted: 0,
+            kv: None,
+        };
+
+        if !matched {
+            if cas.get_on_failure
+                && let Some(record) = live
+            {
+                let mod_rev = self.cluster.codec.to_revision(record.mod_commit);
+                let visible = record
+                    .view(mod_rev)
+                    .ok_or_else(|| Error::data_loss("live record without view", &cas.key))?;
+                outcome.kv =
+                    Some(read_kv(tx, &self.cluster.layout, &cas.key, &visible, true).await?);
+            }
+            return Ok(Plan::Done(outcome));
+        }
+
+        match &cas.then {
+            Mutation::Delete => {
+                let Some(record) = live else {
+                    return Ok(Plan::Done(outcome));
+                };
+                txn.delete(&cas.key, record)?;
+                outcome.deleted = 1;
+            }
+            Mutation::Put { value, lease } => {
+                txn.put(&cas.key, value, *lease, latest.as_ref())?;
+            }
+        }
+        Ok(Plan::Commit(outcome))
+    }
+}

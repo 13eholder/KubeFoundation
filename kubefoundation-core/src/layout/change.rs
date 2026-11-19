@@ -16,9 +16,14 @@ pub(crate) fn change_bucket(key: &[u8]) -> i64 {
 }
 
 impl Layout {
-    pub(crate) fn pack_change_versionstamped_key(&self, bucket: i64) -> Vec<u8> {
+    pub(crate) fn pack_change_versionstamped_key(&self, bucket: i64, user_version: u16) -> Vec<u8> {
         self.change
-            .pack_with_versionstamp(&(bucket, &Versionstamp::incomplete(VERSIONSTAMP_USER_VERSION)))
+            .pack_with_versionstamp(&(bucket, &Versionstamp::incomplete(user_version)))
+    }
+
+    pub(crate) fn change_bucket_commit_end(&self, bucket: i64, commit: CommitVersion) -> Vec<u8> {
+        let end = Versionstamp::complete(*commit.as_vs10(), u16::MAX);
+        self.change.subspace(&(bucket, end)).range().1
     }
 
     pub(crate) fn change_bucket_range(
@@ -28,10 +33,9 @@ impl Layout {
         end: CommitVersion,
     ) -> (Vec<u8>, Vec<u8>) {
         let begin = Versionstamp::complete(*start.as_vs10(), VERSIONSTAMP_USER_VERSION);
-        let end = Versionstamp::complete(*end.as_vs10(), VERSIONSTAMP_USER_VERSION);
         (
             self.change.pack(&(bucket, begin)),
-            self.change.subspace(&(bucket, end)).range().1,
+            self.change_bucket_commit_end(bucket, end),
         )
     }
 
@@ -47,15 +51,13 @@ impl Layout {
         )
     }
 
-    pub(crate) fn unpack_change_key(&self, key: &[u8]) -> Result<(i64, CommitVersion), Error> {
+    pub(crate) fn unpack_change_key(&self, key: &[u8]) -> Result<(i64, CommitVersion, u16), Error> {
         let (bucket, versionstamp) = self
             .change
             .unpack::<(i64, Versionstamp)>(key)
             .map_err(|_| Error::data_loss("bad change key", key))?;
-        if !(0..CHANGE_BUCKETS as i64).contains(&bucket)
-            || versionstamp.user_version() != VERSIONSTAMP_USER_VERSION
-        {
-            return Err(Error::data_loss("bad change bucket or sequence", key));
+        if !(0..CHANGE_BUCKETS as i64).contains(&bucket) {
+            return Err(Error::data_loss("bad change bucket", key));
         }
         Ok((
             bucket,
@@ -65,6 +67,7 @@ impl Layout {
                     .try_into()
                     .expect("versionstamp is 10 bytes"),
             ),
+            versionstamp.user_version(),
         ))
     }
 }

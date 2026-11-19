@@ -7,7 +7,7 @@ pub(crate) const TRANSACTION_TIMED_OUT: i32 = 1031;
 pub enum Error {
     #[error("etcdserver: mvcc: required revision has been compacted")]
     Compacted,
-    #[error("etcdserver: required revision is a future revision")]
+    #[error("etcdserver: mvcc: required revision is a future revision")]
     FutureRevision,
     #[error("etcdserver: request is too large")]
     RequestTooLarge,

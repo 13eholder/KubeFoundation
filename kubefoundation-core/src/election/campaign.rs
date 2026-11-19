@@ -5,11 +5,10 @@ use tokio::sync::watch;
 use tokio::time::Instant;
 
 use super::observe::{ObserveOutcome, observe_and_watch};
-use super::{Leadership, is_transient};
+use super::{LeaderFence, Leadership, is_transient};
 use crate::Error;
 use crate::config::ElectionConfig;
 use crate::fdb::{Fdb, Tx};
-use crate::fence::LeaderFence;
 use crate::layout::{
     LEADER_STATE_ACTIVE, LEADER_STATE_VACANT, Layout, LeaderEpochRecord, LeaderHeartbeatRecord,
     Meta,

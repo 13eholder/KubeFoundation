@@ -19,18 +19,24 @@ pub(crate) async fn run(watcher: Arc<Watcher>) -> Result<(), Error> {
 
 async fn tail(watcher: &Watcher) -> Result<(), Error> {
     let mut next = watcher.head() + 1;
+    let mut committed = watcher.mvcc.subscribe_committed();
     let mut ticks = tokio::time::interval(watcher.poll_interval());
     ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
     loop {
-        tokio::select! {
-            _ = ticks.tick() => {},
-            _ = watcher.store.wait_changes() => {},
-        }
-        let (target, _) = watcher.store.watch_head().await?;
+        let target = tokio::select! {
+            changed = committed.changed() => {
+                if changed.is_err() {
+                    return Ok(());
+                }
+                *committed.borrow_and_update()
+            }
+            _ = watcher.wait_progress_poke() => watcher.mvcc.change_head().await?.0,
+            _ = ticks.tick() => watcher.mvcc.change_head().await?.0,
+        };
         while next <= target {
             let page = watcher
-                .store
-                .watch_page(next, target, None, watcher.page_limit())
+                .mvcc
+                .change_page(next, target, None, watcher.page_limit())
                 .await?;
             next = page.revision + 1;
             watcher.publish(page);

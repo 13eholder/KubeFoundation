@@ -2,7 +2,7 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 
 use crate::command::{Event, event_bytes};
-use crate::store::WatchPage;
+use crate::mvcc::WatchPage;
 
 pub(super) struct Entry {
     pub(super) revision: i64,

@@ -16,18 +16,18 @@ use tonic::{Request, Response, Status};
 
 use super::{HeaderCtx, into_proto_kv, into_status, to_status};
 use crate::Error;
+use crate::apply::Applier;
 use crate::command::{CasTxn, Compare, Mutation, RangeQuery};
-use crate::store::Store;
 use crate::util::continue_key;
 
 pub struct KvService {
-    store: Arc<Store>,
+    applier: Arc<Applier>,
     header: HeaderCtx,
 }
 
 impl KvService {
-    pub(crate) fn new(store: Arc<Store>, header: HeaderCtx) -> Self {
-        Self { store, header }
+    pub(crate) fn new(applier: Arc<Applier>, header: HeaderCtx) -> Self {
+        Self { applier, header }
     }
 
     fn header(&self, revision: i64) -> ResponseHeader {
@@ -222,7 +222,7 @@ impl Kv for KvService {
     ) -> Result<Response<RangeResponse>, Status> {
         let inner = request.into_inner();
         let query = to_query(&inner).map_err(into_status)?;
-        let result = self.store.range(query).await.map_err(into_status)?;
+        let result = self.applier.range(query).await.map_err(into_status)?;
         let header = self.header(result.revision);
         Ok(Response::new(RangeResponse {
             header: Some(header),
@@ -252,7 +252,7 @@ impl Kv for KvService {
         let cas = to_cas(&inner).map_err(into_status)?;
         let get_on_failure = cas.get_on_failure;
         let is_put = matches!(cas.then, Mutation::Put { .. });
-        let outcome = self.store.cas_txn(cas).await.map_err(into_status)?;
+        let outcome = self.applier.txn(cas).await.map_err(into_status)?;
         let header = self.header(outcome.revision);
         let responses = if outcome.succeeded {
             if is_put {
@@ -301,7 +301,7 @@ impl Kv for KvService {
     ) -> Result<Response<CompactionResponse>, Status> {
         let req = request.into_inner();
         let revision = self
-            .store
+            .applier
             .compact(req.revision, req.physical)
             .await
             .map_err(into_status)?;

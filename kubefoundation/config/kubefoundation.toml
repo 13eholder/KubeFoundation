@@ -13,13 +13,20 @@ renew_interval_ms = 1500
 self_fence_ms = 4500
 step_down_timeout_ms = 1000
 
-[store]
+[mvcc]
 scan_batch = 256
 scan_concurrency = 8
 compact_batch = 64
-compact_interval_ms = 300000
-reap_interval_ms = 500
-reap_batch = 1000
+
+[compactor]
+interval_ms = 300000
+
+[lease]
+revoke_batch = 256
+reconcile_interval_ms = 60000
+
+[receipt]
+gc_interval_ms = 500
 
 [watch]
 cache_bytes = 1073741824

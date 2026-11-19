@@ -3,12 +3,10 @@ use std::collections::HashMap;
 use bytes::Bytes;
 use futures::{StreamExt, TryStreamExt, stream};
 
-use super::{Store, read_meta};
+use super::write::{Plan, Protocol};
+use super::{Mvcc, read_meta};
 use crate::Error;
-use crate::fdb::{
-    CommitWitness, RangeOption, RecoveryPoll, StreamingMode, Tx, WitnessPlan, WitnessStep,
-    WriteStep,
-};
+use crate::fdb::{CommitWitness, RangeOption, RecoveryPoll, StreamingMode, Tx};
 use crate::layout::{CHANGE_BUCKETS, ChangeRecord, LatestRecord, Meta, OP_DELETE, encode_i64};
 use crate::metrics::{RecoveryKind, TxOp, record_compactor_batch};
 use crate::rev::CommitVersion;
@@ -20,16 +18,16 @@ enum BucketStep {
 }
 
 pub(super) struct CompactWitness<'a> {
-    store: &'a Store,
+    mvcc: &'a Mvcc,
     key: Vec<u8>,
     revision: i64,
 }
 
 impl<'a> CompactWitness<'a> {
-    pub(super) fn new(store: &'a Store, revision: i64) -> Self {
+    pub(super) fn new(mvcc: &'a Mvcc, revision: i64) -> Self {
         Self {
-            store,
-            key: store.cluster.layout.pack_meta_key(Meta::CompactRevision),
+            mvcc,
+            key: mvcc.cluster.layout.pack_meta_key(Meta::CompactRevision),
             revision,
         }
     }
@@ -52,7 +50,7 @@ impl CommitWitness for CompactWitness<'_> {
 
     async fn probe(&self, tx: &Tx) -> Result<RecoveryPoll<Self::Committed>, Error> {
         let compact =
-            read_meta(tx, &self.store.cluster.layout, Meta::CompactRevision, false).await?;
+            read_meta(tx, &self.mvcc.cluster.layout, Meta::CompactRevision, false).await?;
         if compact >= self.revision {
             Ok(RecoveryPoll::Committed(()))
         } else {
@@ -61,33 +59,27 @@ impl CommitWitness for CompactWitness<'_> {
     }
 
     async fn fence(&self, tx: &Tx) -> Result<(), Error> {
-        self.store.fence_leader(tx).await
+        self.mvcc.fence_leader(tx).await
     }
 }
 
-impl Store {
-    pub(crate) async fn compact(&self, revision: i64, physical: bool) -> Result<i64, Error> {
+impl Mvcc {
+    pub(crate) async fn compact(&self, revision: i64) -> Result<i64, Error> {
         if revision <= 0 {
             return Err(Error::Invalid("revision must be positive"));
         }
-        let witness = CompactWitness::new(self, revision);
-        let mut writer = self.cluster.db.write_tx(TxOp::Compact)?;
-        loop {
-            let res = self
-                .prepare_compact(writer.tx(), revision)
-                .await
-                .map(WitnessPlan::Commit);
-            match writer.step_witnessed(&witness, res).await? {
-                WitnessStep::Done(current) => return Ok(current),
-                WitnessStep::Committed(current, ()) => {
-                    if physical {
-                        self.compacted.notify_one();
-                    }
-                    return Ok(current);
-                }
-                WitnessStep::Retry => {}
-            }
-        }
+        let committed = self
+            .write(
+                TxOp::Compact,
+                Protocol::CompactWitness { revision },
+                &revision,
+                |mvcc, &revision, txn| {
+                    let fut = mvcc.prepare_compact(txn.tx(), revision);
+                    Box::pin(async move { fut.await.map(Plan::Commit) })
+                },
+            )
+            .await?;
+        Ok(committed.value)
     }
 
     pub(crate) async fn compact_revision(&self) -> Result<i64, Error> {
@@ -99,58 +91,56 @@ impl Store {
             .await
     }
 
-    pub(crate) async fn reclaim_compacted(&self, compact: i64) -> Result<(), Error> {
-        if compact <= 0 {
-            return Ok(());
-        }
-        let end_commit = self.cluster.codec.versionstamp(compact);
-        stream::iter(0..CHANGE_BUCKETS as i64)
-            .map(|bucket| self.reclaim_bucket(bucket, end_commit))
-            .buffer_unordered(self.config.scan_concurrency)
-            .try_collect::<()>()
-            .await
+    pub(crate) fn change_buckets(&self) -> usize {
+        CHANGE_BUCKETS as usize
     }
 
-    async fn reclaim_bucket(&self, bucket: i64, end_commit: CommitVersion) -> Result<(), Error> {
-        let (mut cursor, end) = self
+    pub(crate) async fn reclaim_step(
+        &self,
+        bucket: i64,
+        cursor: Option<&[u8]>,
+        compact: i64,
+    ) -> Result<Option<Vec<u8>>, Error> {
+        if compact <= 0 {
+            return Ok(None);
+        }
+        let end_commit = self.cluster.codec.versionstamp(compact);
+        let (begin, end) = self
             .cluster
             .layout
             .change_bucket_compact_range(bucket, end_commit);
-        loop {
-            let mut writer = match self.cluster.db.write_tx(TxOp::CompactReclaim) {
-                Ok(writer) => writer,
-                Err(err) => {
-                    record_compactor_batch("error");
-                    return Err(err);
-                }
-            };
-            let step = loop {
-                let res = match self
-                    .prepare_reclaim_bucket(writer.tx(), &cursor, &end)
-                    .await
-                {
-                    Ok(BucketStep::Done) => Ok(WriteStep::Done(None)),
-                    Ok(BucketStep::Cleared(next)) => Ok(WriteStep::Commit(Some(next))),
-                    Err(err) => Err(err),
-                };
-                match writer.step(res).await {
-                    Ok(Some(step)) => break step,
-                    Ok(None) => {}
-                    Err(err) => {
-                        record_compactor_batch("error");
-                        return Err(err);
-                    }
-                }
-            };
-            match step {
-                None => return Ok(()),
+        let start = cursor.unwrap_or(&begin).to_vec();
+        let bounds = (start, end);
+        let res = self
+            .write(
+                TxOp::CompactReclaim,
+                Protocol::Idempotent {
+                    notify_committed: false,
+                },
+                &bounds,
+                |mvcc, (start, end), txn| {
+                    let fut = mvcc.prepare_reclaim_bucket(txn.tx(), start, end);
+                    Box::pin(async move {
+                        match fut.await {
+                            Ok(BucketStep::Done) => Ok(Plan::Done(None)),
+                            Ok(BucketStep::Cleared(next)) => Ok(Plan::Commit(Some(next))),
+                            Err(err) => Err(err),
+                        }
+                    })
+                },
+            )
+            .await;
+        match res {
+            Ok(committed) => match committed.value {
+                None => Ok(None),
                 Some(next) => {
                     record_compactor_batch("ok");
-                    match next {
-                        Some(next) => cursor = next,
-                        None => return Ok(()),
-                    }
+                    Ok(next)
                 }
+            },
+            Err(err) => {
+                record_compactor_batch("error");
+                Err(err)
             }
         }
     }
@@ -179,7 +169,7 @@ impl Store {
 
         let mut delete_candidates: HashMap<Bytes, CommitVersion> = HashMap::new();
         for row in batch.iter() {
-            let (_, commit) = self.cluster.layout.unpack_change_key(row.key())?;
+            let (_, commit, _) = self.cluster.layout.unpack_change_key(row.key())?;
             let change = ChangeRecord::decode(row.value())?;
             if !change.prev_tombstone && change.prev_commit != CommitVersion::ZERO {
                 let (val_begin, val_end) = self

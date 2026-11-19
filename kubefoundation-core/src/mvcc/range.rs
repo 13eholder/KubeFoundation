@@ -6,7 +6,7 @@ use futures::{StreamExt, TryStreamExt, stream};
 
 use super::counter::fast_path_counter;
 use super::value::read_kv;
-use super::{Store, read_meta};
+use super::{Mvcc, read_meta};
 use crate::Error;
 use crate::command::{KeyValue, RangeQuery, RangeResult};
 use crate::fdb::{KeySelector, RangeOption, StreamingMode, Tx};
@@ -138,7 +138,7 @@ pub(super) struct ScanPage {
     next_cursor: Option<Vec<u8>>,
 }
 
-impl Store {
+impl Mvcc {
     pub(crate) async fn range(&self, query: RangeQuery) -> Result<RangeResult, Error> {
         if let Some(target) = fast_path_counter(&query) {
             return self.range_fast_count(target).await;

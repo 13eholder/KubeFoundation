@@ -18,7 +18,7 @@ use crate::Error;
 use crate::command::Event;
 use crate::config::WatchConfig;
 use crate::metrics::record_watch_snapshot;
-use crate::store::{Store, WatchPage, WatchPageLimit};
+use crate::mvcc::{Mvcc, WatchPage, WatchPageLimit};
 
 pub(crate) enum StreamMsg {
     Created {
@@ -48,22 +48,23 @@ struct Inner {
 }
 
 pub(crate) struct Watcher {
-    store: Arc<Store>,
+    mvcc: Arc<Mvcc>,
     stop: watch::Receiver<bool>,
     config: WatchConfig,
     inner: Mutex<Inner>,
     changed: Notify,
+    progress_poke: Notify,
 }
 
 impl Watcher {
     pub(crate) async fn new(
-        store: Arc<Store>,
+        mvcc: Arc<Mvcc>,
         stop: watch::Receiver<bool>,
         config: WatchConfig,
     ) -> Result<Self, Error> {
-        let (head, _) = store.watch_head().await?;
+        let (head, _) = mvcc.change_head().await?;
         Ok(Self {
-            store,
+            mvcc,
             stop,
             config,
             inner: Mutex::new(Inner {
@@ -72,7 +73,16 @@ impl Watcher {
                 next_session: 0,
             }),
             changed: Notify::new(),
+            progress_poke: Notify::new(),
         })
+    }
+
+    pub(crate) fn poke_progress(&self) {
+        self.progress_poke.notify_one();
+    }
+
+    pub(crate) async fn wait_progress_poke(&self) {
+        self.progress_poke.notified().await;
     }
 
     pub(crate) fn event_queue(&self) -> usize {
