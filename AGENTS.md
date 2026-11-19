@@ -20,11 +20,13 @@
 | 提交代码、撰写 commit message 或操作分支时 | [Git 提交与分支约定](.agents/context/convention/git-conventions.md) |
 | 涉及 FoundationDB 事务模型、冲突范围、未知提交协议或原语语义时 | [FoundationDB 领域知识](.agents/context/domain/foundationdb.md) |
 | 涉及 `foundationdb` Rust 客户端绑定、所有权、Future 或网络生命周期时 | [FoundationDB Rust 客户端指南](.agents/context/domain/foundationdb-rust.md) |
+| 涉及 etcd v3.6.5 gRPC 协议语义、Watch 顺序/水位、Lease 或 `client/v3` 行为时 | [etcd v3.6.5 协议与客户端领域知识](.agents/context/domain/etcd.md) |
+| 涉及 Kubernetes v1.35.5 `etcd3` 存储层调用模式、`cacher`/Bookmark、分页或 Lease 复用契约时 | [Kubernetes v1.35.5 存储层领域知识](.agents/context/domain/kubernetes.md) |
 | **Gemini 系列模型执行测试前必读**（了解 AGY 命令会话进程回收问题与正确的测试启停模式） | [AGY 命令执行与测试环境说明](.agents/context/domain/agy.md) |
 
 ## 维护约定
 
 - 测试命令、`fdb-tests` 门控、测试分层位置或禁止项变化时，同步更新 `.agents/context/convention/testing.md`。
-- FDB 事务协议/原语使用约束变化时，同步更新 `.agents/context/domain/foundationdb.md`；Rust 客户端绑定版本或使用约束变化时，同步更新 `.agents/context/domain/foundationdb-rust.md`。
+- FDB 事务协议/原语使用约束变化时，同步更新 `.agents/context/domain/foundationdb.md`；Rust 客户端绑定版本或使用约束变化时，同步更新 `.agents/context/domain/foundationdb-rust.md`；目标 etcd 或 Kubernetes 版本及协议契约变化时，同步更新 `.agents/context/domain/etcd.md` 与 `.agents/context/domain/kubernetes.md`。
 - 修改模块接口/依赖边界、错误语义/重试协议、代码风格、命名或提交约定时，同步更新 `.agents/context/convention/` 对应权威文档；调整架构边界、数据流、Revision/Layout 契约或 API 子集时，同步更新 `.agents/context/arch/` 对应文档。
 - 移动或重命名文档时，同步更新本文件代码导航表格及所有内部交叉链接；当前仓库无自动文档检查脚本，维护后需人工核对相对路径与章节锚点可达性。
