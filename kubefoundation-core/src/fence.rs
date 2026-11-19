@@ -46,6 +46,9 @@ impl LeaderFence {
     }
 
     pub(crate) async fn check(&self, tx: &Tx, layout: &Layout) -> Result<(), Error> {
+        if self.is_lost() {
+            return Err(Error::LeadershipLost);
+        }
         let Some(raw) = tx
             .get(&layout.pack_meta_key(Meta::LeaderEpoch), false)
             .await?

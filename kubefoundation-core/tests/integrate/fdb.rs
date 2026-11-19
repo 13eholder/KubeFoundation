@@ -105,6 +105,14 @@ async fn step_down_store(store: &Store) -> Result<(), Error> {
 }
 
 pub(super) async fn bootstrap_backend(db: Fdb, cluster_id: u64) -> Result<Backend, Error> {
+    bootstrap_backend_with_watch(db, cluster_id, WatchConfig::default()).await
+}
+
+pub(super) async fn bootstrap_backend_with_watch(
+    db: Fdb,
+    cluster_id: u64,
+    watch: WatchConfig,
+) -> Result<Backend, Error> {
     let cluster = ClusterDb::open(db, cluster_id).await?;
     let (_stop_tx, stop_rx) = tokio::sync::watch::channel(false);
     let election = ElectionConfig::default();
@@ -118,7 +126,7 @@ pub(super) async fn bootstrap_backend(db: Fdb, cluster_id: u64) -> Result<Backen
         leadership,
         election,
         StoreConfig::default(),
-        WatchConfig::default(),
+        watch,
     )
     .await
 }
@@ -2591,6 +2599,7 @@ async fn test_physical_compact_mid_range() {
             (begin.as_slice(), end.as_slice()),
             None,
             2,
+            false,
         )
         .await
         .unwrap();
@@ -2622,6 +2631,7 @@ async fn test_physical_compact_mid_range() {
             (begin.as_slice(), end.as_slice()),
             Some((page.read_revision, page.header_revision)),
             2,
+            false,
         )
         .await
         .err()
@@ -3154,9 +3164,112 @@ async fn test_raft_term_tracks_epoch() {
         .await
         .unwrap()
         .into_inner();
+    assert_eq!(status.leader, 2);
     assert_eq!(status.raft_term, 2);
     assert_eq!(status.header.unwrap().raft_term, 2);
     b2.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn test_local_lost_fence() {
+    let store = new_store().await;
+    let written = store
+        .cas_txn(put_txn(b"/registry/pods/local-fence", b"v1", 0))
+        .await
+        .unwrap();
+    assert!(written.succeeded);
+
+    store.fence.mark_lost();
+
+    let err = store
+        .cas_txn(put_txn(
+            b"/registry/pods/local-fence",
+            b"v2",
+            written.revision,
+        ))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::LeadershipLost));
+
+    let err = store.grant_lease(10).await.unwrap_err();
+    assert!(matches!(err, Error::LeadershipLost));
+
+    let err = store.compact(written.revision, false).await.unwrap_err();
+    assert!(matches!(err, Error::LeadershipLost));
+
+    let got = store
+        .range(point_query(b"/registry/pods/local-fence"))
+        .await
+        .unwrap();
+    assert_eq!(got.count, 1);
+    assert_eq!(got.kvs[0].value, Bytes::from_static(b"v1"));
+}
+
+#[tokio::test]
+async fn test_pagination_cache() {
+    let store = new_store().await;
+    let mut keys = Vec::with_capacity(600);
+    for i in 0..600 {
+        let key = Bytes::from(format!("/registry/pods/c{i:04}"));
+        let res = store
+            .cas_txn(put_txn(&key, format!("v{i}").as_bytes(), 0))
+            .await
+            .unwrap();
+        assert!(res.succeeded);
+        keys.push((key, res.revision));
+    }
+
+    let first = store.range(pods_query(false, 300)).await.unwrap();
+    assert_eq!(first.count, 600);
+    assert_eq!(first.kvs.len(), 300);
+    assert!(first.more);
+    let rev = first.revision;
+    let next_cursor = continue_key(&first.kvs.last().unwrap().key);
+
+    store
+        .cas_txn(put_txn(b"/registry/pods/c9999", b"late", 0))
+        .await
+        .unwrap();
+    store
+        .cas_txn(delete_txn(&keys[450].0, keys[450].1))
+        .await
+        .unwrap();
+
+    let mut exact = pods_query(false, 300);
+    exact.start = next_cursor.clone();
+    exact.revision = rev;
+    let exact_res = store.range(exact.clone()).await.unwrap();
+    assert_eq!(exact_res.count, 300);
+    assert_eq!(exact_res.kvs.len(), 300);
+    assert!(!exact_res.more);
+
+    let retry_res = store.range(exact).await.unwrap();
+    assert_eq!(retry_res.count, 300);
+    assert_eq!(retry_res.kvs.len(), 300);
+    assert!(!retry_res.more);
+
+    let mut smaller = pods_query(false, 200);
+    smaller.start = next_cursor;
+    smaller.revision = rev;
+    smaller.keys_only = true;
+    let mid = store.range(smaller).await.unwrap();
+    assert_eq!(mid.count, 300);
+    assert_eq!(mid.kvs.len(), 200);
+    assert!(mid.more);
+    assert!(mid.kvs.iter().all(|kv| kv.value.is_empty()));
+
+    let mut tail = pods_query(false, 200);
+    tail.start = continue_key(&mid.kvs.last().unwrap().key);
+    tail.revision = rev;
+    let tail_res = store.range(tail.clone()).await.unwrap();
+    assert_eq!(tail_res.count, 100);
+    assert_eq!(tail_res.kvs.len(), 100);
+    assert!(!tail_res.more);
+
+    let compact_target = store.watch_head().await.unwrap().0;
+    store.compact(compact_target, false).await.unwrap();
+    let err = store.range(tail).await.unwrap_err();
+    assert!(matches!(err, Error::Compacted));
 }
 
 #[path = "watch.rs"]

@@ -32,6 +32,7 @@ impl Maintenance for MaintenanceService {
             version: "3.6.5".into(),
             db_size: size,
             db_size_in_use: size,
+            leader: self.header.member_id(),
             raft_term: self.header.raft_term(),
             ..Default::default()
         }))

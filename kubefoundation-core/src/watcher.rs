@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use cache::WatchCache;
+pub(crate) use session::SessionControl;
 use session::{Handle, SessionEntry};
 pub(crate) use tailer::run as run_tailer;
 use tokio::sync::{Notify, watch};

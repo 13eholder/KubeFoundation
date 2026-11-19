@@ -10,12 +10,13 @@ mod txn;
 mod value;
 mod watch;
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 pub(crate) use compactor::run as run_compactor;
 pub(crate) use lease::now_ms;
 pub(crate) use lessor::run as run_lessor;
+use range::PageCountCache;
 use receipt::ReceiptWitness;
 use seq::SeqTracker;
 use tokio::sync::Notify;
@@ -74,6 +75,7 @@ pub(crate) struct Store {
     changes: Notify,
     compacted: Notify,
     receipt_seq: SeqTracker,
+    page_counts: Mutex<PageCountCache>,
 }
 
 impl Store {
@@ -89,6 +91,7 @@ impl Store {
             changes: Notify::new(),
             compacted: Notify::new(),
             receipt_seq: SeqTracker::new(),
+            page_counts: Mutex::new(PageCountCache::new()),
         }
     }
 

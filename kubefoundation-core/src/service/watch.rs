@@ -12,7 +12,8 @@ use tonic::{Request, Response, Status, Streaming};
 use super::{HeaderCtx, into_proto_kv, into_status};
 use crate::Error;
 use crate::command::{Event, EventType, KeyFilter, WatchCreate, WatchFilter};
-use crate::watcher::{StreamMsg, Watcher};
+use crate::util::wait_flag;
+use crate::watcher::{SessionControl, StreamMsg, Watcher};
 
 pub struct WatchService {
     watcher: Arc<Watcher>,
@@ -148,55 +149,111 @@ fn response(header: HeaderCtx, msg: StreamMsg) -> WatchResponse {
     }
 }
 
+enum InboundError {
+    Protocol(Error),
+    Status(Status),
+}
+
+async fn read_requests(
+    control: SessionControl,
+    mut watch_req_stream: Streaming<WatchRequest>,
+) -> Result<(), InboundError> {
+    loop {
+        let Some(request) = watch_req_stream
+            .message()
+            .await
+            .map_err(InboundError::Status)?
+        else {
+            return Ok(());
+        };
+        match request.request_union {
+            Some(RequestUnion::CreateRequest(request)) => {
+                let create = to_watch(request).map_err(InboundError::Protocol)?;
+                control
+                    .create(create)
+                    .await
+                    .map_err(|err| InboundError::Status(into_status(err)))?;
+            }
+            Some(RequestUnion::CancelRequest(request)) => {
+                control
+                    .cancel(request.watch_id)
+                    .await
+                    .map_err(|err| InboundError::Status(into_status(err)))?;
+            }
+            Some(RequestUnion::ProgressRequest(_)) => {
+                control
+                    .progress()
+                    .await
+                    .map_err(|err| InboundError::Status(into_status(err)))?;
+            }
+            None => {
+                return Err(InboundError::Status(Status::invalid_argument(
+                    "watch request is empty",
+                )));
+            }
+        }
+    }
+}
+
 async fn run_stream(
     watcher: Arc<Watcher>,
     header: HeaderCtx,
-    mut watch_req_stream: Streaming<WatchRequest>,
+    watch_req_stream: Streaming<WatchRequest>,
     watch_resp_tx: mpsc::Sender<Result<WatchResponse, Error>>,
     require_leader: bool,
 ) -> Result<(), Status> {
-    let mut session = watcher.session(watcher.event_queue());
+    let (control, mut events) = watcher.session(watcher.event_queue()).split();
     let mut stop = watcher.subscribe_stop();
+    if *stop.borrow() {
+        return Err(stopped(require_leader));
+    }
+    let inbound = read_requests(control, watch_req_stream);
+    tokio::pin!(inbound);
+    let mut reading = true;
     loop {
-        if *stop.borrow() {
-            return Err(stopped(require_leader));
-        }
-        tokio::select! {
-            _ = stop.changed() => return Err(stopped(require_leader)),
-            request = watch_req_stream.message() => {
-                let Some(request) = request? else {
-                    while let Some(msg) = session.try_recv() {
-                        if watch_resp_tx.send(Ok(response(header, msg))).await.is_err() {
-                            return Ok(());
+        let permit = tokio::select! {
+            biased;
+            _ = wait_flag(&mut stop) => return Err(stopped(require_leader)),
+            result = &mut inbound, if reading => {
+                reading = false;
+                match result {
+                    Ok(()) => continue,
+                    Err(InboundError::Protocol(error)) => {
+                        tokio::select! {
+                            biased;
+                            _ = wait_flag(&mut stop) => return Err(stopped(require_leader)),
+                            _ = watch_resp_tx.send(Err(error)) => return Ok(()),
                         }
                     }
-                    return Ok(());
-                };
-                match request.request_union {
-                    Some(RequestUnion::CreateRequest(request)) => {
-                        let create = match to_watch(request) {
-                            Ok(create) => create,
-                            Err(error) => {
-                                let _ = watch_resp_tx.send(Err(error)).await;
-                                return Ok(());
-                            }
-                        };
-                        session.create(create).await.map_err(into_status)?;
-                    },
-                    Some(RequestUnion::CancelRequest(request)) => {
-                        session.cancel(request.watch_id).await.map_err(into_status)?;
-                    },
-                    Some(RequestUnion::ProgressRequest(_)) => {
-                        session.progress().await.map_err(into_status)?;
-                    },
-                    None => return Err(Status::invalid_argument("watch request is empty")),
+                    Err(InboundError::Status(status)) => return Err(status),
                 }
+            }
+            permit = watch_resp_tx.reserve() => match permit {
+                Ok(permit) => permit,
+                Err(_) => return Ok(()),
             },
-            msg = session.recv() => {
-                let msg = msg.map_err(into_status)?;
-                if watch_resp_tx.send(Ok(response(header, msg))).await.is_err() {
-                    return Ok(());
+        };
+        tokio::select! {
+            biased;
+            _ = wait_flag(&mut stop) => return Err(stopped(require_leader)),
+            result = &mut inbound, if reading => {
+                drop(permit);
+                reading = false;
+                match result {
+                    Ok(()) => {}
+                    Err(InboundError::Protocol(error)) => {
+                        tokio::select! {
+                            biased;
+                            _ = wait_flag(&mut stop) => return Err(stopped(require_leader)),
+                            _ = watch_resp_tx.send(Err(error)) => return Ok(()),
+                        }
+                    }
+                    Err(InboundError::Status(status)) => return Err(status),
                 }
+            }
+            msg = events.recv() => match msg.map_err(into_status)? {
+                Some(msg) => permit.send(Ok(response(header, msg))),
+                None => return Ok(()),
             },
         }
     }

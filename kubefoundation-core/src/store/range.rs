@@ -1,3 +1,6 @@
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
+
 use bytes::Bytes;
 use futures::{StreamExt, TryStreamExt, stream};
 
@@ -11,6 +14,81 @@ use crate::layout::{KeyValueMeta, LatestRecord, Layout, Meta, ValueHeader, decod
 use crate::metrics::TxOp;
 use crate::rev::RevisionCodec;
 use crate::util::continue_key;
+
+const PAGE_COUNT_CACHE_CAPACITY: usize = 1024;
+const PAGE_COUNT_CACHE_TTL: Duration = Duration::from_secs(300);
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct PageCountKey {
+    start: Bytes,
+    end: Option<Bytes>,
+    revision: i64,
+}
+
+struct PageCountEntry {
+    remaining: i64,
+    inserted_at: Instant,
+    last_used: u64,
+}
+
+pub(super) struct PageCountCache {
+    entries: HashMap<PageCountKey, PageCountEntry>,
+    clock: u64,
+}
+
+impl PageCountCache {
+    pub(super) fn new() -> Self {
+        Self {
+            entries: HashMap::new(),
+            clock: 0,
+        }
+    }
+
+    fn get(&mut self, key: &PageCountKey) -> Option<i64> {
+        let now = Instant::now();
+        let expired = self.entries.get(key).is_some_and(|entry| {
+            now.saturating_duration_since(entry.inserted_at) >= PAGE_COUNT_CACHE_TTL
+        });
+        if expired {
+            self.entries.remove(key);
+            return None;
+        }
+        let entry = self.entries.get_mut(key)?;
+        self.clock += 1;
+        entry.last_used = self.clock;
+        Some(entry.remaining)
+    }
+
+    fn insert(&mut self, key: PageCountKey, remaining: i64) {
+        if remaining <= 0 {
+            return;
+        }
+        let now = Instant::now();
+        if !self.entries.contains_key(&key) && self.entries.len() >= PAGE_COUNT_CACHE_CAPACITY {
+            self.entries.retain(|_, entry| {
+                now.saturating_duration_since(entry.inserted_at) < PAGE_COUNT_CACHE_TTL
+            });
+            if self.entries.len() >= PAGE_COUNT_CACHE_CAPACITY
+                && let Some(evict) = self
+                    .entries
+                    .iter()
+                    .min_by_key(|(_, entry)| entry.last_used)
+                    .map(|(k, _)| k.clone())
+            {
+                self.entries.remove(&evict);
+            }
+        }
+        self.clock += 1;
+        self.entries.insert(
+            key,
+            PageCountEntry {
+                remaining,
+                inserted_at: now,
+                last_used: self.clock,
+            },
+        );
+    }
+}
 
 async fn historical_visible_at(
     tx: &Tx,
@@ -94,6 +172,20 @@ impl Store {
     }
 
     async fn range_scan(&self, query: RangeQuery) -> Result<RangeResult, Error> {
+        let cached_count = if query.revision > 0 && !query.count_only && query.limit > 0 {
+            let key = PageCountKey {
+                start: query.start.clone(),
+                end: query.end.clone(),
+                revision: query.revision,
+            };
+            self.page_counts
+                .lock()
+                .expect("page count cache poisoned")
+                .get(&key)
+        } else {
+            None
+        };
+        let stop_at_limit = cached_count.is_some();
         let (mut cursor, stop) = self
             .cluster
             .layout
@@ -117,26 +209,75 @@ impl Store {
                 self.cluster
                     .db
                     .read(TxOp::Range, |tx| async move {
-                        self.read_page(&tx, query, (cursor, stop), revisions, remaining)
-                            .await
+                        self.read_page(
+                            &tx,
+                            query,
+                            (cursor, stop),
+                            revisions,
+                            remaining,
+                            stop_at_limit,
+                        )
+                        .await
                     })
                     .await?
             };
             revisions = Some((page.read_revision, page.header_revision));
             count += page.count;
             kvs.extend(page.values);
+            if let Some(cached) = cached_count
+                && kvs.len() as i64 >= query.limit
+            {
+                let more = cached > query.limit;
+                if more && let Some(last) = kvs.last() {
+                    self.record_page_count(
+                        continue_key(&last.key),
+                        query.end.clone(),
+                        page.read_revision,
+                        cached - kvs.len() as i64,
+                    );
+                }
+                return Ok(RangeResult {
+                    kvs,
+                    more,
+                    count: cached,
+                    revision: page.header_revision,
+                });
+            }
             match page.next_cursor {
                 Some(next) => cursor = next,
                 None => {
+                    let more = !query.count_only && query.limit > 0 && count > query.limit;
+                    if more && let Some(last) = kvs.last() {
+                        self.record_page_count(
+                            continue_key(&last.key),
+                            query.end.clone(),
+                            page.read_revision,
+                            count - kvs.len() as i64,
+                        );
+                    }
                     return Ok(RangeResult {
                         kvs,
-                        more: !query.count_only && query.limit > 0 && count > query.limit,
+                        more,
                         count,
                         revision: page.header_revision,
                     });
                 }
             }
         }
+    }
+
+    fn record_page_count(&self, start: Bytes, end: Option<Bytes>, revision: i64, remaining: i64) {
+        self.page_counts
+            .lock()
+            .expect("page count cache poisoned")
+            .insert(
+                PageCountKey {
+                    start,
+                    end,
+                    revision,
+                },
+                remaining,
+            );
     }
 
     pub(super) async fn read_page(
@@ -146,6 +287,7 @@ impl Store {
         bounds: (&[u8], &[u8]),
         revisions: Option<(i64, i64)>,
         remaining: i64,
+        stop_at_limit: bool,
     ) -> Result<ScanPage, Error> {
         let rv = tx.get_read_version().await?;
         let (read_revision, header_revision) = match revisions {
@@ -227,6 +369,9 @@ impl Store {
             count += 1;
             if let Some(value) = value {
                 values.push(value);
+                if stop_at_limit && values.len() as i64 >= remaining {
+                    break;
+                }
             }
         }
 

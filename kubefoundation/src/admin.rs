@@ -35,6 +35,7 @@ const ATTEMPT_BUCKETS: &[f64] = &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0];
 
 const HEALTH_TIMEOUT: Duration = Duration::from_secs(1);
 const SAMPLE_INTERVAL: Duration = Duration::from_secs(2);
+const STORAGE_SAMPLE_TIMEOUT: Duration = Duration::from_secs(2);
 const STORAGE_SAMPLE_EVERY: u64 = 8;
 const PROM_CONTENT_TYPE: &str = "text/plain; version=0.0.4; charset=utf-8";
 
@@ -110,11 +111,19 @@ pub(crate) async fn run_sampler(
             _ = wait_stop(&mut stop) => return,
             _ = ticks.tick() => {}
         }
-        probe.sample_client_metrics().await;
+        tokio::select! {
+            biased;
+            _ = wait_stop(&mut stop) => return,
+            _ = probe.sample_client_metrics() => {}
+        }
         handle.run_upkeep();
         round = round.wrapping_add(1);
         if round.is_multiple_of(STORAGE_SAMPLE_EVERY) && ready.load(Ordering::Acquire) {
-            probe.sample_storage_metrics().await;
+            tokio::select! {
+                biased;
+                _ = wait_stop(&mut stop) => return,
+                _ = tokio::time::timeout(STORAGE_SAMPLE_TIMEOUT, probe.sample_storage_metrics()) => {}
+            }
         }
     }
 }

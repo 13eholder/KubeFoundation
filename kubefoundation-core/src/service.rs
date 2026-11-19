@@ -39,6 +39,10 @@ impl HeaderCtx {
         }
     }
 
+    pub(crate) fn member_id(self) -> u64 {
+        self.member_id
+    }
+
     pub(crate) fn raft_term(self) -> u64 {
         self.raft_term
     }

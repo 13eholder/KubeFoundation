@@ -152,54 +152,61 @@ async fn serve(config: Config, metrics_handle: PrometheusHandle) -> Result<(), S
         return Ok(());
     };
 
-    ready.store(true, Ordering::Release);
-    tracing::info!(cluster_id, listen = %listen, "kubefoundation started as leader");
+    let result = match TcpListener::bind(listen).await {
+        Err(error) => {
+            backend.request_shutdown();
+            Err(format!("failed to bind client {listen}: {error}"))
+        }
+        Ok(listener) => {
+            let incoming = tonic::transport::server::TcpIncoming::from(listener);
+            ready.store(true, Ordering::Release);
+            tracing::info!(cluster_id, listen = %listen, "kubefoundation started as leader");
 
-    let shutdown = wait_shutdown(&mut shutdown_rx);
+            let shutdown = wait_shutdown(&mut shutdown_rx);
 
-    let (stop, stopped) = tokio::sync::oneshot::channel();
-    let server = tonic::transport::Server::builder()
-        .add_service(KvServer::new(backend.kv_service()))
-        .add_service(LeaseServer::new(backend.lease_service()))
-        .add_service(WatchServer::new(backend.watch_service()))
-        .add_service(MaintenanceServer::new(backend.maintenance_service()))
-        .serve_with_shutdown(listen, async {
-            let _ = stopped.await;
-        });
-    let result = {
-        tokio::pin!(server);
-        tokio::select! {
-            result = &mut server => {
-                ready.store(false, Ordering::Release);
-                result.map_err(|e| format!("server error: {e}"))
-            },
-            result = backend.wait() => {
-                ready.store(false, Ordering::Release);
-                backend.request_shutdown();
-                let _ = stop.send(());
-                let server_result = match tokio::time::timeout(loss_drain_timeout, &mut server).await {
-                    Ok(res) => res.map_err(|e| format!("server error: {e}")),
-                    Err(_) => {
-                        tracing::warn!("timed out draining gRPC server after backend stop");
-                        Ok(())
+            let (stop, stopped) = tokio::sync::oneshot::channel();
+            let server = tonic::transport::Server::builder()
+                .add_service(KvServer::new(backend.kv_service()))
+                .add_service(LeaseServer::new(backend.lease_service()))
+                .add_service(WatchServer::new(backend.watch_service()))
+                .add_service(MaintenanceServer::new(backend.maintenance_service()))
+                .serve_with_incoming_shutdown(incoming, async {
+                    let _ = stopped.await;
+                });
+            tokio::pin!(server);
+            tokio::select! {
+                result = &mut server => {
+                    ready.store(false, Ordering::Release);
+                    result.map_err(|e| format!("server error: {e}"))
+                },
+                result = backend.wait() => {
+                    ready.store(false, Ordering::Release);
+                    backend.request_shutdown();
+                    let _ = stop.send(());
+                    let server_result = match tokio::time::timeout(loss_drain_timeout, &mut server).await {
+                        Ok(res) => res.map_err(|e| format!("server error: {e}")),
+                        Err(_) => {
+                            tracing::warn!("timed out draining gRPC server after backend stop");
+                            Ok(())
+                        }
+                    };
+                    result
+                        .map_err(|e| format!("background error: {e}"))
+                        .and(server_result)
+                },
+                _ = shutdown => {
+                    ready.store(false, Ordering::Release);
+                    backend.request_shutdown();
+                    let _ = stop.send(());
+                    match tokio::time::timeout(graceful_drain_timeout, &mut server).await {
+                        Ok(res) => res.map_err(|e| format!("server error: {e}")),
+                        Err(_) => {
+                            tracing::warn!("timed out draining gRPC server on shutdown");
+                            Ok(())
+                        }
                     }
-                };
-                result
-                    .map_err(|e| format!("background error: {e}"))
-                    .and(server_result)
-            },
-            _ = shutdown => {
-                ready.store(false, Ordering::Release);
-                backend.request_shutdown();
-                let _ = stop.send(());
-                match tokio::time::timeout(graceful_drain_timeout, &mut server).await {
-                    Ok(res) => res.map_err(|e| format!("server error: {e}")),
-                    Err(_) => {
-                        tracing::warn!("timed out draining gRPC server on shutdown");
-                        Ok(())
-                    }
-                }
-            },
+                },
+            }
         }
     };
     shutdown_tx.send_replace(true);
