@@ -86,7 +86,7 @@
    - `ID == 0` 时由服务端自动分配正整数租约 ID（全局唯一）。
    - TTL 过小通常钳位至最小存活时间（如 5s），超过上限（`9_000_000_000` 秒）返回 `ErrLeaseTTLTooLarge`（`OutOfRange`）。
    - 绑定不存在或已过期租约的 `Put` 返回 `ErrLeaseNotFound`（`NotFound`）。
-   - 租约到期后，服务端删除其关联的所有键并生成标准 `DELETE` Watch 事件（含 `prev_kv`）。
+   - 租约到期后，服务端删除其关联的所有键并生成标准 `DELETE` Watch 事件（含 `prev_kv`）；批量回收同事务删除的多个键共享同一 `mod_revision`（`WatchResponse` 内按事件序推送）。
 2. **`Maintenance.Status`**：
    - 返回服务端版本（`version = "3.6.5"`）、存储占用估计（`dbSize`）、`leader`、`raftTerm`、`raftIndex` 以及 `header.revision`。
 
@@ -97,7 +97,7 @@
 | 错误场景 | 典型错误文本 | gRPC Status Code |
 |---|---|---|
 | 历史版本已压缩 | `etcdserver: mvcc: required revision has been compacted` | `OutOfRange` |
-| 请求未来版本 | `etcdserver: required revision is a future revision` | `OutOfRange` |
+| 请求未来版本 | `etcdserver: mvcc: required revision is a future revision` | `OutOfRange` |
 | 租约 TTL 过大 | `etcdserver: too large lease TTL` | `OutOfRange` |
 | 租约不存在 | `etcdserver: requested lease not found` | `NotFound` |
 | 请求体过大 | `etcdserver: request is too large` | `InvalidArgument` |

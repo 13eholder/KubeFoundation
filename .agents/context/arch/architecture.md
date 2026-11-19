@@ -1,6 +1,6 @@
 # 系统架构与模块依赖方向
 
-> 来源核验状态：基于当前仓库源码与构建清单整理（核验日期：2026-11-18）；尚未经外部架构文档或静态依赖检查脚本交叉确认。
+> 来源核验状态：基于当前仓库源码与构建清单整理（核验日期：2026-11-19）；尚未经外部架构文档或静态依赖检查脚本交叉确认。
 
 ## 1. 系统定位与三层 Workspace 结构
 
@@ -11,7 +11,7 @@ KubeFoundation 是面向 **Kubernetes v1.35.5** 的 etcd v3.6.5 KV 协议子集�
 | Crate                                                            | 职责                                                                                                                 | 对外与工作区依赖                                                                                                                                              |
 | ---------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | [kubefoundation-proto](../../../kubefoundation-proto/Cargo.toml) | 编译并导出 vendored etcd v3.6.5 Protobuf / gRPC 定义（`authpb`、`etcdserverpb`、`mvccpb`）                           | `prost`、`tonic`、`tonic-prost`（构建期：`tonic-prost-build`、`protoc-bin-vendored`、`anyhow`）                                                               |
-| [kubefoundation-core](../../../kubefoundation-core/Cargo.toml)   | FDB 事务执行、MVCC 存储布局、Revision 编解码、主备选主与 fencing、租约回收、物理压缩、Watch 缓存、指标采集与 gRPC Service 实现 | `kubefoundation-proto`、`foundationdb`、`tokio`、`tonic`、`bincode`、`serde`、`toml`、`bytes`、`futures`、`thiserror`、`tracing`、`metrics`、`async-stream`、`getrandom` |
+| [kubefoundation-core](../../../kubefoundation-core/Cargo.toml)   | FDB 事务执行、MVCC 存储布局、Revision 编解码、主备选主与 fencing、租约内存表与批量回收、物理压缩、Watch 缓存、应用编排、指标采集与 gRPC Service 实现 | `kubefoundation-proto`、`foundationdb`、`tokio`、`tonic`、`bincode`、`serde`、`toml`、`bytes`、`futures`、`thiserror`、`tracing`、`metrics`、`async-stream`、`getrandom` |
 | [kubefoundation](../../../kubefoundation/Cargo.toml)             | CLI 与守护进程入口，解析 TOML 配置、初始化 JSON 日志与 Prometheus 指标、托管 Admin HTTP（`/metrics`、`/healthz`、`/readyz`）、驱动 `ClusterSession` 选主并托管 tonic gRPC Server 与优雅停机 | `kubefoundation-proto`、`kubefoundation-core`、`tokio`、`tonic`、`tracing`、`tracing-subscriber`、`metrics`、`metrics-exporter-prometheus`、`http`、`hyper`、`hyper-util`、`http-body-util`、`bytes` |
 
 依赖方向严格为单向有向无环图（[Cargo.toml](../../../Cargo.toml)）：
@@ -30,7 +30,7 @@ kubefoundation (bin)
 
 | 模块          | 核心类型 / 入口                                                                                    | 职责                                                                                                                                             |
 | ------------- | -------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `config`      | `Config`、`FdbConfig`、`ElectionConfig`、`StoreConfig`、`WatchConfig`、`ServerConfig`              | 加载并校验 TOML 配置（`cluster_id`、`listen.client`、`listen.admin`、`fdb.*`、`election.*`、`store.*`、`watch.*`、`server.*`）                   |
+| `config`      | `Config`、`FdbConfig`、`ElectionConfig`、`MvccConfig`、`CompactorConfig`、`LeaseConfig`、`ReceiptConfig`、`WatchConfig`、`ServerConfig` | 加载并校验 TOML 配置（`cluster_id`、`listen.*`、`fdb.*`、`election.*`、`mvcc.*`、`compactor.*`、`lease.*`、`receipt.*`、`watch.*`、`server.*`） |
 | `error`       | `Error`                                                                                            | 领域错误定义、FDB 错误码常量（`NOT_COMMITTED`、`TRANSACTION_TIMED_OUT`）及 key 摘要脱敏                                                          |
 | `util`        | `continue_key`、`fnv1a32`、`wait_flag`、`sleep_or_stop`                                            | 跨模块纯工具：半开区间键构造、FNV-1a 32 位哈希、异步停止信号等待                                                                                 |
 | `metrics`     | `TxOp`、`TxOutcome`、`register_metric_descriptions`                                                | Prometheus 指标名常量、有限基数标签枚举、元数据描述与各子系统打点辅助                                                                            |
@@ -38,47 +38,51 @@ kubefoundation (bin)
 | `rev`         | `CommitVersion`、`RevisionCodec`                                                                   | FDB 10 字节 Versionstamp 与 etcd 64-bit `revision` 之间的无损映射                                                                                |
 | `layout`      | `Layout`、`*Record`、`ValueHeader`                                                                 | 7 个子空间的 Tuple key 打包/解包与 `bincode` 定长整型编码（与 FDB 网络执行解耦）                                                                 |
 | `cluster_meta`| `ClusterDb`、`ensure_cluster_meta`                                                                 | 集群 `Base`、`Schema` 与 `CompactRevision` 元数据幂等初始化校验，以及共享 `(Fdb, Layout, RevisionCodec)` 上下文封装                            |
-| `fence`       | `LeaderFence`                                                                                      | 单一事实源持有当前任期 `(epoch, owner, lost)`，提供事务内 `LeaderEpoch` 围栏校验与失主信号广播                                                   |
-| `command`     | `KeyValue`、`Event`、`CasTxn`、`RangeQuery`、`WatchCreate`、`WatchFilter`、`KeyFilter`             | 服务层与存储/Watch 层之间的纯内部领域模型（无 proto 别名）及 Watch 匹配/事件字节估算辅助                                                         |
-| `election`    | `Leadership`、`campaign_until_leader`、`confirm_leader`、`renew_loop`、`step_down`                 | 基于 FDB meta key 的单集群主备选主、租约续期循环（`renew_loop`）、自围栏（`self_fence_ms`）与主动卸任                                          |
-| `store`       | `Store`、`StorageStatus`、`run_lessor`、`run_compactor`                                            | FDB 存储核心：单键 CAS 写入、并发分页 Range、`/registry/` 计数、`value` 分块读取、Lease 授予与回收、逻辑与物理压缩、Receipt GC 与只读状态探针    |
-| `watcher`     | `Watcher`、`Session`、`run_tailer`                                                                 | 单 leader 内共享的事件尾随缓存（默认 1 GiB）与尾随循环（`run_tailer`）；管理 `Session` 从 `Syncing` 到 `Synced` 切换                            |
+| `command`     | `KeyValue`、`Event`、`CasTxn`、`RangeQuery`、`WatchCreate`、`WatchFilter`、`KeyFilter`             | 服务层与执行/Watch 层之间的纯内部领域模型（无 proto 别名）及 Watch 匹配/事件字节估算辅助                                                         |
+| `election`    | `Leadership`、`LeaderFence`、`campaign_until_leader`、`confirm_leader`、`renew_loop`、`step_down`  | 基于 FDB meta key 的单集群主备选主、租约续期循环（`renew_loop`）、自围栏（`self_fence_ms`）、`LeaderEpoch` 围栏校验（`fence`）与主动卸任     |
+| `mvcc`        | `Mvcc`、`MvccTxn`、`StorageStatus`、`RevokeStep`                                                   | 纯存储层：统一写管线 `Mvcc::write`（含 `Witnessed`/`CompactWitness`/`Idempotent`）、单事务多事件 `user_version`、CAS、分页 Range、计数器、Change 分页、Lease 读写与批量回收、Compact/Reclaim、Receipt GC 与只读状态探针 |
+| `lessor`      | `Lessor`、`AttachGuard`、`run_reaper`、`run_reconcile`                                             | 租约领域层：内存 `LeaseTable`（`leases`、`expiry` 堆、单调 `generation`、有界 `recently_deleted`）、恢复加载、TTL 钳位授予、排空守护、`reaper` 事件驱动批量回收与 `reconcile` 周期对账 |
+| `compactor`   | `CompactorWake`、`wake_channel`、`run`                                                             | 物理回收调度任务：响应物理压缩唤醒或定时推进，按 `change_buckets()` 并发驱动 `Mvcc::reclaim_step`                                                |
+| `watcher`     | `Watcher`、`Session`、`run_tailer`                                                                 | 单 leader 内共享的事件尾随缓存（默认 1 GiB）与三路尾随循环（`committed`、`progress_poke`、`poll_interval`）；管理 `Session` 从 `Syncing` 到 `Synced` 切换 |
+| `apply`       | `Applier`                                                                                          | 应用编排层：转发 `range` / `grant` / `compact`（含唤醒 `compactor`）；`txn` 对带租约 `Put` 获取 `AttachGuard` 后移入非可取消 `tokio::spawn` 执行 `mvcc.cas_txn` |
 | `service`     | `KvService`、`LeaseService`、`MaintenanceService`、`WatchService`、`HeaderCtx`                     | 实现 tonic gRPC Trait，校验并转换 etcd API 子集与内部 `command`、映射 `Error -> tonic::Status`、通过 `HeaderCtx` 统一构造 `ResponseHeader`         |
-| `backend`     | `ClusterSession`、`Backend`、`AdminProbe`、`TaskGroup`                                             | 装配 FDB 会话、选主、暴露探针与采样句柄、通过 `TaskGroup` 托管四个后台循环、监控失主并协调优雅停机                                               |
+| `backend`     | `ClusterSession`、`Backend`、`BackendConfig`、`AdminProbe`、`TaskGroup`                            | 装配 FDB 会话、选主、恢复 `Lessor` 与 `Watcher`、构造 `Applier`、暴露探针、托管六个后台循环并协调失主/优雅停机                                  |
 
 ## 3. 核心数据流（现有实践）
 
 ### 3.1 进程启动与主备接管流
 
 1. [main.rs](../../../kubefoundation/src/main.rs) 解析 `--config <toml>`，`Config::load` 校验配置。
-2. `ClusterSession::open` 启动 FDB 客户端网络与数据库连接，调用 `cluster_meta::ensure_cluster_meta` 幂等初始化 `Base`、`Schema`（当前 `SCHEMA_VERSION = 9`）和 `CompactRevision`。
+2. `ClusterSession::open` 启动 FDB 客户端网络与数据库连接，调用 `cluster_meta::ensure_cluster_meta` 幂等初始化 `Base`、`Schema`（当前 `SCHEMA_VERSION = 10`）和 `CompactRevision`。
 3. `ClusterSession::campaign` 进入 `campaign_until_leader`：通过 `observe_and_watch` 监听 `LeaderEpoch` / `LeaderHeartbeat` FDB watch，仅在无主、主动卸任（`LEADER_STATE_VACANT`）或心跳停滞超过 `lease_ms` 时通过 `try_campaign` 递增 `epoch` 抢主（含 `maybe_committed` 恢复）。
-4. `Backend::open_leader` 在 `self_fence_ms` 剩余预算内构建 `Store` 与 `HeaderCtx`、初始化 `Watcher` 并完成 `election::confirm_leader` 首次续期确认，随后通过 `TaskGroup` 启动 `watcher::run_tailer`、`store::run_lessor`、`store::run_compactor`、`election::renew_loop` 四个后台任务。
+4. `Backend::open_leader` 在 `self_fence_ms` 剩余预算内构造 `Mvcc` 并并发完成 `Lessor::recover`（全扫 `LEASE_KEY_RECORD` 重建内存表）与 `Watcher::new`（获取初始 `change_head`），随后执行 `election::confirm_leader` 首次续期确认，构建 `Applier` 并通过 `TaskGroup` 启动 `tailer`、`reaper`、`reconcile`、`compactor`、`receipt_gc`、`renewer` 六个后台任务。
 5. `main.rs` 注册四个 tonic gRPC Service 并监听 `listen.client`；任一后台任务退出或失去 leadership（`Backend::wait`）时触发 `LOSS_DRAIN_TIMEOUT`（250ms）快速排水停服；收到 `SIGINT`/`SIGTERM` 时触发 `GRACEFUL_DRAIN_TIMEOUT`（5s）排水并执行 `election::step_down`。
 
-### 3.2 线性一致写路径（CAS Txn & Lease Grant）
+### 3.2 线性一致写路径（`Applier` → `Mvcc::write`）
 
-1. `KvService::txn` / `LeaseService::lease_grant` 经 `to_cas` 与参数校验进入 `Store::cas_txn` / `Store::grant_lease`。
-2. `Store` 从单一 `SeqTracker` 获取单调请求序号 `seq`，通过 `WriteTx::step_witnessed` 驱动 `prepare_*`：
-   - 并发读取 `get_read_version`、`fence_leader`（经 `LeaderFence::check` 校验 FDB 中 `LeaderEpoch` 仍为当前 `epoch` + `owner` + `ACTIVE`）及目标状态。
-   - 调用 `prepare_receipt` 为 `(epoch, seq)` 写入带 read conflict range 的版本戳凭证（`SetVersionstampedValue`）。
-   - 通过 `SetVersionstampedKey` / `SetVersionstampedValue` 原子写入 `LatestRecord`（内嵌 `ValueHeader`）、`ValueHeader`（chunk 0）+ 分块 payload（`CHUNK_SIZE = 1024`）、分桶 `ChangeRecord`（`CHANGE_BUCKETS = 128`）以及 `Add` 原子递增 `/registry/` 前缀计数器。
-3. 提交成功通过 `tx.get_versionstamp()` 换算 `revision` 并唤醒 `Store::notify_changes`；若遇到 `maybe_committed` 或 `get_versionstamp()` 失败，经 `Fdb::resolve_commit` 与 `ReceiptWitness` 对凭证 key 执行对称读/写冲突屏障收敛（原理见 [foundationdb.md](../domain/foundationdb.md) §4.3）。
+1. `KvService::txn` / `LeaseService::lease_grant` 经校验转换后进入 `Applier::txn` / `Applier::grant`。
+2. 对带租约的 `Put`，`Applier::txn` 先调用 `lessor.attach(lease)` 校验租约活跃并获取 `AttachGuard`（递增 `attaching`），再将 `guard` 移入独立 `tokio::spawn` 执行 `mvcc.cas_txn` 至终态（即使外层 RPC Future 被客户端取消，后台任务仍持有 `guard` 直至含未知提交恢复完成后才释放）。
+3. `Mvcc::write` 统一驱动写事务协议：
+   - `Witnessed`：从 `SeqTracker` 获取单调序号 `seq`，通过 `WriteTx::step_witnessed` 驱动准备函数，并在 `Plan::Commit` 时附加 `(epoch, seq)` 的 `ReceiptWitness`；每次重试构造全新 `MvccTxn`（`event_seq` 清零）；遇 `maybe_committed` 或缺少 versionstamp 时走 `Fdb::resolve_commit` 收敛。
+   - `CompactWitness`：复用 `Meta::CompactRevision` 作为屏障，免写 `SUB_RECEIPT`。
+   - `Idempotent`：幂等写走 `WriteTx::step_idempotent`；当 `notify_committed && txn.has_events()` 时在提交前注册 `get_versionstamp()`，若已提交但读取 versionstamp 失败不重试写事务，由 `tailer` 的 `poll_interval` 兜底推进。
+4. 写操作通过 `MvccTxn::put` / `delete` / `attach` / `detach` 原子写入 `LatestRecord`、`ValueHeader` + payload 分块（`CHUNK_SIZE = 1024`）、带 `user_version = event_seq` 的分桶 `ChangeRecord`（`CHANGE_BUCKETS = 128`）、`/registry/` 计数器以及 `(3, vs, key)` 绑定索引。提交且需通知 Watch 时通过 `committed: watch::Sender<i64>` 单调推进水位。
 
 ### 3.3 读路径与 `/registry/` 计数快路径
 
-1. `KvService::range` 经 `to_query` 转换为 `RangeQuery`。
-2. `Store::range` 先检测 `fast_path_counter`：当 `revision == 0 && count_only` 且起止区间为 `/registry/<prefix>/` 到 `/registry/<prefix>0` 时，直接快照读取 `SUB_COUNTER` 键，免扫描返回计数。
-3. 否则进入 `range_scan`：跨批复用同一 `(read_revision, header_revision)`，通过 `Fdb::read` 分批扫描 `SUB_LATEST`（`SCAN_BATCH = 256`，并发度 `SCAN_CONCURRENCY = 8`）；若键最新版本高于 `read_revision`，回退到 `SUB_VALUE` 用 `KeySelector::last_less_than` 定位历史版本并聚合分块（单块直接 `Bytes::from_owner` 零拷贝）。
+1. `KvService::range` 经 `to_query` 转换为 `RangeQuery`，由 `Applier::range` 转发至 `Mvcc::range`。
+2. `Mvcc::range` 先检测 `fast_path_counter`：当 `revision == 0 && count_only` 且起止区间为 `/registry/<prefix>/` 到 `/registry/<prefix>0` 时，直接快照读取 `SUB_COUNTER` 键，免扫描返回计数。
+3. 否则进入 `range_scan`：跨批复用同一 `(read_revision, header_revision)`，通过 `Fdb::read` 分批扫描 `SUB_LATEST`（`mvcc.scan_batch = 256`，并发度 `mvcc.scan_concurrency = 8`）；若键最新版本高于 `read_revision`，回退到 `SUB_VALUE` 用 `KeySelector::last_less_than` 定位历史版本并聚合分块（单块直接 `Bytes::from_owner` 零拷贝）。
 
 ### 3.4 Watch 路径
 
-1. `watcher::run_tailer` 在 `Store::wait_changes` 唤醒或 100ms 轮询下读取 `watch_head` 并分页拉取 `SUB_CHANGE` 128 个桶（`watch_page` 归并排序各桶变化事件并限制单页 `PAGE_BYTES = 1 MiB`），写入固定 1 GiB 容量 `WatchCache`。
-2. `WatchService::watch` 为每条双向流创建 `Watcher::session`：`start_revision > cache.head` 直接注册为 `Synced` 由 `forward` 任务从 `WatchCache` 过滤投递；落后于 `cache.head` 的先由 `sync_task` 直读 FDB 追平再原子切换为 `Synced`。
+1. `watcher::run_tailer` 在三路 `select!` 驱动下推进：写路径通过订阅 `mvcc.subscribe_committed()` 直接消费提交 `revision` 调用 `change_page`（省去 `change_head`）；空闲 `WatchProgressRequest` 通过 `Watcher::progress_poke` 唤醒、`poll_interval` 定时兜底调用 `mvcc.change_head()` 推进 `cache.head`。
+2. `Mvcc::change_page` 按 `CHANGE_BUCKETS` 并发分桶扫描：桶满跨 commit 时回退到 `last_rev - 1`，桶内整页为同一 commit 时循环补读该 `(bucket, commit)` 前缀至结束并取 `last_rev`；归并按 `(commit, user_version)` 排序；触发 `page_bytes = 1 MiB` 上限后继续读完当前 revision 剩余事件再于 revision 边界截断，写入固定 1 GiB 容量 `WatchCache`。
+3. `WatchService::watch` 为每条双向流创建 `Watcher::session`：`start_revision > cache.head` 直接注册为 `Synced` 由 `forward` 任务从 `WatchCache` 过滤投递；落后于 `cache.head` 的先由 `sync_task` 直读 FDB 追平再原子切换为 `Synced`。
 
-### 3.5 租约与压缩回收流
+### 3.5 租约、收据与压缩回收流
 
-- **租约过期与收据清理**：`store::run_lessor` 每 `500ms` 调用 `ReceiptGc::step` 清理已完成序号段的 req receipts，并按 `LEASE_KEY_EXPIRE` 扫描已过期租约，两阶段（先置 `expiring = true` 阻断新绑定，再分批删除绑定键并触发 `notify_changes`，单次租约回收上限默认 `reap_batch = 1000`）清理。
-- **压缩**：`KvService::compact` 提交更新 `CompactRevision` 元数据（逻辑压缩）；`store::run_compactor` 在 `physical = true` 时立即唤醒，或每 `compact_interval_ms`（默认 `300_000` ms / 5 分钟）定时唤醒检查逻辑水位推进并按 `CHANGE_BUCKETS` 逐桶清理旧历史版本、清除已删除键的孤儿 `LatestRecord` 墓碑及已回收的 `ChangeRecord`（每批 `COMPACT_BATCH = 64`）。
-
-
+- **事件驱动租约回收**：`lessor::run_reaper` 监听内存 `expiry` 堆与 `wake` 信号；租约到期时持锁置 `Phase::Revoking` 并通过 `drained` 等待 `attaching == 0`，随后以 `lease.revoke_batch`（默认 `256`）循环调用 `Mvcc::revoke_page` 同事务批量删除存活绑定键（共享同一 `revision` 与递增 `user_version`，残留无效索引仅清理绑定项）并推进 `committed`，排空后调用 `mvcc.delete_lease` 删除租约记录并记入有界 `recently_deleted`。
+- **周期对账**：`lessor::run_reconcile` 按 `lease.reconcile_interval_ms`（默认 `60_000` ms）全扫 `LEASE_KEY_RECORD`：采纳 FDB 中遗漏的租约并唤醒 `reaper`（跳过 `recently_deleted` 防止幽灵回插），对 `generation <= snapshot_gen` 且仍为 `Active` 但 FDB 缺失的项报错 `DataLoss` fail-fast。
+- **Receipt GC**：独立后台任务 `receipt_gc` 按 `receipt.gc_interval_ms`（默认 `500` ms）调用 `Mvcc::clear_receipts()`（内部缓存 `last_cleared` 避免空写）。
+- **压缩**：`Applier::compact` 调用 `mvcc.compact` 持久化提升 `CompactRevision` 元数据，并在 `physical = true` 时唤醒 `CompactorWake`；`compactor::run` 按唤醒或 `compactor.interval_ms`（默认 `300_000` ms）检查水位推进，按 `change_buckets()` 并发调用 `mvcc.reclaim_step` 清理历史版本、`LatestRecord` 孤儿墓碑及已回收 `ChangeRecord`（每批 `mvcc.compact_batch = 64`）。

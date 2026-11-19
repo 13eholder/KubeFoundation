@@ -67,7 +67,7 @@ Kubernetes 不直接调用裸 `KV.Put` / `KV.DeleteRange`，全部变更均通�
 - Kubernetes 主要将 etcd Lease 用于 **Events** 等带 TTL 的对象（默认 Event TTL 通常为 1 小时）。
 - `apiserver/pkg/storage/etcd3/lease_manager.go` 通过 `LeaseManager` 复用租约以减少 `LeaseGrant` 调用：
   - 默认单租约最多复用 **`MaxObjectCount = 1000`** 个对象，并结合 `ReuseDurationSeconds`（默认 60s）窗口复用。
-  - **关键特征**：当单个租约到期时，其下可能集中挂载近 **1000 个对象**同时需要回收删除并产生 Watch `DELETE` 事件。
+  - **关键特征**：当单个租约到期时，其下可能集中挂载近 **1000 个对象**同时需要回收删除并产生 Watch `DELETE` 事件（在 KubeFoundation 中由内存 `Lessor` + `AttachGuard` 互斥并发写，并通过 `Mvcc::revoke_page` 按每事务 `revoke_batch` 批量删除与同 revision 推送）。
   - Kubernetes 仅使用 `LeaseGrant`（自动分配 ID），常规路径不依赖 `LeaseKeepAlive` / `LeaseRevoke` / `LeaseTimeToLive` / `LeaseLeases`。
 
 ## 5. 压缩（Compaction）行为
