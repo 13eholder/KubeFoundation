@@ -17,7 +17,7 @@
 | gRPC 服务                   | 支持的请求形状                                                                                                                                                                                                           | 明确拒绝 / 已知边界                                                                                              |
 | --------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------- |
 | `KV.Range`                  | 线性读（`serializable == false`）、单键（`range_end` 为空）、范围、全局（`"\x00"`）、`limit >= 0`、`revision >= 0`、`keys_only`、`count_only`、升序按 Key 排序；`/registry/<prefix>/` 的当前 `count_only` 走计数器快路径 | `serializable = true`、`key` 为空、负 `limit`/`revision`、降序/非 Key 排序、`min/max_{mod,create}_revision` 过滤 |
-| `KV.Txn`                    | 单比较（`EQUAL`，目标为 `MOD` 或 `VERSION`，单键无 `range_end`）、单成功操作（同键 `Put` 或单键 `DeleteRange`）、至多 1 个失败分支（同键点查 `Range`）；带租约 `Put` 由 `Applier::txn` 在 compare 前调用 `lessor.attach` | 其余比较个数/操作符/靶标、`Put`/`Delete` 的 `prev_kv`/`ignore_*`/范围删、失败分支非单点查或带过滤/排序；已知差异：若目标租约已不存在或正在回收且 compare 本应失败，将先返回 `LeaseNotFound` |
+| `KV.Txn`                    | 单比较（`EQUAL`，目标为 `MOD` 或 `VERSION`，单键无 `range_end`）、单成功操作（同键 `Put` 或单键 `DeleteRange`）、至多 1 个失败分支（同键点查 `Range`）；带租约 `Put` 在 `prepare_cas` 中并发读取 `LeaseRecord` 并在 `compare` 匹配后经 FDB OCC 校验租约活跃且 `revoking == false` | 其余比较个数/操作符/靶标、`Put`/`Delete` 的 `prev_kv`/`ignore_*`/范围删、失败分支非单点查或带过滤/排序 |
 | `KV.Put` / `KV.DeleteRange` | 不支持                                                                                                                                                                                                                   | 全部拒绝，要求改用 `KV.Txn` CAS                                                                                  |
 | `KV.Compact`                | `revision > 0`，`physical: bool` 触发异步唤醒 `compactor`（不阻塞等待回收完成）；`compactor` 同时按 `compactor.interval_ms`（默认 5 分钟）周期检查逻辑水位推进并回收    | `revision <= 0`、`revision <= compact_revision`（`Compacted`）、`revision > current`（`FutureRevision`）         |
 | `Lease.LeaseGrant`          | `id == 0` 自动分配（基于提交 versionstamp 转换），TTL 下限钳位至 `5s`，上限 `9_000_000_000s`                                                                                                                             | 显式指定 `id != 0`、`LeaseRevoke`、`LeaseKeepAlive`、`LeaseTimeToLive`、`LeaseLeases`                            |
@@ -36,23 +36,23 @@
 
 ### 3.2 FDB 子空间布局（[layout.rs](../../../kubefoundation-core/src/layout.rs) 与 `layout/*.rs`）
 
-全部键位于 `Subspace::from(cluster_id)` 下，当前 `SCHEMA_VERSION = 10`：
+全部键位于 `Subspace::from(cluster_id)` 下，当前 `SCHEMA_VERSION = 12`：
 
 | 子空间常量    | ID  | Key Tuple 结构                     | Value / 用途                                                                                                                     |
 | ------------- | --- | ---------------------------------- | -------------------------------------------------------------------------------------------------------------------------------- |
 | `SUB_LATEST`  | `1` | `(key,)`                           | `LatestRecord`（41B 定长 `bincode`，内嵌 `mod_commit` Versionstamp 占位并由 FDB 原子回填与 `ValueHeader`），记录最新状态与墓碑标记 |
-| `SUB_VALUE`   | `2` | `(key, Versionstamp, chunk_idx)`   | `chunk_idx = 0` 存 `ValueHeader`（31B 定长 `bincode`，无 payload）；`chunk_idx >= 1` 存每块最多 `CHUNK_SIZE = 1024` 字节的切片   |
+| `SUB_VALUE`   | `2` | `(key, Versionstamp, chunk_idx)`   | `chunk_idx = 0` 存 `ValueHeader`（31B 定长 `bincode`，无 payload）；`chunk_idx >= 1` 存每块最多 `CHUNK_SIZE = 4096` 字节的切片   |
 | `SUB_CHANGE`  | `3` | `(bucket, Versionstamp)`           | 按 `fnv1a32(key) % 128` 分桶记录 `ChangeRecord`（`op`、`prev_tombstone`、`prev_commit`、`key`），`Versionstamp.user_version` 为事务内递增事件序号（`0..u16::MAX`），支撑同事务多事件有序 Watch 与增量物理压缩 |
 | `SUB_COUNTER` | `4` | `(prefix,)`                        | 仅针对 `/registry/<prefix>/...` 键使用 FDB `MutationType::Add` 原子维护层级计数，支撑无过滤当前态 `count_only` O(1) 读取         |
 | `SUB_META`    | `5` | `(name,)`                          | `schema`、`base`、`compact_revision`、`leader_epoch`（33B）、`leader_heartbeat`（16B）                                           |
-| `SUB_LEASE`   | `6` | `(kind, ...)`                      | `1`: `(vs,)` → 租约记录 `LeaseRecord`（16B 定长 `{ ttl_secs, expire_at_ms }`）；`3`: `(vs, key)` 绑定键集合；到期排序由活跃 leader 内存 `LeaseTable::expiry` 维护 |
+| `SUB_LEASE`   | `6` | `(kind, ...)`                      | `1`: `(vs,)` → 租约记录 `LeaseRecord`（17B 定长 `{ ttl_secs, expire_at_ms, revoking }`）；`3`: `(vs, key)` 绑定键集合；到期排序由活跃 leader 内存 `LeaseTable::expiry` 维护 |
 | `SUB_RECEIPT` | `7` | `(epoch, seq)`                     | 存 10B `CommitVersion` 凭证，用于 `maybe_committed` 恢复并由 `receipt_gc` 任务调用 `Mvcc::clear_receipts` 清理                 |
 
 ## 4. 配置分段与关键设计取舍
 
 - **配置分段（[config.rs](../../../kubefoundation-core/src/config.rs)）**：按子系统拆分为 `[mvcc]`（`scan_batch = 256`、`scan_concurrency = 8`、`compact_batch = 64`）、`[compactor]`（`interval_ms = 300_000`）、`[lease]`（`revoke_batch = 256`、`reconcile_interval_ms = 60_000`）与 `[receipt]`（`gc_interval_ms = 500`）。
-- **单进程 Active-Standby 选主（[election.rs](../../../kubefoundation-core/src/election.rs)、[config.rs](../../../kubefoundation-core/src/config.rs)）**：集群同时仅允许一个活跃 Leader 对外提供服务，默认 `lease_ms = 6000`、`renew_interval_ms = 1500`、`self_fence_ms = 4500`；所有写入和后台清理事务均校验 `Mvcc::fence_leader` 防止脑裂。`LeaseTable`、`WatchCache` 与 `SeqTracker` 均为单 Leader 进程内状态。
-- **Watch 内存预算与驱逐（[watcher.rs](../../../kubefoundation-core/src/watcher.rs)）**：服务端 `WatchCache` 上限为 `CACHE_BYTES = 1 GiB`，超出时淘汰最旧事件（至 `7/8` 低水位）并推进驱逐水位 `evicted`（与持久压缩跳过水位 `skipped` 分开维护），落后的 `Synced` watcher 将收到 `Canceled` 通知（驱逐时携带驱逐水位）。
+- **单进程 Active-Standby 选主（[election.rs](../../../kubefoundation-core/src/election.rs)、[config.rs](../../../kubefoundation-core/src/config.rs)）**：集群同时仅允许一个活跃 Leader 对外提供服务，默认 `lease_ms = 6000`、`renew_interval_ms = 1500`、`self_fence_ms = 4500`；所有写入和后台清理事务均校验 `Mvcc::fence_leader` 防止脑裂。`LeaseTable`、`Watcher` 广播管道、`Mvcc::compact_rev` 缓存与 `SeqTracker` 均为单 Leader 进程内状态。
+- **Watch 去中心化广播与慢消费降级（[watcher.rs](../../../kubefoundation-core/src/watcher.rs)）**：取消共享大缓存，改为有界 `broadcast<Arc<WatchPage>>`（默认 `broadcast_capacity = 64` 页）1-to-N 零拷贝扇出；慢消费会话触发 `Lagged` 时原地降级为 `Syncing` 直读 FDB 历史窗口追赶，仅在 FDB 真实压实水位越界时发送带 `compact_revision` 的 `Canceled`。
 - **不追踪历史设计文档（已确立规范）**：`.agents/docs/` 保留在 [.gitignore](../../../.gitignore) 中不纳入版本追踪；设计基线以本文件及当前源码实现为准。
 - **待确认**：
   - 仓库尚无正式 ADR 索引或 SLA/容量约束说明（例如单键最大 value 大小与 FDB 10MB 事务限制的显式上界约束仅在 [domain/foundationdb.md](../domain/foundationdb.md) 说明，代码中尚未见专门配置项；当前单个 `revoke_batch = 256` 事务若挂载超大 value 且开启 `prev_kv` 推送 Watch 暂未分片 `WatchResponse.fragment`）。

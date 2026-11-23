@@ -38,9 +38,9 @@
 | `cluster_meta` | 依赖 `fdb`、`layout`、`rev`、`metrics`、`Error`，负责 `Base` / `Schema` / `CompactRevision` 引导，并封装共享的 `ClusterDb`（`db`、`layout`、`codec`） |
 | `election` | 依赖 `fdb`、`layout`、`metrics`、`config`、`util`、`Error`（不直接导入 `foundationdb`）；内部包含 `fence`（`LeaderFence` 单一围栏事实源）、`campaign`、`observe`、`renew` 与 `renewer` 后台续期循环；不依赖 `mvcc` 及以上层 |
 | `mvcc` | 纯存储层；依赖 `cluster_meta`、`election::LeaderFence`、`fdb`、`layout`、`metrics`、`rev`、`command`、`config`、`util`、`Error`（不直接导入 `foundationdb`、`kubefoundation-proto`、领域层或 `apply`）；包含 `write`（统一写管线与 `MvccTxn`）、`kv`、`range`、`value`、`counter`、`lease`、`change`、`compact`、`receipt` 与 `status`（`StorageStatus`） |
-| `lessor` | 租约领域层；仅依赖 `mvcc` 公开门面、`metrics`、`config`、`Error`（禁止直接访问 `fdb`、`layout`、`compactor` 或 `watcher`）；管理 `LeaseTable`、`AttachGuard`、`reaper` 与 `reconcile` |
+| `lessor` | 租约领域层；仅依赖 `mvcc` 公开门面、`metrics`、`config`、`Error`（禁止直接访问 `fdb`、`layout`、`compactor` 或 `watcher`）；管理 `LeaseTable`、`reaper` 与 `reconcile` |
 | `compactor` | 物理回收调度层；仅依赖 `mvcc` 公开门面、`metrics`、`config`、`Error`（禁止直接访问 `fdb`、`layout`、`rev`、`lessor` 或 `watcher`） |
-| `watcher` | Watch 调度与缓存层；仅依赖 `mvcc` 公开门面、`command`、`metrics`、`config`、`Error`（禁止直接访问 `fdb`、`layout`、`kubefoundation-proto`、`tonic`、`lessor` 或 `compactor`）；包含 `cache`、`session`、`sync`、`forward` 与 `tailer` 后台尾随循环 |
-| `apply` | 应用编排层；仅依赖 `mvcc`、`lessor`、`compactor`、`command`、`Error`（禁止直接访问 `fdb` 或 `layout`）；对外提供 `range`、`txn`（`tokio::spawn` 持 `AttachGuard` 护航）、`grant` 与 `compact` 统一入口 |
+| `watcher` | Watch 调度与广播层；仅依赖 `mvcc` 公开门面、`command`、`metrics`、`config`、`Error`（禁止直接访问 `fdb`、`layout`、`kubefoundation-proto`、`tonic`、`lessor` 或 `compactor`）；包含 `session`、`sync`、`forward` 与 `tailer` 后台尾随循环 |
+| `apply` | 应用编排层；仅依赖 `mvcc`、`lessor`、`compactor`、`watcher`、`command`、`Error`（禁止直接访问 `fdb` 或 `layout`）；对外提供 `range`、`txn`（直接调用 `mvcc.cas_txn_committed` 并在提交后等待 `watcher` 水位同步）、`grant` 与 `compact` 统一入口 |
 | `service` | gRPC 协议适配层，向 `kubefoundation` 暴露四个 `pub` Service 结构体：`KvService` 与 `LeaseService` 仅持有 `Arc<Applier>`，`WatchService` 仅持有 `Arc<Watcher>`，`MaintenanceService` 仅持有 `mvcc::StorageStatus`；禁止直接调用 `mvcc` 读写接口、`lessor`、`fdb`、`layout` 或 `rev` |
 | `backend` | 唯一协调启动 `Fdb`、`cluster_meta`（`ClusterDb`）、`election`、`Mvcc`、`Lessor`、`Watcher`、`Applier` 与 `TaskGroup` 后台任务（`tailer`、`reaper`、`reconcile`、`compactor`、`receipt_gc`、`renewer`）的装配模块 |

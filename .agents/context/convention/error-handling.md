@@ -53,7 +53,7 @@
 ## 4. Panic 与 Abort 边界
 
 - **进程级 Abort**：`NetworkAutoStop::drop` 停止 FDB 网络线程失败时由底层绑定 `abort()`（[foundationdb-rust.md](../domain/foundationdb-rust.md) §1.2）。
-- **Panic 传播**：`Backend::wait` / `shutdown` 遇到后台 Tokio 任务 panic 时通过 `std::panic::resume_unwind` 显式向上传播（[backend.rs](../../../kubefoundation-core/src/backend.rs#L290)）；所有互斥锁（`SeqTracker`、`Watcher::inner`）在 poisoned 时直接 `.expect(...)`。
+- **Panic 传播**：`Backend::wait` / `shutdown` 遇到后台 Tokio 任务 panic 时通过 `std::panic::resume_unwind` 显式向上传播（[backend.rs](../../../kubefoundation-core/src/backend.rs#L290)）；所有互斥锁（`SeqTracker`、`Watcher::publish_gate`、`Watcher::sessions`）在 poisoned 时直接 `.expect(...)`。
 - **Fail-fast 不变量检查**：
   - 已确认提交的事务在恢复表中缺失凭证或压缩水位时直接 `panic!`（[store.rs](../../../kubefoundation-core/src/store.rs#L288)、[store/compact.rs](../../../kubefoundation-core/src/store/compact.rs#L248)）。
   - 系统时钟早于 Unix epoch 或超过 `i64` 毫秒上限时在 `now_ms()` 中 `expect` 崩溃（[store/lease.rs](../../../kubefoundation-core/src/store/lease.rs#L18-L25)）。
