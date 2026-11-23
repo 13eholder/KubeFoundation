@@ -51,6 +51,7 @@ impl CommitWitness for CompactWitness<'_> {
     async fn probe(&self, tx: &Tx) -> Result<RecoveryPoll<Self::Committed>, Error> {
         let compact =
             read_meta(tx, &self.mvcc.cluster.layout, Meta::CompactRevision, false).await?;
+        self.mvcc.advance_compact_revision(compact);
         if compact >= self.revision {
             Ok(RecoveryPoll::Committed(()))
         } else {
@@ -79,16 +80,20 @@ impl Mvcc {
                 },
             )
             .await?;
+        self.advance_compact_revision(revision);
         Ok(committed.value)
     }
 
     pub(crate) async fn compact_revision(&self) -> Result<i64, Error> {
-        self.cluster
+        let compact = self
+            .cluster
             .db
             .read(TxOp::Compact, |tx| async move {
                 read_meta(&tx, &self.cluster.layout, Meta::CompactRevision, true).await
             })
-            .await
+            .await?;
+        self.advance_compact_revision(compact);
+        Ok(compact)
     }
 
     pub(crate) fn change_buckets(&self) -> usize {
@@ -227,6 +232,7 @@ impl Mvcc {
             self.fence_leader(tx),
             read_meta(tx, &self.cluster.layout, Meta::CompactRevision, false),
         )?;
+        self.advance_compact_revision(compact);
         let current = self.cluster.codec.max_revision(read_version);
         if revision > current {
             return Err(Error::FutureRevision);

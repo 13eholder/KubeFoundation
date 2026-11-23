@@ -3,10 +3,10 @@ use std::sync::Arc;
 use tokio::sync::{mpsc, oneshot};
 
 use super::Watcher;
-use super::session::{SyncMsg, kill_session};
+use super::session::SyncMsg;
 use crate::command::{Event, WatchFilter};
 
-pub(super) async fn sync_task(
+pub(crate) async fn sync_task(
     watcher: Arc<Watcher>,
     session_id: u64,
     watch_id: i64,
@@ -16,12 +16,10 @@ pub(super) async fn sync_task(
     sync_tx: mpsc::Sender<SyncMsg>,
 ) {
     let mut next = start;
+    let mut min_target = 0;
 
     loop {
-        let target = {
-            let inner = watcher.inner.lock().expect("watcher lock poisoned");
-            inner.cache.head
-        };
+        let target = watcher.head().max(min_target);
         if next > target {
             let (reply, done) = oneshot::channel();
             if sync_tx
@@ -38,19 +36,27 @@ pub(super) async fn sync_task(
                 return;
             }
             match done.await {
-                Ok(true) | Err(_) => return,
-                Ok(false) => continue,
+                Ok(None) | Err(_) => return,
+                Ok(Some(head)) => {
+                    min_target = head;
+                    continue;
+                }
             }
         }
         let page = match watcher
             .mvcc
-            .change_page(next, target, Some(&filter.keys), watcher.page_limit())
+            .change_page(
+                next,
+                target,
+                Some(&filter.keys),
+                filter.prev_kv,
+                watcher.page_limit(),
+            )
             .await
         {
             Ok(page) => page,
             Err(error) => {
-                let mut inner = watcher.inner.lock().expect("watcher lock poisoned");
-                kill_session(&mut inner, session_id, error, "sync_error");
+                watcher.kill_session(session_id, error, "sync_error");
                 return;
             }
         };

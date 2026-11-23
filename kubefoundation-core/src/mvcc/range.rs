@@ -133,7 +133,7 @@ async fn visible_at(
 pub(super) struct ScanPage {
     pub(super) read_revision: i64,
     pub(super) header_revision: i64,
-    values: Vec<KeyValue>,
+    pub(super) values: Vec<KeyValue>,
     count: i64,
     next_cursor: Option<Vec<u8>>,
 }
@@ -305,11 +305,19 @@ impl Mvcc {
                 (resolved, current)
             }
         };
-        let compact = read_meta(tx, &self.cluster.layout, Meta::CompactRevision, true).await?;
-        if read_revision < compact {
+        let need_compact = query.revision > 0 || revisions.is_some();
+        if need_compact && read_revision < self.cached_compact_revision() {
             return Err(Error::Compacted);
         }
         if bounds.0 >= bounds.1 {
+            if need_compact {
+                let compact =
+                    read_meta(tx, &self.cluster.layout, Meta::CompactRevision, true).await?;
+                self.advance_compact_revision(compact);
+                if read_revision < compact {
+                    return Err(Error::Compacted);
+                }
+            }
             return Ok(ScanPage {
                 read_revision,
                 header_revision,
@@ -319,17 +327,36 @@ impl Mvcc {
             });
         }
 
-        let batch = tx
-            .get_range(
-                &RangeOption {
-                    limit: Some(self.config.scan_batch),
-                    mode: StreamingMode::WantAll,
-                    ..RangeOption::from(bounds)
-                },
-                1,
-                true,
-            )
-            .await?;
+        let (batch, compact) = futures::try_join!(
+            async {
+                tx.get_range(
+                    &RangeOption {
+                        limit: Some(self.config.scan_batch),
+                        mode: StreamingMode::WantAll,
+                        ..RangeOption::from(bounds)
+                    },
+                    1,
+                    true,
+                )
+                .await
+                .map_err(Error::from)
+            },
+            async {
+                if need_compact {
+                    read_meta(tx, &self.cluster.layout, Meta::CompactRevision, true)
+                        .await
+                        .map(Some)
+                } else {
+                    Ok(None)
+                }
+            },
+        )?;
+        if let Some(compact) = compact {
+            self.advance_compact_revision(compact);
+            if read_revision < compact {
+                return Err(Error::Compacted);
+            }
+        }
         let visible = stream::iter(0..batch.len())
             .map(|index| {
                 let batch = &batch;

@@ -1,27 +1,183 @@
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use tokio::sync::mpsc;
+use tokio::sync::broadcast::error::RecvError;
+use tokio::sync::{broadcast, mpsc};
 use tokio::time::MissedTickBehavior;
 
-use super::session::{
-    Handle, SessionCmd, SessionEntry, SyncMsg, Synced, Syncing, close_session, remove_session,
-    take_ready_progress,
-};
+use super::session::{Handle, SessionCmd, SyncMsg, Synced, Syncing};
 use super::sync::sync_task;
-use super::{Inner, StreamMsg, Watcher};
-use crate::command::Event;
-use crate::metrics::record_watch_events_sent;
+use super::{StreamMsg, Watcher};
+use crate::metrics::{record_watch_events_sent, record_watch_lagged_resync};
+use crate::mvcc::WatchPage;
 
 const SYNC_QUEUE: usize = 8;
 
-enum ForwardItem {
-    Msg(StreamMsg),
-    Events {
+struct SessionState {
+    watcher: Arc<Watcher>,
+    session_id: u64,
+    handles: HashMap<i64, Handle>,
+    pending_progress: Option<i64>,
+    next_watch_id: i64,
+    local_head: i64,
+}
+
+impl SessionState {
+    fn new(watcher: Arc<Watcher>, session_id: u64, local_head: i64) -> Self {
+        Self {
+            watcher,
+            session_id,
+            handles: HashMap::new(),
+            pending_progress: None,
+            next_watch_id: 0,
+            local_head,
+        }
+    }
+
+    fn insert_synced(&mut self, watch_id: i64, synced: Synced) {
+        self.watcher.add_synced(synced.filter.prev_kv);
+        if let Some(prev) = self.handles.insert(watch_id, Handle::Synced(synced)) {
+            self.account_removed(prev);
+        }
+    }
+
+    fn insert_syncing(&mut self, watch_id: i64, syncing: Syncing) {
+        self.watcher.add_syncing(syncing.prev_kv);
+        if let Some(prev) = self.handles.insert(watch_id, Handle::Syncing(syncing)) {
+            self.account_removed(prev);
+        }
+    }
+
+    fn promote_to_synced(&mut self, watch_id: i64, synced: Synced) {
+        self.watcher.promote_to_synced();
+        self.handles.insert(watch_id, Handle::Synced(synced));
+    }
+
+    fn downgrade_to_syncing(
+        &mut self,
         watch_id: i64,
-        revision: i64,
-        matched: Vec<(Arc<Event>, bool)>,
-    },
+        next: i64,
+        sync_tx: &mpsc::Sender<SyncMsg>,
+    ) -> bool {
+        let Some(Handle::Synced(synced)) = self.handles.remove(&watch_id) else {
+            return false;
+        };
+        let prev_kv = synced.filter.prev_kv;
+        let progress_notify = synced.progress_notify;
+        let start = synced.start;
+        let task = tokio::spawn(sync_task(
+            Arc::clone(&self.watcher),
+            self.session_id,
+            watch_id,
+            synced.filter,
+            progress_notify,
+            next,
+            sync_tx.clone(),
+        ));
+        self.watcher.downgrade_to_syncing();
+        self.handles.insert(
+            watch_id,
+            Handle::Syncing(Syncing {
+                task: task.abort_handle(),
+                start,
+                delivered: next - 1,
+                prev_kv,
+                progress_notify,
+            }),
+        );
+        true
+    }
+
+    fn remove_handle(&mut self, watch_id: i64) {
+        if let Some(handle) = self.handles.remove(&watch_id) {
+            self.account_removed(handle);
+        }
+    }
+
+    fn account_removed(&self, handle: Handle) {
+        account_removed(&self.watcher, handle);
+    }
+
+    fn take_ready_progress(&mut self) -> Vec<StreamMsg> {
+        let Some(target) = self.pending_progress else {
+            return Vec::new();
+        };
+        let all_ready = self
+            .handles
+            .values()
+            .all(|h| h.delivered() >= target || h.start() > target.saturating_add(1));
+        if !all_ready {
+            return Vec::new();
+        }
+        self.pending_progress = None;
+        let has_future = self
+            .handles
+            .values()
+            .any(|h| h.start() > target.saturating_add(1));
+        if !has_future {
+            return vec![StreamMsg::Progress {
+                id: -1,
+                revision: target,
+            }];
+        }
+        let mut ids: Vec<i64> = self
+            .handles
+            .iter()
+            .filter_map(|(&id, h)| (h.start() <= target.saturating_add(1)).then_some(id))
+            .collect();
+        ids.sort_unstable();
+        ids.into_iter()
+            .map(|id| StreamMsg::Progress {
+                id,
+                revision: target,
+            })
+            .collect()
+    }
+
+    fn collect_progress(
+        &mut self,
+        last_sweep: &mut Instant,
+        progress_interval: Duration,
+    ) -> Vec<StreamMsg> {
+        let mut msgs = self.take_ready_progress();
+        if last_sweep.elapsed() >= progress_interval {
+            *last_sweep = Instant::now();
+            for (&watch_id, handle) in &self.handles {
+                if handle.progress_notify()
+                    && handle.delivered() >= self.local_head
+                    && handle.delivered().saturating_add(1) >= handle.start()
+                {
+                    msgs.push(StreamMsg::Progress {
+                        id: watch_id,
+                        revision: handle.delivered(),
+                    });
+                }
+            }
+        }
+        msgs
+    }
+}
+
+impl Drop for SessionState {
+    fn drop(&mut self) {
+        for (_, handle) in self.handles.drain() {
+            account_removed(&self.watcher, handle);
+        }
+        self.watcher.detach_session(self.session_id);
+    }
+}
+
+fn account_removed(watcher: &Watcher, handle: Handle) {
+    match handle {
+        Handle::Syncing(syncing) => {
+            syncing.task.abort();
+            watcher.sub_syncing(syncing.prev_kv);
+        }
+        Handle::Synced(synced) => {
+            watcher.sub_synced(synced.filter.prev_kv);
+        }
+    }
 }
 
 pub(super) async fn forward(
@@ -31,69 +187,79 @@ pub(super) async fn forward(
     out_tx: mpsc::Sender<StreamMsg>,
 ) {
     let (sync_tx, mut sync_rx) = mpsc::channel(SYNC_QUEUE);
+    let (mut page_rx, local_head) = watcher.subscribe();
+    let mut state = SessionState::new(Arc::clone(&watcher), session_id, local_head);
     let mut ticks = tokio::time::interval(Duration::from_millis(watcher.config.poll_interval_ms));
     ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let progress_interval = Duration::from_millis(watcher.config.progress_interval_ms);
     let mut last_sweep = Instant::now();
 
     loop {
-        let changed = watcher.changed.notified();
-        tokio::pin!(changed);
-        changed.as_mut().enable();
-        if !flush_cache(
-            &watcher,
-            session_id,
-            &out_tx,
-            &mut last_sweep,
-            progress_interval,
-        )
-        .await
-        {
+        if !flush_progress(&mut state, &out_tx, &mut last_sweep, progress_interval).await {
             return;
         }
         tokio::select! {
             cmd = cmd_rx.recv() => {
                 match cmd {
                     Some(cmd) => {
-                        if !handle_cmd(&watcher, session_id, cmd, &out_tx, &sync_tx).await {
+                        if !handle_cmd(&mut state, cmd, &out_tx, &sync_tx).await {
                             return;
                         }
                     }
                     None => {
-                        let mut inner = watcher.inner.lock().expect("watcher lock poisoned");
-                        close_session(&mut inner, session_id);
+                        state.watcher.close_session(session_id);
                         return;
                     }
                 }
             }
             Some(sync_msg) = sync_rx.recv() => {
-                if !handle_sync(&watcher, session_id, sync_msg, &out_tx).await {
+                if !handle_sync(&mut state, sync_msg, &out_tx).await {
                     return;
                 }
             }
-            _ = changed => {}
+            page = page_rx.recv() => {
+                match page {
+                    Ok(page) => {
+                        if !handle_page(&mut state, &page, &out_tx, &sync_tx).await {
+                            return;
+                        }
+                    }
+                    Err(RecvError::Lagged(_)) => {
+                        handle_lagged(&mut state, &mut page_rx, &sync_tx);
+                    }
+                    Err(RecvError::Closed) => return,
+                }
+            }
             _ = ticks.tick() => {}
         }
     }
 }
 
-async fn send_out(
-    watcher: &Watcher,
-    session_id: u64,
-    out_tx: &mpsc::Sender<StreamMsg>,
-    msg: StreamMsg,
-) -> bool {
+async fn send_out(state: &SessionState, out_tx: &mpsc::Sender<StreamMsg>, msg: StreamMsg) -> bool {
     if out_tx.send(msg).await.is_err() {
-        let mut inner = watcher.inner.lock().expect("watcher lock poisoned");
-        remove_session(&mut inner, session_id);
+        state.watcher.detach_session(state.session_id);
         return false;
     }
     true
 }
 
+async fn flush_progress(
+    state: &mut SessionState,
+    out_tx: &mpsc::Sender<StreamMsg>,
+    last_sweep: &mut Instant,
+    progress_interval: Duration,
+) -> bool {
+    let msgs = state.collect_progress(last_sweep, progress_interval);
+    for msg in msgs {
+        if !send_out(state, out_tx, msg).await {
+            return false;
+        }
+    }
+    true
+}
+
 async fn handle_cmd(
-    watcher: &Arc<Watcher>,
-    session_id: u64,
+    state: &mut SessionState,
     cmd: SessionCmd,
     out_tx: &mpsc::Sender<StreamMsg>,
     sync_tx: &mpsc::Sender<SyncMsg>,
@@ -109,18 +275,10 @@ async fn handle_cmd(
             } else {
                 request.start_revision
             };
-            let watch_id = {
-                let mut inner = watcher.inner.lock().expect("watcher lock poisoned");
-                let Some(entry) = inner.sessions.get_mut(&session_id) else {
-                    return false;
-                };
-                let watch_id = entry.next_watch_id;
-                entry.next_watch_id += 1;
-                watch_id
-            };
+            let watch_id = state.next_watch_id;
+            state.next_watch_id += 1;
             if !send_out(
-                watcher,
-                session_id,
+                state,
                 out_tx,
                 StreamMsg::Created {
                     id: watch_id,
@@ -133,8 +291,7 @@ async fn handle_cmd(
             }
             if start < compact {
                 return send_out(
-                    watcher,
-                    session_id,
+                    state,
                     out_tx,
                     StreamMsg::Canceled {
                         id: watch_id,
@@ -144,81 +301,58 @@ async fn handle_cmd(
                 )
                 .await;
             }
-            let mut inner = watcher.inner.lock().expect("watcher lock poisoned");
-            let Inner {
-                cache, sessions, ..
-            } = &mut *inner;
-            let Some(entry) = sessions.get_mut(&session_id) else {
-                return false;
-            };
-            if start > cache.head {
-                entry.handles.insert(
+            if start > state.local_head {
+                state.insert_synced(
                     watch_id,
-                    Handle::Synced(Synced {
+                    Synced {
                         start,
                         replayed: start - 1,
-                        delivered: cache.head,
-                        cursor: cache.seq,
+                        delivered: state.local_head,
                         filter: request.filter,
                         progress_notify: request.progress_notify,
-                    }),
+                    },
                 );
             } else {
+                let prev_kv = request.filter.prev_kv;
                 let progress_notify = request.progress_notify;
                 let task = tokio::spawn(sync_task(
-                    Arc::clone(watcher),
-                    session_id,
+                    Arc::clone(&state.watcher),
+                    state.session_id,
                     watch_id,
                     request.filter,
                     progress_notify,
                     start,
                     sync_tx.clone(),
                 ));
-                entry.handles.insert(
+                state.insert_syncing(
                     watch_id,
-                    Handle::Syncing(Syncing {
+                    Syncing {
                         task: task.abort_handle(),
                         start,
                         delivered: start - 1,
+                        prev_kv,
                         progress_notify,
-                    }),
+                    },
                 );
             }
             true
         }
         SessionCmd::Cancel { watch_id } => {
-            let revision = {
-                let mut inner = watcher.inner.lock().expect("watcher lock poisoned");
-                let Inner {
-                    cache, sessions, ..
-                } = &mut *inner;
-                let Some(entry) = sessions.get_mut(&session_id) else {
-                    return false;
-                };
-                if let Some(Handle::Syncing(syncing)) = entry.handles.remove(&watch_id) {
-                    syncing.task.abort();
-                }
-                cache.head
-            };
+            state.remove_handle(watch_id);
             send_out(
-                watcher,
-                session_id,
+                state,
                 out_tx,
                 StreamMsg::Canceled {
                     id: watch_id,
-                    revision,
+                    revision: state.local_head,
                     compact_revision: 0,
                 },
             )
             .await
         }
         SessionCmd::Progress { target } => {
-            let mut inner = watcher.inner.lock().expect("watcher lock poisoned");
-            let Some(entry) = inner.sessions.get_mut(&session_id) else {
-                return false;
-            };
-            entry.pending_progress = Some(
-                entry
+            state.pending_progress = Some(
+                state
                     .pending_progress
                     .map_or(target, |prev| prev.max(target)),
             );
@@ -228,8 +362,7 @@ async fn handle_cmd(
 }
 
 async fn handle_sync(
-    watcher: &Watcher,
-    session_id: u64,
+    state: &mut SessionState,
     sync_msg: SyncMsg,
     out_tx: &mpsc::Sender<StreamMsg>,
 ) -> bool {
@@ -239,20 +372,13 @@ async fn handle_sync(
             revision,
             events,
         } => {
-            {
-                let inner = watcher.inner.lock().expect("watcher lock poisoned");
-                let Some(entry) = inner.sessions.get(&session_id) else {
-                    return false;
-                };
-                if !matches!(entry.handles.get(&watch_id), Some(Handle::Syncing(_))) {
-                    return true;
-                }
+            if !matches!(state.handles.get(&watch_id), Some(Handle::Syncing(_))) {
+                return true;
             }
             if !events.is_empty() {
                 let event_count = events.len();
                 if !send_out(
-                    watcher,
-                    session_id,
+                    state,
                     out_tx,
                     StreamMsg::Event {
                         id: watch_id,
@@ -266,11 +392,7 @@ async fn handle_sync(
                 }
                 record_watch_events_sent(event_count);
             }
-            let mut inner = watcher.inner.lock().expect("watcher lock poisoned");
-            let Some(entry) = inner.sessions.get_mut(&session_id) else {
-                return false;
-            };
-            if let Some(Handle::Syncing(syncing)) = entry.handles.get_mut(&watch_id) {
+            if let Some(Handle::Syncing(syncing)) = state.handles.get_mut(&watch_id) {
                 syncing.delivered = revision;
             }
             true
@@ -280,19 +402,12 @@ async fn handle_sync(
             revision,
             compact_revision,
         } => {
-            {
-                let mut inner = watcher.inner.lock().expect("watcher lock poisoned");
-                let Some(entry) = inner.sessions.get_mut(&session_id) else {
-                    return false;
-                };
-                if !matches!(entry.handles.get(&watch_id), Some(Handle::Syncing(_))) {
-                    return true;
-                }
-                entry.handles.remove(&watch_id);
+            if !matches!(state.handles.get(&watch_id), Some(Handle::Syncing(_))) {
+                return true;
             }
+            state.remove_handle(watch_id);
             send_out(
-                watcher,
-                session_id,
+                state,
                 out_tx,
                 StreamMsg::Canceled {
                     id: watch_id,
@@ -309,204 +424,149 @@ async fn handle_sync(
             progress_notify,
             reply,
         } => {
-            let mut inner = watcher.inner.lock().expect("watcher lock poisoned");
-            let Inner {
-                cache, sessions, ..
-            } = &mut *inner;
-            let Some(entry) = sessions.get_mut(&session_id) else {
-                let _ = reply.send(true);
-                return false;
-            };
-            let Some(Handle::Syncing(syncing)) = entry.handles.get(&watch_id) else {
-                let _ = reply.send(true);
+            let Some(Handle::Syncing(syncing)) = state.handles.get(&watch_id) else {
+                let _ = reply.send(None);
                 return true;
             };
-            if next <= cache.head {
-                let _ = reply.send(false);
+            if next <= state.local_head {
+                let _ = reply.send(Some(state.local_head));
                 return true;
             }
             let start = syncing.start;
-            entry.handles.insert(
+            state.promote_to_synced(
                 watch_id,
-                Handle::Synced(Synced {
+                Synced {
                     start,
                     replayed: next - 1,
                     delivered: next - 1,
-                    cursor: cache.seq,
                     filter,
                     progress_notify,
-                }),
+                },
             );
-            let _ = reply.send(true);
+            let _ = reply.send(None);
             true
         }
     }
 }
 
-async fn flush_cache(
-    watcher: &Watcher,
-    session_id: u64,
+async fn handle_page(
+    state: &mut SessionState,
+    page: &WatchPage,
     out_tx: &mpsc::Sender<StreamMsg>,
-    last_sweep: &mut Instant,
-    progress_interval: Duration,
+    sync_tx: &mpsc::Sender<SyncMsg>,
 ) -> bool {
-    let (mut batch, advanced, scan_head, immediate_progress) = {
-        let mut inner = watcher.inner.lock().expect("watcher lock poisoned");
-        let Inner {
-            cache, sessions, ..
-        } = &mut *inner;
-        let Some(entry) = sessions.get_mut(&session_id) else {
-            return false;
-        };
+    state.local_head = state.local_head.max(page.revision);
+    let mut outbound = Vec::new();
+    let mut compacted = Vec::new();
+    let mut downgrades = Vec::new();
+    let mut advanced = Vec::new();
 
-        let frontier = cache.frontier();
-        let scan_head = cache.head;
-        let mut batch = Vec::new();
-        let mut doomed = Vec::new();
-        let mut advanced = Vec::new();
-        for (&watch_id, handle) in &mut entry.handles {
-            let Handle::Synced(synced) = handle else {
+    for (&watch_id, handle) in &state.handles {
+        let Handle::Synced(synced) = handle else {
+            continue;
+        };
+        let next = synced.delivered.saturating_add(1).max(synced.start);
+        if next < page.compact_revision {
+            compacted.push(watch_id);
+            continue;
+        }
+        if synced.filter.prev_kv && !page.has_prev_kv {
+            let has_match = page
+                .events
+                .iter()
+                .any(|event| synced.filter.matches(event, synced.replayed + 1));
+            if has_match {
+                downgrades.push((watch_id, next));
                 continue;
-            };
-            if synced.start < cache.skipped && synced.delivered + 1 < cache.skipped {
-                batch.push(ForwardItem::Msg(StreamMsg::Canceled {
-                    id: watch_id,
-                    revision: scan_head,
-                    compact_revision: cache.skipped,
-                }));
-                doomed.push(watch_id);
-                continue;
-            }
-            if synced.cursor < frontier {
-                batch.push(ForwardItem::Msg(StreamMsg::Canceled {
-                    id: watch_id,
-                    revision: scan_head,
-                    compact_revision: cache.compacted(),
-                }));
-                doomed.push(watch_id);
-                continue;
-            }
-            let mut matched = Vec::new();
-            while synced.cursor < cache.seq {
-                let entry_ref = &cache.entries[(synced.cursor - frontier) as usize];
-                synced.cursor += 1;
-                if synced.filter.matches(&entry_ref.event, synced.replayed + 1) {
-                    matched.push((Arc::clone(&entry_ref.event), !synced.filter.prev_kv));
-                }
-            }
-            if !matched.is_empty() {
-                batch.push(ForwardItem::Events {
-                    watch_id,
-                    revision: scan_head,
-                    matched,
-                });
             }
             advanced.push(watch_id);
+            continue;
         }
-        for watch_id in doomed {
-            entry.handles.remove(&watch_id);
+        let matched: Vec<_> = page
+            .events
+            .iter()
+            .filter(|event| synced.filter.matches(event, synced.replayed + 1))
+            .map(|event| synced.filter.project(event))
+            .collect();
+        if !matched.is_empty() {
+            outbound.push((watch_id, matched));
         }
-        let immediate_progress = if batch.is_empty() {
-            for watch_id in &advanced {
-                if let Some(Handle::Synced(synced)) = entry.handles.get_mut(watch_id) {
-                    synced.delivered = scan_head;
-                }
-            }
-            Some(collect_progress(
-                entry,
-                scan_head,
-                last_sweep,
-                progress_interval,
-            ))
-        } else {
-            None
-        };
-        (batch, advanced, scan_head, immediate_progress)
-    };
-
-    if let Some(progress) = immediate_progress {
-        for msg in progress {
-            if !send_out(watcher, session_id, out_tx, msg).await {
-                return false;
-            }
-        }
-        return true;
+        advanced.push(watch_id);
     }
 
-    for item in batch.drain(..) {
-        let (sent_events, msg) = match item {
-            ForwardItem::Msg(msg) => (0, msg),
-            ForwardItem::Events {
-                watch_id,
-                revision,
-                matched,
-            } => (
-                matched.len(),
-                StreamMsg::Event {
-                    id: watch_id,
-                    revision,
-                    events: matched
-                        .into_iter()
-                        .map(|(event, strip)| {
-                            let mut event = (*event).clone();
-                            if strip {
-                                event.prev_kv = None;
-                            }
-                            event
-                        })
-                        .collect(),
-                },
-            ),
-        };
-        if !send_out(watcher, session_id, out_tx, msg).await {
+    for watch_id in compacted {
+        state.remove_handle(watch_id);
+        if !send_out(
+            state,
+            out_tx,
+            StreamMsg::Canceled {
+                id: watch_id,
+                revision: page.revision,
+                compact_revision: page.compact_revision,
+            },
+        )
+        .await
+        {
             return false;
         }
-        record_watch_events_sent(sent_events);
     }
 
-    let progress = {
-        let mut inner = watcher.inner.lock().expect("watcher lock poisoned");
-        let Inner {
-            cache, sessions, ..
-        } = &mut *inner;
-        let Some(entry) = sessions.get_mut(&session_id) else {
+    for (watch_id, next) in downgrades {
+        state.downgrade_to_syncing(watch_id, next, sync_tx);
+    }
+
+    for (watch_id, events) in outbound {
+        let count = events.len();
+        if !send_out(
+            state,
+            out_tx,
+            StreamMsg::Event {
+                id: watch_id,
+                revision: page.revision,
+                events,
+            },
+        )
+        .await
+        {
             return false;
-        };
-        for watch_id in advanced {
-            if let Some(Handle::Synced(synced)) = entry.handles.get_mut(&watch_id) {
-                synced.delivered = scan_head;
-            }
         }
-        collect_progress(entry, cache.head, last_sweep, progress_interval)
-    };
-    for msg in progress {
-        if !send_out(watcher, session_id, out_tx, msg).await {
-            return false;
+        record_watch_events_sent(count);
+    }
+
+    for watch_id in advanced {
+        if let Some(Handle::Synced(synced)) = state.handles.get_mut(&watch_id) {
+            synced.delivered = synced.delivered.max(page.revision);
         }
     }
     true
 }
 
-fn collect_progress(
-    entry: &mut SessionEntry,
-    cache_head: i64,
-    last_sweep: &mut Instant,
-    progress_interval: Duration,
-) -> Vec<StreamMsg> {
-    let mut msgs = take_ready_progress(entry);
-    if last_sweep.elapsed() >= progress_interval {
-        *last_sweep = Instant::now();
-        for (&watch_id, handle) in &entry.handles {
-            if handle.progress_notify()
-                && handle.delivered() >= cache_head
-                && handle.delivered().saturating_add(1) >= handle.start()
-            {
-                msgs.push(StreamMsg::Progress {
-                    id: watch_id,
-                    revision: handle.delivered(),
-                });
-            }
+fn handle_lagged(
+    state: &mut SessionState,
+    page_rx: &mut broadcast::Receiver<Arc<WatchPage>>,
+    sync_tx: &mpsc::Sender<SyncMsg>,
+) {
+    let (new_rx, new_head) = state.watcher.subscribe();
+    *page_rx = new_rx;
+    state.local_head = state.local_head.max(new_head);
+
+    let mut downgrades = Vec::new();
+    for (&watch_id, handle) in &mut state.handles {
+        let Handle::Synced(synced) = handle else {
+            continue;
+        };
+        let next = synced.delivered.saturating_add(1).max(synced.start);
+        if next <= state.local_head {
+            downgrades.push((watch_id, next));
+        } else {
+            synced.delivered = synced.delivered.max(state.local_head);
         }
     }
-    msgs
+    let mut count = 0;
+    for (watch_id, next) in downgrades {
+        if state.downgrade_to_syncing(watch_id, next, sync_tx) {
+            count += 1;
+        }
+    }
+    record_watch_lagged_resync(count);
 }

@@ -25,7 +25,7 @@ fn test_config_load() {
     assert_eq!(cfg.lease.revoke_batch, 256);
     assert_eq!(cfg.lease.reconcile_interval_ms, 60_000);
     assert_eq!(cfg.receipt.gc_interval_ms, 500);
-    assert_eq!(cfg.watch.cache_bytes, 1 << 30);
+    assert_eq!(cfg.watch.broadcast_capacity, 64);
     assert_eq!(cfg.watch.page_bytes, 1024 * 1024);
     assert_eq!(cfg.watch.bucket_page, 16);
     assert_eq!(cfg.watch.poll_interval_ms, 100);
@@ -44,7 +44,7 @@ fn test_config_load() {
          [compactor]\ninterval_ms = 60000\n\
          [lease]\nrevoke_batch = 500\nreconcile_interval_ms = 30000\n\
          [receipt]\ngc_interval_ms = 1000\n\
-         [watch]\ncache_bytes = 67108864\npage_bytes = 262144\nbucket_page = 32\npoll_interval_ms = 50\nprogress_interval_ms = 5000\nevent_queue = 512\noutput_queue = 2048\n\
+         [watch]\nbroadcast_capacity = 128\npage_bytes = 262144\nbucket_page = 32\npoll_interval_ms = 50\nprogress_interval_ms = 5000\nevent_queue = 512\noutput_queue = 2048\n\
          [server]\nloss_drain_timeout_ms = 500\ngraceful_drain_timeout_ms = 10000",
     )
     .unwrap();
@@ -61,7 +61,7 @@ fn test_config_load() {
     assert_eq!(custom.lease.revoke_batch, 500);
     assert_eq!(custom.lease.reconcile_interval_ms, 30_000);
     assert_eq!(custom.receipt.gc_interval_ms, 1000);
-    assert_eq!(custom.watch.cache_bytes, 67_108_864);
+    assert_eq!(custom.watch.broadcast_capacity, 128);
     assert_eq!(custom.watch.page_bytes, 262_144);
     assert_eq!(custom.watch.bucket_page, 32);
     assert_eq!(custom.watch.poll_interval_ms, 50);
@@ -120,7 +120,7 @@ fn test_unknown_key() {
     assert!(
         Config::load(&config(
             "cluster_id = 42",
-            "[watch]\ncache_bytes = 1024\nextra = 1"
+            "[watch]\nbroadcast_capacity = 64\nextra = 1"
         ))
         .is_err()
     );
@@ -158,7 +158,7 @@ fn test_invalid_values() {
         "[lease]\nrevoke_batch = 0",
         "[lease]\nreconcile_interval_ms = 0",
         "[receipt]\ngc_interval_ms = 0",
-        "[watch]\ncache_bytes = 0",
+        "[watch]\nbroadcast_capacity = 0",
         "[watch]\npage_bytes = 0",
         "[watch]\nbucket_page = 0",
         "[watch]\npoll_interval_ms = 0",

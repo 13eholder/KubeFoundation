@@ -211,21 +211,21 @@ impl Backend {
         let self_fence = Duration::from_millis(config.election.self_fence_ms);
         let remaining = leadership.remaining_or_lost(self_fence)?;
 
-        let mvcc = Arc::new(Mvcc::open_leader(
-            cluster.clone(),
-            Arc::clone(&leadership.fence),
-            config.mvcc,
-        ));
         let (stop, receiver) = watch::channel(false);
-        let (lessor, watcher) = match tokio::time::timeout(remaining, async {
-            futures::try_join!(
+        let (mvcc, lessor, watcher) = match tokio::time::timeout(remaining, async {
+            let mvcc = Arc::new(
+                Mvcc::open_leader(cluster.clone(), Arc::clone(&leadership.fence), config.mvcc)
+                    .await?,
+            );
+            let (lessor, watcher) = futures::try_join!(
                 Lessor::recover(Arc::clone(&mvcc), config.lease),
                 Watcher::new(Arc::clone(&mvcc), receiver.clone(), config.watch),
-            )
+            )?;
+            Ok::<_, Error>((mvcc, lessor, Arc::new(watcher)))
         })
         .await
         {
-            Ok(Ok((lessor, watcher))) => (lessor, Arc::new(watcher)),
+            Ok(Ok((mvcc, lessor, watcher))) => (mvcc, lessor, watcher),
             Ok(Err(err)) => return Err(err),
             Err(_) => {
                 leadership.fence.mark_lost();

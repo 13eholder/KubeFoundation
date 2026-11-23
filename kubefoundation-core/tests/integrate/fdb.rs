@@ -97,11 +97,12 @@ async fn bootstrap_store(db: Fdb, cluster_id: u64) -> Result<Mvcc, Error> {
     )
     .await?
     .ok_or_else(|| Error::Internal("election canceled during bootstrap".into()))?;
-    Ok(Mvcc::open_leader(
+    Mvcc::open_leader(
         cluster,
         Arc::clone(&leadership.fence),
         MvccConfig::default(),
-    ))
+    )
+    .await
 }
 
 async fn step_down_store(store: &Mvcc) -> Result<(), Error> {
@@ -2384,12 +2385,13 @@ async fn test_physical_compact() {
         Error::Compacted
     ));
 
-    let head = store.change_head().await.unwrap().0;
+    let head = store.current_revision().await.unwrap();
     let watch = store
         .change_page(
             r_b2,
             head,
             None,
+            true,
             WatchPageLimit {
                 page_bytes: WatchConfig::default().page_bytes,
                 bucket_page: WatchConfig::default().bucket_page,
@@ -2424,8 +2426,9 @@ async fn test_physical_compact() {
     let watch_del = store
         .change_page(
             r_bd2,
-            store.change_head().await.unwrap().0,
+            store.current_revision().await.unwrap(),
             None,
+            true,
             WatchPageLimit {
                 page_bytes: WatchConfig::default().page_bytes,
                 bucket_page: WatchConfig::default().bucket_page,
@@ -2846,7 +2849,9 @@ async fn test_election_step_down() {
         ClusterDb::new(db.clone(), cluster_id, base),
         Arc::clone(&first.fence),
         MvccConfig::default(),
-    );
+    )
+    .await
+    .unwrap();
     assert_eq!(store.fence.epoch(), 1);
     step_down_store(&store).await.unwrap();
 
@@ -3024,7 +3029,9 @@ async fn test_leader_fencing() {
         ClusterDb::new(db.clone(), cluster_id, base),
         Arc::clone(&first.fence),
         MvccConfig::default(),
-    );
+    )
+    .await
+    .unwrap();
     let written = old_store
         .cas_txn(put_txn(b"/registry/pods/fence-keep", b"v1", 0))
         .await
@@ -3065,7 +3072,9 @@ async fn test_leader_fencing() {
         ClusterDb::new(db.clone(), cluster_id, base),
         Arc::clone(&second.fence),
         MvccConfig::default(),
-    );
+    )
+    .await
+    .unwrap();
 
     let lost = tokio::time::timeout(Duration::from_secs(2), backend.wait())
         .await
@@ -3283,10 +3292,177 @@ async fn test_pagination_cache() {
     assert_eq!(tail_res.kvs.len(), 100);
     assert!(!tail_res.more);
 
-    let compact_target = store.change_head().await.unwrap().0;
+    let compact_target = store.current_revision().await.unwrap();
     store.compact(compact_target).await.unwrap();
     let err = store.range(tail).await.unwrap_err();
     assert!(matches!(err, Error::Compacted));
+}
+
+#[tokio::test]
+async fn test_compact_revision_cache() {
+    let cluster_id = random_cluster();
+    let store = shared_store(cluster_id).await;
+    assert_eq!(store.cached_compact_revision(), 0);
+
+    let r1 = store
+        .cas_txn(put_txn(b"/registry/pods/compact-cache", b"v1", 0))
+        .await
+        .unwrap()
+        .revision;
+    let r2 = store
+        .cas_txn(put_txn(b"/registry/pods/compact-cache", b"v2", r1))
+        .await
+        .unwrap()
+        .revision;
+    store.compact(r1).await.unwrap();
+    assert_eq!(store.cached_compact_revision(), r1);
+
+    let tx = store.cluster.db.tx(TxOp::Compact).unwrap();
+    tx.set(
+        &store.cluster.layout.pack_meta_key(Meta::CompactRevision),
+        &crate::layout::encode_i64(r2),
+    );
+    tx.commit().await.unwrap();
+
+    assert_eq!(store.cached_compact_revision(), r1);
+    assert_eq!(store.compact_revision().await.unwrap(), r2);
+    assert_eq!(store.cached_compact_revision(), r2);
+
+    step_down_store(&store).await.unwrap();
+    let reopened = shared_store(cluster_id).await;
+    assert_eq!(reopened.cached_compact_revision(), r2);
+}
+
+#[tokio::test]
+async fn test_stale_leader_historical_read_after_reclaim() {
+    let cluster_id = random_cluster();
+    let db = fdb();
+    let layout = Layout::new(cluster_id);
+    let cfg = ElectionConfig::default();
+    let base = cluster_meta::ensure_cluster_meta(&db, &layout)
+        .await
+        .unwrap();
+    let (_stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    let first = election::campaign_until_leader(&db, &layout, cfg, stop_rx)
+        .await
+        .unwrap()
+        .unwrap();
+    let old_range_store = Mvcc::open_leader(
+        ClusterDb::new(db.clone(), cluster_id, base),
+        Arc::clone(&first.fence),
+        MvccConfig::default(),
+    )
+    .await
+    .unwrap();
+    let old_watch_store = Mvcc::open_leader(
+        ClusterDb::new(db.clone(), cluster_id, base),
+        Arc::clone(&first.fence),
+        MvccConfig::default(),
+    )
+    .await
+    .unwrap();
+
+    let key = b"/registry/pods/stale-historical";
+    let r1 = old_range_store
+        .cas_txn(put_txn(key, b"v1", 0))
+        .await
+        .unwrap()
+        .revision;
+    let r2 = old_range_store
+        .cas_txn(put_txn(key, b"v2", r1))
+        .await
+        .unwrap()
+        .revision;
+
+    let second = election::try_campaign(&db, &layout, cfg, [7; 16], 1, 1)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(second.fence.epoch(), 2);
+    let new_store = Mvcc::open_leader(
+        ClusterDb::new(db, cluster_id, base),
+        Arc::clone(&second.fence),
+        MvccConfig::default(),
+    )
+    .await
+    .unwrap();
+
+    let r3 = new_store
+        .cas_txn(put_txn(key, b"v3", r2))
+        .await
+        .unwrap()
+        .revision;
+    new_store.compact(r3).await.unwrap();
+    for bucket in 0..new_store.change_buckets() as i64 {
+        let mut cursor = None;
+        while let Some(next) = new_store
+            .reclaim_step(bucket, cursor.as_deref(), r3)
+            .await
+            .unwrap()
+        {
+            cursor = Some(next);
+        }
+    }
+    assert!(!value_version_exists(&new_store, key, r1).await);
+    assert_eq!(old_range_store.cached_compact_revision(), 0);
+    assert_eq!(old_watch_store.cached_compact_revision(), 0);
+    assert!(!old_range_store.fence.is_lost());
+    assert!(!old_watch_store.fence.is_lost());
+
+    let range_err = old_range_store
+        .range(RangeQuery {
+            revision: r1,
+            ..point_query(key)
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(range_err, Error::Compacted));
+    assert_eq!(old_range_store.cached_compact_revision(), r3);
+
+    assert_eq!(old_watch_store.cached_compact_revision(), 0);
+    let page = old_watch_store
+        .change_page(
+            r1,
+            r3,
+            None,
+            true,
+            WatchPageLimit {
+                page_bytes: WatchConfig::default().page_bytes,
+                bucket_page: WatchConfig::default().bucket_page,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(page.compact_revision, r3);
+    assert_eq!(page.revision, r3 - 1);
+    assert!(page.events.is_empty());
+    assert_eq!(old_watch_store.cached_compact_revision(), r3);
+
+    let live_tx = new_store.cluster.db.tx(TxOp::Range).unwrap();
+    let first_rv = live_tx.get_read_version().await.unwrap();
+    let first_rev = new_store.cluster.codec.max_revision(first_rv);
+    let r4 = new_store
+        .cas_txn(put_txn(key, b"v4", r3))
+        .await
+        .unwrap()
+        .revision;
+    assert!(r4 > first_rev);
+    new_store.compact(r4).await.unwrap();
+    let (begin, end) = new_store.cluster.layout.latest_range(key, None);
+    let current_page = new_store
+        .read_page(
+            &live_tx,
+            &point_query(key),
+            (&begin, &end),
+            None,
+            i64::MAX,
+            false,
+        )
+        .await
+        .unwrap();
+    assert_eq!(current_page.read_revision, first_rev);
+    assert_eq!(current_page.values.len(), 1);
+    assert_eq!(current_page.values[0].value.as_ref(), b"v3");
 }
 
 pub(super) async fn write_multi_put(store: &Mvcc, entries: &[(&[u8], &[u8])]) -> i64 {
@@ -3367,7 +3543,7 @@ async fn test_change_page_revision_alignment() {
         .unwrap()
         .revision;
 
-    let head = store.change_head().await.unwrap().0;
+    let head = store.current_revision().await.unwrap();
     let mut seen = Vec::new();
     let mut next = r1;
     while next <= head {
@@ -3376,6 +3552,7 @@ async fn test_change_page_revision_alignment() {
                 next,
                 head,
                 None,
+                true,
                 WatchPageLimit {
                     page_bytes: usize::MAX,
                     bucket_page: 2,
@@ -3412,6 +3589,7 @@ async fn test_change_page_revision_alignment() {
             r_multi,
             head,
             None,
+            true,
             WatchPageLimit {
                 page_bytes: 1,
                 bucket_page: 64,
@@ -3428,6 +3606,7 @@ async fn test_change_page_revision_alignment() {
             capped.revision + 1,
             head,
             None,
+            true,
             WatchPageLimit {
                 page_bytes: 1,
                 bucket_page: 64,
@@ -3437,6 +3616,63 @@ async fn test_change_page_revision_alignment() {
         .unwrap();
     assert_eq!(rest.events.len(), 1);
     assert_eq!(rest.events[0].kv.mod_revision, r_late);
+
+    let wide_keys: Vec<Vec<u8>> = (0..35)
+        .map(|i| format!("/registry/pods/wide-{i:03}").into_bytes())
+        .collect();
+    let wide_entries: Vec<(&[u8], &[u8])> = wide_keys
+        .iter()
+        .map(|k| (k.as_slice(), b"wide-val".as_slice()))
+        .collect();
+    let r_wide = write_multi_put(&store, &wide_entries).await;
+    let r_after_wide = store
+        .cas_txn(put_txn(b"/registry/pods/after-wide", b"tail", 0))
+        .await
+        .unwrap()
+        .revision;
+    let wide_head = store.current_revision().await.unwrap();
+    let wide_capped = store
+        .change_page(
+            r_wide,
+            wide_head,
+            None,
+            true,
+            WatchPageLimit {
+                page_bytes: 1,
+                bucket_page: 64,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(wide_capped.revision, r_wide);
+    assert_eq!(wide_capped.events.len(), 35);
+    let actual_wide_keys: Vec<&[u8]> = wide_capped
+        .events
+        .iter()
+        .map(|e| e.kv.key.as_ref())
+        .collect();
+    let expected_wide_keys: Vec<&[u8]> = wide_keys.iter().map(Vec::as_slice).collect();
+    assert_eq!(actual_wide_keys, expected_wide_keys);
+
+    let wide_next = store
+        .change_page(
+            wide_capped.revision + 1,
+            wide_head,
+            None,
+            true,
+            WatchPageLimit {
+                page_bytes: 1,
+                bucket_page: 64,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(wide_next.events.len(), 1);
+    assert_eq!(wide_next.events[0].kv.mod_revision, r_after_wide);
+    assert_eq!(
+        wide_next.events[0].kv.key.as_ref(),
+        b"/registry/pods/after-wide"
+    );
 }
 
 #[tokio::test]
@@ -3457,7 +3693,9 @@ async fn test_reclaim_step_mid_commit() {
     .await
     .unwrap()
     .unwrap();
-    let store = Mvcc::open_leader(cluster, leadership.fence, cfg);
+    let store = Mvcc::open_leader(cluster, leadership.fence, cfg)
+        .await
+        .unwrap();
 
     let keys = keys_in_bucket("/registry/pods/reclaim-same-", 0, 5);
     let entries: Vec<(&[u8], &[u8])> = keys

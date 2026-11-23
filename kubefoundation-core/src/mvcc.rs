@@ -9,6 +9,7 @@ mod status;
 mod value;
 mod write;
 
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 
 pub(crate) use change::{WatchPage, WatchPageLimit};
@@ -24,30 +25,48 @@ use crate::config::MvccConfig;
 use crate::election::LeaderFence;
 use crate::fdb::Tx;
 use crate::layout::{Layout, Meta, decode_i64};
+use crate::metrics::TxOp;
 
 pub(crate) struct Mvcc {
     fence: Arc<LeaderFence>,
     cluster: ClusterDb,
     config: MvccConfig,
     committed: watch::Sender<i64>,
+    compact_rev: AtomicI64,
     receipt_seq: SeqTracker,
     page_counts: Mutex<PageCountCache>,
 }
 
 impl Mvcc {
-    pub(crate) fn open_leader(
+    pub(crate) async fn open_leader(
         cluster: ClusterDb,
         fence: Arc<LeaderFence>,
         config: MvccConfig,
-    ) -> Self {
-        Self {
+    ) -> Result<Self, Error> {
+        let compact = cluster
+            .db
+            .read(TxOp::Compact, |tx| {
+                let layout = &cluster.layout;
+                async move { read_meta(&tx, layout, Meta::CompactRevision, true).await }
+            })
+            .await?;
+        Ok(Self {
             fence,
             cluster,
             config,
             committed: watch::channel(0).0,
+            compact_rev: AtomicI64::new(compact),
             receipt_seq: SeqTracker::new(),
             page_counts: Mutex::new(PageCountCache::new()),
-        }
+        })
+    }
+
+    pub(crate) fn cached_compact_revision(&self) -> i64 {
+        self.compact_rev.load(Ordering::Acquire)
+    }
+
+    pub(super) fn advance_compact_revision(&self, revision: i64) {
+        self.compact_rev.fetch_max(revision, Ordering::AcqRel);
     }
 
     pub(crate) fn status_handle(&self) -> StorageStatus {

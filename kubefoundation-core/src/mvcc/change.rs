@@ -1,7 +1,6 @@
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use futures::{StreamExt, TryStreamExt, stream};
 
-use super::value::read_kv;
 use super::{Mvcc, read_meta};
 use crate::Error;
 use crate::command::{Event, EventType, KeyFilter, KeyValue, event_bytes};
@@ -10,6 +9,8 @@ use crate::layout::{CHANGE_BUCKETS, ChangeRecord, Meta, OP_PUT, ValueHeader, cha
 use crate::metrics::TxOp;
 use crate::rev::CommitVersion;
 use crate::util::continue_key;
+
+const WATCH_EVENT_CONCURRENCY: usize = 32;
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct WatchPageLimit {
@@ -22,20 +23,18 @@ pub(crate) struct WatchPage {
     pub(crate) events: Vec<Event>,
     pub(crate) revision: i64,
     pub(crate) compact_revision: i64,
+    pub(crate) has_prev_kv: bool,
 }
 
 impl Mvcc {
-    pub(crate) async fn change_head(&self) -> Result<(i64, i64), Error> {
+    pub(crate) async fn current_revision(&self) -> Result<i64, Error> {
         self.cluster
             .db
             .read(TxOp::WatchHead, |tx| async move {
-                let current = self
+                Ok(self
                     .cluster
                     .codec
-                    .max_revision(tx.get_read_version().await?);
-                let compact =
-                    read_meta(&tx, &self.cluster.layout, Meta::CompactRevision, true).await?;
-                Ok((current, compact))
+                    .max_revision(tx.get_read_version().await?))
             })
             .await
     }
@@ -45,12 +44,13 @@ impl Mvcc {
         start: i64,
         target: i64,
         filter: Option<&KeyFilter>,
+        need_prev_kv: bool,
         limit: WatchPageLimit,
     ) -> Result<WatchPage, Error> {
         self.cluster
             .db
             .read(TxOp::WatchPage, |tx| async move {
-                self.read_watch_page(&tx, start, target, filter, limit)
+                self.read_watch_page(&tx, start, target, filter, need_prev_kv, limit)
                     .await
             })
             .await
@@ -62,62 +62,113 @@ impl Mvcc {
         start: i64,
         target: i64,
         filter: Option<&KeyFilter>,
+        need_prev_kv: bool,
         limit: WatchPageLimit,
     ) -> Result<WatchPage, Error> {
+        let cached_compact = self.cached_compact_revision();
+        if start < cached_compact {
+            return Ok(WatchPage {
+                events: Vec::new(),
+                revision: cached_compact - 1,
+                compact_revision: cached_compact,
+                has_prev_kv: need_prev_kv,
+            });
+        }
         let current = self
             .cluster
             .codec
             .max_revision(tx.get_read_version().await?);
-        let compact = read_meta(tx, &self.cluster.layout, Meta::CompactRevision, true).await?;
         let target = target.min(current);
         let mut page = WatchPage {
             events: Vec::new(),
             revision: target,
-            compact_revision: compact,
+            compact_revision: cached_compact,
+            has_prev_kv: need_prev_kv,
         };
-        if start < compact {
-            page.revision = compact - 1;
-            return Ok(page);
-        }
         if start > target {
             return Ok(page);
         }
         let point = filter.and_then(KeyFilter::point_key).map(change_bucket);
         let buckets = point.map_or(0..CHANGE_BUCKETS as i64, |bucket| bucket..bucket + 1);
 
-        let scans = stream::iter(buckets)
-            .map(|bucket| self.read_bucket_page(tx, bucket, start, target, limit.bucket_page))
-            .buffered(CHANGE_BUCKETS as usize);
+        let (compact, bucket_results) = futures::try_join!(
+            read_meta(tx, &self.cluster.layout, Meta::CompactRevision, true),
+            async {
+                stream::iter(buckets)
+                    .map(|bucket| {
+                        self.read_bucket_page(tx, bucket, start, target, limit.bucket_page)
+                    })
+                    .buffered(CHANGE_BUCKETS as usize)
+                    .try_collect::<Vec<_>>()
+                    .await
+            },
+        )?;
+        self.advance_compact_revision(compact);
+        page.compact_revision = compact;
+        if start < compact {
+            page.revision = compact - 1;
+            return Ok(page);
+        }
 
-        let mut scans = std::pin::pin!(scans);
         let mut changes = Vec::new();
-        while let Some((rows, frontier)) = scans.try_next().await? {
+        for (rows, frontier) in bucket_results {
             page.revision = page.revision.min(frontier);
             changes.extend(rows);
         }
         changes.sort_unstable_by_key(|(commit, seq, _)| (*commit, *seq));
 
+        let matched: Vec<(CommitVersion, ChangeRecord)> = changes
+            .into_iter()
+            .take_while(|(commit, _, _)| self.cluster.codec.to_revision(*commit) <= page.revision)
+            .filter(|(_, _, change)| filter.is_none_or(|f| f.matches(&change.key)))
+            .map(|(commit, _, change)| (commit, change))
+            .collect();
+
+        let mut idx = 0;
         let mut bytes = 0;
         let mut cutoff_rev = None;
-        for (commit, _, change) in changes {
-            let revision = self.cluster.codec.to_revision(commit);
-            if revision > page.revision {
+        while idx < matched.len() {
+            let batch_end = if let Some(cutoff) = cutoff_rev {
+                let mut end = idx;
+                while end < matched.len()
+                    && end - idx < WATCH_EVENT_CONCURRENCY
+                    && self.cluster.codec.to_revision(matched[end].0) == cutoff
+                {
+                    end += 1;
+                }
+                if end == idx {
+                    break;
+                }
+                end
+            } else {
+                (idx + WATCH_EVENT_CONCURRENCY).min(matched.len())
+            };
+            let batch = stream::iter(idx..batch_end)
+                .map(|i| {
+                    let (commit, change) = &matched[i];
+                    self.read_watch_event(tx, *commit, change, need_prev_kv)
+                })
+                .buffered(WATCH_EVENT_CONCURRENCY)
+                .try_collect::<Vec<_>>()
+                .await?;
+            idx = batch_end;
+            let mut stop = false;
+            for event in batch {
+                let revision = event.kv.mod_revision;
+                if let Some(cutoff) = cutoff_rev
+                    && revision > cutoff
+                {
+                    stop = true;
+                    break;
+                }
+                bytes += event_bytes(&event);
+                page.events.push(event);
+                if cutoff_rev.is_none() && bytes >= limit.page_bytes {
+                    cutoff_rev = Some(revision);
+                }
+            }
+            if stop {
                 break;
-            }
-            if let Some(cutoff) = cutoff_rev
-                && revision > cutoff
-            {
-                page.revision = cutoff;
-                break;
-            }
-            if filter.is_some_and(|f| !f.matches(&change.key)) {
-                continue;
-            }
-            let event = self.read_watch_event(tx, commit, change).await?;
-            bytes += event_bytes(&event);
-            page.events.push(event);
-            if cutoff_rev.is_none() && bytes >= limit.page_bytes {
-                cutoff_rev = Some(revision);
             }
         }
         if let Some(cutoff) = cutoff_rev {
@@ -198,7 +249,8 @@ impl Mvcc {
         &self,
         tx: &Tx,
         commit: CommitVersion,
-        change: ChangeRecord,
+        change: &ChangeRecord,
+        need_prev_kv: bool,
     ) -> Result<Event, Error> {
         let revision = self.cluster.codec.to_revision(commit);
         let current = async {
@@ -216,7 +268,7 @@ impl Mvcc {
             }
         };
         let previous = async {
-            if change.prev_commit == CommitVersion::ZERO || change.prev_tombstone {
+            if !need_prev_kv || change.prev_commit == CommitVersion::ZERO || change.prev_tombstone {
                 Ok(None)
             } else {
                 self.read_watch_value(tx, &change.key, change.prev_commit)
@@ -242,14 +294,77 @@ impl Mvcc {
         key: &Bytes,
         commit: CommitVersion,
     ) -> Result<KeyValue, Error> {
-        let raw = tx
-            .get(&self.cluster.layout.pack_value_key(key, commit, 0), true)
-            .await?
-            .ok_or_else(|| Error::data_loss("missing watch value header", key))?;
-        let header = ValueHeader::decode(&raw)?;
-        let meta = header
-            .view(commit, self.cluster.codec.to_revision(commit))
-            .ok_or_else(|| Error::data_loss("unexpected tombstone in watch value", key))?;
-        read_kv(tx, &self.cluster.layout, key, &meta, true).await
+        let (mut cursor, stop) = self.cluster.layout.value_version_range(key, commit);
+        let mut header_meta = None;
+        let mut buffer = BytesMut::new();
+        let mut expected_chunk = 1i64;
+        let mut received_chunks = 0usize;
+
+        loop {
+            let batch = tx
+                .get_range(
+                    &RangeOption {
+                        mode: StreamingMode::WantAll,
+                        ..RangeOption::from((cursor.as_slice(), stop.as_slice()))
+                    },
+                    1,
+                    true,
+                )
+                .await?;
+            if batch.is_empty() {
+                break;
+            }
+            for row in batch.iter() {
+                let (_, _, chunk) = self.cluster.layout.unpack_value_key(row.key())?;
+                match header_meta {
+                    None => {
+                        if chunk != 0 {
+                            return Err(Error::data_loss("missing watch value header", key));
+                        }
+                        let header = ValueHeader::decode(row.value())?;
+                        let meta = header
+                            .view(commit, self.cluster.codec.to_revision(commit))
+                            .ok_or_else(|| {
+                                Error::data_loss("unexpected tombstone in watch value", key)
+                            })?;
+                        if meta.chunks > 0 {
+                            buffer.reserve(meta.raw_len as usize);
+                        }
+                        header_meta = Some(meta);
+                    }
+                    Some(meta) => {
+                        if received_chunks >= meta.chunks as usize || chunk != expected_chunk {
+                            return Err(Error::data_loss("unexpected value chunk", key));
+                        }
+                        buffer.extend_from_slice(row.value());
+                        expected_chunk += 1;
+                        received_chunks += 1;
+                    }
+                }
+            }
+            let meta = header_meta.expect("nonempty batch initialized header meta");
+            if received_chunks >= meta.chunks as usize || !batch.more() {
+                break;
+            }
+            cursor = continue_key(batch.last().expect("nonempty value batch").key()).to_vec();
+        }
+
+        let meta =
+            header_meta.ok_or_else(|| Error::data_loss("missing watch value header", key))?;
+        if received_chunks != meta.chunks as usize {
+            return Err(Error::data_loss("missing value chunk", key));
+        }
+        if buffer.len() != meta.raw_len as usize {
+            return Err(Error::data_loss("invalid chunk length", key));
+        }
+
+        Ok(KeyValue {
+            key: key.clone(),
+            value: buffer.freeze(),
+            create_revision: meta.create_rev,
+            mod_revision: meta.mod_rev,
+            version: meta.version,
+            lease: meta.lease,
+        })
     }
 }

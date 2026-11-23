@@ -7,7 +7,7 @@ use crate::Error;
 use crate::rev::CommitVersion;
 
 pub(crate) const VALUE_HEADER_LEN: usize = 31;
-pub(crate) const CHUNK_SIZE: usize = 1024;
+pub(crate) const CHUNK_SIZE: usize = 4096;
 
 impl Layout {
     pub(crate) fn pack_value_versionstamped_key(&self, key: &[u8], chunk: i64) -> Vec<u8> {

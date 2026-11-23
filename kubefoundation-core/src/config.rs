@@ -19,7 +19,7 @@ const DEFAULT_REVOKE_BATCH: usize = 256;
 const DEFAULT_RECONCILE_INTERVAL_MS: u64 = 60_000;
 const DEFAULT_RECEIPT_GC_INTERVAL_MS: u64 = 500;
 
-const DEFAULT_WATCH_CACHE_BYTES: usize = 1 << 30;
+const DEFAULT_WATCH_BROADCAST_CAPACITY: usize = 64;
 const DEFAULT_WATCH_PAGE_BYTES: usize = 1024 * 1024;
 const DEFAULT_WATCH_BUCKET_PAGE: usize = 16;
 const DEFAULT_WATCH_POLL_INTERVAL_MS: u64 = 100;
@@ -165,7 +165,7 @@ impl Default for ReceiptConfig {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct WatchConfig {
-    pub cache_bytes: usize,
+    pub broadcast_capacity: usize,
     pub page_bytes: usize,
     pub bucket_page: usize,
     pub poll_interval_ms: u64,
@@ -177,7 +177,7 @@ pub struct WatchConfig {
 impl Default for WatchConfig {
     fn default() -> Self {
         Self {
-            cache_bytes: DEFAULT_WATCH_CACHE_BYTES,
+            broadcast_capacity: DEFAULT_WATCH_BROADCAST_CAPACITY,
             page_bytes: DEFAULT_WATCH_PAGE_BYTES,
             bucket_page: DEFAULT_WATCH_BUCKET_PAGE,
             poll_interval_ms: DEFAULT_WATCH_POLL_INTERVAL_MS,
@@ -308,8 +308,8 @@ impl Config {
         if self.receipt.gc_interval_ms == 0 {
             return Err(Error::Invalid("receipt.gc_interval_ms must be positive"));
         }
-        if self.watch.cache_bytes == 0 {
-            return Err(Error::Invalid("watch.cache_bytes must be positive"));
+        if self.watch.broadcast_capacity == 0 {
+            return Err(Error::Invalid("watch.broadcast_capacity must be positive"));
         }
         if self.watch.page_bytes == 0 {
             return Err(Error::Invalid("watch.page_bytes must be positive"));

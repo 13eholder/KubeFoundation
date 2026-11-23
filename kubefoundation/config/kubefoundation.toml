@@ -29,7 +29,7 @@ reconcile_interval_ms = 60000
 gc_interval_ms = 500
 
 [watch]
-cache_bytes = 1073741824
+broadcast_capacity = 64
 page_bytes = 1048576
 bucket_page = 16
 poll_interval_ms = 100

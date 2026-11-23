@@ -22,7 +22,8 @@ pub(crate) use tx::{
     RetryReason, TxOp, TxOutcome, record_main_thread_busyness, record_tx_finish, record_tx_retry,
 };
 pub(crate) use watch::{
-    record_watch_events_sent, record_watch_session_killed, record_watch_snapshot,
+    record_watch_events_sent, record_watch_lagged_resync, record_watch_session_killed,
+    record_watch_snapshot,
 };
 
 pub fn register_metric_descriptions() {
