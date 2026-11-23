@@ -12,7 +12,7 @@ pub(super) enum Phase {
 
 pub(super) struct LeaseState {
     pub(super) phase: Phase,
-    pub(super) attaching: u32,
+    pub(super) expire_at_ms: i64,
     pub(super) generation: u64,
 }
 
@@ -53,20 +53,52 @@ impl LeaseTable {
             .any(|(deleted_id, _)| *deleted_id == id)
     }
 
-    pub(super) fn insert_active(&mut self, id: LeaseId, expire_at_ms: i64) {
+    pub(super) fn insert_active(&mut self, id: LeaseId, expire_at_ms: i64) -> bool {
         if self.is_recently_deleted(id) || self.leases.contains_key(&id) {
-            return;
+            return false;
         }
         let generation = self.alloc_gen();
         self.leases.insert(
             id,
             LeaseState {
                 phase: Phase::Active,
-                attaching: 0,
+                expire_at_ms,
                 generation,
             },
         );
         self.expiry.insert((expire_at_ms, id));
+        true
+    }
+
+    pub(super) fn insert_revoking(&mut self, id: LeaseId) -> bool {
+        if self.is_recently_deleted(id) || self.leases.contains_key(&id) {
+            return false;
+        }
+        let generation = self.alloc_gen();
+        self.leases.insert(
+            id,
+            LeaseState {
+                phase: Phase::Revoking,
+                expire_at_ms: i64::MIN,
+                generation,
+            },
+        );
+        self.expiry.insert((i64::MIN, id));
+        true
+    }
+
+    pub(super) fn promote_revoking(&mut self, id: LeaseId) -> bool {
+        let Some(state) = self.leases.get_mut(&id) else {
+            return false;
+        };
+        if state.phase == Phase::Revoking {
+            return false;
+        }
+        self.expiry.remove(&(state.expire_at_ms, id));
+        state.phase = Phase::Revoking;
+        state.expire_at_ms = i64::MIN;
+        self.expiry.insert((i64::MIN, id));
+        true
     }
 
     pub(super) fn record_deleted(
@@ -75,7 +107,9 @@ impl LeaseTable {
         deleted_at_ms: i64,
         min_deleted_at_ms: i64,
     ) {
-        self.leases.remove(&id);
+        if let Some(state) = self.leases.remove(&id) {
+            self.expiry.remove(&(state.expire_at_ms, id));
+        }
         self.trim_recently_deleted(min_deleted_at_ms);
         if self.recently_deleted.len() >= RECENTLY_DELETED_CAP {
             self.recently_deleted.pop_front();

@@ -25,6 +25,7 @@ pub(crate) enum TxOp {
     WatchHead,
     WatchPage,
     LeaseLoad,
+    LeaseMarkRevoking,
     LeaseRevokePage,
     LeaseDelete,
     ReceiptGc,
@@ -48,6 +49,7 @@ impl TxOp {
             TxOp::WatchHead => "watch_head",
             TxOp::WatchPage => "watch_page",
             TxOp::LeaseLoad => "lease_load",
+            TxOp::LeaseMarkRevoking => "lease_mark_revoking",
             TxOp::LeaseRevokePage => "lease_revoke_page",
             TxOp::LeaseDelete => "lease_delete",
             TxOp::ReceiptGc => "receipt_gc",
@@ -67,6 +69,7 @@ impl TxOp {
                 | TxOp::LeaseGrant
                 | TxOp::Compact
                 | TxOp::CompactReclaim
+                | TxOp::LeaseMarkRevoking
                 | TxOp::LeaseRevokePage
                 | TxOp::LeaseDelete
                 | TxOp::ReceiptGc

@@ -1,4 +1,3 @@
-mod guard;
 mod reaper;
 mod table;
 
@@ -6,7 +5,6 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-pub(crate) use guard::AttachGuard;
 pub(crate) use reaper::{run_reaper, run_reconcile};
 use table::{LeaseId, LeaseTable, Phase};
 use tokio::sync::Notify;
@@ -24,7 +22,6 @@ pub(crate) struct Lessor {
     mvcc: Arc<Mvcc>,
     table: Mutex<LeaseTable>,
     wake: Notify,
-    drained: Notify,
     config: LeaseConfig,
 }
 
@@ -35,7 +32,11 @@ impl Lessor {
         loop {
             let page = mvcc.load_leases(cursor.as_deref()).await?;
             for (id, record) in page.leases {
-                table.insert_active(id, record.expire_at_ms);
+                if record.revoking {
+                    table.insert_revoking(id);
+                } else {
+                    table.insert_active(id, record.expire_at_ms);
+                }
             }
             if page.next.is_none() {
                 break;
@@ -46,7 +47,6 @@ impl Lessor {
             mvcc,
             table: Mutex::new(table),
             wake: Notify::new(),
-            drained: Notify::new(),
             config,
         }))
     }
@@ -69,24 +69,6 @@ impl Lessor {
         }
         self.wake.notify_one();
         Ok((id, ttl))
-    }
-
-    pub(crate) fn attach(self: &Arc<Self>, id: i64) -> Result<AttachGuard, Error> {
-        if id == 0 {
-            return Ok(AttachGuard::empty());
-        }
-        if id < 0 {
-            return Err(Error::LeaseNotFound);
-        }
-        let mut table = self.table.lock().expect("lease table mutex poisoned");
-        let Some(state) = table.leases.get_mut(&id) else {
-            return Err(Error::LeaseNotFound);
-        };
-        if state.phase != Phase::Active {
-            return Err(Error::LeaseNotFound);
-        }
-        state.attaching += 1;
-        Ok(AttachGuard::new(Arc::clone(self), id))
     }
 
     pub(crate) async fn reconcile(&self) -> Result<(), Error> {
@@ -126,8 +108,11 @@ impl Lessor {
                 }
             }
             for (id, record) in fdb_leases {
-                if !table.leases.contains_key(&id) && !table.is_recently_deleted(id) {
-                    table.insert_active(id, record.expire_at_ms);
+                if record.revoking {
+                    if table.promote_revoking(id) || table.insert_revoking(id) {
+                        adopted = true;
+                    }
+                } else if table.insert_active(id, record.expire_at_ms) {
                     adopted = true;
                 }
             }
@@ -136,20 +121,6 @@ impl Lessor {
             self.wake.notify_one();
         }
         Ok(())
-    }
-
-    fn detach(&self, id: LeaseId) {
-        let notify = {
-            let mut table = self.table.lock().expect("lease table mutex poisoned");
-            let Some(state) = table.leases.get_mut(&id) else {
-                return;
-            };
-            state.attaching -= 1;
-            state.attaching == 0 && state.phase == Phase::Revoking
-        };
-        if notify {
-            self.drained.notify_waiters();
-        }
     }
 
     fn take_expired(&self, now_ms: i64) -> Vec<LeaseId> {
@@ -168,29 +139,11 @@ impl Lessor {
             .map(|&(exp, _)| exp)
     }
 
-    fn is_drained(&self, id: LeaseId) -> bool {
-        self.table
-            .lock()
-            .expect("lease table mutex poisoned")
-            .leases
-            .get(&id)
-            .is_none_or(|state| state.attaching == 0)
-    }
-
-    async fn wait_drained(&self, id: LeaseId) {
-        loop {
-            let notified = self.drained.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-            if self.is_drained(id) {
-                return;
-            }
-            notified.await;
-        }
-    }
-
     async fn revoke_lease(&self, id: LeaseId) -> Result<(), Error> {
-        self.wait_drained(id).await;
+        if let Err(err) = self.mvcc.mark_lease_revoking(id).await {
+            record_lessor_reap("error");
+            return Err(err);
+        }
         loop {
             match self.mvcc.revoke_page(id, self.config.revoke_batch).await {
                 Ok(RevokeStep::Continue) => {}

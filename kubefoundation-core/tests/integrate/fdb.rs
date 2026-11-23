@@ -1441,18 +1441,26 @@ async fn await_expiry(record: LeaseRecord) {
 
 #[tokio::test]
 async fn test_lease_record_codec() {
-    assert_eq!(LEASE_RECORD_LEN, 16);
-    let record = LeaseRecord {
-        ttl_secs: 60,
-        expire_at_ms: 1_700_000_060_000,
-    };
-    let encoded = record.encode();
-    let mut expected = [0u8; 16];
-    expected[..8].copy_from_slice(&60i64.to_le_bytes());
-    expected[8..16].copy_from_slice(&1_700_000_060_000i64.to_le_bytes());
-    assert_eq!(encoded, expected);
-    assert_eq!(LeaseRecord::decode(&encoded).unwrap(), record);
+    assert_eq!(LEASE_RECORD_LEN, 17);
+    for (revoking, flag) in [(false, 0u8), (true, 1u8)] {
+        let record = LeaseRecord {
+            ttl_secs: 60,
+            expire_at_ms: 1_700_000_060_000,
+            revoking,
+        };
+        let encoded = record.encode();
+        let mut expected = [0u8; 17];
+        expected[..8].copy_from_slice(&60i64.to_le_bytes());
+        expected[8..16].copy_from_slice(&1_700_000_060_000i64.to_le_bytes());
+        expected[16] = flag;
+        assert_eq!(encoded, expected);
+        assert_eq!(LeaseRecord::decode(&encoded).unwrap(), record);
+    }
+    assert!(LeaseRecord::decode(&[0u8; 16]).is_err());
     assert!(LeaseRecord::decode(&[0u8; 9]).is_err());
+    let mut bad_flag = [0u8; 17];
+    bad_flag[16] = 2;
+    assert!(LeaseRecord::decode(&bad_flag).is_err());
 }
 
 #[tokio::test]
@@ -1475,6 +1483,7 @@ async fn test_lease_grant() {
     assert_eq!(header.member_id, epoch);
     let record = lease_record(&store, response.id).await.unwrap();
     assert_eq!(record.ttl_secs, 5);
+    assert!(!record.revoking);
     let loaded = store.load_leases(None).await.unwrap();
     assert_eq!(loaded.leases, vec![(response.id, record)]);
     assert_eq!(store.range(pods_query(true, 1)).await.unwrap().count, 0);
@@ -1526,8 +1535,19 @@ async fn test_lease_attachment() {
         .await
         .unwrap();
     assert_eq!(lease_record(&store, a).await.unwrap(), original);
+    let mismatch_bad_lease = applier
+        .txn(CasTxn {
+            get_on_failure: true,
+            ..leased_put(key, b"never", 0, -1)
+        })
+        .await
+        .unwrap();
+    assert!(!mismatch_bad_lease.succeeded);
+    assert_eq!(mismatch_bad_lease.kv.unwrap().lease, a);
     assert!(matches!(
-        applier.txn(leased_put(key, b"never", 0, -1)).await,
+        applier
+            .txn(leased_put(key, b"never", second.revision, -1))
+            .await,
         Err(Error::LeaseNotFound)
     ));
     let failed = applier
@@ -1596,7 +1616,7 @@ async fn test_lease_expiry_conflicts() {
     let rb = applier.txn(leased_put(b, b"old-b", 0, id)).await.unwrap();
     let (guard, _, committed) = commit_pending(&store, &leased_put(c, b"old-c", 0, id)).await;
 
-    applier
+    let ra2 = applier
         .txn(leased_put(a, b"new-a", ra.revision, replacement))
         .await
         .unwrap();
@@ -1615,8 +1635,17 @@ async fn test_lease_expiry_conflicts() {
     drop(_stop_tx);
     reaper.await.unwrap().unwrap();
 
+    let stale = applier
+        .txn(CasTxn {
+            get_on_failure: true,
+            ..leased_put(a, b"late", ra.revision, id)
+        })
+        .await
+        .unwrap();
+    assert!(!stale.succeeded);
+    assert_eq!(stale.kv.unwrap().lease, replacement);
     assert!(matches!(
-        applier.txn(leased_put(a, b"late", ra.revision, id)).await,
+        applier.txn(leased_put(a, b"late", ra2.revision, id)).await,
         Err(Error::LeaseNotFound)
     ));
     assert_eq!(
@@ -3063,6 +3092,38 @@ async fn test_leader_fencing() {
     let err = old_store.clear_receipts().await.unwrap_err();
     assert!(matches!(err, Error::LeadershipLost));
 
+    let active_lease = new_store.put_lease(60, now_ms() + 60_000).await.unwrap();
+    let err = old_store
+        .mark_lease_revoking(active_lease)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::LeadershipLost));
+    assert!(
+        !lease_record(&new_store, active_lease)
+            .await
+            .unwrap()
+            .revoking
+    );
+
+    let third = election::try_campaign(&db, &layout, cfg, [10; 16], 2, 1)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(third.fence.epoch(), 3);
+    assert!(!new_store.fence.is_lost());
+    let err = new_store
+        .mark_lease_revoking(active_lease)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::LeadershipLost));
+    assert!(new_store.fence.is_lost());
+    assert!(
+        !lease_record(&new_store, active_lease)
+            .await
+            .unwrap()
+            .revoking
+    );
+
     assert_eq!(
         new_store
             .range(point_query(b"/registry/pods/fence-stale"))
@@ -3435,65 +3496,117 @@ async fn test_reclaim_step_mid_commit() {
 }
 
 #[tokio::test]
-async fn test_lessor_attach_guard_blocks_reaper() {
+async fn test_lease_mark_revoking_conflict() {
     let store = Arc::new(new_store().await);
-    let (lessor, _) = new_applier(Arc::clone(&store)).await;
-    let (id, _) = lessor.grant(5).await.unwrap();
-    let record = lease_record(&store, id).await.unwrap();
-    let guard = lessor.attach(id).unwrap();
+    let (_, applier) = new_applier(Arc::clone(&store)).await;
+    let (id, _) = applier.grant(60).await.unwrap();
+    let existing = b"/registry/pods/existing";
+    let early_key = b"/registry/pods/inflight-early";
+    let late_key = b"/registry/pods/inflight-late";
+    let after_delete_key = b"/registry/pods/inflight-after-delete";
+    applier
+        .txn(leased_put(existing, b"v1", 0, id))
+        .await
+        .unwrap();
 
-    await_expiry(record).await;
-    let (_stop_tx, stop_rx) = tokio::sync::watch::channel(false);
-    let reaper = tokio::spawn(run_reaper(Arc::clone(&lessor), stop_rx));
+    let early_tx = store.cluster.db.tx(TxOp::TxnCas).unwrap();
+    let early_mtxn = store.new_txn(&early_tx);
+    assert!(matches!(
+        store
+            .prepare_cas(&early_mtxn, &leased_put(early_key, b"early", 0, id))
+            .await
+            .unwrap(),
+        Plan::Commit(_)
+    ));
 
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while lessor.attach(id).is_ok() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
-    assert!(matches!(lessor.attach(id), Err(Error::LeaseNotFound)));
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    assert!(lease_record(&store, id).await.is_some());
+    let late_tx = store.cluster.db.tx(TxOp::TxnCas).unwrap();
+    let late_mtxn = store.new_txn(&late_tx);
+    assert!(matches!(
+        store
+            .prepare_cas(&late_mtxn, &leased_put(late_key, b"late", 0, id))
+            .await
+            .unwrap(),
+        Plan::Commit(_)
+    ));
 
-    drop(guard);
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while lease_record(&store, id).await.is_some() {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .unwrap();
-    drop(_stop_tx);
-    reaper.await.unwrap().unwrap();
+    let after_delete_tx = store.cluster.db.tx(TxOp::TxnCas).unwrap();
+    let after_delete_mtxn = store.new_txn(&after_delete_tx);
+    assert!(matches!(
+        store
+            .prepare_cas(
+                &after_delete_mtxn,
+                &leased_put(after_delete_key, b"after-delete", 0, id),
+            )
+            .await
+            .unwrap(),
+        Plan::Commit(_)
+    ));
+
+    early_tx.commit().await.unwrap();
+    assert_eq!(store.range(point_query(early_key)).await.unwrap().count, 1);
+    assert!(attachment_exists(&store, id, early_key).await);
+
+    store.mark_lease_revoking(id).await.unwrap();
+    assert!(lease_record(&store, id).await.unwrap().revoking);
+    store.mark_lease_revoking(id).await.unwrap();
+
+    assert_eq!(late_tx.commit().await.unwrap_err().code(), NOT_COMMITTED);
+    assert_eq!(store.range(point_query(late_key)).await.unwrap().count, 0);
+    assert!(!attachment_exists(&store, id, late_key).await);
+
+    assert!(matches!(
+        applier
+            .txn(leased_put(late_key, b"after-mark", 0, id))
+            .await,
+        Err(Error::LeaseNotFound)
+    ));
+
+    let mismatch = applier
+        .txn(CasTxn {
+            get_on_failure: true,
+            ..leased_put(existing, b"stale", 0, id)
+        })
+        .await
+        .unwrap();
+    assert!(!mismatch.succeeded);
+    assert_eq!(mismatch.kv.unwrap().value.as_ref(), b"v1");
+
+    while store.revoke_page(id, 256).await.unwrap() == RevokeStep::Continue {}
+    store.delete_lease(id).await.unwrap();
+    assert_eq!(store.range(point_query(existing)).await.unwrap().count, 0);
+    assert_eq!(store.range(point_query(early_key)).await.unwrap().count, 0);
+    assert!(!attachment_exists(&store, id, existing).await);
+    assert!(!attachment_exists(&store, id, early_key).await);
+
+    store.mark_lease_revoking(id).await.unwrap();
+    assert!(lease_record(&store, id).await.is_none());
+
+    assert_eq!(
+        after_delete_tx.commit().await.unwrap_err().code(),
+        NOT_COMMITTED
+    );
+    assert_eq!(
+        store
+            .range(point_query(after_delete_key))
+            .await
+            .unwrap()
+            .count,
+        0
+    );
+    assert!(!attachment_exists(&store, id, after_delete_key).await);
 }
 
 #[tokio::test]
-async fn test_applier_txn_early_drop_preserves_attach_guard() {
+async fn test_lease_recover_revoking_future_expiry() {
     let store = Arc::new(new_store().await);
-    let (lessor, applier) = new_applier(Arc::clone(&store)).await;
-    let (id, _) = applier.grant(5).await.unwrap();
-    let record = lease_record(&store, id).await.unwrap();
-    let key = b"/registry/pods/early-drop";
+    let id = store.put_lease(60, now_ms() + 60_000).await.unwrap();
+    let key = b"/registry/pods/recover-revoking";
+    store.cas_txn(leased_put(key, b"v", 0, id)).await.unwrap();
+    store.mark_lease_revoking(id).await.unwrap();
 
-    let timed_out = tokio::time::timeout(
-        Duration::from_micros(1),
-        applier.txn(leased_put(key, b"survived-drop", 0, id)),
-    )
-    .await;
-    assert!(timed_out.is_err());
-
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while store.range(point_query(key)).await.unwrap().count == 0 {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
-    assert!(attachment_exists(&store, id, key).await);
-
-    await_expiry(record).await;
+    let lessor = Lessor::recover(Arc::clone(&store), LeaseConfig::default())
+        .await
+        .unwrap();
     let (_stop_tx, stop_rx) = tokio::sync::watch::channel(false);
     let reaper = tokio::spawn(run_reaper(Arc::clone(&lessor), stop_rx));
     tokio::time::timeout(Duration::from_secs(5), async {
@@ -3504,6 +3617,7 @@ async fn test_applier_txn_early_drop_preserves_attach_guard() {
     .await
     .unwrap();
     assert_eq!(store.range(point_query(key)).await.unwrap().count, 0);
+    assert!(!attachment_exists(&store, id, key).await);
     drop(_stop_tx);
     reaper.await.unwrap().unwrap();
 }
@@ -3515,25 +3629,49 @@ async fn test_lessor_reconcile() {
     let store = Arc::new(new_store().await);
     let (lessor, _) = new_applier(Arc::clone(&store)).await;
     let (active_id, _) = lessor.grant(60).await.unwrap();
+    let (promoted_id, _) = lessor.grant(60).await.unwrap();
+    let promoted_key = b"/registry/pods/promoted-revoking";
+    store
+        .cas_txn(leased_put(promoted_key, b"v", 0, promoted_id))
+        .await
+        .unwrap();
+    store.mark_lease_revoking(promoted_id).await.unwrap();
 
     let missed_id = store.put_lease(5, now_ms() - 10).await.unwrap();
-    assert!(matches!(
-        lessor.attach(missed_id),
-        Err(Error::LeaseNotFound)
-    ));
+    let missed_revoking_id = store.put_lease(60, now_ms() + 60_000).await.unwrap();
+    let missed_revoking_key = b"/registry/pods/missed-revoking";
+    store
+        .cas_txn(leased_put(missed_revoking_key, b"v", 0, missed_revoking_id))
+        .await
+        .unwrap();
+    store.mark_lease_revoking(missed_revoking_id).await.unwrap();
 
     lessor.reconcile().await.unwrap();
-    assert!(lessor.attach(missed_id).is_ok());
 
     let (_stop_tx, stop_rx) = tokio::sync::watch::channel(false);
     let reaper = tokio::spawn(run_reaper(Arc::clone(&lessor), stop_rx));
     tokio::time::timeout(Duration::from_secs(5), async {
-        while lease_record(&store, missed_id).await.is_some() {
+        while lease_record(&store, missed_id).await.is_some()
+            || lease_record(&store, missed_revoking_id).await.is_some()
+            || lease_record(&store, promoted_id).await.is_some()
+        {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     })
     .await
     .unwrap();
+    assert_eq!(
+        store
+            .range(point_query(missed_revoking_key))
+            .await
+            .unwrap()
+            .count,
+        0
+    );
+    assert_eq!(
+        store.range(point_query(promoted_key)).await.unwrap().count,
+        0
+    );
 
     let reconcile_fut = async {
         for _ in 0..10 {

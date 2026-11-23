@@ -65,6 +65,7 @@ impl Mvcc {
         let record = LeaseRecord {
             ttl_secs,
             expire_at_ms,
+            revoking: false,
         };
         tx.atomic_op(
             &self.cluster.layout.pack_lease_record_versionstamped_key(),
@@ -116,6 +117,40 @@ impl Mvcc {
             leases.push((id, record));
         }
         Ok(LeasePage { leases, next })
+    }
+
+    pub(crate) async fn mark_lease_revoking(&self, id: i64) -> Result<(), Error> {
+        self.write(
+            TxOp::LeaseMarkRevoking,
+            Protocol::Idempotent {
+                notify_committed: false,
+            },
+            &id,
+            |mvcc, &id, txn| {
+                Box::pin(async move {
+                    let tx = txn.tx();
+                    let key = mvcc
+                        .cluster
+                        .layout
+                        .pack_lease_record_key(mvcc.cluster.codec.versionstamp(id));
+                    let ((), raw) = futures::try_join!(mvcc.fence_leader(tx), async {
+                        tx.get(&key, false).await.map_err(Error::from)
+                    })?;
+                    let Some(raw) = raw else {
+                        return Ok(Plan::Done(()));
+                    };
+                    let mut record = LeaseRecord::decode(&raw)?;
+                    if record.revoking {
+                        return Ok(Plan::Done(()));
+                    }
+                    record.revoking = true;
+                    tx.set(&key, &record.encode());
+                    Ok(Plan::Commit(()))
+                })
+            },
+        )
+        .await?;
+        Ok(())
     }
 
     pub(crate) async fn delete_lease(&self, id: i64) -> Result<(), Error> {

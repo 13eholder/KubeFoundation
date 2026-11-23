@@ -3,7 +3,7 @@ use super::value::read_kv;
 use super::write::{MvccTxn, Plan, Protocol};
 use crate::Error;
 use crate::command::{CasTxn, Compare, Mutation, TxnOutcome};
-use crate::layout::LatestRecord;
+use crate::layout::{LatestRecord, LeaseRecord};
 use crate::metrics::{RecoveryKind, TxOp};
 
 impl Mvcc {
@@ -33,13 +33,27 @@ impl Mvcc {
         cas: &CasTxn,
     ) -> Result<Plan<TxnOutcome>, Error> {
         let tx = txn.tx();
-        let (rv, (), latest_raw) = futures::try_join!(
+        let lease_key = match &cas.then {
+            Mutation::Put { lease, .. } if *lease > 0 => Some(
+                self.cluster
+                    .layout
+                    .pack_lease_record_key(self.cluster.codec.versionstamp(*lease)),
+            ),
+            _ => None,
+        };
+        let (rv, (), latest_raw, lease_raw) = futures::try_join!(
             async { tx.get_read_version().await.map_err(Error::from) },
             self.fence_leader(tx),
             async {
                 tx.get(&self.cluster.layout.pack_latest_key(&cas.key), false)
                     .await
                     .map_err(Error::from)
+            },
+            async {
+                match lease_key.as_deref() {
+                    Some(key) => tx.get(key, false).await.map_err(Error::from),
+                    None => Ok(None),
+                }
             },
         )?;
         let latest = latest_raw
@@ -87,6 +101,12 @@ impl Mvcc {
                 outcome.deleted = 1;
             }
             Mutation::Put { value, lease } => {
+                if *lease != 0 {
+                    let record = lease_raw.as_deref().map(LeaseRecord::decode).transpose()?;
+                    if !matches!(record, Some(record) if !record.revoking) {
+                        return Err(Error::LeaseNotFound);
+                    }
+                }
                 txn.put(&cas.key, value, *lease, latest.as_ref())?;
             }
         }

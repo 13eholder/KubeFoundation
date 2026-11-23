@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use crate::Error;
-use crate::command::{CasTxn, Mutation, RangeQuery, RangeResult, TxnOutcome};
+use crate::command::{CasTxn, RangeQuery, RangeResult, TxnOutcome};
 use crate::compactor::CompactorWake;
 use crate::lessor::Lessor;
 use crate::mvcc::Mvcc;
@@ -34,21 +34,7 @@ impl Applier {
     }
 
     pub(crate) async fn txn(&self, cas: CasTxn) -> Result<TxnOutcome, Error> {
-        let guard = match &cas.then {
-            Mutation::Put { lease, .. } if *lease != 0 => Some(self.lessor.attach(*lease)?),
-            _ => None,
-        };
-        let (outcome, committed) = if let Some(guard) = guard {
-            let mvcc = Arc::clone(&self.mvcc);
-            tokio::spawn(async move {
-                let _guard = guard;
-                mvcc.cas_txn_committed(cas).await
-            })
-            .await
-            .map_err(|err| Error::Internal(format!("cas task failed: {err}")))??
-        } else {
-            self.mvcc.cas_txn_committed(cas).await?
-        };
+        let (outcome, committed) = self.mvcc.cas_txn_committed(cas).await?;
         if committed && let Some(watcher) = &self.watcher {
             watcher.wait_head(outcome.revision).await;
         }
