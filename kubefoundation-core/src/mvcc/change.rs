@@ -87,7 +87,7 @@ impl Mvcc {
 
         let scans = stream::iter(buckets)
             .map(|bucket| self.read_bucket_page(tx, bucket, start, target, limit.bucket_page))
-            .buffered(self.config.scan_concurrency);
+            .buffered(CHANGE_BUCKETS as usize);
 
         let mut scans = std::pin::pin!(scans);
         let mut changes = Vec::new();

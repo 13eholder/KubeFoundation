@@ -238,11 +238,14 @@ impl Backend {
         leadership.lease_anchor = anchor;
 
         let compactor_wake = compactor::wake_channel();
-        let applier = Arc::new(Applier::new(
-            Arc::clone(&mvcc),
-            Arc::clone(&lessor),
-            compactor_wake.clone(),
-        ));
+        let applier = Arc::new(
+            Applier::new(
+                Arc::clone(&mvcc),
+                Arc::clone(&lessor),
+                compactor_wake.clone(),
+            )
+            .with_watcher(Arc::clone(&watcher)),
+        );
 
         let mut tasks = TaskGroup::new(stop);
         tasks.spawn("tailer", crate::watcher::run_tailer(Arc::clone(&watcher)));

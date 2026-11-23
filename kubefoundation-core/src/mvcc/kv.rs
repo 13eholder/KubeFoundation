@@ -7,7 +7,7 @@ use crate::layout::LatestRecord;
 use crate::metrics::{RecoveryKind, TxOp};
 
 impl Mvcc {
-    pub(crate) async fn cas_txn(&self, cas: CasTxn) -> Result<TxnOutcome, Error> {
+    pub(crate) async fn cas_txn_committed(&self, cas: CasTxn) -> Result<(TxnOutcome, bool), Error> {
         let committed = self
             .write(
                 TxOp::TxnCas,
@@ -20,10 +20,11 @@ impl Mvcc {
             )
             .await?;
         let mut outcome = committed.value;
+        let did_commit = committed.revision.is_some();
         if let Some(revision) = committed.revision {
             outcome.revision = revision;
         }
-        Ok(outcome)
+        Ok((outcome, did_commit))
     }
 
     pub(super) async fn prepare_cas(
@@ -90,5 +91,13 @@ impl Mvcc {
             }
         }
         Ok(Plan::Commit(outcome))
+    }
+}
+
+#[cfg(all(test, feature = "fdb-tests"))]
+impl Mvcc {
+    pub(crate) async fn cas_txn(&self, cas: CasTxn) -> Result<TxnOutcome, Error> {
+        let (outcome, _) = self.cas_txn_committed(cas).await?;
+        Ok(outcome)
     }
 }

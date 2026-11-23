@@ -158,4 +158,21 @@ impl Watcher {
             .publish(page);
         self.changed.notify_waiters();
     }
+
+    pub(crate) async fn wait_head(&self, target: i64) {
+        let mut stop = self.stop.clone();
+        loop {
+            let notified = self.changed.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.head() >= target || *stop.borrow() {
+                return;
+            }
+            tokio::select! {
+                biased;
+                _ = stop.changed() => return,
+                _ = &mut notified => {}
+            }
+        }
+    }
 }
