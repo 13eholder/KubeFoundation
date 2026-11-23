@@ -8,9 +8,9 @@ clusterFile = "var/fdb.cluster"
 max_attempts = 6
 
 [election]
-lease_ms = 6000
-renew_interval_ms = 1500
-self_fence_ms = 4500
+lease_ms = 15000
+renew_interval_ms = 3000
+self_fence_ms = 12000
 step_down_timeout_ms = 1000
 
 [mvcc]
@@ -22,7 +22,7 @@ compact_batch = 64
 interval_ms = 300000
 
 [lease]
-revoke_batch = 256
+revoke_batch = 1000
 reconcile_interval_ms = 60000
 
 [receipt]

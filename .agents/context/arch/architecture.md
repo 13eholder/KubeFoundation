@@ -82,7 +82,7 @@ kubefoundation (bin)
 
 ### 3.5 租约、收据与压缩回收流
 
-- **事件驱动租约回收**：`lessor::run_reaper` 监听内存 `expiry` 堆与 `wake` 信号；租约到期时持锁置 `Phase::Revoking`，先调用 `Mvcc::mark_lease_revoking` 将持久化 `LeaseRecord.revoking` 置为 `true`（借由 FDB OCC 拒绝后续及冲突在途写入），随后以 `lease.revoke_batch`（默认 `256`）循环调用 `Mvcc::revoke_page` 同事务批量删除存活绑定键（共享同一 `revision` 与递增 `user_version`，残留无效索引仅清理绑定项）并推进 `committed`，排空后调用 `mvcc.delete_lease` 删除租约记录并记入有界 `recently_deleted`。
+- **事件驱动租约回收**：`lessor::run_reaper` 监听内存 `expiry` 堆与 `wake` 信号；租约到期时持锁置 `Phase::Revoking`，先调用 `Mvcc::mark_lease_revoking` 将持久化 `LeaseRecord.revoking` 置为 `true`（借由 FDB OCC 拒绝后续及冲突在途写入），随后以 `lease.revoke_batch`（默认 `1000`）循环调用 `Mvcc::revoke_page` 同事务批量删除存活绑定键（共享同一 `revision` 与递增 `user_version`，残留无效索引仅清理绑定项）并推进 `committed`，排空后调用 `mvcc.delete_lease` 删除租约记录并记入有界 `recently_deleted`。
 - **周期对账**：`lessor::run_reconcile` 按 `lease.reconcile_interval_ms`（默认 `60_000` ms）全扫 `LEASE_KEY_RECORD`：采纳 FDB 中遗漏的租约并唤醒 `reaper`（遇到持久化 `revoking == true` 时忽略时钟偏差直接调度立即续收；跳过 `recently_deleted` 降低内存回插概率），对 `generation <= snapshot_gen` 且仍为 `Active` 但 FDB 缺失的项报错 `DataLoss` fail-fast。
 - **Receipt GC**：独立后台任务 `receipt_gc` 按 `receipt.gc_interval_ms`（默认 `500` ms）调用 `Mvcc::clear_receipts()`（内部缓存 `last_cleared` 避免空写）。
 - **压缩**：`Applier::compact` 调用 `mvcc.compact` 持久化提升 `CompactRevision` 元数据，并在 `physical = true` 时唤醒 `CompactorWake`；`compactor::run` 按唤醒或 `compactor.interval_ms`（默认 `300_000` ms）检查水位推进，按 `change_buckets()` 并发调用 `mvcc.reclaim_step` 清理历史版本、`LatestRecord` 孤儿墓碑及已回收 `ChangeRecord`（每批 `mvcc.compact_batch = 64`）。
