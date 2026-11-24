@@ -72,7 +72,7 @@
 
 - 必须在 `tx.commit()` **之前**调用 `let vs = tx.get_versionstamp();` 取得 future，**在 `tx.commit().await` 返回 `Ok(committed)` 之后**才可 `vs.await` 读取 10 字节 `FdbSlice`。
 - 提前 `await` 会挂起直至事务提交或失败；若提交未发生任何写操作（或优化为只读），`vs.await` 将返回错误。
-- **重要边界**：若 `commit()` 成功但 `vs.await` 失败，不代表提交失败，不得重做业务写入，需通过持久化收据或业务幂等状态查回提交版本。
+- **重要边界**：若 `commit()` 成功但 `vs.await` 失败，不代表提交失败，不得重做业务写入；对于 `AtMostOnce` 外部请求直接返回未知超时错误，仅在内部状态机具备明确幂等屏障键时查回提交结果。
 
 ### 4.3 `get_range` 与 `RangeOption`
 

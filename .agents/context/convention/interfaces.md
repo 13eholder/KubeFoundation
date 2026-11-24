@@ -14,7 +14,7 @@
    - 根模块声明 `#![deny(unreachable_pub)]`。
    - 内部子模块（`apply`、`backend`、`cluster_meta`、`command`、`compactor`、`config`、`election`、`error`、`fdb`、`layout`、`lessor`、`metrics`、`mvcc`、`rev`、`service`、`util`、`watcher`）全部为私有 `mod`，仅通过 `lib.rs` 显式 `pub use` 对外暴露最小接口集：
      - 会话与装配：`AdminProbe`、`Backend`、`ClusterSession`
-     - 配置与错误：`CompactorConfig`、`Config`、`ElectionConfig`、`FdbConfig`、`LeaseConfig`、`MvccConfig`、`ReceiptConfig`、`ServerConfig`、`WatchConfig`、`Error`
+     - 配置与错误：`CompactorConfig`、`Config`、`ElectionConfig`、`FdbConfig`、`LeaseConfig`、`MvccConfig`、`ServerConfig`、`WatchConfig`、`Error`
      - 指标注册：`register_metric_descriptions`
      - gRPC 服务：`KvService`、`LeaseService`、`MaintenanceService`、`WatchService`
 3. **测试隔离边界**（[testing.md](./testing.md)）：
@@ -34,13 +34,13 @@
 | `layout` | 只依赖 `rev`、`util`、`Error`、`bytes`、`serde`、`bincode` 与 `foundationdb::tuple::{Subspace, Versionstamp}`；不持有 `Database`/`Transaction`，不执行异步 I/O |
 | `command` | 仅定义 `service`、`apply` 与 `mvcc`/`watcher` 之间的纯内部领域 DTO（`KeyValue`、`Event`、`EventType`、`RangeQuery`、`CasTxn`、`WatchCreate`、`WatchFilter`、`KeyFilter` 等）及事件字节估算辅助，不依赖 `kubefoundation-proto` |
 | `metrics` | 集中定义 Prometheus 指标名、固定基数标签枚举、`describe_*!` 注册与上报辅助 |
-| `fdb` | 唯一封装 `foundationdb` 网络启动、`Database` 持有、`Tx` / `WriteTx` / `CommitWitness` 事务观测与重试、客户端健康/忙碌度采样并重导出查询选项 |
+| `fdb` | 唯一封装 `foundationdb` 网络启动、`Database` 持有、`Tx` / `TxGuard` / `WriteTx` / `TxBudget` / `WritePolicy` 事务观测、5s 单点整体预算与重试、客户端健康/忙碌度采样并重导出查询选项 |
 | `cluster_meta` | 依赖 `fdb`、`layout`、`rev`、`metrics`、`Error`，负责 `Base` / `Schema` / `CompactRevision` 引导，并封装共享的 `ClusterDb`（`db`、`layout`、`codec`） |
-| `election` | 依赖 `fdb`、`layout`、`metrics`、`config`、`util`、`Error`（不直接导入 `foundationdb`）；内部包含 `fence`（`LeaderFence` 单一围栏事实源）、`campaign`、`observe`、`renew` 与 `renewer` 后台续期循环；不依赖 `mvcc` 及以上层 |
-| `mvcc` | 纯存储层；依赖 `cluster_meta`、`election::LeaderFence`、`fdb`、`layout`、`metrics`、`rev`、`command`、`config`、`util`、`Error`（不直接导入 `foundationdb`、`kubefoundation-proto`、领域层或 `apply`）；包含 `write`（统一写管线与 `MvccTxn`）、`kv`、`range`、`value`、`counter`、`lease`、`change`、`compact`、`receipt` 与 `status`（`StorageStatus`） |
+| `election` | 依赖 `fdb`、`layout`、`metrics`、`config`、`util`、`Error`（不直接导入 `foundationdb`）；内部包含 `fence`（`LeaderFence` 单一围栏事实源）、`campaign`（含固定 5s `resolve_campaign`）、`observe`、`renew` 与 `renewer` 后台续期循环；不依赖 `mvcc` 及以上层 |
+| `mvcc` | 纯存储层；依赖 `cluster_meta`、`election::LeaderFence`、`fdb`、`layout`、`metrics`、`rev`、`command`、`config`、`util`、`Error`（不直接导入 `foundationdb`、`kubefoundation-proto`、领域层或 `apply`）；包含 `write`（统一写管线与 `MvccTxn`）、`kv`、`range`、`value`、`counter`、`lease`、`change`、`compact` 与 `status`（`StorageStatus`） |
 | `lessor` | 租约领域层；仅依赖 `mvcc` 公开门面、`metrics`、`config`、`Error`（禁止直接访问 `fdb`、`layout`、`compactor` 或 `watcher`）；管理 `LeaseTable`、`reaper` 与 `reconcile` |
 | `compactor` | 物理回收调度层；仅依赖 `mvcc` 公开门面、`metrics`、`config`、`Error`（禁止直接访问 `fdb`、`layout`、`rev`、`lessor` 或 `watcher`） |
 | `watcher` | Watch 调度与广播层；仅依赖 `mvcc` 公开门面、`command`、`metrics`、`config`、`Error`（禁止直接访问 `fdb`、`layout`、`kubefoundation-proto`、`tonic`、`lessor` 或 `compactor`）；包含 `session`、`sync`、`forward` 与 `tailer` 后台尾随循环 |
 | `apply` | 应用编排层；仅依赖 `mvcc`、`lessor`、`compactor`、`watcher`、`command`、`Error`（禁止直接访问 `fdb` 或 `layout`）；对外提供 `range`、`txn`（直接调用 `mvcc.cas_txn_committed` 并在提交后等待 `watcher` 水位同步）、`grant` 与 `compact` 统一入口 |
 | `service` | gRPC 协议适配层，向 `kubefoundation` 暴露四个 `pub` Service 结构体：`KvService` 与 `LeaseService` 仅持有 `Arc<Applier>`，`WatchService` 仅持有 `Arc<Watcher>`，`MaintenanceService` 仅持有 `mvcc::StorageStatus`；禁止直接调用 `mvcc` 读写接口、`lessor`、`fdb`、`layout` 或 `rev` |
-| `backend` | 唯一协调启动 `Fdb`、`cluster_meta`（`ClusterDb`）、`election`、`Mvcc`、`Lessor`、`Watcher`、`Applier` 与 `TaskGroup` 后台任务（`tailer`、`reaper`、`reconcile`、`compactor`、`receipt_gc`、`renewer`）的装配模块 |
+| `backend` | 唯一协调启动 `Fdb`、`cluster_meta`（`ClusterDb`）、`election`、`Mvcc`、`Lessor`、`Watcher`、`Applier` 与 `TaskGroup` 后台任务（`tailer`、`reaper`、`reconcile`、`compactor`、`renewer`）的装配模块 |

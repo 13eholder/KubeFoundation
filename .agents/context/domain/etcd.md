@@ -90,7 +90,26 @@
 2. **`Maintenance.Status`**：
    - 返回服务端版本（`version = "3.6.5"`）、存储占用估计（`dbSize`）、`leader`、`raftTerm`、`raftIndex` 以及 `header.revision`。
 
-## 5. 标准错误文本与 gRPC 状态码映射
+## 5. 事务执行保障、客户端重试与未知状态边界
+
+### 5.1 服务端不保证跨网络边界的“无未知提交”
+
+1. **Raft 应用 vs RPC 返回边界**：
+   - etcd 内部通过 Raft 保证**已进入 Raft 日志的提议在状态机上至多应用一次**；但服务端**不维护通用请求去重回执**，也不承诺向客户端返回提交终态。
+   - 当写请求（`KV.Txn` / `Lease.LeaseGrant` / `KV.Compact`）在提交途中遇到服务端超时（`etcdserver: request timed out` → `Unavailable`）、Leader 切换（`etcdserver: leader changed` → `Unavailable`）、TCP 断连或客户端超时/取消（`DeadlineExceeded` / `Canceled`）时，**调用方处于“未知是否已提交”状态**——该写入可能已进入 Raft 并落地生效，也可能已失败或被丢弃。
+2. **允许以未知失败响应收尾**：
+   - 在与 etcd v3.6.5 对标时，存储服务端遇到无法确定是否已提交的底层事务异常时，**直接向调用方返回 `Unavailable` / 请求超时错误符合协议语义**；只要**不在未查证已提交与否的前提下于服务端内部盲目重放非幂等写事务**，就不会破坏线性一致性与 CAS 语义。
+
+### 5.2 官方 `client/v3` 客户端重试策略（`retry_interceptor.go` / `retry.go`）
+
+`go.etcd.io/etcd/client/v3` 的一元调用重试拦截器区分只读与变更两类 RPC：
+
+| 策略分类 | 覆盖操作 | 重试条件与硬红线 |
+|---|---|---|
+| **`repeatable`**（幂等只读） | `Range`（`Get` / `List` / `Count`） | 仅在非本地 Context 错误（非 `Canceled`/`DeadlineExceeded`）且属于瞬态 `Unavailable`（排除 `ErrCompacted`、`ErrRequestTooLarge` 等不可恢复错误）时自动重试 |
+| **`nonRepeatable`**（write-at-most-once） | `Put`、`DeleteRange`、**`Txn`** | **严格限制重放**：仅在初始连接尚未建立、请求确定未发出（如无可用端点/连接未就绪）的 `Unavailable` 下允许重试；一旦请求已通过活跃连接发往服务端后返回 `Unavailable`、`request timed out` 或发生本地 Context 超时/取消，**客户端绝不自动重放**，直接把未知错误交给上层处理 |
+
+## 6. 标准错误文本与 gRPC 状态码映射
 
 `client/v3` 与 Kubernetes `etcd3` 存储层同时依赖 gRPC `Code` 与 `etcdserver:` 错误字符串（`rpctypes`）识别语义：
 
@@ -106,9 +125,11 @@
 | 事务冲突 | `etcdserver: transaction conflicted` | `Aborted` |
 | 不支持的选项/操作 | `etcdserver: unsupported request: ...` | `Unimplemented` |
 
-## 6. 参考来源
+## 7. 参考来源
 
 1. [etcd v3.6.5 `rpc.proto`](https://github.com/etcd-io/etcd/blob/v3.6.5/api/etcdserverpb/rpc.proto)
 2. [etcd v3.6.5 `client/v3/watch.go`](https://github.com/etcd-io/etcd/blob/v3.6.5/client/v3/watch.go)
-3. [etcd v3.6.5 `client/v3/kubernetes/client.go`](https://github.com/etcd-io/etcd/blob/v3.6.5/client/v3/kubernetes/client.go)
-4. [etcd v3.6.5 `server/etcdserver/v3_server.go`](https://github.com/etcd-io/etcd/blob/v3.6.5/server/etcdserver/v3_server.go)
+3. [etcd v3.6.5 `client/v3/retry_interceptor.go`](https://github.com/etcd-io/etcd/blob/v3.6.5/client/v3/retry_interceptor.go)
+4. [etcd v3.6.5 `client/v3/retry.go`](https://github.com/etcd-io/etcd/blob/v3.6.5/client/v3/retry.go)
+5. [etcd v3.6.5 `client/v3/kubernetes/client.go`](https://github.com/etcd-io/etcd/blob/v3.6.5/client/v3/kubernetes/client.go)
+6. [etcd v3.6.5 `server/etcdserver/v3_server.go`](https://github.com/etcd-io/etcd/blob/v3.6.5/server/etcdserver/v3_server.go)

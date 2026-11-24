@@ -36,7 +36,7 @@
 
 ### 3.2 FDB 子空间布局（[layout.rs](../../../kubefoundation-core/src/layout.rs) 与 `layout/*.rs`）
 
-全部键位于 `Subspace::from(cluster_id)` 下，当前 `SCHEMA_VERSION = 12`：
+全部键位于 `Subspace::from(cluster_id)` 下，当前 `SCHEMA_VERSION = 13`：
 
 | 子空间常量    | ID  | Key Tuple 结构                     | Value / 用途                                                                                                                     |
 | ------------- | --- | ---------------------------------- | -------------------------------------------------------------------------------------------------------------------------------- |
@@ -46,12 +46,11 @@
 | `SUB_COUNTER` | `4` | `(prefix,)`                        | 仅针对 `/registry/<prefix>/...` 键使用 FDB `MutationType::Add` 原子维护层级计数，支撑无过滤当前态 `count_only` O(1) 读取         |
 | `SUB_META`    | `5` | `(name,)`                          | `schema`、`base`、`compact_revision`、`leader_epoch`（33B）、`leader_heartbeat`（16B）                                           |
 | `SUB_LEASE`   | `6` | `(kind, ...)`                      | `1`: `(vs,)` → 租约记录 `LeaseRecord`（17B 定长 `{ ttl_secs, expire_at_ms, revoking }`）；`3`: `(vs, key)` 绑定键集合；到期排序由活跃 leader 内存 `LeaseTable::expiry` 维护 |
-| `SUB_RECEIPT` | `7` | `(epoch, seq)`                     | 存 10B `CommitVersion` 凭证，用于 `maybe_committed` 恢复并由 `receipt_gc` 任务调用 `Mvcc::clear_receipts` 清理                 |
 
 ## 4. 配置分段与关键设计取舍
 
-- **配置分段（[config.rs](../../../kubefoundation-core/src/config.rs)）**：按子系统拆分为 `[mvcc]`（`scan_batch = 256`、`scan_concurrency = 8`、`compact_batch = 64`）、`[compactor]`（`interval_ms = 300_000`）、`[lease]`（`revoke_batch = 1000`、`reconcile_interval_ms = 60_000`）与 `[receipt]`（`gc_interval_ms = 500`）。
-- **单进程 Active-Standby 选主（[election.rs](../../../kubefoundation-core/src/election.rs)、[config.rs](../../../kubefoundation-core/src/config.rs)）**：集群同时仅允许一个活跃 Leader 对外提供服务，默认 `lease_ms = 15000`、`renew_interval_ms = 3000`、`self_fence_ms = 12000`；所有写入和后台清理事务均校验 `Mvcc::fence_leader` 防止脑裂。`LeaseTable`、`Watcher` 广播管道、`Mvcc::compact_rev` 缓存与 `SeqTracker` 均为单 Leader 进程内状态。
+- **配置分段（[config.rs](../../../kubefoundation-core/src/config.rs)）**：按子系统拆分为 `[mvcc]`（`scan_batch = 1000`、`scan_concurrency = 256`、`compact_batch = 64`）、`[compactor]`（`interval_ms = 300_000`、`concurrency = 8`）与 `[lease]`（`revoke_batch = 1000`、`reconcile_interval_ms = 60_000`）。
+- **单进程 Active-Standby 选主（[election.rs](../../../kubefoundation-core/src/election.rs)、[config.rs](../../../kubefoundation-core/src/config.rs)）**：集群同时仅允许一个活跃 Leader 对外提供服务，默认 `lease_ms = 15000`、`renew_interval_ms = 3000`、`self_fence_ms = 12000`；所有写入和后台清理事务均校验 `Mvcc::fence_leader` 防止脑裂。`LeaseTable`、`Watcher` 广播管道与 `Mvcc::compact_rev` 缓存均为单 Leader 进程内状态。
 - **Watch 去中心化广播与慢消费降级（[watcher.rs](../../../kubefoundation-core/src/watcher.rs)）**：取消共享大缓存，改为有界 `broadcast<Arc<WatchPage>>`（默认 `broadcast_capacity = 64` 页）1-to-N 零拷贝扇出；慢消费会话触发 `Lagged` 时原地降级为 `Syncing` 直读 FDB 历史窗口追赶，仅在 FDB 真实压实水位越界时发送带 `compact_revision` 的 `Canceled`。
 - **不追踪历史设计文档（已确立规范）**：`.agents/docs/` 保留在 [.gitignore](../../../.gitignore) 中不纳入版本追踪；设计基线以本文件及当前源码实现为准。
 - **待确认**：

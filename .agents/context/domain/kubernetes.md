@@ -75,13 +75,33 @@ Kubernetes 不直接调用裸 `KV.Put` / `KV.DeleteRange`，全部变更均通�
 - `apiserver/pkg/storage/etcd3/compact.go` 默认每 **5 分钟**执行一次周期压缩，调用 `Compact(ctx, targetRev)` 时**不传 `WithCompactPhysical()`**（即 `physical = false`）。
 - 多实例 `kube-apiserver` 通过协调键避免重复压缩，能够容忍合理的 `ErrCompacted` 竞争返回。
 
-## 6. 部署与探针语义
+## 6. 存储层错误容忍度与未知状态契约
+
+Kubernetes 控制面（`kube-apiserver` + 控制器）建立在**乐观并发控制 + 水平触发（level-triggered）调谐重试**之上；结合 [etcd.md §5](./etcd.md#5-事务执行保障客户端重试与未知状态边界)，存储层对各类 RPC 的错误容忍边界与绝对红线如下：
+
+| 操作路径 | K8s / `apiserver` 如何处理未知或瞬态错误 | **可容忍**的服务端返回 | **绝不可容忍**的语义破坏（红线） |
+|---|---|---|---|
+| **`KV.Range`**<br>(`Get` / `List` / `Count`) | `client/v3` 按 `repeatable` 在瞬态 `Unavailable` 上透明重试；若仍超限/超时，`apiserver` 返回 `504`/`500` 给上层重发 List | 瞬态 `Unavailable`、`DeadlineExceeded`/`Timeout`、越过压缩水位的 `OutOfRange(ErrCompacted)` | 返回不一致快照、静默缺 key、截断 `count` 破坏 `remainingItemCount` / `more` 契约 |
+| **`KV.Txn` (`Create`)**<br>(`MOD == 0`) | 收到 `Unavailable`/`Timeout` 后向调用方返回 `5xx`；哪怕写操作其实已落盘，上层重试会命中 `MOD != 0` 并转化为标准 `409 AlreadyExists` | 提交结果未知时**直接返回 `Unavailable` / `Timeout`**（不做服务端重放） | 服务端在未知是否已落盘的情况下盲目重放 `Txn`，导致把已成功提交错判为 `succeeded = false` 或状态错乱 |
+| **`KV.Txn` (`GuaranteedUpdate` / `Delete`)**<br>(`MOD == expected`) | 收到 `Unavailable`/`Timeout` 后返回 `5xx` 或由 `GuaranteedUpdate`/控制器重新 `Get` 最新对象再推进；若 CAS 明确不成立（`succeeded = false`）则触发标准 `409 Conflict` 重试 | 同上：**未知状态直接报错返回 `Unavailable` / `Timeout`** | 服务端盲目重放造成并发交错下错误返回 `Conflict`、破坏 `compare` 与 `failure` 分支点查一致性，或允许绑定失效租约产生孤儿键 |
+| **`Lease.LeaseGrant`** | `LeaseManager` 遇到 `Unavailable`/`Timeout` 仅使当次申请失败，后续可重新申请新租约；偶发已落盘但未回执的空租约无对象绑定，TTL 到期后自然清理 | `Unavailable`、`Timeout`（仅影响瞬时申请，极低频空租约可自愈） | 重复/冲突分配相同 Lease ID，或持久化结构损坏导致静默丢失绑定键值回收 |
+| **`KV.Compact`** | 多 `apiserver` 实例并发发起压缩，本身允许并发竞争返回 `ErrCompacted`；单次超时或 `Unavailable` 会由下一轮 5 分钟周期或其余实例补齐 | `ErrCompacted`、`Unavailable`、`Timeout` | 破坏单调水位（回退 `compact_revision`）或在物理删除后返回错误的历史视图 |
+| **`Watch.Watch`** | `cacher` 收到 `Unavailable`（含 `no leader`）或断流后，按已确认 `lastRev + 1` 自动重连；仅当收到非零 `compact_revision` 才触发全量 Relist | `Unavailable`（断流重连）、失去领导权断开（`hasleader`） | 事件乱序/丢事件、并发提交的迟到写入未按因果序补齐、`Progress(R)` 超前于未送达事件，或伪造 `compact_revision > 0` 引发大规模 Relist 风暴 |
+
+### 对架构简化的指导原则
+
+1. **区分“协议正确性红线”与“体验增强型兜底”**：
+   - 凡是**只要不盲目重放、直接返回 `Unavailable`/`Timeout` 就完全合法**的外部请求路径（如 `KV.Txn`、`Lease.LeaseGrant`），存储层不必为了隐藏极罕见的 `commit_unknown_result` 而强制背负高复杂度或热路径写放大；
+   - 反之，**不能交给客户端自己重试收敛的路径**必须守住内部自闭环（例如活跃 Leader 选主抢占、`Watch` 并发提交因果序与迟到提交扫平兜底、防止带租约写产生孤儿键）。
+2. **禁止在服务端对 `maybe_committed` 盲目重试**：只要某类非幂等写选择了“去掉服务端查证收据”，遇到 `maybe_committed` 或无法确认是否已提交的错误时，唯一合法的动作是**立刻放弃重试并返回 `Error::Timeout`（`Status::unavailable`）**。
+
+## 7. 部署与探针语义
 
 - **`livenessProbe`（如 `/healthz`）**：用于判断进程本身是否卡死（如事件循环/FDB 客户端网络线程僵死）；若将短暂的外部数据库不可达计入 liveness，会引发不必要的 Pod 重启风暴。
 - **`readinessProbe`（如 `/readyz`）**：用于判断该实例是否已获得领导权并已**完成 gRPC 端口监听**、可承接 `kube-apiserver` 流量；在端口绑定成功前提前上报 Ready 会导致连接拒绝，在失主或停机排水时应立即翻转为 NotReady。
 - **优雅停机与切主**：`kube-apiserver` 依赖 `hasleader` 流及时收到 `Unavailable` 以触发重连到新主；旧主在失去租约或收到停机信号后应有界完成排水与退出，避免后台任务阻塞进程回收。
 
-## 7. 参考来源
+## 8. 参考来源
 
 1. [Kubernetes v1.35.5 `etcd3/store.go`](https://github.com/kubernetes/kubernetes/blob/v1.35.5/staging/src/k8s.io/apiserver/pkg/storage/etcd3/store.go)
 2. [Kubernetes v1.35.5 `etcd3/watcher.go`](https://github.com/kubernetes/kubernetes/blob/v1.35.5/staging/src/k8s.io/apiserver/pkg/storage/etcd3/watcher.go)

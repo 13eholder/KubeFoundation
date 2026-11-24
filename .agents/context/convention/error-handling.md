@@ -21,29 +21,29 @@
 
 ## 2. 事务重试与未知提交收敛协议
 
-### 2.1 重试上限与分类原则
+### 2.1 重试上限、预算与分类原则
 
-- 单次存储/选主操作重试上限统一为 `MAX_ATTEMPTS = 6`（[fdb.rs](../../../kubefoundation-core/src/fdb.rs)）。
+- 单次存储/选主操作重试上限默认为 `max_attempts = 6`（[fdb.rs](../../../kubefoundation-core/src/fdb.rs)）；单点操作受内部常量 `SINGLE_OP_TIMEOUT = 5s` 整体墙钟预算限制（覆盖最多 6 次尝试、退避、`commit` 与 `get_versionstamp`），`renew_once` 与 `step_down` 通过共享绝对截止 `TxBudget::Deadline` 对齐上层剩余预算（避免内外超时竞争），同时仅在事务创建时一次性设置 FDB `TransactionOption::Timeout`。外部 Future 取消落入 `TxOutcome::Cancelled`。
+- 范围扫描 `range_scan`（非单点）与后台批量操作（`reclaim_step`、`revoke_page`、`load_leases`、`change_page`）使用 `TxBudget::Unbounded`（分别受各自单事务 `MAX_RANGE_TX_DURATION = 2000ms` 或外层调度约束）。
 - 所有重试判断**必须**使用 `FdbError` 原生 predicate（`is_retryable()`、`is_retryable_not_committed()`、`is_maybe_committed()`），严禁自建可重试错误码白名单（[foundationdb.md](../domain/foundationdb.md) §4.1）。
 
 ### 2.2 读写两类重试路径
 
 | 路径                   | 入口                                                                                                     | 预处理 / 读取错误                                                                                                   | 提交错误                                                                                                                                                                                                |
 | ---------------------- | -------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| 只读事务               | `Fdb::read`（[fdb.rs](../../../kubefoundation-core/src/fdb.rs)）                                         | `e.is_retryable()` 且 `attempts < MAX_ATTEMPTS` 时重建事务重试                                                      | 无提交                                                                                                                                                                                                  |
-| 幂等可重放写           | `cluster_meta::ensure_cluster_meta` / `election::{renew_once, step_down}`、`Store::clear_receipts` / `reap_lease` | `retry_write`：仅对 `Error::Fdb(e)` 且 `e.is_retryable()` 调用 `tx.on_error(e)`，第 6 次仍失败返回 `Error::Timeout` | `retry_commit`：仅对 `error.is_retryable()` 调用 `error.on_error()`                                                                                                                                     |
-| 非幂等写（禁止盲重放） | `Store::cas_txn`、`Store::grant_lease`、`Store::compact`、`election::try_campaign`                       | `retry_write` 同上                                                                                                  | `is_retryable_not_committed()` 走 `retry_commit`；`is_maybe_committed()`（或已提交但 `get_versionstamp()` 失败）**禁止重放业务写**，必须转入 `resolve_receipt` / `resolve_compact` / `resolve_campaign` |
+| 只读事务               | `Fdb::read`（[fdb.rs](../../../kubefoundation-core/src/fdb.rs)）                                         | `e.is_retryable()` 且未达 `max_attempts` 与预算上限时重建事务重试                                                   | 无提交                                                                                                                                                                                                  |
+| 幂等可重放写           | `cluster_meta::ensure_cluster_meta` / `election::{observe_and_watch, renew_once, step_down}`、`Mvcc::{mark_lease_revoking, delete_lease, revoke_page, reclaim_step}` | `retry_prepare`：仅对 `Error::Fdb(e)` 且 `e.is_retryable()` 调用 `tx.on_error(e)`，超次或超时返回 `Error::Timeout` | `is_retryable()` 调用 `on_error()` 重试；`revoke_page` 若已提交但 `get_versionstamp()` 失败则不重放业务写，只丢弃 `revision = None` |
+| 写一次非幂等写（`AtMostOnce`） | `Mvcc::{cas_txn_committed, put_lease, compact}`                                                         | `retry_prepare` 同上                                                                                                | 仅 `is_retryable_not_committed()` 重试；`is_maybe_committed()` 或已提交但 `get_versionstamp()` 失败/超时**禁止重放也不等待 `on_error()`**，立即返回 `Error::Timeout` 且绝不推 Watch |
+| 内部选主竞选           | `election::try_campaign`                                                                                 | 初始竞选阶段受 `SINGLE_OP_TIMEOUT`（5s）限制                                                                        | `is_retryable_not_committed()` 重试；`is_maybe_committed()` 转入固定 5s `CAMPAIGN_RESOLVE_TIMEOUT` 的 `resolve_campaign` 收敛（复用 `Meta::LeaderEpoch` 作屏障键） |
 
-### 2.3 未知提交收敛（[store.rs](../../../kubefoundation-core/src/store.rs)）
+### 2.3 选主未知提交收敛（[election/campaign.rs](../../../kubefoundation-core/src/election/campaign.rs)）
 
-- 在写入端，`prepare_receipt` 对 `SUB_RECEIPT` 凭证 key 施加 `ConflictRangeType::Read` 并原子写入版本戳（`SetVersionstampedValue`）。
-- 在恢复端，`resolve_receipt` 先以普通读查询凭证 key；未命中时先 `fence_leader`，再对该凭证 key 施加 `ConflictRangeType::Write` 并提交空屏障事务阻断在途旧事务提交，仅当空屏障提交成功且仍未查到凭证时才允许进入下一轮重试。
-- `lessor` 清理 `SUB_RECEIPT` 凭证时必须读取 `SeqTracker::safe_seq()`（当前活跃在途事务的最小序号），禁止提前回收仍在途或未决请求的凭证。
+- 当 `try_campaign` 遇到 `is_maybe_committed()` 时，转入 `resolve_campaign` 对 `Meta::LeaderEpoch` 执行非快照读探查与写冲突空屏障提交，并在固定 5s 墙钟上限内收敛（赢主、已被抢占或超时返回 `Error::Timeout` 回到外层 `observe_and_watch`）。
 
 ### 2.4 选主与自围栏错误传播
 
 - `campaign_until_leader` / `confirm_leader` / `renew_loop`（[election.rs](../../../kubefoundation-core/src/election.rs)）将 `Error::Timeout` 与 `FdbError::is_retryable()` 视为瞬态错误并退避重试，直至 `self_fence_ms` 耗尽或发现 `epoch`/`owner`/`state` 被抢占，随后调用 `leadership.mark_lost()` 返回 `Error::LeadershipLost`。
-- `Backend::wait`（[backend.rs](../../../kubefoundation-core/src/backend.rs)）监听 `leadership.lost` 与四个后台任务句柄；任一后台任务返回 `Err` 或意外 `Ok(())` 均触发 `request_shutdown()` 并向上返回错误促使进程退出。
+- `Backend::wait`（[backend.rs](../../../kubefoundation-core/src/backend.rs)）监听 `leadership.lost` 与五个后台任务句柄；任一后台任务返回 `Err` 或意外 `Ok(())` 均触发 `request_shutdown()` 并向上返回错误促使进程退出。
 
 ## 3. 日志责任（现有实践）
 
@@ -53,10 +53,10 @@
 ## 4. Panic 与 Abort 边界
 
 - **进程级 Abort**：`NetworkAutoStop::drop` 停止 FDB 网络线程失败时由底层绑定 `abort()`（[foundationdb-rust.md](../domain/foundationdb-rust.md) §1.2）。
-- **Panic 传播**：`Backend::wait` / `shutdown` 遇到后台 Tokio 任务 panic 时通过 `std::panic::resume_unwind` 显式向上传播（[backend.rs](../../../kubefoundation-core/src/backend.rs#L290)）；所有互斥锁（`SeqTracker`、`Watcher::publish_gate`、`Watcher::sessions`）在 poisoned 时直接 `.expect(...)`。
+- **Panic 传播**：`Backend::wait` / `shutdown` 遇到后台 Tokio 任务 panic 时通过 `std::panic::resume_unwind` 显式向上传播（[backend.rs](../../../kubefoundation-core/src/backend.rs)）；所有互斥锁（`Watcher::publish_gate`、`Watcher::sessions`、`Mvcc::page_counts`、`Lessor::table`）在 poisoned 时直接 `.expect(...)`。
 - **Fail-fast 不变量检查**：
-  - 已确认提交的事务在恢复表中缺失凭证或压缩水位时直接 `panic!`（[store.rs](../../../kubefoundation-core/src/store.rs#L288)、[store/compact.rs](../../../kubefoundation-core/src/store/compact.rs#L248)）。
-  - 系统时钟早于 Unix epoch 或超过 `i64` 毫秒上限时在 `now_ms()` 中 `expect` 崩溃（[store/lease.rs](../../../kubefoundation-core/src/store/lease.rs#L18-L25)）。
+  - `put_lease` 在 `AtMostOnce` 提交路径缺失 `versionstamp` 时触发 `expect` fail-fast。
+  - 系统时钟早于 Unix epoch 或超过 `i64` 毫秒上限时在 `now_ms()` 中 `expect` 崩溃（[mvcc/lease.rs](../../../kubefoundation-core/src/mvcc/lease.rs)）。
 
 ## 5. 持久化损坏规范
 
