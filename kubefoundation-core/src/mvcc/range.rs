@@ -10,7 +10,7 @@ use super::value::read_kv;
 use super::{Mvcc, read_meta};
 use crate::Error;
 use crate::command::{KeyValue, RangeQuery, RangeResult};
-use crate::fdb::{KeySelector, RangeOption, StreamingMode, Tx};
+use crate::fdb::{KeySelector, RangeOption, StreamingMode, Tx, TxBudget};
 use crate::layout::{KeyValueMeta, LatestRecord, Layout, Meta, ValueHeader};
 use crate::metrics::TxOp;
 use crate::rev::RevisionCodec;
@@ -175,6 +175,14 @@ struct BatchInput<'a> {
     stop_at_limit: bool,
 }
 
+fn is_point_query(query: &RangeQuery) -> bool {
+    query.end.as_deref().is_some_and(|end| {
+        end.len() == query.start.len() + 1
+            && end.starts_with(&query.start)
+            && end.last() == Some(&0)
+    })
+}
+
 impl Mvcc {
     pub(crate) async fn range(&self, query: RangeQuery) -> Result<RangeResult, Error> {
         if query.count_only
@@ -185,29 +193,15 @@ impl Mvcc {
         self.range_scan(query).await
     }
 
-    async fn read_fast_count_attempt(
-        &self,
-        tx: &Tx,
-        target: CounterTarget<'_>,
-        deadline: TokioInstant,
-    ) -> Result<(i64, i64), Error> {
-        timeout_at(deadline, async {
-            futures::try_join!(
-                async { tx.get_read_version().await.map_err(Error::from) },
-                read_counter(tx, &self.cluster.layout, target),
-            )
-        })
-        .await
-        .map_err(|_| Error::Timeout)?
-    }
-
     async fn range_fast_count(&self, target: CounterTarget<'_>) -> Result<RangeResult, Error> {
         let (rv, count) = self
             .cluster
             .db
-            .read(TxOp::RangeCounter, |tx| async move {
-                let deadline = TokioInstant::now() + MAX_RANGE_TX_DURATION;
-                self.read_fast_count_attempt(&tx, target, deadline).await
+            .read(TxOp::RangeCounter, TxBudget::SinglePoint, |tx| async move {
+                futures::try_join!(
+                    async { tx.get_read_version().await.map_err(Error::from) },
+                    read_counter(&tx, &self.cluster.layout, target),
+                )
             })
             .await?;
 
@@ -220,6 +214,11 @@ impl Mvcc {
     }
 
     async fn range_scan(&self, query: RangeQuery) -> Result<RangeResult, Error> {
+        let budget = if is_point_query(&query) {
+            TxBudget::SinglePoint
+        } else {
+            TxBudget::Unbounded
+        };
         let cached_count = if query.revision > 0 && !query.count_only && query.limit > 0 {
             let key = PageCountKey {
                 start: query.start.clone(),
@@ -253,7 +252,7 @@ impl Mvcc {
                 let outer_kvs_len = kvs.len() as i64;
                 self.cluster
                     .db
-                    .read(TxOp::Range, |tx| async move {
+                    .read(TxOp::Range, budget, |tx| async move {
                         self.read_tx_attempt(
                             &tx,
                             AttemptInput {
@@ -656,14 +655,5 @@ impl Mvcc {
         input: AttemptInput<'_>,
     ) -> Result<TxAttemptOutcome, Error> {
         self.read_tx_attempt(tx, input).await
-    }
-
-    pub(super) async fn range_fast_count_for_test(
-        &self,
-        tx: &Tx,
-        target: CounterTarget<'_>,
-        deadline: TokioInstant,
-    ) -> Result<(i64, i64), Error> {
-        self.read_fast_count_attempt(tx, target, deadline).await
     }
 }

@@ -2,14 +2,15 @@ use std::fmt;
 use std::ops::Deref;
 use std::time::Instant;
 
-use foundationdb::options::ConflictRangeType;
+use foundationdb::options::{ConflictRangeType, TransactionOption};
 use foundationdb::{
     FdbError, Transaction, TransactionCommitError, TransactionCommitted, TransactionMetrics,
 };
+use tokio::time::Instant as TokioInstant;
 
-use super::error::{outcome_from_error, outcome_from_fdb, retry_reason_from_fdb};
+use super::error::outcome_from_error;
 use crate::Error;
-use crate::metrics::{RetryReason, TxOp, TxOutcome, record_tx_finish, record_tx_retry};
+use crate::metrics::{TxOp, TxOutcome, record_tx_finish};
 use crate::util::continue_key;
 
 pub(super) struct TxState {
@@ -55,15 +56,78 @@ impl TxState {
 impl Drop for TxState {
     fn drop(&mut self) {
         if !self.emitted {
-            let outcome = self.outcome.unwrap_or(TxOutcome::Error);
+            let outcome = self.outcome.unwrap_or(TxOutcome::Cancelled);
             self.emit(outcome);
         }
     }
 }
 
+pub(crate) struct TxGuard(TxState);
+
+impl TxGuard {
+    pub(crate) fn new(op: TxOp) -> Self {
+        Self(TxState::new(op))
+    }
+
+    pub(crate) fn op(&self) -> TxOp {
+        self.0.op
+    }
+
+    pub(crate) fn metrics(&self) -> TransactionMetrics {
+        self.0.metrics.clone()
+    }
+
+    pub(crate) fn inc_attempt(&mut self) {
+        self.0.attempts += 1;
+    }
+
+    pub(crate) fn tracks_approx_size(&self) -> bool {
+        self.0.op.tracks_approx_size()
+    }
+
+    pub(crate) fn record_approx_size(&mut self, size: i64) {
+        self.0.approx_size_bytes =
+            Some(self.0.approx_size_bytes.map_or(size, |prev| prev.max(size)));
+    }
+
+    pub(crate) fn ok(&mut self) {
+        self.0.outcome = Some(TxOutcome::Ok);
+    }
+
+    pub(crate) fn fail(&mut self, error: &Error) {
+        self.0.outcome = Some(outcome_from_error(error));
+    }
+
+    pub(crate) fn timeout(&mut self) {
+        self.0.outcome = Some(TxOutcome::Timeout);
+    }
+}
+
+#[cfg(all(test, feature = "fdb-tests"))]
+impl TxGuard {
+    pub(crate) fn outcome(&self) -> Option<TxOutcome> {
+        self.0.outcome
+    }
+}
+
+pub(super) fn apply_tx_timeout(
+    tx: &Transaction,
+    deadline: Option<TokioInstant>,
+) -> Result<(), Error> {
+    let Some(deadline) = deadline else {
+        return Ok(());
+    };
+    let remaining = deadline.saturating_duration_since(TokioInstant::now());
+    if remaining.is_zero() {
+        return Err(Error::Timeout);
+    }
+    let ms = i32::try_from(remaining.as_nanos().div_ceil(1_000_000)).unwrap_or(i32::MAX);
+    tx.set_option(TransactionOption::Timeout(ms))
+        .map_err(Error::from)
+}
+
 pub(crate) struct Tx {
     pub(super) inner: Transaction,
-    pub(super) state: Option<TxState>,
 }
 
 impl Deref for Tx {
@@ -75,28 +139,8 @@ impl Deref for Tx {
 }
 
 impl Tx {
-    pub(crate) fn ok(mut self) {
-        if let Some(state) = self.state.as_mut() {
-            state.outcome = Some(TxOutcome::Ok);
-        }
-    }
-
-    pub(crate) fn fail(mut self, error: &Error) {
-        if let Some(state) = self.state.as_mut() {
-            state.outcome = Some(outcome_from_error(error));
-        }
-    }
-
-    pub(super) fn timeout(mut self) {
-        if let Some(state) = self.state.as_mut() {
-            state.outcome = Some(TxOutcome::Timeout);
-        }
-    }
-
-    pub(crate) fn add_read_conflict(&self, key: &[u8]) -> Result<(), Error> {
-        self.inner
-            .add_conflict_range(key, &continue_key(key), ConflictRangeType::Read)
-            .map_err(Error::from)
+    pub(crate) fn set_timeout(&self, deadline: Option<TokioInstant>) -> Result<(), Error> {
+        apply_tx_timeout(&self.inner, deadline)
     }
 
     pub(crate) fn add_write_conflict(&self, key: &[u8]) -> Result<(), Error> {
@@ -105,58 +149,21 @@ impl Tx {
             .map_err(Error::from)
     }
 
-    pub(crate) async fn commit(mut self) -> Result<TxCommitted, TxCommitError> {
-        if let Some(state) = self.state.as_mut()
-            && state.op.tracks_approx_size()
-            && let Ok(size) = self.inner.get_approximate_size().await
-        {
-            state.approx_size_bytes =
-                Some(state.approx_size_bytes.map_or(size, |prev| prev.max(size)));
-        }
-        match self.inner.commit().await {
-            Ok(inner) => {
-                if let Some(state) = self.state.as_mut() {
-                    state.outcome = Some(TxOutcome::Ok);
-                }
-                Ok(TxCommitted {
-                    inner,
-                    state: self.state,
-                })
-            }
-            Err(inner) => Err(TxCommitError {
-                inner,
-                state: self.state,
-            }),
-        }
+    pub(crate) async fn commit(self) -> Result<TxCommitted, TxCommitError> {
+        self.inner
+            .commit()
+            .await
+            .map(|inner| TxCommitted { _inner: inner })
+            .map_err(|inner| TxCommitError { inner })
     }
 
-    pub(crate) async fn on_error(
-        mut self,
-        err: FdbError,
-        reason: RetryReason,
-    ) -> Result<Tx, FdbError> {
-        if let Some(state) = self.state.as_mut() {
-            record_tx_retry(state.op, reason);
-            state.attempts += 1;
-        }
-        match self.inner.on_error(err).await {
-            Ok(inner) => Ok(Tx {
-                inner,
-                state: self.state,
-            }),
-            Err(err) => {
-                if let Some(state) = self.state.as_mut() {
-                    state.outcome = Some(outcome_from_fdb(&err));
-                }
-                Err(err)
-            }
-        }
+    pub(crate) async fn on_error(self, err: FdbError) -> Result<Tx, FdbError> {
+        self.inner.on_error(err).await.map(|inner| Tx { inner })
     }
 }
 
 pub(crate) struct TxCommitted {
-    inner: TransactionCommitted,
-    pub(super) state: Option<TxState>,
+    _inner: TransactionCommitted,
 }
 
 impl fmt::Debug for TxCommitted {
@@ -165,29 +172,8 @@ impl fmt::Debug for TxCommitted {
     }
 }
 
-impl TxCommitted {
-    pub(crate) fn reset(mut self) -> Tx {
-        let inner = self.inner.reset();
-        if let Some(state) = self.state.as_mut() {
-            state.outcome = None;
-            state.attempts += 1;
-        }
-        Tx {
-            inner,
-            state: self.state,
-        }
-    }
-
-    pub(super) fn timeout(mut self) {
-        if let Some(state) = self.state.as_mut() {
-            state.outcome = Some(TxOutcome::Timeout);
-        }
-    }
-}
-
 pub(crate) struct TxCommitError {
     inner: TransactionCommitError,
-    state: Option<TxState>,
 }
 
 impl fmt::Debug for TxCommitError {
@@ -205,36 +191,11 @@ impl Deref for TxCommitError {
 }
 
 impl TxCommitError {
-    pub(crate) async fn on_error(mut self) -> Result<Tx, FdbError> {
-        if let Some(state) = self.state.as_mut() {
-            record_tx_retry(state.op, retry_reason_from_fdb(&self.inner));
-            state.attempts += 1;
-        }
-        match self.inner.on_error().await {
-            Ok(inner) => Ok(Tx {
-                inner,
-                state: self.state,
-            }),
-            Err(err) => {
-                if let Some(state) = self.state.as_mut() {
-                    state.outcome = Some(outcome_from_fdb(&err));
-                }
-                Err(err)
-            }
-        }
+    pub(crate) async fn on_error(self) -> Result<Tx, FdbError> {
+        self.inner.on_error().await.map(|inner| Tx { inner })
     }
 
-    pub(super) fn timeout(mut self) {
-        if let Some(state) = self.state.as_mut() {
-            state.outcome = Some(TxOutcome::Timeout);
-        }
-    }
-
-    pub(crate) fn into_error(mut self) -> Error {
-        let err = Error::from(FdbError::from(self.inner));
-        if let Some(state) = self.state.as_mut() {
-            state.outcome = Some(outcome_from_error(&err));
-        }
-        err
+    pub(crate) fn into_error(self) -> Error {
+        Error::from(FdbError::from(self.inner))
     }
 }

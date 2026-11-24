@@ -4,24 +4,19 @@ use bytes::Bytes;
 use futures::future::BoxFuture;
 
 use super::Mvcc;
-use super::compact::CompactWitness;
 use super::counter::counter_add;
-use super::receipt::ReceiptWitness;
 use crate::Error;
-use crate::fdb::{MutationType, Tx, WitnessPlan, WitnessStep, WriteStep};
+use crate::fdb::{MutationType, Tx, TxBudget, WritePolicy, WriteStep, WriteTx, run_at};
 use crate::layout::{
     CHUNK_SIZE, ChangeRecord, LatestRecord, Layout, OP_DELETE, OP_PUT, ValueHeader, change_bucket,
 };
-use crate::metrics::{RecoveryKind, TxOp, record_revision_current};
+use crate::metrics::{TxOp, record_revision_current};
 use crate::rev::{CommitVersion, RevisionCodec};
 
 pub(super) enum Protocol {
-    Witnessed {
-        kind: RecoveryKind,
+    AtMostOnce {
+        needs_versionstamp: bool,
         notify_committed: bool,
-    },
-    CompactWitness {
-        revision: i64,
     },
     Idempotent {
         notify_committed: bool,
@@ -224,6 +219,22 @@ impl Mvcc {
         &self,
         op: TxOp,
         proto: Protocol,
+        budget: TxBudget,
+        ctx: &C,
+        prepare: P,
+    ) -> Result<Committed<T>, Error>
+    where
+        C: Sync + ?Sized,
+        P: for<'a> FnMut(&'a Self, &'a C, &'a MvccTxn<'a>) -> BoxFuture<'a, Result<Plan<T>, Error>>,
+    {
+        let writer = self.cluster.db.write_tx(op, budget)?;
+        self.drive_write(writer, proto, ctx, prepare).await
+    }
+
+    async fn drive_write<C, T, P>(
+        &self,
+        mut writer: WriteTx<'_>,
+        proto: Protocol,
         ctx: &C,
         mut prepare: P,
     ) -> Result<Committed<T>, Error>
@@ -231,106 +242,61 @@ impl Mvcc {
         C: Sync + ?Sized,
         P: for<'a> FnMut(&'a Self, &'a C, &'a MvccTxn<'a>) -> BoxFuture<'a, Result<Plan<T>, Error>>,
     {
-        match proto {
-            Protocol::Witnessed {
-                kind,
+        let (policy, notify_committed, fixed_vs) = match proto {
+            Protocol::AtMostOnce {
+                needs_versionstamp,
                 notify_committed,
-            } => {
-                let guard = self.receipt_seq.acquire();
-                let witness = ReceiptWitness::new(self, kind, guard.seq());
-                let mut writer = self.cluster.db.write_tx(op)?;
-                loop {
-                    let res = {
-                        let txn =
-                            MvccTxn::new(writer.tx(), &self.cluster.layout, self.cluster.codec);
-                        match prepare(self, ctx, &txn).await {
-                            Ok(Plan::Done(value)) => Ok(WitnessPlan::Done(value)),
-                            Ok(Plan::Commit(value)) => witness
-                                .prepare(txn.tx())
-                                .map(|()| WitnessPlan::Commit(value)),
-                            Err(err) => Err(err),
-                        }
-                    };
-                    match writer.step_witnessed(&witness, res).await? {
-                        WitnessStep::Done(value) => {
-                            return Ok(Committed {
-                                value,
-                                revision: None,
-                            });
-                        }
-                        WitnessStep::Committed(value, commit) => {
-                            let revision = self.cluster.codec.to_revision(commit);
-                            record_revision_current(revision);
-                            if notify_committed {
-                                self.advance_committed(revision);
-                            }
-                            return Ok(Committed {
-                                value,
-                                revision: Some(revision),
-                            });
-                        }
-                        WitnessStep::Retry => {}
-                    }
-                }
-            }
-            Protocol::CompactWitness { revision } => {
-                let witness = CompactWitness::new(self, revision);
-                let mut writer = self.cluster.db.write_tx(op)?;
-                loop {
-                    let res = {
-                        let txn =
-                            MvccTxn::new(writer.tx(), &self.cluster.layout, self.cluster.codec);
-                        match prepare(self, ctx, &txn).await {
-                            Ok(Plan::Done(value)) => Ok(WitnessPlan::Done(value)),
-                            Ok(Plan::Commit(value)) => Ok(WitnessPlan::Commit(value)),
-                            Err(err) => Err(err),
-                        }
-                    };
-                    match writer.step_witnessed(&witness, res).await? {
-                        WitnessStep::Done(value) => {
-                            return Ok(Committed {
-                                value,
-                                revision: None,
-                            });
-                        }
-                        WitnessStep::Committed(value, ()) => {
-                            return Ok(Committed {
-                                value,
-                                revision: None,
-                            });
-                        }
-                        WitnessStep::Retry => {}
-                    }
-                }
-            }
+            } => (
+                WritePolicy::AtMostOnce,
+                notify_committed,
+                Some(needs_versionstamp),
+            ),
             Protocol::Idempotent { notify_committed } => {
-                let mut writer = self.cluster.db.write_tx(op)?;
-                loop {
-                    let (res, fetch_vs) = {
-                        let txn =
-                            MvccTxn::new(writer.tx(), &self.cluster.layout, self.cluster.codec);
-                        match prepare(self, ctx, &txn).await {
-                            Ok(Plan::Done(value)) => (Ok(WriteStep::Done(value)), false),
-                            Ok(Plan::Commit(value)) => (
-                                Ok(WriteStep::Commit(value)),
-                                notify_committed && txn.has_events(),
-                            ),
-                            Err(err) => (Err(err), false),
-                        }
-                    };
-                    if let Some((value, commit)) = writer.step_idempotent(res, fetch_vs).await? {
-                        let revision = commit.map(|cv| {
-                            let rev = self.cluster.codec.to_revision(cv);
-                            record_revision_current(rev);
-                            if notify_committed {
-                                self.advance_committed(rev);
-                            }
-                            rev
-                        });
-                        return Ok(Committed { value, revision });
-                    }
+                (WritePolicy::Idempotent, notify_committed, None)
+            }
+        };
+        loop {
+            let (res, fetch_vs) = {
+                let txn = MvccTxn::new(writer.tx(), &self.cluster.layout, self.cluster.codec);
+                match run_at(writer.deadline(), prepare(self, ctx, &txn)).await {
+                    Ok(Plan::Done(value)) => (Ok(WriteStep::Done(value)), false),
+                    Ok(Plan::Commit(value)) => (
+                        Ok(WriteStep::Commit(value)),
+                        fixed_vs.unwrap_or_else(|| notify_committed && txn.has_events()),
+                    ),
+                    Err(err) => (Err(err), false),
                 }
+            };
+            if let Some((value, commit)) = writer.step_with(policy, fetch_vs, res).await? {
+                let revision = commit.map(|cv| {
+                    let rev = self.cluster.codec.to_revision(cv);
+                    record_revision_current(rev);
+                    if notify_committed {
+                        self.advance_committed(rev);
+                    }
+                    rev
+                });
+                return Ok(Committed { value, revision });
             }
         }
+    }
+}
+
+#[cfg(all(test, feature = "fdb-tests"))]
+impl Mvcc {
+    pub(super) async fn write_at_for_test<C, T, P>(
+        &self,
+        op: TxOp,
+        proto: Protocol,
+        deadline: tokio::time::Instant,
+        ctx: &C,
+        prepare: P,
+    ) -> Result<Committed<T>, Error>
+    where
+        C: Sync + ?Sized,
+        P: for<'a> FnMut(&'a Self, &'a C, &'a MvccTxn<'a>) -> BoxFuture<'a, Result<Plan<T>, Error>>,
+    {
+        let writer = self.cluster.db.write_tx_at_for_test(op, deadline)?;
+        self.drive_write(writer, proto, ctx, prepare).await
     }
 }

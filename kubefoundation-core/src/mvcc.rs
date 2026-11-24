@@ -4,7 +4,6 @@ mod counter;
 mod kv;
 mod lease;
 mod range;
-mod receipt;
 mod status;
 mod value;
 mod write;
@@ -15,7 +14,6 @@ use std::sync::{Arc, Mutex};
 pub(crate) use change::{WatchPage, WatchPageLimit};
 pub(crate) use lease::{RevokeStep, now_ms};
 use range::PageCountCache;
-use receipt::SeqTracker;
 pub(crate) use status::StorageStatus;
 use tokio::sync::watch;
 
@@ -23,7 +21,7 @@ use crate::Error;
 use crate::cluster_meta::ClusterDb;
 use crate::config::MvccConfig;
 use crate::election::LeaderFence;
-use crate::fdb::Tx;
+use crate::fdb::{Tx, TxBudget};
 use crate::layout::{Layout, Meta, decode_i64};
 use crate::metrics::TxOp;
 
@@ -35,7 +33,6 @@ pub(crate) struct Mvcc {
     config: MvccConfig,
     committed: watch::Sender<i64>,
     compact_rev: AtomicI64,
-    receipt_seq: SeqTracker,
     page_counts: Mutex<PageCountCache>,
 }
 
@@ -47,7 +44,7 @@ impl Mvcc {
     ) -> Result<Self, Error> {
         let compact = cluster
             .db
-            .read(TxOp::Compact, |tx| {
+            .read(TxOp::Compact, TxBudget::SinglePoint, |tx| {
                 let layout = &cluster.layout;
                 async move { read_meta(&tx, layout, Meta::CompactRevision, true).await }
             })
@@ -58,7 +55,6 @@ impl Mvcc {
             config,
             committed: watch::channel(0).0,
             compact_rev: AtomicI64::new(compact),
-            receipt_seq: SeqTracker::new(),
             page_counts: Mutex::new(PageCountCache::new()),
         })
     }
@@ -77,11 +73,6 @@ impl Mvcc {
 
     pub(crate) async fn fence_leader(&self, tx: &Tx) -> Result<(), Error> {
         self.fence.check(tx, &self.cluster.layout).await
-    }
-
-    #[cfg(all(test, feature = "fdb-tests"))]
-    pub(crate) fn receipt_safe_seq(&self) -> u64 {
-        self.receipt_seq.safe_seq()
     }
 
     pub(crate) fn subscribe_committed(&self) -> watch::Receiver<i64> {

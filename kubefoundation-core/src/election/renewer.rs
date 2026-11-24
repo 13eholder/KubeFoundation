@@ -44,13 +44,14 @@ pub(crate) async fn run(
             }
         }
 
-        let remaining = remaining_lease_or_lost(last_ok, self_fence, &leadership.fence)?;
+        remaining_lease_or_lost(last_ok, self_fence, &leadership.fence)?;
+        let lease_deadline = last_ok + self_fence;
         let attempt_started = Instant::now();
         let renew_res = tokio::select! {
             biased;
             _ = wait_flag(&mut stop) => return Ok(()),
             _ = wait_flag(&mut lost_rx) => return Err(Error::LeadershipLost),
-            res = tokio::time::timeout(remaining, renew_once(&db, &layout, &leadership)) => res,
+            res = renew_once(&db, &layout, &leadership, lease_deadline) => res,
         };
 
         match classify_renew(renew_res, attempt_started, last_ok, self_fence, &leadership)? {

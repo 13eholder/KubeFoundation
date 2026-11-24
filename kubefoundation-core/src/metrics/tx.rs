@@ -28,7 +28,6 @@ pub(crate) enum TxOp {
     LeaseMarkRevoking,
     LeaseRevokePage,
     LeaseDelete,
-    ReceiptGc,
     StorageStatus,
     ClusterMeta,
     ElectionObserve,
@@ -52,7 +51,6 @@ impl TxOp {
             TxOp::LeaseMarkRevoking => "lease_mark_revoking",
             TxOp::LeaseRevokePage => "lease_revoke_page",
             TxOp::LeaseDelete => "lease_delete",
-            TxOp::ReceiptGc => "receipt_gc",
             TxOp::StorageStatus => "storage_status",
             TxOp::ClusterMeta => "cluster_meta",
             TxOp::ElectionObserve => "election_observe",
@@ -72,16 +70,16 @@ impl TxOp {
                 | TxOp::LeaseMarkRevoking
                 | TxOp::LeaseRevokePage
                 | TxOp::LeaseDelete
-                | TxOp::ReceiptGc
         )
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TxOutcome {
     Ok,
     Aborted,
     Timeout,
+    Cancelled,
     LeadershipLost,
     Error,
 }
@@ -92,6 +90,7 @@ impl TxOutcome {
             TxOutcome::Ok => "ok",
             TxOutcome::Aborted => "aborted",
             TxOutcome::Timeout => "timeout",
+            TxOutcome::Cancelled => "cancelled",
             TxOutcome::LeadershipLost => "leadership_lost",
             TxOutcome::Error => "error",
         }
@@ -103,7 +102,6 @@ pub(crate) enum RetryReason {
     NotCommitted,
     MaybeCommitted,
     Retryable,
-    FenceRetry,
 }
 
 impl RetryReason {
@@ -112,7 +110,6 @@ impl RetryReason {
             RetryReason::NotCommitted => "not_committed_1020",
             RetryReason::MaybeCommitted => "maybe_committed",
             RetryReason::Retryable => "retryable",
-            RetryReason::FenceRetry => "fence_retry",
         }
     }
 }

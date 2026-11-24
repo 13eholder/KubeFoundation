@@ -5,9 +5,9 @@ use futures::{StreamExt, TryStreamExt, stream};
 use super::Mvcc;
 use super::write::{MvccTxn, Plan, Protocol};
 use crate::Error;
-use crate::fdb::{MutationType, RangeOption, StreamingMode};
+use crate::fdb::{MutationType, RangeOption, StreamingMode, TxBudget};
 use crate::layout::{LatestRecord, LeaseRecord};
-use crate::metrics::{RecoveryKind, TxOp};
+use crate::metrics::TxOp;
 use crate::rev::CommitVersion;
 use crate::util::continue_key;
 
@@ -36,10 +36,11 @@ impl Mvcc {
         let committed = self
             .write(
                 TxOp::LeaseGrant,
-                Protocol::Witnessed {
-                    kind: RecoveryKind::Grant,
+                Protocol::AtMostOnce {
+                    needs_versionstamp: true,
                     notify_committed: false,
                 },
+                TxBudget::SinglePoint,
                 &(ttl_secs, expire_at_ms),
                 |mvcc, &(ttl_secs, expire_at_ms), txn| {
                     Box::pin(mvcc.prepare_put_lease(txn, ttl_secs, expire_at_ms))
@@ -48,7 +49,7 @@ impl Mvcc {
             .await?;
         Ok(committed
             .revision
-            .expect("witnessed lease grant requires revision"))
+            .expect("at-most-once lease grant requires revision"))
     }
 
     pub(super) async fn prepare_put_lease(
@@ -87,7 +88,7 @@ impl Mvcc {
         let rows = self
             .cluster
             .db
-            .read(TxOp::LeaseLoad, |tx| {
+            .read(TxOp::LeaseLoad, TxBudget::Unbounded, |tx| {
                 let end = end.as_slice();
                 async move {
                     tx.get_range(
@@ -125,6 +126,7 @@ impl Mvcc {
             Protocol::Idempotent {
                 notify_committed: false,
             },
+            TxBudget::SinglePoint,
             &id,
             |mvcc, &id, txn| {
                 Box::pin(async move {
@@ -159,6 +161,7 @@ impl Mvcc {
             Protocol::Idempotent {
                 notify_committed: false,
             },
+            TxBudget::SinglePoint,
             &id,
             |mvcc, &id, txn| {
                 Box::pin(async move {
@@ -182,6 +185,7 @@ impl Mvcc {
                 Protocol::Idempotent {
                     notify_committed: true,
                 },
+                TxBudget::Unbounded,
                 &(id, commit, batch),
                 |mvcc, &(id, commit, batch), txn| {
                     Box::pin(mvcc.prepare_revoke_page(txn, id, commit, batch))

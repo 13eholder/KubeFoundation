@@ -1,5 +1,6 @@
 use crate::Error;
 use crate::cluster_meta::ClusterDb;
+use crate::fdb::TxBudget;
 use crate::metrics::{TxOp, record_storage_status};
 
 #[derive(Clone)]
@@ -24,7 +25,7 @@ impl StorageStatus {
         let (revision, size) = self
             .0
             .db
-            .read(TxOp::StorageStatus, |tx| {
+            .read(TxOp::StorageStatus, TxBudget::SinglePoint, |tx| {
                 let (begin, end) = (&begin, &end);
                 async move {
                     let (rv, size) = futures::try_join!(

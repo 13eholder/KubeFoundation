@@ -18,7 +18,6 @@ const DEFAULT_COMPACTOR_INTERVAL_MS: u64 = 300_000;
 const DEFAULT_COMPACTOR_CONCURRENCY: usize = 8;
 const DEFAULT_REVOKE_BATCH: usize = 1000;
 const DEFAULT_RECONCILE_INTERVAL_MS: u64 = 60_000;
-const DEFAULT_RECEIPT_GC_INTERVAL_MS: u64 = 500;
 
 const DEFAULT_WATCH_BROADCAST_CAPACITY: usize = 64;
 const DEFAULT_WATCH_PAGE_BYTES: usize = 1024 * 1024;
@@ -45,8 +44,6 @@ struct ConfigFile {
     compactor: CompactorConfig,
     #[serde(default)]
     lease: LeaseConfig,
-    #[serde(default)]
-    receipt: ReceiptConfig,
     #[serde(default)]
     watch: WatchConfig,
     #[serde(default)]
@@ -153,20 +150,6 @@ impl Default for LeaseConfig {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-pub struct ReceiptConfig {
-    pub gc_interval_ms: u64,
-}
-
-impl Default for ReceiptConfig {
-    fn default() -> Self {
-        Self {
-            gc_interval_ms: DEFAULT_RECEIPT_GC_INTERVAL_MS,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
-#[serde(default, deny_unknown_fields)]
 pub struct WatchConfig {
     pub broadcast_capacity: usize,
     pub page_bytes: usize,
@@ -218,7 +201,6 @@ pub struct Config {
     pub mvcc: MvccConfig,
     pub compactor: CompactorConfig,
     pub lease: LeaseConfig,
-    pub receipt: ReceiptConfig,
     pub watch: WatchConfig,
     pub server: ServerConfig,
 }
@@ -240,7 +222,6 @@ impl Config {
             mvcc: file.mvcc,
             compactor: file.compactor,
             lease: file.lease,
-            receipt: file.receipt,
             watch: file.watch,
             server: file.server,
         };
@@ -310,9 +291,6 @@ impl Config {
             return Err(Error::Invalid(
                 "lease.reconcile_interval_ms must be positive",
             ));
-        }
-        if self.receipt.gc_interval_ms == 0 {
-            return Err(Error::Invalid("receipt.gc_interval_ms must be positive"));
         }
         if self.watch.broadcast_capacity == 0 {
             return Err(Error::Invalid("watch.broadcast_capacity must be positive"));

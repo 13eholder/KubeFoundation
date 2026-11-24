@@ -3,22 +3,20 @@ mod counter;
 mod latest;
 mod lease;
 mod meta;
-mod receipt;
 mod value;
 
 pub(crate) use change::{CHANGE_BUCKETS, ChangeRecord, OP_DELETE, OP_PUT, change_bucket};
 use foundationdb::tuple::Subspace;
 pub(crate) use latest::LatestRecord;
-pub(crate) use lease::LeaseRecord;
 #[cfg(all(test, feature = "fdb-tests"))]
-pub(crate) use lease::{LEASE_KEY_RECORD, LEASE_RECORD_LEN};
+pub(crate) use lease::LEASE_RECORD_LEN;
+pub(crate) use lease::LeaseRecord;
 #[cfg(all(test, feature = "fdb-tests"))]
 pub(crate) use meta::{LEADER_EPOCH_RECORD_LEN, LEADER_HEARTBEAT_RECORD_LEN};
 pub(crate) use meta::{
     LEADER_STATE_ACTIVE, LEADER_STATE_VACANT, LeaderEpochRecord, LeaderHeartbeatRecord, Meta,
     SCHEMA_VERSION,
 };
-pub(crate) use receipt::REQUEST_RECEIPT_LEN;
 #[cfg(all(test, feature = "fdb-tests"))]
 pub(crate) use value::VALUE_HEADER_LEN;
 pub(crate) use value::{CHUNK_SIZE, ValueHeader};
@@ -32,7 +30,6 @@ const SUB_CHANGE: i64 = 3;
 const SUB_COUNTER: i64 = 4;
 const SUB_META: i64 = 5;
 const SUB_LEASE: i64 = 6;
-const SUB_RECEIPT: i64 = 7;
 
 const VERSIONSTAMP_USER_VERSION: u16 = 0;
 
@@ -73,7 +70,6 @@ pub(crate) struct Layout {
     counter: Subspace,
     meta: Subspace,
     pub(crate) lease: Subspace,
-    receipt: Subspace,
 }
 
 impl Layout {
@@ -86,7 +82,6 @@ impl Layout {
             counter: root.subspace(&(SUB_COUNTER,)),
             meta: root.subspace(&(SUB_META,)),
             lease: root.subspace(&(SUB_LEASE,)),
-            receipt: root.subspace(&(SUB_RECEIPT,)),
             root,
         }
     }

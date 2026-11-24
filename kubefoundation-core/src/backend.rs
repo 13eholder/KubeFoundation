@@ -4,13 +4,10 @@ use std::time::Duration;
 
 use tokio::sync::watch;
 use tokio::task::{JoinError, JoinSet};
-use tokio::time::MissedTickBehavior;
 
 use crate::apply::Applier;
 use crate::cluster_meta::ClusterDb;
-use crate::config::{
-    CompactorConfig, ElectionConfig, LeaseConfig, MvccConfig, ReceiptConfig, WatchConfig,
-};
+use crate::config::{CompactorConfig, ElectionConfig, LeaseConfig, MvccConfig, WatchConfig};
 use crate::election::{self, Leadership};
 use crate::fdb::{self, Fdb};
 use crate::lessor::{self, Lessor};
@@ -28,7 +25,6 @@ pub(crate) struct BackendConfig {
     pub(crate) mvcc: MvccConfig,
     pub(crate) compactor: CompactorConfig,
     pub(crate) lease: LeaseConfig,
-    pub(crate) receipt: ReceiptConfig,
     pub(crate) watch: WatchConfig,
 }
 
@@ -78,7 +74,6 @@ impl ClusterSession {
                 mvcc: config.mvcc,
                 compactor: config.compactor,
                 lease: config.lease,
-                receipt: config.receipt,
                 watch: config.watch,
             },
         })
@@ -101,9 +96,11 @@ impl ClusterSession {
         tokio::select! {
             biased;
             _ = util::wait_flag(&mut stop) => {
-                let _ = tokio::time::timeout(
+                let _ = election::step_down(
+                    &cluster.db,
+                    &cluster.layout,
+                    &fence,
                     step_down_timeout,
-                    election::step_down(&cluster.db, &cluster.layout, &fence),
                 )
                 .await;
                 Ok(None)
@@ -267,10 +264,6 @@ impl Backend {
             ),
         );
         tasks.spawn(
-            "receipt_gc",
-            run_receipt_gc(Arc::clone(&mvcc), config.receipt, receiver.clone()),
-        );
-        tasks.spawn(
             "renewer",
             election::renew_loop(
                 cluster.db.clone(),
@@ -321,19 +314,13 @@ impl Backend {
     pub async fn shutdown(mut self) -> Result<(), Error> {
         let tasks = self.tasks.shutdown().await;
         let step_down = if !self.leadership.fence.is_lost() {
-            match tokio::time::timeout(
+            election::step_down(
+                &self.cluster.db,
+                &self.cluster.layout,
+                &self.leadership.fence,
                 self.step_down_timeout,
-                election::step_down(
-                    &self.cluster.db,
-                    &self.cluster.layout,
-                    &self.leadership.fence,
-                ),
             )
             .await
-            {
-                Ok(result) => result,
-                Err(_) => Err(Error::Timeout),
-            }
         } else {
             Ok(())
         };
@@ -346,26 +333,5 @@ fn join_result<T>(result: Result<T, JoinError>) -> Result<T, Error> {
         Ok(result) => Ok(result),
         Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
         Err(error) => Err(Error::Internal(format!("background task failed: {error}"))),
-    }
-}
-
-async fn run_receipt_gc(
-    mvcc: Arc<Mvcc>,
-    config: ReceiptConfig,
-    mut stop: watch::Receiver<bool>,
-) -> Result<(), Error> {
-    tokio::select! {
-        biased;
-        _ = stop.changed() => Ok(()),
-        result = receipt_gc_loop(&mvcc, Duration::from_millis(config.gc_interval_ms)) => result,
-    }
-}
-
-async fn receipt_gc_loop(mvcc: &Mvcc, interval: Duration) -> Result<(), Error> {
-    let mut ticks = tokio::time::interval(interval);
-    ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
-    loop {
-        ticks.tick().await;
-        mvcc.clear_receipts().await?;
     }
 }

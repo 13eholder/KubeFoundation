@@ -10,10 +10,7 @@ pub(crate) use leader::{
     record_leader_transition,
 };
 pub(crate) use lease::record_lessor_reap;
-pub(crate) use recovery::{
-    RecoveryKind, RecoveryOutcome, record_commit_recovery, record_commit_unknown,
-    record_req_receipt_inflight,
-};
+pub(crate) use recovery::{RecoveryOutcome, record_campaign_recovery, record_campaign_unknown};
 pub(crate) use storage::{
     record_compact_revisions, record_compactor_batch, record_revision_current,
     record_storage_status,

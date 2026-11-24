@@ -4,7 +4,7 @@ use tokio::time::Instant;
 
 use crate::Error;
 use crate::config::ElectionConfig;
-use crate::fdb::{Fdb, FdbError, WriteStep};
+use crate::fdb::{Fdb, FdbError, TxBudget, WriteStep, run_at};
 use crate::layout::{LEADER_STATE_VACANT, Layout, LeaderEpochRecord, LeaderHeartbeatRecord, Meta};
 use crate::metrics::{TxOp, record_leader_state};
 
@@ -35,68 +35,66 @@ pub(super) async fn observe_and_watch(
 > {
     let epoch_key = layout.pack_meta_key(Meta::LeaderEpoch);
     let hb_key = layout.pack_meta_key(Meta::LeaderHeartbeat);
-    let mut w = db.write_tx(TxOp::ElectionObserve)?;
+    let mut w = db.write_tx(TxOp::ElectionObserve, TxBudget::SinglePoint)?;
 
     loop {
-        let res = {
+        let res = run_at(w.deadline(), async {
             let tx = w.tx();
-            async {
-                let (epoch_raw, hb_raw) =
-                    futures::try_join!(tx.get(&epoch_key, false), tx.get(&hb_key, false))?;
+            let (epoch_raw, hb_raw) =
+                futures::try_join!(tx.get(&epoch_key, false), tx.get(&hb_key, false))?;
 
-                let epoch_rec = epoch_raw
-                    .as_deref()
-                    .map(LeaderEpochRecord::decode)
-                    .transpose()?;
-                let hb_rec = hb_raw
-                    .as_deref()
-                    .map(LeaderHeartbeatRecord::decode)
-                    .transpose()?;
+            let epoch_rec = epoch_raw
+                .as_deref()
+                .map(LeaderEpochRecord::decode)
+                .transpose()?;
+            let hb_rec = hb_raw
+                .as_deref()
+                .map(LeaderHeartbeatRecord::decode)
+                .transpose()?;
 
-                let Some(epoch_rec) = epoch_rec else {
-                    record_leader_state(false, 0);
-                    return Ok(WriteStep::Done(ObserveOutcome::Campaign {
-                        prev_epoch: 0,
-                        prev_seq: 0,
-                    }));
-                };
+            let Some(epoch_rec) = epoch_rec else {
+                record_leader_state(false, 0);
+                return Ok(WriteStep::Done(ObserveOutcome::Campaign {
+                    prev_epoch: 0,
+                    prev_seq: 0,
+                }));
+            };
 
-                record_leader_state(false, epoch_rec.epoch);
-                let hb_seq = hb_rec
-                    .filter(|hb| hb.epoch == epoch_rec.epoch)
-                    .map_or(0, |hb| hb.seq);
+            record_leader_state(false, epoch_rec.epoch);
+            let hb_seq = hb_rec
+                .filter(|hb| hb.epoch == epoch_rec.epoch)
+                .map_or(0, |hb| hb.seq);
 
-                if epoch_rec.state == LEADER_STATE_VACANT {
-                    return Ok(WriteStep::Done(ObserveOutcome::Campaign {
-                        prev_epoch: epoch_rec.epoch,
-                        prev_seq: hb_seq,
-                    }));
-                }
-
-                let cur = (epoch_rec.epoch, hb_seq);
-                if *observed != Some(cur) {
-                    *observed = Some(cur);
-                    *last_progress = Instant::now();
-                }
-
-                let lease = Duration::from_millis(cfg.lease_ms.max(epoch_rec.lease_ms));
-                if last_progress.elapsed() >= lease {
-                    return Ok(WriteStep::Done(ObserveOutcome::Campaign {
-                        prev_epoch: epoch_rec.epoch,
-                        prev_seq: hb_seq,
-                    }));
-                }
-
-                let w_epoch = tx.watch(&epoch_key);
-                let w_hb = tx.watch(&hb_key);
-                Ok(WriteStep::Commit(ObserveOutcome::Wait {
-                    w_epoch,
-                    w_hb,
-                    deadline: *last_progress + lease,
-                }))
+            if epoch_rec.state == LEADER_STATE_VACANT {
+                return Ok(WriteStep::Done(ObserveOutcome::Campaign {
+                    prev_epoch: epoch_rec.epoch,
+                    prev_seq: hb_seq,
+                }));
             }
-            .await
-        };
+
+            let cur = (epoch_rec.epoch, hb_seq);
+            if *observed != Some(cur) {
+                *observed = Some(cur);
+                *last_progress = Instant::now();
+            }
+
+            let lease = Duration::from_millis(cfg.lease_ms.max(epoch_rec.lease_ms));
+            if last_progress.elapsed() >= lease {
+                return Ok(WriteStep::Done(ObserveOutcome::Campaign {
+                    prev_epoch: epoch_rec.epoch,
+                    prev_seq: hb_seq,
+                }));
+            }
+
+            let w_epoch = tx.watch(&epoch_key);
+            let w_hb = tx.watch(&hb_key);
+            Ok(WriteStep::Commit(ObserveOutcome::Wait {
+                w_epoch,
+                w_hb,
+                deadline: *last_progress + lease,
+            }))
+        })
+        .await;
         if let Some(outcome) = w.step(res).await? {
             return Ok(outcome);
         }

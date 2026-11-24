@@ -3,18 +3,20 @@ use super::value::read_kv;
 use super::write::{MvccTxn, Plan, Protocol};
 use crate::Error;
 use crate::command::{CasTxn, Compare, Mutation, TxnOutcome};
+use crate::fdb::TxBudget;
 use crate::layout::{LatestRecord, LeaseRecord};
-use crate::metrics::{RecoveryKind, TxOp};
+use crate::metrics::TxOp;
 
 impl Mvcc {
     pub(crate) async fn cas_txn_committed(&self, cas: CasTxn) -> Result<(TxnOutcome, bool), Error> {
         let committed = self
             .write(
                 TxOp::TxnCas,
-                Protocol::Witnessed {
-                    kind: RecoveryKind::Cas,
+                Protocol::AtMostOnce {
+                    needs_versionstamp: true,
                     notify_committed: true,
                 },
+                TxBudget::SinglePoint,
                 &cas,
                 |mvcc, cas, txn| Box::pin(mvcc.prepare_cas(txn, cas)),
             )

@@ -4,7 +4,7 @@ use futures::{StreamExt, TryStreamExt, stream};
 use super::{Mvcc, read_meta};
 use crate::Error;
 use crate::command::{Event, EventType, KeyFilter, KeyValue, event_bytes};
-use crate::fdb::{RangeOption, StreamingMode, Tx};
+use crate::fdb::{RangeOption, StreamingMode, Tx, TxBudget};
 use crate::layout::{CHANGE_BUCKETS, ChangeRecord, Meta, OP_PUT, ValueHeader, change_bucket};
 use crate::metrics::TxOp;
 use crate::rev::CommitVersion;
@@ -30,7 +30,7 @@ impl Mvcc {
     pub(crate) async fn current_revision(&self) -> Result<i64, Error> {
         self.cluster
             .db
-            .read(TxOp::WatchHead, |tx| async move {
+            .read(TxOp::WatchHead, TxBudget::SinglePoint, |tx| async move {
                 Ok(self
                     .cluster
                     .codec
@@ -49,7 +49,7 @@ impl Mvcc {
     ) -> Result<WatchPage, Error> {
         self.cluster
             .db
-            .read(TxOp::WatchPage, |tx| async move {
+            .read(TxOp::WatchPage, TxBudget::Unbounded, |tx| async move {
                 self.read_watch_page(&tx, start, target, filter, need_prev_kv, limit)
                     .await
             })

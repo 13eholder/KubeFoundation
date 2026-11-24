@@ -4,7 +4,7 @@ use tokio::time::Instant;
 
 use super::{Leadership, is_transient, remaining_lease, remaining_lease_or_lost};
 use crate::Error;
-use crate::fdb::{Fdb, Tx, WriteStep};
+use crate::fdb::{Fdb, SINGLE_OP_TIMEOUT, Tx, TxBudget, WriteStep, run_at};
 use crate::layout::{Layout, LeaderEpochRecord, LeaderHeartbeatRecord, Meta};
 use crate::metrics::{RenewOutcome, TxOp, record_leader_renew};
 
@@ -14,10 +14,11 @@ pub(crate) async fn confirm_leader(
     leadership: &Leadership,
     self_fence: Duration,
 ) -> Result<Instant, Error> {
+    let lease_deadline = leadership.lease_anchor + self_fence;
     loop {
-        let remaining = leadership.remaining_or_lost(self_fence)?;
+        leadership.remaining_or_lost(self_fence)?;
         let attempt_started = Instant::now();
-        let res = tokio::time::timeout(remaining, renew_once(db, layout, leadership)).await;
+        let res = renew_once(db, layout, leadership, lease_deadline).await;
         match classify_renew(
             res,
             attempt_started,
@@ -35,15 +36,14 @@ pub(crate) async fn confirm_leader(
 }
 
 pub(super) fn classify_renew(
-    result: Result<Result<(), Error>, tokio::time::error::Elapsed>,
+    result: Result<(), Error>,
     attempt_started: Instant,
     anchor: Instant,
     self_fence: Duration,
     leadership: &Leadership,
 ) -> Result<Option<(Duration, Error)>, Error> {
     match result {
-        Ok(Ok(())) => match remaining_lease_or_lost(attempt_started, self_fence, &leadership.fence)
-        {
+        Ok(()) => match remaining_lease_or_lost(attempt_started, self_fence, &leadership.fence) {
             Ok(rem) => {
                 record_leader_renew(attempt_started.elapsed(), RenewOutcome::Ok, rem);
                 Ok(None)
@@ -57,7 +57,7 @@ pub(super) fn classify_renew(
                 Err(err)
             }
         },
-        Ok(Err(Error::LeadershipLost)) | Err(_) => {
+        Err(Error::LeadershipLost) => {
             record_leader_renew(
                 attempt_started.elapsed(),
                 RenewOutcome::Lost,
@@ -66,7 +66,7 @@ pub(super) fn classify_renew(
             leadership.fence.mark_lost();
             Err(Error::LeadershipLost)
         }
-        Ok(Err(error)) if is_transient(&error) => {
+        Err(error) if is_transient(&error) => {
             match remaining_lease_or_lost(anchor, self_fence, &leadership.fence) {
                 Ok(rem) => {
                     record_leader_renew(attempt_started.elapsed(), RenewOutcome::Transient, rem);
@@ -82,7 +82,7 @@ pub(super) fn classify_renew(
                 }
             }
         }
-        Ok(Err(error)) => {
+        Err(error) => {
             record_leader_renew(
                 attempt_started.elapsed(),
                 RenewOutcome::Lost,
@@ -98,14 +98,19 @@ pub(crate) async fn renew_once(
     db: &Fdb,
     layout: &Layout,
     leadership: &Leadership,
+    lease_deadline: Instant,
 ) -> Result<(), Error> {
     let epoch_key = layout.pack_meta_key(Meta::LeaderEpoch);
     let hb_key = layout.pack_meta_key(Meta::LeaderHeartbeat);
-    let mut w = db.write_tx(TxOp::ElectionRenew)?;
+    let deadline = (Instant::now() + SINGLE_OP_TIMEOUT).min(lease_deadline);
+    let mut w = db.write_tx(TxOp::ElectionRenew, TxBudget::Deadline(deadline))?;
     loop {
-        let res = prepare_renew(w.tx(), &epoch_key, &hb_key, leadership)
-            .await
-            .map(WriteStep::Commit);
+        let res = run_at(
+            w.deadline(),
+            prepare_renew(w.tx(), &epoch_key, &hb_key, leadership),
+        )
+        .await
+        .map(WriteStep::Commit);
         if let Some(()) = w.step(res).await? {
             return Ok(());
         }

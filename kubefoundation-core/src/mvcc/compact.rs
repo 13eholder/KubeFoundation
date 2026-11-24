@@ -6,62 +6,15 @@ use futures::{StreamExt, TryStreamExt, stream};
 use super::write::{Plan, Protocol};
 use super::{Mvcc, read_meta};
 use crate::Error;
-use crate::fdb::{CommitWitness, RangeOption, RecoveryPoll, StreamingMode, Tx};
+use crate::fdb::{RangeOption, StreamingMode, Tx, TxBudget};
 use crate::layout::{CHANGE_BUCKETS, ChangeRecord, LatestRecord, Meta, OP_DELETE, encode_i64};
-use crate::metrics::{RecoveryKind, TxOp, record_compactor_batch};
+use crate::metrics::{TxOp, record_compactor_batch};
 use crate::rev::CommitVersion;
 use crate::util::continue_key;
 
 enum BucketStep {
     Done,
     Cleared(Option<Vec<u8>>),
-}
-
-pub(super) struct CompactWitness<'a> {
-    mvcc: &'a Mvcc,
-    key: Vec<u8>,
-    revision: i64,
-}
-
-impl<'a> CompactWitness<'a> {
-    pub(super) fn new(mvcc: &'a Mvcc, revision: i64) -> Self {
-        Self {
-            mvcc,
-            key: mvcc.cluster.layout.pack_meta_key(Meta::CompactRevision),
-            revision,
-        }
-    }
-}
-
-impl CommitWitness for CompactWitness<'_> {
-    type Committed = ();
-
-    const NEEDS_VERSIONSTAMP: bool = false;
-
-    fn kind(&self) -> RecoveryKind {
-        RecoveryKind::Compact
-    }
-
-    fn barrier_key(&self) -> &[u8] {
-        &self.key
-    }
-
-    fn from_versionstamp(_: Option<CommitVersion>) -> Self::Committed {}
-
-    async fn probe(&self, tx: &Tx) -> Result<RecoveryPoll<Self::Committed>, Error> {
-        let compact =
-            read_meta(tx, &self.mvcc.cluster.layout, Meta::CompactRevision, false).await?;
-        self.mvcc.advance_compact_revision(compact);
-        if compact >= self.revision {
-            Ok(RecoveryPoll::Committed(()))
-        } else {
-            Ok(RecoveryPoll::Pending)
-        }
-    }
-
-    async fn fence(&self, tx: &Tx) -> Result<(), Error> {
-        self.mvcc.fence_leader(tx).await
-    }
 }
 
 impl Mvcc {
@@ -72,7 +25,11 @@ impl Mvcc {
         let committed = self
             .write(
                 TxOp::Compact,
-                Protocol::CompactWitness { revision },
+                Protocol::AtMostOnce {
+                    needs_versionstamp: false,
+                    notify_committed: false,
+                },
+                TxBudget::SinglePoint,
                 &revision,
                 |mvcc, &revision, txn| {
                     let fut = mvcc.prepare_compact(txn.tx(), revision);
@@ -88,7 +45,7 @@ impl Mvcc {
         let compact = self
             .cluster
             .db
-            .read(TxOp::Compact, |tx| async move {
+            .read(TxOp::Compact, TxBudget::SinglePoint, |tx| async move {
                 read_meta(&tx, &self.cluster.layout, Meta::CompactRevision, true).await
             })
             .await?;
@@ -122,6 +79,7 @@ impl Mvcc {
                 Protocol::Idempotent {
                     notify_committed: false,
                 },
+                TxBudget::Unbounded,
                 &bounds,
                 |mvcc, (start, end), txn| {
                     let fut = mvcc.prepare_reclaim_bucket(txn.tx(), start, end);

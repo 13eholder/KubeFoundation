@@ -9,7 +9,7 @@ use std::time::Duration;
 
 pub(crate) use campaign::campaign_until_leader;
 #[cfg(all(test, feature = "fdb-tests"))]
-pub(crate) use campaign::try_campaign;
+pub(crate) use campaign::{resolve_campaign_for_test, try_campaign};
 pub(crate) use fence::LeaderFence;
 pub(crate) use renew::confirm_leader;
 use renew::renew_once;
@@ -17,7 +17,7 @@ pub(crate) use renewer::run as renew_loop;
 use tokio::time::Instant;
 
 use crate::Error;
-use crate::fdb::{Fdb, WriteStep};
+use crate::fdb::{Fdb, TxBudget, WriteStep, run_at};
 use crate::layout::{LEADER_STATE_VACANT, Layout, LeaderEpochRecord, Meta};
 use crate::metrics::{LeaderTransition, TxOp, record_leader_state, record_leader_transition};
 
@@ -33,26 +33,32 @@ impl Leadership {
     }
 }
 
-pub(crate) async fn step_down(db: &Fdb, layout: &Layout, fence: &LeaderFence) -> Result<(), Error> {
+pub(crate) async fn step_down(
+    db: &Fdb,
+    layout: &Layout,
+    fence: &LeaderFence,
+    timeout: Duration,
+) -> Result<(), Error> {
     let epoch_key = layout.pack_meta_key(Meta::LeaderEpoch);
-    let mut w = db.write_tx(TxOp::ElectionStepDown)?;
+    let mut w = db.write_tx(
+        TxOp::ElectionStepDown,
+        TxBudget::Deadline(Instant::now() + timeout),
+    )?;
     let stepped_down = loop {
-        let res = {
+        let res = run_at(w.deadline(), async {
             let tx = w.tx();
-            async {
-                let Some(raw) = tx.get(&epoch_key, false).await? else {
-                    return Ok(WriteStep::Done(false));
-                };
-                let mut rec = LeaderEpochRecord::decode(&raw)?;
-                if !fence.matches(&rec) {
-                    return Ok(WriteStep::Done(false));
-                }
-                rec.state = LEADER_STATE_VACANT;
-                tx.set(&epoch_key, &rec.encode());
-                Ok(WriteStep::Commit(true))
+            let Some(raw) = tx.get(&epoch_key, false).await? else {
+                return Ok(WriteStep::Done(false));
+            };
+            let mut rec = LeaderEpochRecord::decode(&raw)?;
+            if !fence.matches(&rec) {
+                return Ok(WriteStep::Done(false));
             }
-            .await
-        };
+            rec.state = LEADER_STATE_VACANT;
+            tx.set(&epoch_key, &rec.encode());
+            Ok(WriteStep::Commit(true))
+        })
+        .await;
         if let Some(done) = w.step(res).await? {
             break done;
         }
