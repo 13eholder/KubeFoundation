@@ -27,6 +27,8 @@ use crate::fdb::Tx;
 use crate::layout::{Layout, Meta, decode_i64};
 use crate::metrics::TxOp;
 
+const BG_SCAN_CONCURRENCY: usize = 8;
+
 pub(crate) struct Mvcc {
     fence: Arc<LeaderFence>,
     cluster: ClusterDb,
@@ -75,10 +77,6 @@ impl Mvcc {
 
     pub(crate) async fn fence_leader(&self, tx: &Tx) -> Result<(), Error> {
         self.fence.check(tx, &self.cluster.layout).await
-    }
-
-    pub(crate) fn scan_concurrency(&self) -> usize {
-        self.config.scan_concurrency
     }
 
     #[cfg(all(test, feature = "fdb-tests"))]

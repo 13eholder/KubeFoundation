@@ -11,10 +11,11 @@ const DEFAULT_RENEW_INTERVAL_MS: u64 = 3000;
 const DEFAULT_SELF_FENCE_MS: u64 = 12_000;
 const DEFAULT_STEP_DOWN_TIMEOUT_MS: u64 = 1000;
 
-const DEFAULT_SCAN_BATCH: usize = 256;
-const DEFAULT_SCAN_CONCURRENCY: usize = 8;
+const DEFAULT_SCAN_BATCH: usize = 1000;
+const DEFAULT_SCAN_CONCURRENCY: usize = 256;
 const DEFAULT_COMPACT_BATCH: usize = 64;
 const DEFAULT_COMPACTOR_INTERVAL_MS: u64 = 300_000;
+const DEFAULT_COMPACTOR_CONCURRENCY: usize = 8;
 const DEFAULT_REVOKE_BATCH: usize = 1000;
 const DEFAULT_RECONCILE_INTERVAL_MS: u64 = 60_000;
 const DEFAULT_RECEIPT_GC_INTERVAL_MS: u64 = 500;
@@ -122,12 +123,14 @@ impl Default for MvccConfig {
 #[serde(default, deny_unknown_fields)]
 pub struct CompactorConfig {
     pub interval_ms: u64,
+    pub concurrency: usize,
 }
 
 impl Default for CompactorConfig {
     fn default() -> Self {
         Self {
             interval_ms: DEFAULT_COMPACTOR_INTERVAL_MS,
+            concurrency: DEFAULT_COMPACTOR_CONCURRENCY,
         }
     }
 }
@@ -296,6 +299,9 @@ impl Config {
         }
         if self.compactor.interval_ms == 0 {
             return Err(Error::Invalid("compactor.interval_ms must be positive"));
+        }
+        if self.compactor.concurrency == 0 {
+            return Err(Error::Invalid("compactor.concurrency must be positive"));
         }
         if self.lease.revoke_batch == 0 {
             return Err(Error::Invalid("lease.revoke_batch must be positive"));

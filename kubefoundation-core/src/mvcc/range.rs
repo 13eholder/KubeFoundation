@@ -3,17 +3,21 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use futures::{StreamExt, TryStreamExt, stream};
+use tokio::time::{Instant as TokioInstant, timeout_at};
 
-use super::counter::fast_path_counter;
+use super::counter::{CounterTarget, counter_target, read_counter};
 use super::value::read_kv;
 use super::{Mvcc, read_meta};
 use crate::Error;
 use crate::command::{KeyValue, RangeQuery, RangeResult};
 use crate::fdb::{KeySelector, RangeOption, StreamingMode, Tx};
-use crate::layout::{KeyValueMeta, LatestRecord, Layout, Meta, ValueHeader, decode_i64};
+use crate::layout::{KeyValueMeta, LatestRecord, Layout, Meta, ValueHeader};
 use crate::metrics::TxOp;
 use crate::rev::RevisionCodec;
 use crate::util::continue_key;
+
+const MAX_RANGE_TX_DURATION: Duration = Duration::from_millis(2000);
+const MAX_RANGE_TX_BATCHES: usize = 16;
 
 const PAGE_COUNT_CACHE_CAPACITY: usize = 1024;
 const PAGE_COUNT_CACHE_TTL: Duration = Duration::from_secs(300);
@@ -130,39 +134,83 @@ async fn visible_at(
     }
 }
 
-pub(super) struct ScanPage {
-    pub(super) read_revision: i64,
-    pub(super) header_revision: i64,
-    pub(super) values: Vec<KeyValue>,
-    count: i64,
+struct BatchPage {
+    values: Vec<KeyValue>,
+    live_count: i64,
     next_cursor: Option<Vec<u8>>,
+    truncated: bool,
+}
+
+pub(super) enum TxAttemptStatus {
+    Done,
+    Exhausted,
+    Continue(Vec<u8>),
+}
+
+pub(super) struct TxAttemptOutcome {
+    pub(super) revisions: (i64, i64),
+    known_total: Option<i64>,
+    pub(super) values: Vec<KeyValue>,
+    live_count: i64,
+    pub(super) status: TxAttemptStatus,
+}
+
+pub(super) struct AttemptInput<'a> {
+    pub(super) query: &'a RangeQuery,
+    pub(super) bounds: (&'a [u8], &'a [u8]),
+    pub(super) revisions_on_entry: Option<(i64, i64)>,
+    pub(super) known_total_on_entry: Option<i64>,
+    pub(super) counter_target: Option<CounterTarget<'a>>,
+    pub(super) outer_kvs_len: i64,
+    pub(super) deadline: TokioInstant,
+    pub(super) max_batches: usize,
+}
+
+struct BatchInput<'a> {
+    query: &'a RangeQuery,
+    bounds: (&'a [u8], &'a [u8]),
+    read_revision: i64,
+    check_compact: bool,
+    remaining: i64,
+    stop_at_limit: bool,
 }
 
 impl Mvcc {
     pub(crate) async fn range(&self, query: RangeQuery) -> Result<RangeResult, Error> {
-        if let Some(target) = fast_path_counter(&query) {
+        if query.count_only
+            && let Some(target) = counter_target(&query)
+        {
             return self.range_fast_count(target).await;
         }
         self.range_scan(query).await
     }
 
-    async fn range_fast_count(&self, target: &str) -> Result<RangeResult, Error> {
-        let key = self.cluster.layout.pack_counter_key(target);
+    async fn read_fast_count_attempt(
+        &self,
+        tx: &Tx,
+        target: CounterTarget<'_>,
+        deadline: TokioInstant,
+    ) -> Result<(i64, i64), Error> {
+        timeout_at(deadline, async {
+            futures::try_join!(
+                async { tx.get_read_version().await.map_err(Error::from) },
+                read_counter(tx, &self.cluster.layout, target),
+            )
+        })
+        .await
+        .map_err(|_| Error::Timeout)?
+    }
 
-        let (rv, raw) = self
+    async fn range_fast_count(&self, target: CounterTarget<'_>) -> Result<RangeResult, Error> {
+        let (rv, count) = self
             .cluster
             .db
-            .read(TxOp::RangeCounter, |tx| {
-                let key = key.clone();
-                async move {
-                    let rv = tx.get_read_version().await?;
-                    let raw = tx.get(&key, true).await?;
-                    Ok((rv, raw))
-                }
+            .read(TxOp::RangeCounter, |tx| async move {
+                let deadline = TokioInstant::now() + MAX_RANGE_TX_DURATION;
+                self.read_fast_count_attempt(&tx, target, deadline).await
             })
             .await?;
 
-        let count = raw.as_deref().map(decode_i64).transpose()?.unwrap_or(0);
         Ok(RangeResult {
             kvs: vec![],
             more: false,
@@ -185,81 +233,272 @@ impl Mvcc {
         } else {
             None
         };
-        let stop_at_limit = cached_count.is_some();
+        let counter_target = (!query.count_only)
+            .then(|| counter_target(&query))
+            .flatten();
         let (mut cursor, stop) = self
             .cluster
             .layout
             .latest_range(&query.start, query.end.as_deref());
         let mut revisions = None;
+        let mut known_total = cached_count;
         let mut kvs = Vec::new();
-        let mut count = 0;
+        let mut live_count = 0i64;
 
         loop {
-            let remaining = if query.count_only {
-                0
-            } else if query.limit > 0 {
-                query.limit - kvs.len() as i64
-            } else {
-                i64::MAX
-            };
-            let page = {
-                let cursor = cursor.as_slice();
-                let stop = stop.as_slice();
+            let attempt = {
+                let cursor_ref = cursor.as_slice();
+                let stop_ref = stop.as_slice();
                 let query = &query;
+                let outer_kvs_len = kvs.len() as i64;
                 self.cluster
                     .db
                     .read(TxOp::Range, |tx| async move {
-                        self.read_page(
+                        self.read_tx_attempt(
                             &tx,
-                            query,
-                            (cursor, stop),
-                            revisions,
-                            remaining,
-                            stop_at_limit,
+                            AttemptInput {
+                                query,
+                                bounds: (cursor_ref, stop_ref),
+                                revisions_on_entry: revisions,
+                                known_total_on_entry: known_total,
+                                counter_target,
+                                outer_kvs_len,
+                                deadline: TokioInstant::now() + MAX_RANGE_TX_DURATION,
+                                max_batches: MAX_RANGE_TX_BATCHES,
+                            },
                         )
                         .await
                     })
                     .await?
             };
-            revisions = Some((page.read_revision, page.header_revision));
-            count += page.count;
-            kvs.extend(page.values);
-            if let Some(cached) = cached_count
-                && kvs.len() as i64 >= query.limit
-            {
-                let more = cached > query.limit;
-                if more && let Some(last) = kvs.last() {
-                    self.record_page_count(
-                        continue_key(&last.key),
-                        query.end.clone(),
-                        page.read_revision,
-                        cached - kvs.len() as i64,
-                    );
+
+            revisions = Some(attempt.revisions);
+            known_total = attempt.known_total;
+            live_count += attempt.live_count;
+            kvs.extend(attempt.values);
+
+            match attempt.status {
+                TxAttemptStatus::Continue(next) => cursor = next,
+                TxAttemptStatus::Done => break,
+                TxAttemptStatus::Exhausted => {
+                    if let Some(total) = known_total
+                        && live_count != total
+                    {
+                        return Err(Error::data_loss("range counter mismatch", &query.start));
+                    }
+                    break;
                 }
-                return Ok(RangeResult {
-                    kvs,
-                    more,
-                    count: cached,
-                    revision: page.header_revision,
+            }
+        }
+
+        let (read_revision, header_revision) =
+            revisions.expect("range_scan completes at least one attempt");
+        let count = known_total.unwrap_or(live_count);
+        let more = !query.count_only && query.limit > 0 && count > kvs.len() as i64;
+        if more && let Some(last) = kvs.last() {
+            self.record_page_count(
+                continue_key(&last.key),
+                query.end,
+                read_revision,
+                count - kvs.len() as i64,
+            );
+        }
+        Ok(RangeResult {
+            kvs,
+            more,
+            count,
+            revision: header_revision,
+        })
+    }
+
+    async fn resolve_revisions(&self, tx: &Tx, revision: i64) -> Result<(i64, i64), Error> {
+        let rv = tx.get_read_version().await?;
+        let current = self.cluster.codec.max_revision(rv);
+        let resolved = if revision > 0 {
+            if revision > current {
+                return Err(Error::FutureRevision);
+            }
+            revision
+        } else {
+            current
+        };
+        Ok((resolved, current))
+    }
+
+    async fn check_compact_revision(&self, tx: &Tx, read_revision: i64) -> Result<(), Error> {
+        let compact = read_meta(tx, &self.cluster.layout, Meta::CompactRevision, true).await?;
+        self.advance_compact_revision(compact);
+        if read_revision < compact {
+            return Err(Error::Compacted);
+        }
+        Ok(())
+    }
+
+    async fn read_tx_attempt(
+        &self,
+        tx: &Tx,
+        input: AttemptInput<'_>,
+    ) -> Result<TxAttemptOutcome, Error> {
+        let AttemptInput {
+            query,
+            bounds,
+            revisions_on_entry,
+            known_total_on_entry,
+            counter_target,
+            outer_kvs_len,
+            deadline,
+            max_batches,
+        } = input;
+        let (revisions, known_total) = timeout_at(deadline, async {
+            match revisions_on_entry {
+                Some(fixed) => Ok::<_, Error>((fixed, known_total_on_entry)),
+                None => match counter_target {
+                    Some(target) => {
+                        let (rv, count) = futures::try_join!(
+                            async { tx.get_read_version().await.map_err(Error::from) },
+                            read_counter(tx, &self.cluster.layout, target),
+                        )?;
+                        let current = self.cluster.codec.max_revision(rv);
+                        Ok(((current, current), Some(count)))
+                    }
+                    None => {
+                        let resolved = self.resolve_revisions(tx, query.revision).await?;
+                        Ok((resolved, known_total_on_entry))
+                    }
+                },
+            }
+        })
+        .await
+        .map_err(|_| Error::Timeout)??;
+
+        let (read_revision, _) = revisions;
+        let need_compact = query.revision > 0 || revisions_on_entry.is_some();
+        if need_compact && read_revision < self.cached_compact_revision() {
+            return Err(Error::Compacted);
+        }
+
+        let target_live = if query.count_only {
+            None
+        } else {
+            known_total.map(|total| {
+                if query.limit > 0 {
+                    query.limit.min(total)
+                } else {
+                    total
+                }
+            })
+        };
+
+        if target_live == Some(0) {
+            return Ok(TxAttemptOutcome {
+                revisions,
+                known_total,
+                values: Vec::new(),
+                live_count: 0,
+                status: TxAttemptStatus::Done,
+            });
+        }
+
+        if bounds.0 >= bounds.1 {
+            if need_compact {
+                timeout_at(deadline, self.check_compact_revision(tx, read_revision))
+                    .await
+                    .map_err(|_| Error::Timeout)??;
+            }
+            return Ok(TxAttemptOutcome {
+                revisions,
+                known_total,
+                values: Vec::new(),
+                live_count: 0,
+                status: TxAttemptStatus::Exhausted,
+            });
+        }
+
+        let mut local_cursor = bounds.0.to_vec();
+        let mut local_kvs = Vec::new();
+        let mut local_live = 0i64;
+        let mut batches = 0usize;
+
+        loop {
+            if batches > 0 && (TokioInstant::now() >= deadline || batches >= max_batches) {
+                return Ok(TxAttemptOutcome {
+                    revisions,
+                    known_total,
+                    values: local_kvs,
+                    live_count: local_live,
+                    status: TxAttemptStatus::Continue(local_cursor),
                 });
             }
-            match page.next_cursor {
-                Some(next) => cursor = next,
-                None => {
-                    let more = !query.count_only && query.limit > 0 && count > query.limit;
-                    if more && let Some(last) = kvs.last() {
-                        self.record_page_count(
-                            continue_key(&last.key),
-                            query.end.clone(),
-                            page.read_revision,
-                            count - kvs.len() as i64,
-                        );
+
+            let collected_kvs = outer_kvs_len + local_kvs.len() as i64;
+            let batch_remaining = if query.count_only {
+                0
+            } else if let Some(target) = target_live {
+                target.saturating_sub(collected_kvs)
+            } else if query.limit > 0 {
+                (query.limit - collected_kvs).max(0)
+            } else {
+                i64::MAX
+            };
+
+            let page = match timeout_at(
+                deadline,
+                self.read_batch(
+                    tx,
+                    BatchInput {
+                        query,
+                        bounds: (&local_cursor, bounds.1),
+                        read_revision,
+                        check_compact: need_compact && batches == 0,
+                        remaining: batch_remaining,
+                        stop_at_limit: target_live.is_some(),
+                    },
+                ),
+            )
+            .await
+            {
+                Ok(Ok(page)) => page,
+                Ok(Err(err)) => return Err(err),
+                Err(_) => {
+                    if batches == 0 {
+                        return Err(Error::Timeout);
                     }
-                    return Ok(RangeResult {
-                        kvs,
-                        more,
-                        count,
-                        revision: page.header_revision,
+                    return Ok(TxAttemptOutcome {
+                        revisions,
+                        known_total,
+                        values: local_kvs,
+                        live_count: local_live,
+                        status: TxAttemptStatus::Continue(local_cursor),
+                    });
+                }
+            };
+
+            batches += 1;
+            local_live += page.live_count;
+            local_kvs.extend(page.values);
+
+            if page.truncated
+                || target_live
+                    .is_some_and(|target| outer_kvs_len + local_kvs.len() as i64 >= target)
+            {
+                return Ok(TxAttemptOutcome {
+                    revisions,
+                    known_total,
+                    values: local_kvs,
+                    live_count: local_live,
+                    status: TxAttemptStatus::Done,
+                });
+            }
+
+            match page.next_cursor {
+                Some(next) => local_cursor = next,
+                None => {
+                    return Ok(TxAttemptOutcome {
+                        revisions,
+                        known_total,
+                        values: local_kvs,
+                        live_count: local_live,
+                        status: TxAttemptStatus::Exhausted,
                     });
                 }
             }
@@ -280,50 +519,35 @@ impl Mvcc {
             );
     }
 
-    pub(super) async fn read_page(
-        &self,
-        tx: &Tx,
-        query: &RangeQuery,
-        bounds: (&[u8], &[u8]),
-        revisions: Option<(i64, i64)>,
-        remaining: i64,
-        stop_at_limit: bool,
-    ) -> Result<ScanPage, Error> {
-        let rv = tx.get_read_version().await?;
-        let (read_revision, header_revision) = match revisions {
-            Some(fixed) => fixed,
-            None => {
-                let current = self.cluster.codec.max_revision(rv);
-                let resolved = if query.revision > 0 {
-                    if query.revision > current {
-                        return Err(Error::FutureRevision);
-                    }
-                    query.revision
-                } else {
-                    current
-                };
-                (resolved, current)
-            }
-        };
-        let need_compact = query.revision > 0 || revisions.is_some();
-        if need_compact && read_revision < self.cached_compact_revision() {
-            return Err(Error::Compacted);
-        }
+    async fn read_batch(&self, tx: &Tx, input: BatchInput<'_>) -> Result<BatchPage, Error> {
+        let BatchInput {
+            query,
+            bounds,
+            read_revision,
+            check_compact,
+            remaining,
+            stop_at_limit,
+        } = input;
         if bounds.0 >= bounds.1 {
-            if need_compact {
-                let compact =
-                    read_meta(tx, &self.cluster.layout, Meta::CompactRevision, true).await?;
-                self.advance_compact_revision(compact);
-                if read_revision < compact {
-                    return Err(Error::Compacted);
-                }
+            if check_compact {
+                self.check_compact_revision(tx, read_revision).await?;
             }
-            return Ok(ScanPage {
-                read_revision,
-                header_revision,
+            return Ok(BatchPage {
                 values: Vec::new(),
-                count: 0,
+                live_count: 0,
                 next_cursor: None,
+                truncated: false,
+            });
+        }
+        if stop_at_limit && remaining <= 0 {
+            if check_compact {
+                self.check_compact_revision(tx, read_revision).await?;
+            }
+            return Ok(BatchPage {
+                values: Vec::new(),
+                live_count: 0,
+                next_cursor: None,
+                truncated: true,
             });
         }
 
@@ -342,7 +566,7 @@ impl Mvcc {
                 .map_err(Error::from)
             },
             async {
-                if need_compact {
+                if check_compact {
                     read_meta(tx, &self.cluster.layout, Meta::CompactRevision, true)
                         .await
                         .map(Some)
@@ -391,18 +615,22 @@ impl Mvcc {
             .buffered(self.config.scan_concurrency);
         let mut rows = std::pin::pin!(rows);
         let mut values = Vec::new();
-        let mut count = 0;
+        let mut live_count = 0;
+        let mut truncated = false;
         while let Some(value) = rows.try_next().await? {
-            count += 1;
+            live_count += 1;
             if let Some(value) = value {
                 values.push(value);
                 if stop_at_limit && values.len() as i64 >= remaining {
+                    truncated = true;
                     break;
                 }
             }
         }
 
-        let next_cursor = if batch.more() {
+        let next_cursor = if truncated {
+            None
+        } else if batch.more() {
             let last = batch
                 .last()
                 .ok_or_else(|| Error::data_loss("empty scan batch with more", b""))?;
@@ -411,12 +639,31 @@ impl Mvcc {
             None
         };
 
-        Ok(ScanPage {
-            read_revision,
-            header_revision,
+        Ok(BatchPage {
             values,
-            count,
+            live_count,
             next_cursor,
+            truncated,
         })
+    }
+}
+
+#[cfg(all(test, feature = "fdb-tests"))]
+impl Mvcc {
+    pub(super) async fn read_tx_for_test(
+        &self,
+        tx: &Tx,
+        input: AttemptInput<'_>,
+    ) -> Result<TxAttemptOutcome, Error> {
+        self.read_tx_attempt(tx, input).await
+    }
+
+    pub(super) async fn range_fast_count_for_test(
+        &self,
+        tx: &Tx,
+        target: CounterTarget<'_>,
+        deadline: TokioInstant,
+    ) -> Result<(i64, i64), Error> {
+        self.read_fast_count_attempt(tx, target, deadline).await
     }
 }

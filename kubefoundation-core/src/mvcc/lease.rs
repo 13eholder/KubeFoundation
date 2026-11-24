@@ -232,7 +232,7 @@ impl Mvcc {
                 let latest = raw.as_deref().map(LatestRecord::decode).transpose()?;
                 Ok::<_, Error>((key, latest))
             })
-            .buffered(self.config.scan_concurrency)
+            .buffered(super::BG_SCAN_CONCURRENCY)
             .try_collect::<Vec<_>>()
             .await?;
         for (key, current) in records {

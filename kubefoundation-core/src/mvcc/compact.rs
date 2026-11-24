@@ -205,7 +205,7 @@ impl Mvcc {
                         .then_some(latest_key),
                 )
             })
-            .buffered(self.config.scan_concurrency)
+            .buffered(super::BG_SCAN_CONCURRENCY)
             .try_collect::<Vec<_>>()
             .await?;
 

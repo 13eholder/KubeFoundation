@@ -16,6 +16,8 @@ use tokio::join;
 use tonic::{Code, Request};
 
 use super::compact::CompactWitness;
+use super::counter::CounterTarget;
+use super::range::{AttemptInput, TxAttemptStatus};
 use super::receipt::{ReceiptWitness, SeqGuard, find_receipt_by_key};
 use super::value::read_value;
 use super::write::Plan;
@@ -32,7 +34,7 @@ use crate::layout::{
     CHUNK_SIZE, ChangeRecord, LEADER_EPOCH_RECORD_LEN, LEADER_HEARTBEAT_RECORD_LEN,
     LEADER_STATE_ACTIVE, LEADER_STATE_VACANT, LEASE_KEY_RECORD, LEASE_RECORD_LEN, Layout,
     LeaderEpochRecord, LeaderHeartbeatRecord, LeaseRecord, Meta, OP_DELETE, OP_PUT,
-    VALUE_HEADER_LEN, decode_i64, encode_u64,
+    VALUE_HEADER_LEN, decode_i64, encode_i64, encode_u64,
 };
 use crate::lessor::{Lessor, run_reaper};
 use crate::metrics::{RecoveryKind, TxOp};
@@ -87,6 +89,14 @@ fn fdb() -> Fdb {
 }
 
 async fn bootstrap_store(db: Fdb, cluster_id: u64) -> Result<Mvcc, Error> {
+    bootstrap_store_with_mvcc(db, cluster_id, MvccConfig::default()).await
+}
+
+async fn bootstrap_store_with_mvcc(
+    db: Fdb,
+    cluster_id: u64,
+    mvcc: MvccConfig,
+) -> Result<Mvcc, Error> {
     let cluster = ClusterDb::open(db, cluster_id).await?;
     let (_stop_tx, stop_rx) = tokio::sync::watch::channel(false);
     let leadership = election::campaign_until_leader(
@@ -97,12 +107,7 @@ async fn bootstrap_store(db: Fdb, cluster_id: u64) -> Result<Mvcc, Error> {
     )
     .await?
     .ok_or_else(|| Error::Internal("election canceled during bootstrap".into()))?;
-    Mvcc::open_leader(
-        cluster,
-        Arc::clone(&leadership.fence),
-        MvccConfig::default(),
-    )
-    .await
+    Mvcc::open_leader(cluster, Arc::clone(&leadership.fence), mvcc).await
 }
 
 async fn step_down_store(store: &Mvcc) -> Result<(), Error> {
@@ -2518,7 +2523,10 @@ async fn test_compact_timer() {
         leadership,
         BackendConfig {
             election,
-            compactor: CompactorConfig { interval_ms: 50 },
+            compactor: CompactorConfig {
+                interval_ms: 50,
+                ..CompactorConfig::default()
+            },
             ..BackendConfig::default()
         },
     )
@@ -2574,14 +2582,20 @@ async fn test_physical_compact_mid_range() {
         .layout
         .latest_range(b"/registry/pods/", Some(b"/registry/pods0"));
     let tx = store.cluster.db.tx(TxOp::TxnCas).unwrap();
+    let query = pods_query(false, 2);
     let page = store
-        .read_page(
+        .read_tx_for_test(
             &tx,
-            &pods_query(false, 2),
-            (begin.as_slice(), end.as_slice()),
-            None,
-            2,
-            false,
+            AttemptInput {
+                query: &query,
+                bounds: (begin.as_slice(), end.as_slice()),
+                revisions_on_entry: None,
+                known_total_on_entry: None,
+                counter_target: None,
+                outer_kvs_len: 0,
+                deadline: tokio::time::Instant::now() + Duration::from_secs(2),
+                max_batches: 1,
+            },
         )
         .await
         .unwrap();
@@ -2590,7 +2604,7 @@ async fn test_physical_compact_mid_range() {
         .await
         .unwrap()
         .revision;
-    while r2 <= page.read_revision {
+    while r2 <= page.revisions.0 {
         tokio::time::sleep(Duration::from_millis(2)).await;
         r2 = store
             .cas_txn(put_txn(b"/registry/pods/mid-00", b"v3", r2))
@@ -2607,13 +2621,18 @@ async fn test_physical_compact_mid_range() {
     await_reclaimed(&store, r2).await;
     let tx2 = store.cluster.db.tx(TxOp::TxnCas).unwrap();
     let err = store
-        .read_page(
+        .read_tx_for_test(
             &tx2,
-            &pods_query(false, 2),
-            (begin.as_slice(), end.as_slice()),
-            Some((page.read_revision, page.header_revision)),
-            2,
-            false,
+            AttemptInput {
+                query: &query,
+                bounds: (begin.as_slice(), end.as_slice()),
+                revisions_on_entry: Some(page.revisions),
+                known_total_on_entry: None,
+                counter_target: None,
+                outer_kvs_len: 0,
+                deadline: tokio::time::Instant::now() + Duration::from_secs(2),
+                max_batches: 1,
+            },
         )
         .await
         .err()
@@ -3449,18 +3468,24 @@ async fn test_stale_leader_historical_read_after_reclaim() {
     assert!(r4 > first_rev);
     new_store.compact(r4).await.unwrap();
     let (begin, end) = new_store.cluster.layout.latest_range(key, None);
+    let query = point_query(key);
     let current_page = new_store
-        .read_page(
+        .read_tx_for_test(
             &live_tx,
-            &point_query(key),
-            (&begin, &end),
-            None,
-            i64::MAX,
-            false,
+            AttemptInput {
+                query: &query,
+                bounds: (&begin, &end),
+                revisions_on_entry: None,
+                known_total_on_entry: None,
+                counter_target: None,
+                outer_kvs_len: 0,
+                deadline: tokio::time::Instant::now() + Duration::from_secs(2),
+                max_batches: 16,
+            },
         )
         .await
         .unwrap();
-    assert_eq!(current_page.read_revision, first_rev);
+    assert_eq!(current_page.revisions.0, first_rev);
     assert_eq!(current_page.values.len(), 1);
     assert_eq!(current_page.values[0].value.as_ref(), b"v3");
 }
@@ -4103,6 +4128,707 @@ async fn test_revoke_page_stale_attachments() {
             .is_empty()
     );
     assert_eq!(store.range(pods_query(true, 0)).await.unwrap().count, 2);
+}
+
+#[tokio::test]
+async fn test_counter_root() {
+    let store = new_store().await;
+    let root_count = || RangeQuery {
+        start: Bytes::from_static(b"/registry/"),
+        end: Some(Bytes::from_static(b"/registry0")),
+        revision: 0,
+        limit: 0,
+        keys_only: false,
+        count_only: true,
+    };
+    let root_list = |limit: i64| RangeQuery {
+        start: Bytes::from_static(b"/registry/"),
+        end: Some(Bytes::from_static(b"/registry0")),
+        revision: 0,
+        limit,
+        keys_only: false,
+        count_only: false,
+    };
+
+    let empty = store.range(root_count()).await.unwrap();
+    assert_eq!(empty.count, 0);
+    assert!(empty.kvs.is_empty());
+    assert!(!empty.more);
+    let empty_list = store.range(root_list(10)).await.unwrap();
+    assert_eq!(empty_list.count, 0);
+    assert!(empty_list.kvs.is_empty());
+    assert!(!empty_list.more);
+
+    store
+        .cas_txn(put_txn(b"/registry/pods/default/p1", b"v1", 0))
+        .await
+        .unwrap();
+    store
+        .cas_txn(put_txn(b"/registry/services/specs/default/s1", b"v2", 0))
+        .await
+        .unwrap();
+    let compact_rev = store
+        .cas_txn(put_txn(b"/registry/compact_rev_key", b"1", 0))
+        .await
+        .unwrap()
+        .revision;
+
+    let counted = store.range(root_count()).await.unwrap();
+    assert_eq!(counted.count, 3);
+    assert!(counted.kvs.is_empty());
+    let listed = store.range(root_list(2)).await.unwrap();
+    assert_eq!(listed.count, 3);
+    assert!(listed.more);
+    assert_eq!(listed.kvs.len(), 2);
+
+    store
+        .cas_txn(delete_txn(b"/registry/compact_rev_key", compact_rev))
+        .await
+        .unwrap();
+    assert_eq!(store.range(root_count()).await.unwrap().count, 2);
+
+    let pad = "x".repeat(180);
+    let mut churn = Vec::new();
+    for i in 0..1600 {
+        churn.push(format!("/registry/pods/ns-{i:04}-{pad}/pod"));
+    }
+    for chunk in churn.chunks(200) {
+        let entries: Vec<(&[u8], &[u8])> = chunk
+            .iter()
+            .map(|k| (k.as_bytes(), b"x".as_slice()))
+            .collect();
+        write_multi_put(&store, &entries).await;
+    }
+    for chunk in churn.chunks(200) {
+        store
+            .write(
+                TxOp::TxnCas,
+                crate::mvcc::write::Protocol::Witnessed {
+                    kind: RecoveryKind::Cas,
+                    notify_committed: true,
+                },
+                chunk,
+                |mvcc, keys, txn| {
+                    Box::pin(async move {
+                        let tx = txn.tx();
+                        mvcc.fence_leader(tx).await?;
+                        for key in keys {
+                            let raw = tx
+                                .get(&mvcc.cluster.layout.pack_latest_key(key.as_bytes()), false)
+                                .await?
+                                .unwrap();
+                            let latest = crate::layout::LatestRecord::decode(&raw)?;
+                            txn.delete(&Bytes::copy_from_slice(key.as_bytes()), &latest)?;
+                        }
+                        Ok(Plan::Commit(()))
+                    })
+                },
+            )
+            .await
+            .unwrap();
+    }
+    store
+        .cas_txn(put_txn(b"/registry/z-final/item", b"v3", 0))
+        .await
+        .unwrap();
+
+    let tx = store.cluster.db.tx(TxOp::RangeCounter).unwrap();
+    let (begin, end) = store.cluster.layout.counter_range();
+    let probe = tx
+        .get_range(
+            &RangeOption {
+                mode: StreamingMode::WantAll,
+                ..RangeOption::from((begin.as_slice(), end.as_slice()))
+            },
+            1,
+            true,
+        )
+        .await
+        .unwrap();
+    assert!(probe.more());
+
+    let after_churn = store.range(root_count()).await.unwrap();
+    assert_eq!(after_churn.count, 3);
+    let full = store.range(root_list(0)).await.unwrap();
+    assert_eq!(full.count, 3);
+    assert_eq!(full.kvs.len(), 3);
+    assert!(!full.more);
+    assert_eq!(full.kvs[2].key.as_ref(), b"/registry/z-final/item");
+}
+
+#[tokio::test]
+async fn test_counter_data_loss() {
+    let store = new_store().await;
+    let tx = store.cluster.db.tx(TxOp::TxnCas).unwrap();
+    tx.set(
+        &store.cluster.layout.pack_counter_key("pods"),
+        &encode_i64(-1),
+    );
+    tx.commit().await.unwrap();
+
+    assert!(matches!(
+        store.range(pods_query(true, 0)).await,
+        Err(Error::DataLoss(_))
+    ));
+    assert!(matches!(
+        store.range(pods_query(false, 10)).await,
+        Err(Error::DataLoss(_))
+    ));
+    let root_count = RangeQuery {
+        start: Bytes::from_static(b"/registry/"),
+        end: Some(Bytes::from_static(b"/registry0")),
+        revision: 0,
+        limit: 0,
+        keys_only: false,
+        count_only: true,
+    };
+    assert!(matches!(
+        store.range(root_count.clone()).await,
+        Err(Error::DataLoss(_))
+    ));
+
+    let tx = store.cluster.db.tx(TxOp::TxnCas).unwrap();
+    tx.set(
+        &store.cluster.layout.pack_counter_key("pods"),
+        &encode_i64(i64::MAX),
+    );
+    tx.set(
+        &store.cluster.layout.pack_counter_key("nodes"),
+        &encode_i64(1),
+    );
+    tx.commit().await.unwrap();
+    assert!(matches!(
+        store.range(root_count).await,
+        Err(Error::DataLoss(_))
+    ));
+}
+
+#[tokio::test]
+async fn test_range_counter_pagination() {
+    let store = new_store().await;
+    let mut keys = Vec::new();
+    for i in 0..12 {
+        let key = format!("/registry/pods/ns/k{i:02}");
+        let out = store
+            .cas_txn(put_txn(key.as_bytes(), format!("v{i}").as_bytes(), 0))
+            .await
+            .unwrap();
+        keys.push((Bytes::from(key), out.revision));
+    }
+    for i in 12..25 {
+        let key = format!("/registry/pods/ns/k{i:02}");
+        let rev = store
+            .cas_txn(put_txn(key.as_bytes(), b"gone", 0))
+            .await
+            .unwrap()
+            .revision;
+        store
+            .cas_txn(delete_txn(key.as_bytes(), rev))
+            .await
+            .unwrap();
+    }
+
+    let first = store
+        .range(RangeQuery {
+            start: Bytes::from_static(b"/registry/pods/ns/"),
+            end: Some(Bytes::from_static(b"/registry/pods/ns0")),
+            revision: 0,
+            limit: 5,
+            keys_only: false,
+            count_only: false,
+        })
+        .await
+        .unwrap();
+    assert_eq!(first.count, 12);
+    assert!(first.more);
+    assert_eq!(first.kvs.len(), 5);
+
+    store
+        .cas_txn(delete_txn(&keys[8].0, keys[8].1))
+        .await
+        .unwrap();
+    store
+        .cas_txn(put_txn(b"/registry/pods/ns/k99", b"late", 0))
+        .await
+        .unwrap();
+
+    let second = store
+        .range(RangeQuery {
+            start: continue_key(&first.kvs.last().unwrap().key),
+            end: Some(Bytes::from_static(b"/registry/pods/ns0")),
+            revision: first.revision,
+            limit: 5,
+            keys_only: false,
+            count_only: false,
+        })
+        .await
+        .unwrap();
+    assert_eq!(second.count, 7);
+    assert!(second.more);
+    assert_eq!(second.kvs.len(), 5);
+
+    let third = store
+        .range(RangeQuery {
+            start: continue_key(&second.kvs.last().unwrap().key),
+            end: Some(Bytes::from_static(b"/registry/pods/ns0")),
+            revision: first.revision,
+            limit: 5,
+            keys_only: false,
+            count_only: false,
+        })
+        .await
+        .unwrap();
+    assert_eq!(third.count, 2);
+    assert!(!third.more);
+    assert_eq!(third.kvs.len(), 2);
+
+    let hist_count = store
+        .range(RangeQuery {
+            start: Bytes::from_static(b"/registry/pods/ns/"),
+            end: Some(Bytes::from_static(b"/registry/pods/ns0")),
+            revision: first.revision,
+            limit: 0,
+            keys_only: false,
+            count_only: true,
+        })
+        .await
+        .unwrap();
+    assert_eq!(hist_count.count, 12);
+    assert!(hist_count.kvs.is_empty());
+    assert!(!hist_count.more);
+
+    let non_dir_count = store
+        .range(RangeQuery {
+            start: Bytes::from_static(b"/registry/pods/ns/k02"),
+            end: Some(Bytes::from_static(b"/registry/pods/ns/k10")),
+            revision: 0,
+            limit: 0,
+            keys_only: false,
+            count_only: true,
+        })
+        .await
+        .unwrap();
+    assert_eq!(non_dir_count.count, 7);
+    assert!(non_dir_count.kvs.is_empty());
+    assert!(!non_dir_count.more);
+
+    let non_dir_page = store
+        .range(RangeQuery {
+            start: Bytes::from_static(b"/registry/pods/ns/k02"),
+            end: Some(Bytes::from_static(b"/registry/pods/ns/k10")),
+            revision: 0,
+            limit: 3,
+            keys_only: false,
+            count_only: false,
+        })
+        .await
+        .unwrap();
+    assert_eq!(non_dir_page.count, 7);
+    assert!(non_dir_page.more);
+    assert_eq!(non_dir_page.kvs.len(), 3);
+
+    let full_hist = store
+        .range(RangeQuery {
+            start: Bytes::from_static(b"/registry/pods/ns/"),
+            end: Some(Bytes::from_static(b"/registry/pods/ns0")),
+            revision: first.revision,
+            limit: 0,
+            keys_only: false,
+            count_only: false,
+        })
+        .await
+        .unwrap();
+    assert_eq!(full_hist.count, 12);
+    assert_eq!(full_hist.kvs.len(), 12);
+    assert!(!full_hist.more);
+
+    let full_cur = store
+        .range(RangeQuery {
+            start: Bytes::from_static(b"/registry/pods/ns/"),
+            end: Some(Bytes::from_static(b"/registry/pods/ns0")),
+            revision: 0,
+            limit: 0,
+            keys_only: false,
+            count_only: false,
+        })
+        .await
+        .unwrap();
+    assert_eq!(full_cur.count, 12);
+    assert_eq!(full_cur.kvs.len(), 12);
+    assert!(!full_cur.more);
+}
+
+#[tokio::test]
+async fn test_range_empty_tombstones() {
+    let store = new_store().await;
+    for i in 0..16 {
+        let key = format!("/registry/pods/empty-ns/p{i:02}");
+        let rev = store
+            .cas_txn(put_txn(key.as_bytes(), b"v", 0))
+            .await
+            .unwrap()
+            .revision;
+        store
+            .cas_txn(delete_txn(key.as_bytes(), rev))
+            .await
+            .unwrap();
+    }
+    for limit in [0, 5] {
+        let res = store
+            .range(RangeQuery {
+                start: Bytes::from_static(b"/registry/pods/empty-ns/"),
+                end: Some(Bytes::from_static(b"/registry/pods/empty-ns0")),
+                revision: 0,
+                limit,
+                keys_only: false,
+                count_only: false,
+            })
+            .await
+            .unwrap();
+        assert_eq!(res.count, 0);
+        assert!(res.kvs.is_empty());
+        assert!(!res.more);
+    }
+}
+
+#[tokio::test]
+async fn test_range_final_batch_truncate() {
+    let store = bootstrap_store_with_mvcc(
+        fdb(),
+        random_cluster(),
+        MvccConfig {
+            scan_batch: 16,
+            scan_concurrency: 8,
+            compact_batch: 64,
+        },
+    )
+    .await
+    .unwrap();
+    for i in 0..8 {
+        let key = format!("/registry/pods/k{i:02}");
+        store
+            .cas_txn(put_txn(key.as_bytes(), b"v", 0))
+            .await
+            .unwrap();
+    }
+    let first = store.range(pods_query(false, 5)).await.unwrap();
+    assert_eq!(first.count, 8);
+    assert!(first.more);
+    assert_eq!(first.kvs.len(), 5);
+
+    let second = store
+        .range(RangeQuery {
+            start: continue_key(&first.kvs.last().unwrap().key),
+            end: Some(Bytes::from_static(b"/registry/pods0")),
+            revision: first.revision,
+            limit: 5,
+            keys_only: false,
+            count_only: false,
+        })
+        .await
+        .unwrap();
+    assert_eq!(second.count, 3);
+    assert!(!second.more);
+    assert_eq!(second.kvs.len(), 3);
+}
+
+#[tokio::test]
+async fn test_range_multi_tx_handoff() {
+    let cluster_id = random_cluster();
+    let store = bootstrap_store_with_mvcc(
+        fdb(),
+        cluster_id,
+        MvccConfig {
+            scan_batch: 2,
+            scan_concurrency: 4,
+            compact_batch: 64,
+        },
+    )
+    .await
+    .unwrap();
+
+    let entries: Vec<(String, Vec<u8>)> = (0..40)
+        .map(|i| {
+            (
+                format!("/registry/pods/h{i:02}"),
+                format!("val-{i:02}").into_bytes(),
+            )
+        })
+        .collect();
+    let pairs: Vec<(&[u8], &[u8])> = entries
+        .iter()
+        .map(|(k, v)| (k.as_bytes(), v.as_slice()))
+        .collect();
+    let write_rev = write_multi_put(&store, &pairs).await;
+
+    let first = store.range(pods_query(false, 35)).await.unwrap();
+    assert_eq!(first.count, 40);
+    assert!(first.more);
+    assert_eq!(first.kvs.len(), 35);
+    for (kv, (k, v)) in first.kvs.iter().zip(&entries[..35]) {
+        assert_eq!(kv.key.as_ref(), k.as_bytes());
+        assert_eq!(kv.value.as_ref(), v.as_slice());
+        assert_eq!(kv.mod_revision, write_rev);
+    }
+
+    let full = store.range(pods_query(false, 0)).await.unwrap();
+    assert_eq!(full.count, 40);
+    assert!(!full.more);
+    assert_eq!(full.kvs.len(), 40);
+    for (kv, (k, v)) in full.kvs.iter().zip(&entries) {
+        assert_eq!(kv.key.as_ref(), k.as_bytes());
+        assert_eq!(kv.value.as_ref(), v.as_slice());
+        assert_eq!(kv.mod_revision, write_rev);
+    }
+
+    let compactor = shared_store(cluster_id).await;
+    let compact_rev = compactor
+        .cas_txn(put_txn(b"/registry/pods/h99", b"c", 0))
+        .await
+        .unwrap()
+        .revision;
+    compactor.compact(compact_rev).await.unwrap();
+
+    let cache_hit_compacted = store
+        .range(RangeQuery {
+            start: continue_key(&first.kvs.last().unwrap().key),
+            end: Some(Bytes::from_static(b"/registry/pods0")),
+            revision: first.revision,
+            limit: 10,
+            keys_only: false,
+            count_only: false,
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(cache_hit_compacted, Error::Compacted));
+
+    let cache_miss_compacted = store
+        .range(RangeQuery {
+            start: Bytes::from_static(b"/registry/pods/h01"),
+            end: Some(Bytes::from_static(b"/registry/pods0")),
+            revision: write_rev,
+            limit: 5,
+            keys_only: false,
+            count_only: false,
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(cache_miss_compacted, Error::Compacted));
+}
+
+#[tokio::test]
+async fn test_range_budget_timeout() {
+    let store = bootstrap_store_with_mvcc(
+        fdb(),
+        random_cluster(),
+        MvccConfig {
+            scan_batch: 50,
+            scan_concurrency: 1,
+            compact_batch: 64,
+        },
+    )
+    .await
+    .unwrap();
+    let fast_entries: Vec<(String, Vec<u8>)> = (0..50)
+        .map(|i| (format!("/registry/pods/t{i:03}"), Vec::new()))
+        .collect();
+    let fast_pairs: Vec<(&[u8], &[u8])> = fast_entries
+        .iter()
+        .map(|(k, v)| (k.as_bytes(), v.as_slice()))
+        .collect();
+    let r_fast = write_multi_put(&store, &fast_pairs).await;
+
+    let slow_entries: Vec<(String, Vec<u8>)> = (50..100)
+        .map(|i| (format!("/registry/pods/t{i:03}"), vec![b'x'; 8192]))
+        .collect();
+    let slow_pairs: Vec<(&[u8], &[u8])> = slow_entries
+        .iter()
+        .map(|(k, v)| (k.as_bytes(), v.as_slice()))
+        .collect();
+    let read_rev = write_multi_put(&store, &slow_pairs).await;
+    assert!(read_rev > r_fast);
+    let newer_pairs: Vec<(&[u8], &[u8])> = slow_entries
+        .iter()
+        .map(|(k, _)| (k.as_bytes(), b"newer".as_slice()))
+        .collect();
+    write_multi_put(&store, &newer_pairs).await;
+
+    let past = tokio::time::Instant::now() - Duration::from_secs(1);
+    let tx_count = store.cluster.db.tx(TxOp::RangeCounter).unwrap();
+    let count_err = store
+        .range_fast_count_for_test(&tx_count, CounterTarget::Prefix("pods"), past)
+        .await
+        .unwrap_err();
+    assert!(matches!(count_err, Error::Timeout));
+
+    let query = pods_query(false, 0);
+    let (begin, end) = store
+        .cluster
+        .layout
+        .latest_range(&query.start, query.end.as_deref());
+
+    let tx_init = store.cluster.db.tx(TxOp::Range).unwrap();
+    let init_err = store
+        .read_tx_for_test(
+            &tx_init,
+            AttemptInput {
+                query: &query,
+                bounds: (&begin, &end),
+                revisions_on_entry: None,
+                known_total_on_entry: None,
+                counter_target: Some(CounterTarget::Prefix("pods")),
+                outer_kvs_len: 0,
+                deadline: past,
+                max_batches: 16,
+            },
+        )
+        .await
+        .err()
+        .expect("init timeout");
+    assert!(matches!(init_err, Error::Timeout));
+
+    let tx_b0 = store.cluster.db.tx(TxOp::Range).unwrap();
+    let b0_err = store
+        .read_tx_for_test(
+            &tx_b0,
+            AttemptInput {
+                query: &query,
+                bounds: (&begin, &end),
+                revisions_on_entry: Some((read_rev, read_rev)),
+                known_total_on_entry: Some(100),
+                counter_target: None,
+                outer_kvs_len: 0,
+                deadline: past,
+                max_batches: 16,
+            },
+        )
+        .await
+        .err()
+        .expect("batch0 timeout");
+    assert!(matches!(b0_err, Error::Timeout));
+
+    let tx_probe0 = store.cluster.db.tx(TxOp::Range).unwrap();
+    let t0 = std::time::Instant::now();
+    let b0 = store
+        .read_tx_for_test(
+            &tx_probe0,
+            AttemptInput {
+                query: &query,
+                bounds: (&begin, &end),
+                revisions_on_entry: Some((read_rev, read_rev)),
+                known_total_on_entry: Some(100),
+                counter_target: None,
+                outer_kvs_len: 0,
+                deadline: tokio::time::Instant::now() + Duration::from_secs(5),
+                max_batches: 1,
+            },
+        )
+        .await
+        .unwrap();
+    let b0_dur = t0.elapsed();
+    assert_eq!(b0.values.len(), 50);
+
+    let TxAttemptStatus::Continue(b1_start) = b0.status else {
+        panic!("expected batch 1 cursor");
+    };
+    let tx_probe1 = store.cluster.db.tx(TxOp::Range).unwrap();
+    let t1 = std::time::Instant::now();
+    let b1 = store
+        .read_tx_for_test(
+            &tx_probe1,
+            AttemptInput {
+                query: &query,
+                bounds: (&b1_start, &end),
+                revisions_on_entry: Some((read_rev, read_rev)),
+                known_total_on_entry: Some(100),
+                counter_target: None,
+                outer_kvs_len: 50,
+                deadline: tokio::time::Instant::now() + Duration::from_secs(5),
+                max_batches: 1,
+            },
+        )
+        .await
+        .unwrap();
+    let b1_dur = t1.elapsed();
+    assert_eq!(b1.values.len(), 50);
+    assert!(b1_dur > b0_dur * 2);
+
+    let budget = b0_dur + b1_dur / 2;
+    let mut partial = None;
+    let mut cur_budget = budget;
+    for _ in 0..8 {
+        let tx_mid = store.cluster.db.tx(TxOp::Range).unwrap();
+        let attempt_start = std::time::Instant::now();
+        match store
+            .read_tx_for_test(
+                &tx_mid,
+                AttemptInput {
+                    query: &query,
+                    bounds: (&begin, &end),
+                    revisions_on_entry: Some((read_rev, read_rev)),
+                    known_total_on_entry: Some(100),
+                    counter_target: None,
+                    outer_kvs_len: 0,
+                    deadline: tokio::time::Instant::now() + cur_budget,
+                    max_batches: 16,
+                },
+            )
+            .await
+        {
+            Ok(outcome)
+                if matches!(outcome.status, TxAttemptStatus::Continue(_))
+                    && outcome.values.len() == 50
+                    && attempt_start.elapsed() >= cur_budget =>
+            {
+                partial = Some(outcome);
+                break;
+            }
+            Err(Error::Timeout) => cur_budget += b1_dur / 4,
+            Ok(_) => {
+                cur_budget = cur_budget
+                    .saturating_sub(b1_dur / 4)
+                    .max(b0_dur + b1_dur / 8)
+            }
+            Err(other) => panic!("unexpected error: {other}"),
+        }
+    }
+    let first_part = partial.expect("mid-batch timeout handoff after completed batch 0");
+    assert_eq!(first_part.values.len(), 50);
+
+    let TxAttemptStatus::Continue(next_cursor) = first_part.status else {
+        unreachable!();
+    };
+    let tx_rest = store.cluster.db.tx(TxOp::Range).unwrap();
+    let rest = store
+        .read_tx_for_test(
+            &tx_rest,
+            AttemptInput {
+                query: &query,
+                bounds: (&next_cursor, &end),
+                revisions_on_entry: Some(first_part.revisions),
+                known_total_on_entry: Some(100),
+                counter_target: None,
+                outer_kvs_len: 50,
+                deadline: tokio::time::Instant::now() + Duration::from_secs(5),
+                max_batches: 16,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(matches!(rest.status, TxAttemptStatus::Done));
+    let mut combined = first_part.values;
+    combined.extend(rest.values);
+    assert_eq!(combined.len(), 100);
+    for (kv, (k, v)) in combined[..50].iter().zip(&fast_entries) {
+        assert_eq!(kv.key.as_ref(), k.as_bytes());
+        assert_eq!(kv.value.as_ref(), v.as_slice());
+        assert_eq!(kv.mod_revision, r_fast);
+    }
+    for (kv, (k, v)) in combined[50..].iter().zip(&slow_entries) {
+        assert_eq!(kv.key.as_ref(), k.as_bytes());
+        assert_eq!(kv.value.as_ref(), v.as_slice());
+        assert_eq!(kv.mod_revision, read_rev);
+    }
 }
 
 #[path = "watch.rs"]

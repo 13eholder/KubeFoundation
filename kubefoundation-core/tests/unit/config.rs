@@ -18,10 +18,11 @@ fn test_config_load() {
     assert_eq!(cfg.election.renew_interval_ms, 3000);
     assert_eq!(cfg.election.self_fence_ms, 12_000);
     assert_eq!(cfg.election.step_down_timeout_ms, 1000);
-    assert_eq!(cfg.mvcc.scan_batch, 256);
-    assert_eq!(cfg.mvcc.scan_concurrency, 8);
+    assert_eq!(cfg.mvcc.scan_batch, 1000);
+    assert_eq!(cfg.mvcc.scan_concurrency, 256);
     assert_eq!(cfg.mvcc.compact_batch, 64);
     assert_eq!(cfg.compactor.interval_ms, 300_000);
+    assert_eq!(cfg.compactor.concurrency, 8);
     assert_eq!(cfg.lease.revoke_batch, 1000);
     assert_eq!(cfg.lease.reconcile_interval_ms, 60_000);
     assert_eq!(cfg.receipt.gc_interval_ms, 500);
@@ -41,7 +42,7 @@ fn test_config_load() {
          [fdb]\nclusterFile = 'var/fdb.cluster'\nmax_attempts = 10\n\
          [election]\nlease_ms = 9000\nrenew_interval_ms = 2000\nself_fence_ms = 7000\nstep_down_timeout_ms = 2000\n\
          [mvcc]\nscan_batch = 512\nscan_concurrency = 16\ncompact_batch = 128\n\
-         [compactor]\ninterval_ms = 60000\n\
+         [compactor]\ninterval_ms = 60000\nconcurrency = 16\n\
          [lease]\nrevoke_batch = 500\nreconcile_interval_ms = 30000\n\
          [receipt]\ngc_interval_ms = 1000\n\
          [watch]\nbroadcast_capacity = 128\npage_bytes = 262144\nbucket_page = 32\npoll_interval_ms = 50\nprogress_interval_ms = 5000\nevent_queue = 512\noutput_queue = 2048\n\
@@ -58,6 +59,7 @@ fn test_config_load() {
     assert_eq!(custom.mvcc.scan_concurrency, 16);
     assert_eq!(custom.mvcc.compact_batch, 128);
     assert_eq!(custom.compactor.interval_ms, 60_000);
+    assert_eq!(custom.compactor.concurrency, 16);
     assert_eq!(custom.lease.revoke_batch, 500);
     assert_eq!(custom.lease.reconcile_interval_ms, 30_000);
     assert_eq!(custom.receipt.gc_interval_ms, 1000);
@@ -155,6 +157,7 @@ fn test_invalid_values() {
         "[mvcc]\nscan_concurrency = 0",
         "[mvcc]\ncompact_batch = 0",
         "[compactor]\ninterval_ms = 0",
+        "[compactor]\nconcurrency = 0",
         "[lease]\nrevoke_batch = 0",
         "[lease]\nreconcile_interval_ms = 0",
         "[receipt]\ngc_interval_ms = 0",

@@ -34,17 +34,22 @@ pub(crate) async fn run(
     tokio::select! {
         biased;
         _ = stop.changed() => Ok(()),
-        result = compact_loop(&mvcc, &wake, Duration::from_millis(config.interval_ms)) => result,
+        result = compact_loop(&mvcc, &wake, Duration::from_millis(config.interval_ms), config.concurrency) => result,
     }
 }
 
-async fn compact_loop(mvcc: &Mvcc, wake: &CompactorWake, interval: Duration) -> Result<(), Error> {
+async fn compact_loop(
+    mvcc: &Mvcc,
+    wake: &CompactorWake,
+    interval: Duration,
+    concurrency: usize,
+) -> Result<(), Error> {
     let mut last_reclaimed = 0;
     loop {
         let compact = mvcc.compact_revision().await?;
         record_compact_revisions(compact, last_reclaimed);
         if compact > last_reclaimed {
-            reclaim_compacted(mvcc, compact).await?;
+            reclaim_compacted(mvcc, compact, concurrency).await?;
             last_reclaimed = compact;
             record_compact_revisions(compact, last_reclaimed);
             continue;
@@ -56,13 +61,13 @@ async fn compact_loop(mvcc: &Mvcc, wake: &CompactorWake, interval: Duration) -> 
     }
 }
 
-async fn reclaim_compacted(mvcc: &Mvcc, compact: i64) -> Result<(), Error> {
+async fn reclaim_compacted(mvcc: &Mvcc, compact: i64, concurrency: usize) -> Result<(), Error> {
     if compact <= 0 {
         return Ok(());
     }
     stream::iter(0..mvcc.change_buckets() as i64)
         .map(|bucket| reclaim_bucket(mvcc, bucket, compact))
-        .buffer_unordered(mvcc.scan_concurrency())
+        .buffer_unordered(concurrency)
         .try_collect::<()>()
         .await
 }

@@ -14,12 +14,13 @@ self_fence_ms = 12000
 step_down_timeout_ms = 1000
 
 [mvcc]
-scan_batch = 256
-scan_concurrency = 8
+scan_batch = 1000
+scan_concurrency = 256
 compact_batch = 64
 
 [compactor]
 interval_ms = 300000
+concurrency = 8
 
 [lease]
 revoke_batch = 1000
