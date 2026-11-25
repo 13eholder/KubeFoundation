@@ -1,15 +1,17 @@
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::{broadcast, mpsc};
-use tokio::time::MissedTickBehavior;
+use tokio::time::Instant as TokioInstant;
 
 use super::session::{Handle, SessionCmd, SyncMsg, Synced, Syncing};
 use super::sync::sync_task;
 use super::{StreamMsg, Watcher};
-use crate::metrics::{record_watch_events_sent, record_watch_lagged_resync};
+use crate::metrics::{
+    record_watch_events_sent, record_watch_lagged_resync, record_watch_recent_lookup,
+};
 use crate::mvcc::WatchPage;
 
 const SYNC_QUEUE: usize = 8;
@@ -103,46 +105,32 @@ impl SessionState {
         let Some(target) = self.pending_progress else {
             return Vec::new();
         };
-        let all_ready = self
+        let iter = self
             .handles
-            .values()
-            .all(|h| h.delivered() >= target || h.start() > target.saturating_add(1));
-        if !all_ready {
+            .iter()
+            .map(|(&id, h)| (id, h.start(), h.delivered()));
+        if !iter
+            .clone()
+            .all(|(_, start, delivered)| delivered >= target || start > target.saturating_add(1))
+        {
             return Vec::new();
         }
         self.pending_progress = None;
-        let has_future = self
-            .handles
-            .values()
-            .any(|h| h.start() > target.saturating_add(1));
-        if !has_future {
-            return vec![StreamMsg::Progress {
-                id: -1,
-                revision: target,
-            }];
-        }
-        let mut ids: Vec<i64> = self
-            .handles
-            .iter()
-            .filter_map(|(&id, h)| (h.start() <= target.saturating_add(1)).then_some(id))
-            .collect();
-        ids.sort_unstable();
-        ids.into_iter()
-            .map(|id| StreamMsg::Progress {
-                id,
-                revision: target,
-            })
-            .collect()
+        collect_ready_progress_msgs(target, iter)
+    }
+
+    fn has_progress_notify(&self) -> bool {
+        self.handles.values().any(Handle::progress_notify)
     }
 
     fn collect_progress(
         &mut self,
-        last_sweep: &mut Instant,
+        last_sweep: &mut TokioInstant,
         progress_interval: Duration,
     ) -> Vec<StreamMsg> {
         let mut msgs = self.take_ready_progress();
         if last_sweep.elapsed() >= progress_interval {
-            *last_sweep = Instant::now();
+            *last_sweep = TokioInstant::now();
             for (&watch_id, handle) in &self.handles {
                 if handle.progress_notify()
                     && handle.delivered() >= self.local_head
@@ -156,6 +144,14 @@ impl SessionState {
             }
         }
         msgs
+    }
+
+    fn has_ready_progress_notify(&self) -> bool {
+        self.handles.values().any(|handle| {
+            handle.progress_notify()
+                && handle.delivered() >= self.local_head
+                && handle.delivered().saturating_add(1) >= handle.start()
+        })
     }
 }
 
@@ -189,15 +185,18 @@ pub(super) async fn forward(
     let (sync_tx, mut sync_rx) = mpsc::channel(SYNC_QUEUE);
     let (mut page_rx, local_head) = watcher.subscribe();
     let mut state = SessionState::new(Arc::clone(&watcher), session_id, local_head);
-    let mut ticks = tokio::time::interval(Duration::from_millis(watcher.config.poll_interval_ms));
-    ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let progress_interval = Duration::from_millis(watcher.config.progress_interval_ms);
-    let mut last_sweep = Instant::now();
+    let mut last_sweep = TokioInstant::now();
+    let mut sweep_target: Option<i64> = None;
 
     loop {
-        if !flush_progress(&mut state, &out_tx, &mut last_sweep, progress_interval).await {
+        if sweep_target.is_none()
+            && !flush_progress(&mut state, &out_tx, &mut last_sweep, progress_interval).await
+        {
             return;
         }
+        let next_sweep = (state.has_progress_notify() && sweep_target.is_none())
+            .then_some(last_sweep + progress_interval);
         tokio::select! {
             cmd = cmd_rx.recv() => {
                 match cmd {
@@ -220,19 +219,91 @@ pub(super) async fn forward(
             page = page_rx.recv() => {
                 match page {
                     Ok(page) => {
+                        let page_rev = page.revision;
                         if !handle_page(&mut state, &page, &out_tx, &sync_tx).await {
                             return;
                         }
+                        if sweep_target.is_some_and(|target| page_rev >= target) {
+                            sweep_target = None;
+                        }
                     }
                     Err(RecvError::Lagged(_)) => {
+                        sweep_target = None;
                         handle_lagged(&mut state, &mut page_rx, &sync_tx);
                     }
                     Err(RecvError::Closed) => return,
                 }
             }
-            _ = ticks.tick() => {}
+            _ = async {
+                if let Some(deadline) = next_sweep {
+                    tokio::time::sleep_until(deadline).await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {
+                if !state.has_ready_progress_notify() {
+                    let refreshed = state
+                        .watcher
+                        .mvcc
+                        .current_revision()
+                        .await
+                        .ok()
+                        .filter(|&target| target > state.local_head);
+                    if let Some(target) = refreshed {
+                        state.watcher.request_progress(target);
+                        sweep_target = Some(target);
+                    } else {
+                        last_sweep = TokioInstant::now();
+                    }
+                }
+            }
         }
     }
+}
+
+fn collect_ready_progress_msgs(
+    target: i64,
+    handles: impl Iterator<Item = (i64, i64, i64)>,
+) -> Vec<StreamMsg> {
+    let mut non_future = Vec::new();
+    let mut any_future = false;
+    let mut first_delivered: Option<i64> = None;
+    let mut same_delivered = true;
+
+    for (id, start, delivered) in handles {
+        if start > target.saturating_add(1) {
+            any_future = true;
+            same_delivered = false;
+            continue;
+        }
+        match first_delivered {
+            None => first_delivered = Some(delivered),
+            Some(first) if first != delivered => same_delivered = false,
+            _ => {}
+        }
+        non_future.push((id, delivered));
+    }
+
+    if non_future.is_empty() && !any_future {
+        return vec![StreamMsg::Progress {
+            id: -1,
+            revision: target,
+        }];
+    }
+    if !any_future
+        && same_delivered
+        && let Some(common) = first_delivered
+    {
+        return vec![StreamMsg::Progress {
+            id: -1,
+            revision: common,
+        }];
+    }
+    non_future.sort_unstable_by_key(|(id, _)| *id);
+    non_future
+        .into_iter()
+        .map(|(id, revision)| StreamMsg::Progress { id, revision })
+        .collect()
 }
 
 async fn send_out(state: &SessionState, out_tx: &mpsc::Sender<StreamMsg>, msg: StreamMsg) -> bool {
@@ -246,7 +317,7 @@ async fn send_out(state: &SessionState, out_tx: &mpsc::Sender<StreamMsg>, msg: S
 async fn flush_progress(
     state: &mut SessionState,
     out_tx: &mpsc::Sender<StreamMsg>,
-    last_sweep: &mut Instant,
+    last_sweep: &mut TokioInstant,
     progress_interval: Duration,
 ) -> bool {
     let msgs = state.collect_progress(last_sweep, progress_interval);
@@ -313,27 +384,85 @@ async fn handle_cmd(
                     },
                 );
             } else {
-                let prev_kv = request.filter.prev_kv;
-                let progress_notify = request.progress_notify;
-                let task = tokio::spawn(sync_task(
-                    Arc::clone(&state.watcher),
-                    state.session_id,
-                    watch_id,
-                    request.filter,
-                    progress_notify,
-                    start,
-                    sync_tx.clone(),
-                ));
-                state.insert_syncing(
-                    watch_id,
-                    Syncing {
-                        task: task.abort_handle(),
-                        start,
-                        delivered: start - 1,
-                        prev_kv,
-                        progress_notify,
-                    },
-                );
+                match state
+                    .watcher
+                    .replay_recent(start, state.local_head, &request.filter)
+                {
+                    Some(Err(compact_revision)) => {
+                        return send_out(
+                            state,
+                            out_tx,
+                            StreamMsg::Canceled {
+                                id: watch_id,
+                                revision: current.max(state.local_head),
+                                compact_revision,
+                            },
+                        )
+                        .await;
+                    }
+                    Some(Ok(pages)) => {
+                        record_watch_recent_lookup(true);
+                        for page in pages {
+                            let events: Vec<_> = page
+                                .events
+                                .iter()
+                                .filter(|event| request.filter.matches(event, start))
+                                .map(|event| request.filter.project(event))
+                                .collect();
+                            if !events.is_empty() {
+                                let count = events.len();
+                                if !send_out(
+                                    state,
+                                    out_tx,
+                                    StreamMsg::Event {
+                                        id: watch_id,
+                                        revision: page.revision,
+                                        events,
+                                    },
+                                )
+                                .await
+                                {
+                                    return false;
+                                }
+                                record_watch_events_sent(count);
+                            }
+                        }
+                        state.insert_synced(
+                            watch_id,
+                            Synced {
+                                start,
+                                replayed: state.local_head,
+                                delivered: state.local_head,
+                                filter: request.filter,
+                                progress_notify: request.progress_notify,
+                            },
+                        );
+                    }
+                    None => {
+                        record_watch_recent_lookup(false);
+                        let prev_kv = request.filter.prev_kv;
+                        let progress_notify = request.progress_notify;
+                        let task = tokio::spawn(sync_task(
+                            Arc::clone(&state.watcher),
+                            state.session_id,
+                            watch_id,
+                            request.filter,
+                            progress_notify,
+                            start,
+                            sync_tx.clone(),
+                        ));
+                        state.insert_syncing(
+                            watch_id,
+                            Syncing {
+                                task: task.abort_handle(),
+                                start,
+                                delivered: start - 1,
+                                prev_kv,
+                                progress_notify,
+                            },
+                        );
+                    }
+                }
             }
             true
         }
@@ -570,3 +699,7 @@ fn handle_lagged(
     }
     record_watch_lagged_resync(count);
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/watch_progress.rs"]
+mod tests;

@@ -1,11 +1,13 @@
-use std::sync::atomic::{AtomicU16, Ordering};
+use std::time::Instant;
 
 use bytes::Bytes;
 use futures::future::BoxFuture;
 
 use super::Mvcc;
+use super::commit_status::CommitBatch;
 use super::counter::counter_add;
 use crate::Error;
+use crate::command::{Event, EventType, KeyValue};
 use crate::fdb::{MutationType, Tx, TxBudget, WritePolicy, WriteStep, WriteTx, run_at};
 use crate::layout::{
     CHUNK_SIZE, ChangeRecord, LatestRecord, Layout, OP_DELETE, OP_PUT, ValueHeader, change_bucket,
@@ -37,7 +39,9 @@ pub(crate) struct MvccTxn<'a> {
     tx: &'a Tx,
     layout: &'a Layout,
     codec: RevisionCodec,
-    event_seq: AtomicU16,
+    rv: Option<i64>,
+    prev_bytes: usize,
+    events: Vec<(Event, CommitVersion)>,
 }
 
 impl<'a> MvccTxn<'a> {
@@ -46,7 +50,9 @@ impl<'a> MvccTxn<'a> {
             tx,
             layout,
             codec,
-            event_seq: AtomicU16::new(0),
+            rv: None,
+            prev_bytes: 0,
+            events: Vec::new(),
         }
     }
 
@@ -54,20 +60,17 @@ impl<'a> MvccTxn<'a> {
         self.tx
     }
 
-    fn has_events(&self) -> bool {
-        self.event_seq.load(Ordering::Relaxed) > 0
+    pub(super) fn set_read_version(&mut self, rv: i64) {
+        self.rv = Some(rv);
     }
 
-    fn alloc_event_seq(&self) -> Result<u16, Error> {
-        self.event_seq
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |seq| {
-                seq.checked_add(1)
-            })
+    fn next_event_seq(&self) -> Result<u16, Error> {
+        u16::try_from(self.events.len())
             .map_err(|_| Error::Invalid("too many events in one transaction"))
     }
 
     pub(super) fn put(
-        &self,
+        &mut self,
         key: &Bytes,
         value: &Bytes,
         lease: i64,
@@ -126,10 +129,34 @@ impl<'a> MvccTxn<'a> {
         if create {
             counter_add(self.tx, self.layout, key, 1)?;
         }
+        let prev_live = old.filter(|prev| !prev.is_tombstone());
+        let prev_commit = prev_live.map_or(CommitVersion::ZERO, |prev| prev.mod_commit);
+        if let Some(prev) = prev_live {
+            self.prev_bytes = self.prev_bytes.saturating_add(
+                key.len()
+                    .saturating_add(prev.header.raw_len as usize)
+                    .saturating_add(64),
+            );
+        }
+        self.events.push((
+            Event {
+                kind: EventType::Put,
+                kv: KeyValue {
+                    key: key.clone(),
+                    create_revision: create_rev,
+                    mod_revision: 0,
+                    version,
+                    value: value.clone(),
+                    lease,
+                },
+                prev_kv: None,
+            },
+            prev_commit,
+        ));
         Ok(())
     }
 
-    pub(super) fn delete(&self, key: &Bytes, old: &LatestRecord) -> Result<(), Error> {
+    pub(super) fn delete(&mut self, key: &Bytes, old: &LatestRecord) -> Result<(), Error> {
         let header = ValueHeader::tombstone();
         self.write_chunks(key, &[], &header);
         let record = LatestRecord {
@@ -146,7 +173,28 @@ impl<'a> MvccTxn<'a> {
         if old.header.lease != 0 {
             self.detach(old.header.lease, key);
         }
-        counter_add(self.tx, self.layout, key, -1)
+        counter_add(self.tx, self.layout, key, -1)?;
+        self.prev_bytes = self.prev_bytes.saturating_add(
+            key.len()
+                .saturating_add(old.header.raw_len as usize)
+                .saturating_add(64),
+        );
+        self.events.push((
+            Event {
+                kind: EventType::Delete,
+                kv: KeyValue {
+                    key: key.clone(),
+                    create_revision: 0,
+                    mod_revision: 0,
+                    version: 0,
+                    value: Bytes::new(),
+                    lease: 0,
+                },
+                prev_kv: None,
+            },
+            old.mod_commit,
+        ));
+        Ok(())
     }
 
     pub(super) fn attach(&self, lease: i64, key: &[u8]) {
@@ -172,7 +220,7 @@ impl<'a> MvccTxn<'a> {
         record: &LatestRecord,
         change: &ChangeRecord,
     ) -> Result<(), Error> {
-        let seq = self.alloc_event_seq()?;
+        let seq = self.next_event_seq()?;
         let latest_key = self.layout.pack_latest_key(key);
         self.tx.atomic_op(
             &latest_key,
@@ -225,7 +273,11 @@ impl Mvcc {
     ) -> Result<Committed<T>, Error>
     where
         C: Sync + ?Sized,
-        P: for<'a> FnMut(&'a Self, &'a C, &'a MvccTxn<'a>) -> BoxFuture<'a, Result<Plan<T>, Error>>,
+        P: for<'a, 'b> FnMut(
+            &'a Self,
+            &'a C,
+            &'b mut MvccTxn<'a>,
+        ) -> BoxFuture<'b, Result<Plan<T>, Error>>,
     {
         let writer = self.cluster.db.write_tx(op, budget)?;
         self.drive_write(writer, proto, ctx, prepare).await
@@ -240,7 +292,11 @@ impl Mvcc {
     ) -> Result<Committed<T>, Error>
     where
         C: Sync + ?Sized,
-        P: for<'a> FnMut(&'a Self, &'a C, &'a MvccTxn<'a>) -> BoxFuture<'a, Result<Plan<T>, Error>>,
+        P: for<'a, 'b> FnMut(
+            &'a Self,
+            &'a C,
+            &'b mut MvccTxn<'a>,
+        ) -> BoxFuture<'b, Result<Plan<T>, Error>>,
     {
         let (policy, notify_committed, fixed_vs) = match proto {
             Protocol::AtMostOnce {
@@ -256,23 +312,58 @@ impl Mvcc {
             }
         };
         loop {
-            let (res, fetch_vs) = {
-                let txn = MvccTxn::new(writer.tx(), &self.cluster.layout, self.cluster.codec);
-                match run_at(writer.deadline(), prepare(self, ctx, &txn)).await {
-                    Ok(Plan::Done(value)) => (Ok(WriteStep::Done(value)), false),
-                    Ok(Plan::Commit(value)) => (
-                        Ok(WriteStep::Commit(value)),
-                        fixed_vs.unwrap_or_else(|| notify_committed && txn.has_events()),
-                    ),
-                    Err(err) => (Err(err), false),
+            let (res, fetch_vs, mut events, prev_bytes, mut guard) = {
+                let mut txn = MvccTxn::new(writer.tx(), &self.cluster.layout, self.cluster.codec);
+                let prepared = run_at(writer.deadline(), prepare(self, ctx, &mut txn)).await;
+                match prepared {
+                    Ok(Plan::Done(value)) => {
+                        (Ok(WriteStep::Done(value)), false, Vec::new(), 0, None)
+                    }
+                    Ok(Plan::Commit(value)) => {
+                        let mut events = txn.events;
+                        let prev_bytes = txn.prev_bytes;
+                        let guard = if notify_committed && !events.is_empty() {
+                            let rv = txn.rv.expect("tracked event write must read version");
+                            let raw_min_rev = self.cluster.codec.max_revision(rv) + 1;
+                            Some(self.commit_status.register_inflight(raw_min_rev))
+                        } else {
+                            events.clear();
+                            None
+                        };
+                        let fetch_vs = fixed_vs.unwrap_or_else(|| guard.is_some());
+                        (
+                            Ok(WriteStep::Commit(value)),
+                            fetch_vs,
+                            events,
+                            prev_bytes,
+                            guard,
+                        )
+                    }
+                    Err(err) => (Err(err), false, Vec::new(), 0, None),
                 }
             };
-            if let Some((value, commit)) = writer.step_with(policy, fetch_vs, res).await? {
+            if let Some((value, commit, _)) = writer
+                .step_with_tracked(policy, fetch_vs, res, |in_commit| {
+                    if let Some(guard) = &mut guard {
+                        guard.set_in_commit(in_commit);
+                    }
+                })
+                .await?
+            {
                 let revision = commit.map(|cv| {
                     let rev = self.cluster.codec.to_revision(cv);
                     record_revision_current(rev);
-                    if notify_committed {
-                        self.advance_committed(rev);
+                    if let Some(guard) = guard.take() {
+                        guard.complete(
+                            rev,
+                            CommitBatch {
+                                commit: cv,
+                                revision: rev,
+                                committed_at: Instant::now(),
+                                prev_bytes,
+                                events: std::mem::take(&mut events),
+                            },
+                        );
                     }
                     rev
                 });
@@ -294,7 +385,11 @@ impl Mvcc {
     ) -> Result<Committed<T>, Error>
     where
         C: Sync + ?Sized,
-        P: for<'a> FnMut(&'a Self, &'a C, &'a MvccTxn<'a>) -> BoxFuture<'a, Result<Plan<T>, Error>>,
+        P: for<'a, 'b> FnMut(
+            &'a Self,
+            &'a C,
+            &'b mut MvccTxn<'a>,
+        ) -> BoxFuture<'b, Result<Plan<T>, Error>>,
     {
         let writer = self.cluster.db.write_tx_at_for_test(op, deadline)?;
         self.drive_write(writer, proto, ctx, prepare).await

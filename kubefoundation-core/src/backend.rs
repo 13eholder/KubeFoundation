@@ -211,8 +211,13 @@ impl Backend {
         let (stop, receiver) = watch::channel(false);
         let (mvcc, lessor, watcher) = match tokio::time::timeout(remaining, async {
             let mvcc = Arc::new(
-                Mvcc::open_leader(cluster.clone(), Arc::clone(&leadership.fence), config.mvcc)
-                    .await?,
+                Mvcc::open_leader_with_watch(
+                    cluster.clone(),
+                    Arc::clone(&leadership.fence),
+                    config.mvcc,
+                    config.watch,
+                )
+                .await?,
             );
             let (lessor, watcher) = futures::try_join!(
                 Lessor::recover(Arc::clone(&mvcc), config.lease),
@@ -245,7 +250,10 @@ impl Backend {
         );
 
         let mut tasks = TaskGroup::new(stop);
-        tasks.spawn("tailer", crate::watcher::run_tailer(Arc::clone(&watcher)));
+        tasks.spawn(
+            "publisher",
+            crate::watcher::run_publisher(Arc::clone(&watcher)),
+        );
         tasks.spawn(
             "reaper",
             lessor::run_reaper(Arc::clone(&lessor), receiver.clone()),

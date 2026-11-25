@@ -1223,8 +1223,7 @@ impl metrics::Recorder for TxOutcomeRecorder {
 async fn test_at_most_once_retry_and_timeout() {
     let store = new_store().await;
     let key = b"/registry/pods/at-most-once";
-    let committed_rx = store.subscribe_committed();
-    let base_head = *committed_rx.borrow();
+    let base_head = store.commit_status().latest_buffered_rev().unwrap_or(0);
 
     let attempt = std::sync::atomic::AtomicUsize::new(0);
     let retry_deadline = tokio::time::Instant::now() + Duration::from_millis(500);
@@ -1242,13 +1241,17 @@ async fn test_at_most_once_retry_and_timeout() {
                 Box::pin(async move {
                     let cur = attempt.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
                     let latest_key = mvcc.cluster.layout.pack_latest_key(key_ref);
-                    let _ = txn.tx().get(&latest_key, false).await?;
+                    let (rv, _) = futures::try_join!(
+                        async { txn.tx().get_read_version().await.map_err(Error::from) },
+                        async { txn.tx().get(&latest_key, false).await.map_err(Error::from) },
+                    )?;
                     if cur == 1 {
                         tokio::time::sleep(Duration::from_millis(300)).await;
                         let blocker = mvcc.cluster.db.tx(TxOp::TxnCas).unwrap();
                         blocker.add_write_conflict(&latest_key).unwrap();
                         blocker.commit().await.unwrap();
                     }
+                    txn.set_read_version(rv);
                     txn.put(
                         &Bytes::copy_from_slice(key_ref),
                         &Bytes::from_static(b"v1"),
@@ -1264,7 +1267,10 @@ async fn test_at_most_once_retry_and_timeout() {
     assert_eq!(committed.value, 2);
     let head_after_commit = committed.revision.unwrap();
     assert!(head_after_commit > base_head);
-    assert_eq!(*committed_rx.borrow(), head_after_commit);
+    assert_eq!(
+        store.commit_status().latest_buffered_rev(),
+        Some(head_after_commit)
+    );
 
     let past = tokio::time::Instant::now() - Duration::from_secs(1);
     let err = store
@@ -1288,6 +1294,8 @@ async fn test_at_most_once_retry_and_timeout() {
             expired_key.as_slice(),
             |_, key_ref, txn| {
                 Box::pin(async move {
+                    let rv = txn.tx().get_read_version().await?;
+                    txn.set_read_version(rv);
                     txn.put(
                         &Bytes::copy_from_slice(key_ref),
                         &Bytes::from_static(b"never"),
@@ -1307,7 +1315,10 @@ async fn test_at_most_once_retry_and_timeout() {
         store.range(point_query(expired_key)).await.unwrap().count,
         0
     );
-    assert_eq!(*committed_rx.borrow(), head_after_commit);
+    assert_eq!(
+        store.commit_status().latest_buffered_rev(),
+        Some(head_after_commit)
+    );
 
     let done_expired = store
         .write_at_for_test(
@@ -1339,7 +1350,7 @@ async fn test_at_most_once_retry_and_timeout() {
         .db
         .write_tx_at_for_test(TxOp::TxnCas, near)
         .unwrap();
-    let mtxn = store.new_txn(expired_writer.tx());
+    let mut mtxn = store.new_txn(expired_writer.tx());
     mtxn.put(
         &Bytes::from_static(expired_key),
         &Bytes::from_static(b"never"),
@@ -1395,7 +1406,10 @@ async fn test_at_most_once_retry_and_timeout() {
         .unwrap();
     assert!(!miss_out.succeeded);
     assert!(!did_commit);
-    assert_eq!(*committed_rx.borrow(), head_after_commit);
+    assert_eq!(
+        store.commit_status().latest_buffered_rev(),
+        Some(head_after_commit)
+    );
 }
 
 #[tokio::test]
@@ -3216,16 +3230,28 @@ pub(super) async fn write_multi_put(store: &Mvcc, entries: &[(&[u8], &[u8])]) ->
             &items,
             |mvcc, items, txn| {
                 Box::pin(async move {
-                    let tx = txn.tx();
-                    mvcc.fence_leader(tx).await?;
-                    for (key, value) in items {
-                        let latest_raw = tx
-                            .get(&mvcc.cluster.layout.pack_latest_key(key), false)
-                            .await?;
-                        let old = latest_raw
-                            .as_deref()
-                            .map(crate::layout::LatestRecord::decode)
-                            .transpose()?;
+                    let (rv, olds) = {
+                        let tx = txn.tx();
+                        let (rv, ()) = futures::try_join!(
+                            async { tx.get_read_version().await.map_err(Error::from) },
+                            mvcc.fence_leader(tx),
+                        )?;
+                        let mut olds = Vec::with_capacity(items.len());
+                        for (key, _) in items {
+                            let latest_raw = tx
+                                .get(&mvcc.cluster.layout.pack_latest_key(key), false)
+                                .await?;
+                            olds.push(
+                                latest_raw
+                                    .as_deref()
+                                    .map(crate::layout::LatestRecord::decode)
+                                    .transpose()?,
+                            );
+                        }
+                        (rv, olds)
+                    };
+                    txn.set_read_version(rv);
+                    for ((key, value), old) in items.iter().zip(olds) {
                         txn.put(key, value, 0, old.as_ref())?;
                     }
                     Ok(Plan::Commit(()))
@@ -3484,31 +3510,31 @@ async fn test_lease_mark_revoking_conflict() {
         .unwrap();
 
     let early_tx = store.cluster.db.tx(TxOp::TxnCas).unwrap();
-    let early_mtxn = store.new_txn(&early_tx);
+    let mut early_mtxn = store.new_txn(&early_tx);
     assert!(matches!(
         store
-            .prepare_cas(&early_mtxn, &leased_put(early_key, b"early", 0, id))
+            .prepare_cas(&mut early_mtxn, &leased_put(early_key, b"early", 0, id))
             .await
             .unwrap(),
         Plan::Commit(_)
     ));
 
     let late_tx = store.cluster.db.tx(TxOp::TxnCas).unwrap();
-    let late_mtxn = store.new_txn(&late_tx);
+    let mut late_mtxn = store.new_txn(&late_tx);
     assert!(matches!(
         store
-            .prepare_cas(&late_mtxn, &leased_put(late_key, b"late", 0, id))
+            .prepare_cas(&mut late_mtxn, &leased_put(late_key, b"late", 0, id))
             .await
             .unwrap(),
         Plan::Commit(_)
     ));
 
     let after_delete_tx = store.cluster.db.tx(TxOp::TxnCas).unwrap();
-    let after_delete_mtxn = store.new_txn(&after_delete_tx);
+    let mut after_delete_mtxn = store.new_txn(&after_delete_tx);
     assert!(matches!(
         store
             .prepare_cas(
-                &after_delete_mtxn,
+                &mut after_delete_mtxn,
                 &leased_put(after_delete_key, b"after-delete", 0, id),
             )
             .await
@@ -3922,14 +3948,27 @@ async fn test_counter_root() {
                 chunk,
                 |mvcc, keys, txn| {
                     Box::pin(async move {
-                        let tx = txn.tx();
-                        mvcc.fence_leader(tx).await?;
-                        for key in keys {
-                            let raw = tx
-                                .get(&mvcc.cluster.layout.pack_latest_key(key.as_bytes()), false)
-                                .await?
-                                .unwrap();
-                            let latest = crate::layout::LatestRecord::decode(&raw)?;
+                        let (rv, latests) = {
+                            let tx = txn.tx();
+                            let (rv, ()) = futures::try_join!(
+                                async { tx.get_read_version().await.map_err(Error::from) },
+                                mvcc.fence_leader(tx),
+                            )?;
+                            let mut latests = Vec::with_capacity(keys.len());
+                            for key in keys {
+                                let raw = tx
+                                    .get(
+                                        &mvcc.cluster.layout.pack_latest_key(key.as_bytes()),
+                                        false,
+                                    )
+                                    .await?
+                                    .unwrap();
+                                latests.push(crate::layout::LatestRecord::decode(&raw)?);
+                            }
+                            (rv, latests)
+                        };
+                        txn.set_read_version(rv);
+                        for (key, latest) in keys.iter().zip(latests) {
                             txn.delete(&Bytes::copy_from_slice(key.as_bytes()), &latest)?;
                         }
                         Ok(Plan::Commit(()))

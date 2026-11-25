@@ -31,7 +31,7 @@ impl Mvcc {
 
     pub(super) async fn prepare_cas(
         &self,
-        txn: &MvccTxn<'_>,
+        txn: &mut MvccTxn<'_>,
         cas: &CasTxn,
     ) -> Result<Plan<TxnOutcome>, Error> {
         let tx = txn.tx();
@@ -94,6 +94,7 @@ impl Mvcc {
             return Ok(Plan::Done(outcome));
         }
 
+        txn.set_read_version(rv);
         match &cas.then {
             Mutation::Delete => {
                 let Some(record) = live else {

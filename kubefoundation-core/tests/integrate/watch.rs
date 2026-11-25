@@ -647,7 +647,7 @@ async fn test_watch_lagged_resync() {
         .unwrap(),
     );
     let runtime = Arc::clone(&watcher);
-    let mut tailer = tokio::spawn(async move { crate::watcher::run_tailer(runtime).await });
+    let mut publisher = tokio::spawn(async move { crate::watcher::run_publisher(runtime).await });
     let mut session = watcher.session(1);
     let key = b"/registry/pods/lagged";
     session
@@ -674,7 +674,7 @@ async fn test_watch_lagged_resync() {
             .unwrap()
             .revision;
         expected.push(revision);
-        wait_head_or_tailer(&watcher, revision, &mut tailer).await;
+        wait_head_or_tailer(&watcher, revision, &mut publisher).await;
     }
 
     let mut actual = Vec::new();
@@ -725,7 +725,7 @@ async fn test_watch_lagged_resync() {
     assert_eq!(events.len(), 1);
     assert_eq!(events[0].kv.mod_revision, live_rev);
     assert_eq!(events[0].prev_kv.as_ref().unwrap().mod_revision, revision);
-    tailer.abort();
+    publisher.abort();
 }
 
 #[tokio::test]
@@ -747,7 +747,7 @@ async fn test_watch_lagged_compacted() {
         .unwrap(),
     );
     let runtime = Arc::clone(&watcher);
-    let mut tailer = tokio::spawn(async move { crate::watcher::run_tailer(runtime).await });
+    let mut publisher = tokio::spawn(async move { crate::watcher::run_publisher(runtime).await });
     let mut session = watcher.session(1);
     let key = b"/registry/pods/lagged-compacted";
     session
@@ -774,7 +774,7 @@ async fn test_watch_lagged_compacted() {
             .unwrap()
             .revision;
         revisions.push(revision);
-        wait_head_or_tailer(&watcher, revision, &mut tailer).await;
+        wait_head_or_tailer(&watcher, revision, &mut publisher).await;
     }
     let compact_rev = revisions[12];
     store.compact(compact_rev).await.unwrap();
@@ -797,7 +797,7 @@ async fn test_watch_lagged_compacted() {
         }
     };
     assert_eq!(compacted, compact_rev);
-    tailer.abort();
+    publisher.abort();
 }
 
 #[tokio::test]
@@ -1585,4 +1585,425 @@ async fn test_watch_lease_revoke_batch_events() {
     assert_eq!(deleted_keys.len(), total);
     assert!(delete_revs.windows(2).all(|w| w[0] == w[1]));
     server.finish().await;
+}
+
+#[tokio::test]
+async fn test_watch_barrier_recovery_and_stall_sweep() {
+    let store = Arc::new(new_store().await);
+    let (_stop, stopped) = watch::channel(false);
+    let watcher = Arc::new(
+        Watcher::new(
+            Arc::clone(&store),
+            stopped,
+            WatchConfig {
+                publish_barrier_ms: 40,
+                ..WatchConfig::default()
+            },
+        )
+        .await
+        .unwrap(),
+    );
+    let mut session = watcher.session(16);
+    let key = b"/registry/pods/barrier-recover";
+    session
+        .create(WatchCreate {
+            filter: WatchFilter {
+                keys: KeyFilter::Point(Bytes::from_static(key)),
+                prev_kv: true,
+            },
+            start_revision: 0,
+            progress_notify: false,
+        })
+        .await
+        .unwrap();
+    let StreamMsg::Created { id, revision } = session.recv().await.unwrap() else {
+        panic!("expected created")
+    };
+
+    let mut slow_guard = store.commit_status().register_inflight(revision + 1);
+    let r1 = store
+        .cas_txn(put_txn(key, b"v1", 0))
+        .await
+        .unwrap()
+        .revision;
+    let runtime = Arc::clone(&watcher);
+    let publisher = tokio::spawn(async move { crate::watcher::run_publisher(runtime).await });
+
+    let StreamMsg::Event { events, .. } =
+        tokio::time::timeout(Duration::from_secs(5), session.recv())
+            .await
+            .unwrap()
+            .unwrap()
+    else {
+        panic!("expected stalled sweep to publish r1");
+    };
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].kv.mod_revision, r1);
+    assert_eq!(events[0].kv.value.as_ref(), b"v1");
+
+    let tx = store.cluster.db.tx(crate::metrics::TxOp::TxnCas).unwrap();
+    let mut mtxn = store.new_txn(&tx);
+    assert!(matches!(
+        store
+            .prepare_cas(&mut mtxn, &put_txn(key, b"v2-unknown", r1))
+            .await
+            .unwrap(),
+        super::Plan::Commit(_)
+    ));
+    drop(mtxn);
+    tx.commit().await.unwrap();
+
+    slow_guard.set_in_commit(true);
+    drop(slow_guard);
+
+    let StreamMsg::Event {
+        id: ev_id, events, ..
+    } = tokio::time::timeout(Duration::from_secs(5), session.recv())
+        .await
+        .unwrap()
+        .unwrap()
+    else {
+        panic!("expected barrier sweep to publish v2-unknown");
+    };
+    assert_eq!(ev_id, id);
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].kv.value.as_ref(), b"v2-unknown");
+    assert_eq!(events[0].prev_kv.as_ref().unwrap().value.as_ref(), b"v1");
+    assert!(store.commit_status().dirty_kind().is_none());
+    publisher.abort();
+}
+
+#[tokio::test]
+async fn test_watch_value_cache_and_compact_split() {
+    let server = Server::start_with_watch(WatchConfig {
+        publish_batch_ms: 30,
+        ..WatchConfig::default()
+    })
+    .await;
+    let key = b"/registry/pods/cache-compact-split";
+    let (sender, mut output) = server.stream().await;
+    sender
+        .send(create(b"/registry/pods/", b"/registry/pods0", 0))
+        .await
+        .unwrap();
+    let live_created = receive(&mut output).await;
+    assert!(live_created.created);
+
+    let r1 = server
+        .applier
+        .txn(put_txn(key, b"v1", 0))
+        .await
+        .unwrap()
+        .revision;
+    let r2 = server
+        .applier
+        .txn(put_txn(key, b"v2", r1))
+        .await
+        .unwrap()
+        .revision;
+    let r3 = server
+        .applier
+        .txn(crate::command::CasTxn {
+            key: Bytes::from_static(key),
+            compare: crate::command::Compare::Mod(r2),
+            then: crate::command::Mutation::Delete,
+            get_on_failure: false,
+        })
+        .await
+        .unwrap()
+        .revision;
+    let r4 = server
+        .applier
+        .txn(put_txn(key, b"v4", 0))
+        .await
+        .unwrap()
+        .revision;
+
+    let mut seen = Vec::new();
+    while seen.len() < 4 {
+        let msg = receive(&mut output).await;
+        for ev in msg.events {
+            seen.push(ev);
+        }
+    }
+    assert_eq!(seen[0].kv.as_ref().unwrap().mod_revision, r1);
+    assert!(seen[0].prev_kv.is_none());
+    assert_eq!(seen[1].kv.as_ref().unwrap().mod_revision, r2);
+    assert_eq!(seen[1].prev_kv.as_ref().unwrap().value.as_ref(), b"v1");
+    assert_eq!(seen[2].kv.as_ref().unwrap().mod_revision, r3);
+    assert_eq!(
+        seen[2].r#type,
+        kubefoundation_proto::mvccpb::event::EventType::Delete as i32
+    );
+    assert_eq!(seen[2].prev_kv.as_ref().unwrap().value.as_ref(), b"v2");
+    assert_eq!(seen[3].kv.as_ref().unwrap().mod_revision, r4);
+    assert!(seen[3].prev_kv.is_none());
+
+    sender.send(create(key, b"", r2)).await.unwrap();
+    let recent_created = receive(&mut output).await;
+    assert!(recent_created.created);
+    let mut replayed = Vec::new();
+    while replayed.len() < 3 {
+        let msg = receive(&mut output).await;
+        if msg.watch_id == recent_created.watch_id {
+            replayed.extend(msg.events);
+        }
+    }
+    assert_eq!(replayed[0].kv.as_ref().unwrap().mod_revision, r2);
+    assert_eq!(replayed[1].kv.as_ref().unwrap().mod_revision, r3);
+    assert_eq!(replayed[2].kv.as_ref().unwrap().mod_revision, r4);
+
+    sender
+        .send(create(key, b"", r4 + 1_000_000_000_000))
+        .await
+        .unwrap();
+    let future_created = receive(&mut output).await;
+    assert!(future_created.created);
+    progress(&sender).await;
+    let mut progress_msgs = Vec::new();
+    loop {
+        let msg = receive(&mut output).await;
+        if msg.events.is_empty() && !msg.created && !msg.canceled {
+            assert_ne!(msg.watch_id, -1);
+            progress_msgs.push(msg.watch_id);
+            if progress_msgs.len() >= 2 {
+                break;
+            }
+        }
+    }
+    assert!(progress_msgs.contains(&live_created.watch_id));
+    assert!(progress_msgs.contains(&recent_created.watch_id));
+    assert!(!progress_msgs.contains(&future_created.watch_id));
+
+    server.store.compact(r3).await.unwrap();
+    sender.send(create(key, b"", r1)).await.unwrap();
+    let expired_created = receive(&mut output).await;
+    let canceled = receive(&mut output).await;
+    assert!(canceled.canceled);
+    assert_eq!(canceled.watch_id, expired_created.watch_id);
+    assert_eq!(canceled.compact_revision, r3);
+    server.finish().await;
+}
+
+#[tokio::test]
+async fn test_revoke_page_byte_budget_and_sync_scan() {
+    let cluster = random_cluster();
+    let watch = WatchConfig {
+        page_bytes: 8192,
+        sync_bucket_page: 4,
+        ..WatchConfig::default()
+    };
+    let backend = bootstrap_backend_with_watch(fdb(), cluster, watch)
+        .await
+        .unwrap();
+    let server = Server::from_backend(backend).await;
+
+    let lease = server.applier.grant(30).await.unwrap().0;
+    let payload = vec![b'z'; 4096];
+    for i in 0..5usize {
+        let key = format!("/registry/pods/revoke-budget-{i}");
+        server
+            .applier
+            .txn(leased_put(key.as_bytes(), &payload, 0, lease))
+            .await
+            .unwrap();
+    }
+    assert_eq!(
+        server.store.revoke_page(lease, 1000).await.unwrap(),
+        crate::mvcc::RevokeStep::Continue
+    );
+    while server.store.revoke_page(lease, 1000).await.unwrap() == crate::mvcc::RevokeStep::Continue
+    {
+    }
+    let remaining = server.applier.range(pods_query(true, 0)).await.unwrap();
+    assert_eq!(remaining.count, 0);
+
+    let target_key = b"/registry/pods/sync-target";
+    let start_rev = server.store.current_revision().await.unwrap() + 1;
+    for i in 0..24usize {
+        let noise = format!("/registry/configmaps/noise-{i:02}");
+        server
+            .store
+            .cas_txn(put_txn(noise.as_bytes(), b"n", 0))
+            .await
+            .unwrap();
+    }
+    let hit_rev = server
+        .store
+        .cas_txn(put_txn(target_key, b"hit", 0))
+        .await
+        .unwrap()
+        .revision;
+
+    let page = server
+        .store
+        .sync_change_page(
+            start_rev,
+            hit_rev,
+            &KeyFilter::Point(Bytes::from_static(target_key)),
+            false,
+            WatchPageLimit {
+                page_bytes: 1024 * 1024,
+                bucket_page: 4,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(page.events.len(), 1);
+    assert_eq!(page.events[0].kv.mod_revision, hit_rev);
+    server.finish().await;
+}
+
+#[tokio::test]
+async fn test_watch_publisher_compact_split_and_idempotent_done() {
+    let store = Arc::new(new_store().await);
+    let (_stop, stopped) = watch::channel(false);
+    let watcher = Arc::new(
+        Watcher::new(Arc::clone(&store), stopped, WatchConfig::default())
+            .await
+            .unwrap(),
+    );
+
+    let mut expired_session = watcher.session(8);
+    let key = b"/registry/pods/split-key";
+    expired_session
+        .create(WatchCreate {
+            filter: WatchFilter {
+                keys: KeyFilter::Point(Bytes::from_static(key)),
+                prev_kv: true,
+            },
+            start_revision: 0,
+            progress_notify: false,
+        })
+        .await
+        .unwrap();
+    let _ = expired_session.recv().await.unwrap();
+
+    let r1 = store
+        .cas_txn(put_txn(key, b"v1", 0))
+        .await
+        .unwrap()
+        .revision;
+    let r2 = store
+        .cas_txn(put_txn(key, b"v2", r1))
+        .await
+        .unwrap()
+        .revision;
+    let r3 = store
+        .cas_txn(put_txn(key, b"v3", r2))
+        .await
+        .unwrap()
+        .revision;
+
+    let mut live_session = watcher.session(8);
+    live_session
+        .create(WatchCreate {
+            filter: WatchFilter {
+                keys: KeyFilter::Point(Bytes::from_static(key)),
+                prev_kv: true,
+            },
+            start_revision: r2,
+            progress_notify: false,
+        })
+        .await
+        .unwrap();
+    let StreamMsg::Created { id: live_id, .. } = live_session.recv().await.unwrap() else {
+        panic!("expected live created")
+    };
+
+    store.compact(r2).await.unwrap();
+
+    let runtime = Arc::clone(&watcher);
+    let publisher = tokio::spawn(async move { crate::watcher::run_publisher(runtime).await });
+
+    let StreamMsg::Canceled {
+        compact_revision, ..
+    } = tokio::time::timeout(Duration::from_secs(5), expired_session.recv())
+        .await
+        .unwrap()
+        .unwrap()
+    else {
+        panic!("expected expired watcher canceled at compact_revision")
+    };
+    assert_eq!(compact_revision, r2);
+
+    let mut received = Vec::new();
+    while received.len() < 2 {
+        if let StreamMsg::Event { id, events, .. } =
+            tokio::time::timeout(Duration::from_secs(5), live_session.recv())
+                .await
+                .unwrap()
+                .unwrap()
+        {
+            assert_eq!(id, live_id);
+            received.extend(events);
+        }
+    }
+    assert_eq!(received[0].kv.mod_revision, r2);
+    assert_eq!(received[1].kv.mod_revision, r3);
+    assert_eq!(received[1].prev_kv.as_ref().unwrap().value.as_ref(), b"v2");
+
+    let mut attempt1_guard = store.commit_status().register_inflight(r3 + 1);
+    let unknown_put = store
+        .cas_txn(put_txn(key, b"v4", r3))
+        .await
+        .unwrap()
+        .revision;
+    attempt1_guard.set_in_commit(true);
+    drop(attempt1_guard);
+    assert_eq!(
+        store.commit_status().dirty_kind(),
+        Some(crate::mvcc::DirtyKind::NeedBarrier)
+    );
+    let _ = store
+        .cas_txn(put_txn(key, b"never", 999_999))
+        .await
+        .unwrap();
+
+    let mut saw_v4 = false;
+    while !saw_v4 {
+        if let StreamMsg::Event { events, .. } =
+            tokio::time::timeout(Duration::from_secs(5), live_session.recv())
+                .await
+                .unwrap()
+                .unwrap()
+            && events.iter().any(|ev| ev.kv.mod_revision == unknown_put)
+        {
+            saw_v4 = true;
+        }
+    }
+    publisher.abort();
+}
+
+#[tokio::test]
+async fn test_watch_sync_no_duplicate_across_bucket_frontier() {
+    let store = new_store().await;
+    let bucket_keys = super::keys_in_bucket("/registry/pods/dedup", 0, 129);
+    let target = bucket_keys[127].as_slice();
+    let start_rev = store.current_revision().await.unwrap() + 1;
+    let mut target_rev = 0;
+    let mut end_rev = 0;
+    for (idx, key) in bucket_keys.iter().enumerate() {
+        let rev = store.cas_txn(put_txn(key, b"v", 0)).await.unwrap().revision;
+        if idx == 127 {
+            target_rev = rev;
+        }
+        end_rev = rev;
+    }
+
+    let page = store
+        .sync_change_page(
+            start_rev,
+            end_rev,
+            &KeyFilter::Point(Bytes::copy_from_slice(target)),
+            false,
+            WatchPageLimit {
+                page_bytes: 1024 * 1024,
+                bucket_page: 128,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(page.events.len(), 1);
+    assert_eq!(page.events[0].kv.mod_revision, target_rev);
 }

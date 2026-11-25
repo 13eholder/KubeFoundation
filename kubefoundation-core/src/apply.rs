@@ -1,9 +1,11 @@
 use std::sync::Arc;
+use std::time::Instant;
 
 use crate::Error;
 use crate::command::{CasTxn, RangeQuery, RangeResult, TxnOutcome};
 use crate::compactor::CompactorWake;
 use crate::lessor::Lessor;
+use crate::metrics::record_watch_wait_head;
 use crate::mvcc::Mvcc;
 use crate::watcher::Watcher;
 
@@ -36,7 +38,9 @@ impl Applier {
     pub(crate) async fn txn(&self, cas: CasTxn) -> Result<TxnOutcome, Error> {
         let (outcome, committed) = self.mvcc.cas_txn_committed(cas).await?;
         if committed && let Some(watcher) = &self.watcher {
+            let started = Instant::now();
             watcher.wait_head(outcome.revision).await;
+            record_watch_wait_head(started.elapsed());
         }
         Ok(outcome)
     }

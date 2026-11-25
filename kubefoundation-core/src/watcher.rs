@@ -1,28 +1,30 @@
 mod forward;
+mod publisher;
 mod session;
 mod sync;
-mod tailer;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+pub(crate) use publisher::run as run_publisher;
 pub(crate) use session::SessionControl;
 #[cfg(all(test, feature = "fdb-tests"))]
 pub(crate) use session::SyncMsg;
 use session::{CloseState, SessionHandle};
 #[cfg(all(test, feature = "fdb-tests"))]
 pub(crate) use sync::sync_task;
-pub(crate) use tailer::run as run_tailer;
 use tokio::sync::{broadcast, watch};
 use tokio::task::AbortHandle;
 
 use crate::Error;
-use crate::command::Event;
+use crate::command::{Event, WatchFilter, event_bytes};
 use crate::config::WatchConfig;
-use crate::metrics::{record_watch_session_killed, record_watch_snapshot};
+use crate::metrics::{WatchSnapshot, record_watch_session_killed, record_watch_snapshot};
 use crate::mvcc::{Mvcc, WatchPage, WatchPageLimit};
+
+const RECENT_PAGE_OVERHEAD: usize = 128;
 
 pub(crate) enum StreamMsg {
     Created {
@@ -45,8 +47,18 @@ pub(crate) enum StreamMsg {
     },
 }
 
+struct RecentPage {
+    start_rev: i64,
+    page: Arc<WatchPage>,
+    bytes: usize,
+    published_at: Instant,
+}
+
 struct PublishGate {
     head: i64,
+    recent_start: i64,
+    recent_bytes: usize,
+    recent: VecDeque<RecentPage>,
     page_tx: broadcast::Sender<Arc<WatchPage>>,
 }
 
@@ -58,6 +70,7 @@ pub(crate) struct Watcher {
     head_tx: watch::Sender<i64>,
     progress_target: watch::Sender<i64>,
     sessions: Mutex<HashMap<u64, SessionHandle>>,
+    active_sessions: AtomicUsize,
     next_session: AtomicU64,
     syncing_watchers: AtomicUsize,
     synced_watchers: AtomicUsize,
@@ -78,10 +91,17 @@ impl Watcher {
             mvcc,
             stop,
             config,
-            publish_gate: Mutex::new(PublishGate { head, page_tx }),
+            publish_gate: Mutex::new(PublishGate {
+                head,
+                recent_start: head + 1,
+                recent_bytes: 0,
+                recent: VecDeque::new(),
+                page_tx,
+            }),
             head_tx,
             progress_target,
             sessions: Mutex::new(HashMap::new()),
+            active_sessions: AtomicUsize::new(0),
             next_session: AtomicU64::new(0),
             syncing_watchers: AtomicUsize::new(0),
             synced_watchers: AtomicUsize::new(0),
@@ -119,6 +139,13 @@ impl Watcher {
         }
     }
 
+    pub(crate) fn sync_page_limit(&self) -> WatchPageLimit {
+        WatchPageLimit {
+            page_bytes: self.config.page_bytes,
+            bucket_page: self.config.sync_bucket_page,
+        }
+    }
+
     pub(crate) fn is_stopped(&self) -> bool {
         *self.stop.borrow()
     }
@@ -129,10 +156,6 @@ impl Watcher {
 
     pub(crate) fn head(&self) -> i64 {
         *self.head_tx.borrow()
-    }
-
-    pub(crate) fn poll_interval(&self) -> Duration {
-        Duration::from_millis(self.config.poll_interval_ms)
     }
 
     pub(crate) fn needs_prev_kv(&self) -> bool {
@@ -197,6 +220,7 @@ impl Watcher {
                     close_state,
                 },
             );
+        self.active_sessions.fetch_add(1, Ordering::Relaxed);
         session_id
     }
 
@@ -212,12 +236,18 @@ impl Watcher {
         }
     }
 
-    fn remove_session(&self, session_id: u64) -> Option<Arc<Mutex<CloseState>>> {
+    fn take_session(&self, session_id: u64) -> Option<SessionHandle> {
         let handle = self
             .sessions
             .lock()
             .expect("watcher sessions lock poisoned")
             .remove(&session_id)?;
+        self.active_sessions.fetch_sub(1, Ordering::Relaxed);
+        Some(handle)
+    }
+
+    fn remove_session(&self, session_id: u64) -> Option<Arc<Mutex<CloseState>>> {
+        let handle = self.take_session(session_id)?;
         if let Some(forwarder) = handle.forwarder {
             forwarder.abort();
         }
@@ -225,19 +255,11 @@ impl Watcher {
     }
 
     fn detach_session(&self, session_id: u64) {
-        self.sessions
-            .lock()
-            .expect("watcher sessions lock poisoned")
-            .remove(&session_id);
+        self.take_session(session_id);
     }
 
     fn close_session(&self, session_id: u64) {
-        let Some(handle) = self
-            .sessions
-            .lock()
-            .expect("watcher sessions lock poisoned")
-            .remove(&session_id)
-        else {
+        let Some(handle) = self.take_session(session_id) else {
             return;
         };
         let mut state = handle.close_state.lock().expect("watcher lock poisoned");
@@ -254,30 +276,105 @@ impl Watcher {
     }
 
     pub(crate) fn record_snapshot(&self) {
-        let sessions = self
-            .sessions
+        let (buffer_bytes, buffer_lag) = self.mvcc.commit_status().metrics_snapshot();
+        let recent_window = self
+            .publish_gate
             .lock()
-            .expect("watcher sessions lock poisoned")
-            .len();
-        record_watch_snapshot(
-            sessions,
-            self.syncing_watchers.load(Ordering::Relaxed),
-            self.synced_watchers.load(Ordering::Relaxed),
-            self.head(),
-            self.mvcc.cached_compact_revision(),
-        );
+            .expect("watcher publish gate poisoned")
+            .recent
+            .front()
+            .map_or(Duration::ZERO, |page| page.published_at.elapsed());
+        record_watch_snapshot(WatchSnapshot {
+            sessions: self.active_sessions.load(Ordering::Relaxed),
+            syncing: self.syncing_watchers.load(Ordering::Relaxed),
+            synced: self.synced_watchers.load(Ordering::Relaxed),
+            head: self.head(),
+            compact: self.mvcc.cached_compact_revision(),
+            buffer_bytes,
+            buffer_lag,
+            recent_window,
+        });
+    }
+
+    fn replay_recent(
+        &self,
+        start: i64,
+        end: i64,
+        filter: &WatchFilter,
+    ) -> Option<Result<Vec<Arc<WatchPage>>, i64>> {
+        let compact = self.mvcc.cached_compact_revision();
+        if start < compact {
+            return Some(Err(compact));
+        }
+        let gate = self
+            .publish_gate
+            .lock()
+            .expect("watcher publish gate poisoned");
+        if end > gate.head || start < gate.recent_start {
+            return None;
+        }
+        let mut pages = Vec::new();
+        for entry in &gate.recent {
+            if entry.page.revision < start || entry.start_rev > end {
+                continue;
+            }
+            if start < entry.page.compact_revision {
+                return Some(Err(entry.page.compact_revision));
+            }
+            if filter.prev_kv
+                && !entry.page.has_prev_kv
+                && entry
+                    .page
+                    .events
+                    .iter()
+                    .any(|event| filter.matches(event, start))
+            {
+                return None;
+            }
+            pages.push(Arc::clone(&entry.page));
+        }
+        Some(Ok(pages))
     }
 
     pub(crate) fn publish(&self, page: WatchPage) {
         let rev = page.revision;
+        let bytes = page
+            .events
+            .iter()
+            .map(event_bytes)
+            .sum::<usize>()
+            .saturating_add(RECENT_PAGE_OVERHEAD);
         let page = Arc::new(page);
         let mut gate = self
             .publish_gate
             .lock()
             .expect("watcher publish gate poisoned");
-        let _ = gate.page_tx.send(page);
+        let _ = gate.page_tx.send(Arc::clone(&page));
         if rev > gate.head {
+            let start_rev = gate.head + 1;
             gate.head = rev;
+            if self.config.recent_max_pages > 0 && self.config.recent_bytes > 0 {
+                gate.recent.push_back(RecentPage {
+                    start_rev,
+                    page,
+                    bytes,
+                    published_at: Instant::now(),
+                });
+                gate.recent_bytes += bytes;
+                while gate.recent.len() > self.config.recent_max_pages
+                    || gate.recent_bytes > self.config.recent_bytes
+                {
+                    let Some(old) = gate.recent.pop_front() else {
+                        break;
+                    };
+                    gate.recent_bytes -= old.bytes;
+                }
+                gate.recent_start = gate.recent.front().map_or(gate.head + 1, |p| p.start_rev);
+            } else {
+                gate.recent.clear();
+                gate.recent_bytes = 0;
+                gate.recent_start = gate.head + 1;
+            }
             self.head_tx.send_if_modified(|current| {
                 if rev > *current {
                     *current = rev;

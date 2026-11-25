@@ -54,7 +54,7 @@ impl Mvcc {
 
     pub(super) async fn prepare_put_lease(
         &self,
-        txn: &MvccTxn<'_>,
+        txn: &mut MvccTxn<'_>,
         ttl_secs: i64,
         expire_at_ms: i64,
     ) -> Result<Plan<()>, Error> {
@@ -197,59 +197,83 @@ impl Mvcc {
 
     async fn prepare_revoke_page(
         &self,
-        txn: &MvccTxn<'_>,
+        txn: &mut MvccTxn<'_>,
         id: i64,
         commit: CommitVersion,
         batch: usize,
     ) -> Result<Plan<RevokeStep>, Error> {
-        let tx = txn.tx();
-        self.fence_leader(tx).await?;
-        let bounds = self.cluster.layout.lease_attachment_range(commit);
-        let rows = tx
-            .get_range(
-                &RangeOption {
-                    limit: Some(batch),
-                    mode: StreamingMode::WantAll,
-                    ..RangeOption::from((bounds.0.as_slice(), bounds.1.as_slice()))
-                },
-                1,
-                false,
-            )
-            .await?;
-        if rows.is_empty() {
-            return Ok(Plan::Done(RevokeStep::Done));
-        }
-        let more = rows.more();
-        let mut keys = Vec::with_capacity(rows.len());
-        for row in rows.iter() {
-            keys.push(
-                self.cluster
-                    .layout
-                    .unpack_lease_attachment_key(commit, row.key())?,
-            );
-        }
-        let records = stream::iter(keys)
-            .map(|key| async move {
-                let raw = tx
-                    .get(&self.cluster.layout.pack_latest_key(&key), false)
-                    .await?;
-                let latest = raw.as_deref().map(LatestRecord::decode).transpose()?;
-                Ok::<_, Error>((key, latest))
-            })
-            .buffered(super::BG_SCAN_CONCURRENCY)
-            .try_collect::<Vec<_>>()
-            .await?;
+        const REVOKE_EVENT_OVERHEAD: usize = 96;
+
+        let (rv, more, records) = {
+            let tx = txn.tx();
+            let (rv, ()) = futures::try_join!(
+                async { tx.get_read_version().await.map_err(Error::from) },
+                self.fence_leader(tx),
+            )?;
+            let bounds = self.cluster.layout.lease_attachment_range(commit);
+            let rows = tx
+                .get_range(
+                    &RangeOption {
+                        limit: Some(batch),
+                        mode: StreamingMode::WantAll,
+                        ..RangeOption::from((bounds.0.as_slice(), bounds.1.as_slice()))
+                    },
+                    1,
+                    false,
+                )
+                .await?;
+            if rows.is_empty() {
+                return Ok(Plan::Done(RevokeStep::Done));
+            }
+            let more = rows.more();
+            let mut keys = Vec::with_capacity(rows.len());
+            for row in rows.iter() {
+                keys.push(
+                    self.cluster
+                        .layout
+                        .unpack_lease_attachment_key(commit, row.key())?,
+                );
+            }
+            let records = stream::iter(keys)
+                .map(|key| async move {
+                    let raw = tx
+                        .get(&self.cluster.layout.pack_latest_key(&key), false)
+                        .await?;
+                    let latest = raw.as_deref().map(LatestRecord::decode).transpose()?;
+                    Ok::<_, Error>((key, latest))
+                })
+                .buffered(super::BG_SCAN_CONCURRENCY)
+                .try_collect::<Vec<_>>()
+                .await?;
+            (rv, more, records)
+        };
+
+        txn.set_read_version(rv);
+        let mut deleted = 0usize;
+        let mut est_bytes = 0usize;
+        let mut truncated = false;
         for (key, current) in records {
             if let Some(record) = current
                 && !record.is_tombstone()
                 && record.header.lease == id
             {
+                let est = key
+                    .len()
+                    .saturating_mul(2)
+                    .saturating_add(record.header.raw_len as usize)
+                    .saturating_add(REVOKE_EVENT_OVERHEAD);
+                if deleted > 0 && est_bytes + est > self.watch_page_bytes {
+                    truncated = true;
+                    break;
+                }
+                est_bytes += est;
+                deleted += 1;
                 txn.delete(&key, &record)?;
             } else {
                 txn.detach(id, &key);
             }
         }
-        Ok(Plan::Commit(if more {
+        Ok(Plan::Commit(if more || truncated {
             RevokeStep::Continue
         } else {
             RevokeStep::Done

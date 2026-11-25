@@ -30,10 +30,17 @@ reconcile_interval_ms = 60000
 broadcast_capacity = 64
 page_bytes = 1048576
 bucket_page = 16
-poll_interval_ms = 100
+sync_bucket_page = 128
+poll_interval_ms = 1000
 progress_interval_ms = 10000
 event_queue = 1024
 output_queue = 1024
+prev_kv_cache_bytes = 134217728
+publish_buffer_bytes = 134217728
+recent_bytes = 33554432
+recent_max_pages = 256
+publish_batch_ms = 0
+publish_barrier_ms = 50
 
 [server]
 loss_drain_timeout_ms = 250

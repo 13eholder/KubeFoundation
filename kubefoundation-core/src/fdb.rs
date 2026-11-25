@@ -107,6 +107,18 @@ impl WriteTx<'_> {
         fetch_versionstamp: bool,
         result: Result<WriteStep<T>, Error>,
     ) -> Result<Option<(T, Option<CommitVersion>)>, Error> {
+        self.step_with_tracked(policy, fetch_versionstamp, result, |_| {})
+            .await
+            .map(|opt| opt.map(|(value, commit, _)| (value, commit)))
+    }
+
+    pub(crate) async fn step_with_tracked<T>(
+        &mut self,
+        policy: WritePolicy,
+        fetch_versionstamp: bool,
+        result: Result<WriteStep<T>, Error>,
+        mut on_in_commit: impl FnMut(bool),
+    ) -> Result<Option<(T, Option<CommitVersion>, i64)>, Error> {
         let tx = self.tx.take().expect("write transaction missing");
         let value = match result {
             Ok(WriteStep::Done(value)) => {
@@ -115,7 +127,7 @@ impl WriteTx<'_> {
                     return Err(Error::Timeout);
                 }
                 self.guard.ok();
-                return Ok(Some((value, None)));
+                return Ok(Some((value, None, 0)));
             }
             Ok(WriteStep::Commit(value)) => {
                 if is_expired(self.deadline) {
@@ -137,6 +149,7 @@ impl WriteTx<'_> {
                 self.guard.record_approx_size(size);
             }
             let versionstamp = fetch_versionstamp.then(|| tx.get_versionstamp());
+            on_in_commit(true);
             let commit_res = tx.commit().await;
             (commit_res, versionstamp)
         })
@@ -147,7 +160,8 @@ impl WriteTx<'_> {
         };
 
         match commit_res {
-            Ok(_) => {
+            Ok(committed) => {
+                let committed_version = committed.committed_version()?;
                 let commit = match versionstamp {
                     Some(vs) => match timeout_opt(self.deadline, vs).await {
                         Some(Ok(stamp)) => {
@@ -172,9 +186,12 @@ impl WriteTx<'_> {
                     return Err(Error::Timeout);
                 }
                 self.guard.ok();
-                Ok(Some((value, commit)))
+                Ok(Some((value, commit, committed_version)))
             }
             Err(error) => {
+                if error.is_retryable_not_committed() {
+                    on_in_commit(false);
+                }
                 let can_retry = match policy {
                     WritePolicy::AtMostOnce => error.is_retryable_not_committed(),
                     WritePolicy::Idempotent => error.is_retryable(),

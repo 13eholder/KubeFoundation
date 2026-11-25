@@ -45,12 +45,12 @@ pub(crate) async fn sync_task(
         }
         let page = match watcher
             .mvcc
-            .change_page(
+            .sync_change_page(
                 next,
                 target,
-                Some(&filter.keys),
+                &filter.keys,
                 filter.prev_kv,
-                watcher.page_limit(),
+                watcher.sync_page_limit(),
             )
             .await
         {

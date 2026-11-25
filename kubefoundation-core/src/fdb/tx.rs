@@ -153,7 +153,7 @@ impl Tx {
         self.inner
             .commit()
             .await
-            .map(|inner| TxCommitted { _inner: inner })
+            .map(|inner| TxCommitted { inner })
             .map_err(|inner| TxCommitError { inner })
     }
 
@@ -163,7 +163,13 @@ impl Tx {
 }
 
 pub(crate) struct TxCommitted {
-    _inner: TransactionCommitted,
+    inner: TransactionCommitted,
+}
+
+impl TxCommitted {
+    pub(crate) fn committed_version(&self) -> Result<i64, Error> {
+        self.inner.committed_version().map_err(Error::from)
+    }
 }
 
 impl fmt::Debug for TxCommitted {

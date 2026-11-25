@@ -148,8 +148,7 @@ pub(crate) struct SessionControl {
 
 impl SessionControl {
     pub(crate) async fn create(&self, request: WatchCreate) -> Result<(), Error> {
-        let current = self.watcher.mvcc.current_revision().await?;
-        let compact = self.watcher.mvcc.cached_compact_revision();
+        let (current, compact) = self.watcher.mvcc.watch_create_snapshot().await?;
         self.cmd_tx
             .send(SessionCmd::Create {
                 request,

@@ -1,4 +1,8 @@
-use metrics::{Unit, counter, describe_counter, describe_gauge, gauge};
+use std::time::Duration;
+
+use metrics::{
+    Unit, counter, describe_counter, describe_gauge, describe_histogram, gauge, histogram,
+};
 
 const WATCH_SESSIONS_ACTIVE: &str = "kubefoundation_watch_sessions_active";
 const WATCHERS_ACTIVE: &str = "kubefoundation_watchers_active";
@@ -7,6 +11,14 @@ const WATCH_COMPACT_REVISION: &str = "kubefoundation_watch_compact_revision";
 const WATCH_EVENTS_SENT_TOTAL: &str = "kubefoundation_watch_events_sent_total";
 const WATCH_LAGGED_RESYNC_TOTAL: &str = "kubefoundation_watch_lagged_resync_total";
 const WATCH_SESSIONS_KILLED_TOTAL: &str = "kubefoundation_watch_sessions_killed_total";
+const WATCH_COMMIT_TO_PUBLISH_SECONDS: &str = "kubefoundation_watch_commit_to_publish_seconds";
+const WATCH_WAIT_HEAD_SECONDS: &str = "kubefoundation_watch_wait_head_seconds";
+const WATCH_BARRIER_TOTAL: &str = "kubefoundation_watch_barrier_total";
+const WATCH_BUFFER_BYTES: &str = "kubefoundation_watch_buffer_bytes";
+const WATCH_BUFFER_LAG_SECONDS: &str = "kubefoundation_watch_buffer_lag_seconds";
+const WATCH_CACHE_LOOKUPS_TOTAL: &str = "kubefoundation_watch_cache_lookups_total";
+const WATCH_RECENT_LOOKUPS_TOTAL: &str = "kubefoundation_watch_recent_lookups_total";
+const WATCH_RECENT_WINDOW_SECONDS: &str = "kubefoundation_watch_recent_window_seconds";
 
 pub(super) fn register_descriptions() {
     describe_gauge!(
@@ -22,7 +34,7 @@ pub(super) fn register_descriptions() {
     describe_gauge!(
         WATCH_HEAD_REVISION,
         Unit::Count,
-        "Head revision published by watch tailer"
+        "Head revision published by watch publisher"
     );
     describe_gauge!(
         WATCH_COMPACT_REVISION,
@@ -44,20 +56,68 @@ pub(super) fn register_descriptions() {
         Unit::Count,
         "Total watch sessions forcefully terminated"
     );
+    describe_histogram!(
+        WATCH_COMMIT_TO_PUBLISH_SECONDS,
+        Unit::Seconds,
+        "Latency from write commit to watch page publication"
+    );
+    describe_histogram!(
+        WATCH_WAIT_HEAD_SECONDS,
+        Unit::Seconds,
+        "Time spent waiting for watch head in write path"
+    );
+    describe_counter!(
+        WATCH_BARRIER_TOTAL,
+        Unit::Count,
+        "Total watch publisher recovery barriers by reason"
+    );
+    describe_gauge!(
+        WATCH_BUFFER_BYTES,
+        Unit::Bytes,
+        "Buffered committed watch bytes waiting to publish"
+    );
+    describe_gauge!(
+        WATCH_BUFFER_LAG_SECONDS,
+        Unit::Seconds,
+        "Age of oldest buffered watch batch"
+    );
+    describe_counter!(
+        WATCH_CACHE_LOOKUPS_TOTAL,
+        Unit::Count,
+        "Total prev_kv cache lookups by result"
+    );
+    describe_counter!(
+        WATCH_RECENT_LOOKUPS_TOTAL,
+        Unit::Count,
+        "Total watch recent page buffer lookups by result"
+    );
+    describe_gauge!(
+        WATCH_RECENT_WINDOW_SECONDS,
+        Unit::Seconds,
+        "Age window covered by watch recent page buffer"
+    );
 }
 
-pub(crate) fn record_watch_snapshot(
-    sessions: usize,
-    syncing: usize,
-    synced: usize,
-    head: i64,
-    compact: i64,
-) {
-    gauge!(WATCH_SESSIONS_ACTIVE).set(sessions as f64);
-    gauge!(WATCHERS_ACTIVE, "state" => "syncing").set(syncing as f64);
-    gauge!(WATCHERS_ACTIVE, "state" => "synced").set(synced as f64);
-    gauge!(WATCH_HEAD_REVISION).set(head as f64);
-    gauge!(WATCH_COMPACT_REVISION).set(compact as f64);
+pub(crate) struct WatchSnapshot {
+    pub(crate) sessions: usize,
+    pub(crate) syncing: usize,
+    pub(crate) synced: usize,
+    pub(crate) head: i64,
+    pub(crate) compact: i64,
+    pub(crate) buffer_bytes: usize,
+    pub(crate) buffer_lag: Duration,
+    pub(crate) recent_window: Duration,
+}
+
+pub(crate) fn record_watch_snapshot(snapshot: WatchSnapshot) {
+    gauge!(WATCH_SESSIONS_ACTIVE).set(snapshot.sessions as f64);
+    gauge!(WATCHERS_ACTIVE, "state" => "syncing").set(snapshot.syncing as f64);
+    gauge!(WATCHERS_ACTIVE, "state" => "synced").set(snapshot.synced as f64);
+    gauge!(WATCH_HEAD_REVISION).set(snapshot.head as f64);
+    gauge!(WATCH_COMPACT_REVISION).set(snapshot.compact as f64);
+    gauge!(WATCH_BUFFER_BYTES).set(snapshot.buffer_bytes as f64);
+    gauge!(WATCH_BUFFER_LAG_SECONDS).set(snapshot.buffer_lag.as_secs_f64());
+    gauge!(WATCH_RECENT_WINDOW_SECONDS).set(snapshot.recent_window.as_secs_f64());
 }
 
 pub(crate) fn record_watch_events_sent(count: usize) {
@@ -74,4 +134,26 @@ pub(crate) fn record_watch_lagged_resync(count: usize) {
 
 pub(crate) fn record_watch_session_killed(reason: &'static str) {
     counter!(WATCH_SESSIONS_KILLED_TOTAL, "reason" => reason).increment(1);
+}
+
+pub(crate) fn record_watch_commit_to_publish(duration: Duration) {
+    histogram!(WATCH_COMMIT_TO_PUBLISH_SECONDS).record(duration.as_secs_f64());
+}
+
+pub(crate) fn record_watch_wait_head(duration: Duration) {
+    histogram!(WATCH_WAIT_HEAD_SECONDS).record(duration.as_secs_f64());
+}
+
+pub(crate) fn record_watch_barrier(reason: &'static str) {
+    counter!(WATCH_BARRIER_TOTAL, "reason" => reason).increment(1);
+}
+
+pub(crate) fn record_watch_cache_lookup(hit: bool) {
+    let result = if hit { "hit" } else { "miss" };
+    counter!(WATCH_CACHE_LOOKUPS_TOTAL, "result" => result).increment(1);
+}
+
+pub(crate) fn record_watch_recent_lookup(hit: bool) {
+    let result = if hit { "hit" } else { "miss" };
+    counter!(WATCH_RECENT_LOOKUPS_TOTAL, "result" => result).increment(1);
 }

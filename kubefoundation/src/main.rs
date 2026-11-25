@@ -158,7 +158,8 @@ async fn serve(config: Config, metrics_handle: PrometheusHandle) -> Result<(), S
             Err(format!("failed to bind client {listen}: {error}"))
         }
         Ok(listener) => {
-            let incoming = tonic::transport::server::TcpIncoming::from(listener);
+            let incoming =
+                tonic::transport::server::TcpIncoming::from(listener).with_nodelay(Some(true));
             ready.store(true, Ordering::Release);
             tracing::info!(cluster_id, listen = %listen, "kubefoundation started as leader");
 

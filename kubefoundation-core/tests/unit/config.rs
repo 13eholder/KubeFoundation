@@ -28,10 +28,17 @@ fn test_config_load() {
     assert_eq!(cfg.watch.broadcast_capacity, 64);
     assert_eq!(cfg.watch.page_bytes, 1024 * 1024);
     assert_eq!(cfg.watch.bucket_page, 16);
-    assert_eq!(cfg.watch.poll_interval_ms, 100);
+    assert_eq!(cfg.watch.sync_bucket_page, 128);
+    assert_eq!(cfg.watch.poll_interval_ms, 1000);
     assert_eq!(cfg.watch.progress_interval_ms, 10_000);
     assert_eq!(cfg.watch.event_queue, 1024);
     assert_eq!(cfg.watch.output_queue, 1024);
+    assert_eq!(cfg.watch.prev_kv_cache_bytes, 128 * 1024 * 1024);
+    assert_eq!(cfg.watch.publish_buffer_bytes, 128 * 1024 * 1024);
+    assert_eq!(cfg.watch.recent_bytes, 32 * 1024 * 1024);
+    assert_eq!(cfg.watch.recent_max_pages, 256);
+    assert_eq!(cfg.watch.publish_batch_ms, 0);
+    assert_eq!(cfg.watch.publish_barrier_ms, 50);
     assert_eq!(cfg.server.loss_drain_timeout_ms, 250);
     assert_eq!(cfg.server.graceful_drain_timeout_ms, 5000);
 
@@ -43,7 +50,7 @@ fn test_config_load() {
          [mvcc]\nscan_batch = 512\nscan_concurrency = 16\ncompact_batch = 128\n\
          [compactor]\ninterval_ms = 60000\nconcurrency = 16\n\
          [lease]\nrevoke_batch = 500\nreconcile_interval_ms = 30000\n\
-         [watch]\nbroadcast_capacity = 128\npage_bytes = 262144\nbucket_page = 32\npoll_interval_ms = 50\nprogress_interval_ms = 5000\nevent_queue = 512\noutput_queue = 2048\n\
+         [watch]\nbroadcast_capacity = 128\npage_bytes = 262144\nbucket_page = 32\nsync_bucket_page = 64\npoll_interval_ms = 50\nprogress_interval_ms = 5000\nevent_queue = 512\noutput_queue = 2048\nprev_kv_cache_bytes = 67108864\npublish_buffer_bytes = 33554432\nrecent_bytes = 16777216\nrecent_max_pages = 128\npublish_batch_ms = 5\npublish_barrier_ms = 80\n\
          [server]\nloss_drain_timeout_ms = 500\ngraceful_drain_timeout_ms = 10000",
     )
     .unwrap();
@@ -63,10 +70,17 @@ fn test_config_load() {
     assert_eq!(custom.watch.broadcast_capacity, 128);
     assert_eq!(custom.watch.page_bytes, 262_144);
     assert_eq!(custom.watch.bucket_page, 32);
+    assert_eq!(custom.watch.sync_bucket_page, 64);
     assert_eq!(custom.watch.poll_interval_ms, 50);
     assert_eq!(custom.watch.progress_interval_ms, 5000);
     assert_eq!(custom.watch.event_queue, 512);
     assert_eq!(custom.watch.output_queue, 2048);
+    assert_eq!(custom.watch.prev_kv_cache_bytes, 67_108_864);
+    assert_eq!(custom.watch.publish_buffer_bytes, 33_554_432);
+    assert_eq!(custom.watch.recent_bytes, 16_777_216);
+    assert_eq!(custom.watch.recent_max_pages, 128);
+    assert_eq!(custom.watch.publish_batch_ms, 5);
+    assert_eq!(custom.watch.publish_barrier_ms, 80);
     assert_eq!(custom.server.loss_drain_timeout_ms, 500);
     assert_eq!(custom.server.graceful_drain_timeout_ms, 10_000);
 
@@ -160,10 +174,13 @@ fn test_invalid_values() {
         "[watch]\nbroadcast_capacity = 0",
         "[watch]\npage_bytes = 0",
         "[watch]\nbucket_page = 0",
+        "[watch]\nsync_bucket_page = 0",
         "[watch]\npoll_interval_ms = 0",
         "[watch]\nprogress_interval_ms = 0",
         "[watch]\nevent_queue = 0",
         "[watch]\noutput_queue = 0",
+        "[watch]\npublish_buffer_bytes = 0",
+        "[watch]\npublish_barrier_ms = 0",
         "[server]\nloss_drain_timeout_ms = 0",
         "[server]\ngraceful_drain_timeout_ms = 0",
     ] {
