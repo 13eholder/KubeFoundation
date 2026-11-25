@@ -4,13 +4,12 @@ use std::sync::Mutex;
 use bytes::Bytes;
 
 use crate::command::KeyValue;
-use crate::rev::CommitVersion;
 
 const SHARDS: usize = 16;
 const ENTRY_OVERHEAD: usize = 128;
 
 struct CacheEntry {
-    commit: CommitVersion,
+    mod_revision: i64,
     kv: KeyValue,
     bytes: usize,
     seq: u64,
@@ -57,7 +56,7 @@ impl ValueCache {
         }
     }
 
-    pub(crate) fn get(&self, key: &[u8], commit: CommitVersion) -> Option<KeyValue> {
+    pub(crate) fn get(&self, key: &[u8], mod_revision: i64) -> Option<KeyValue> {
         if self.shard_cap == 0 {
             return None;
         }
@@ -67,11 +66,11 @@ impl ValueCache {
         shard
             .entries
             .get(key)
-            .filter(|entry| entry.commit == commit)
+            .filter(|entry| entry.mod_revision == mod_revision)
             .map(|entry| entry.kv.clone())
     }
 
-    pub(crate) fn insert(&self, key: Bytes, commit: CommitVersion, kv: KeyValue) {
+    pub(crate) fn insert(&self, key: Bytes, mod_revision: i64, kv: KeyValue) {
         if self.shard_cap == 0 {
             return;
         }
@@ -109,7 +108,7 @@ impl ValueCache {
         shard.entries.insert(
             key,
             CacheEntry {
-                commit,
+                mod_revision,
                 kv,
                 bytes,
                 seq,

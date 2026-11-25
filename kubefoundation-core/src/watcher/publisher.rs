@@ -1,13 +1,13 @@
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use tokio::time::Instant as TokioInstant;
 
 use super::Watcher;
 use crate::Error;
-use crate::command::{Event, event_bytes};
+use crate::command::{ChangePage, Event, event_bytes};
 use crate::metrics::{record_watch_barrier, record_watch_commit_to_publish};
-use crate::mvcc::{CommitBatch, DirtyKind, PublisherAction, WatchPage};
+use crate::mvcc::{CommitBatch, DirtyKind, PublisherAction};
 
 const PUBLISH_TURN_BUDGET: usize = 16;
 
@@ -20,32 +20,34 @@ pub(crate) async fn run(watcher: Arc<Watcher>) -> Result<(), Error> {
         biased;
         _ = stop.changed() => Ok(()),
         result = publish_loop(&watcher) => result,
+        _ = snapshot_loop(&watcher) => Ok(()),
+    }
+}
+
+async fn snapshot_loop(watcher: &Watcher) {
+    let interval = Duration::from_millis(watcher.config.poll_interval_ms);
+    let mut ticks = tokio::time::interval(interval);
+    ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        ticks.tick().await;
+        watcher.record_snapshot();
     }
 }
 
 async fn publish_loop(watcher: &Watcher) -> Result<(), Error> {
     let mut stop = watcher.subscribe_stop();
     let mut progress_rx = watcher.subscribe_progress_target();
-    let status = watcher.mvcc.commit_status();
+    let status = watcher.commit_status();
     let notify = status.notify();
     let page_bytes = watcher.config.page_bytes;
     let batch_window = Duration::from_millis(watcher.config.publish_batch_ms);
     let barrier_delay = Duration::from_millis(watcher.config.publish_barrier_ms);
-    let snapshot_interval = Duration::from_millis(watcher.config.poll_interval_ms);
     let mut batch_deadline: Option<TokioInstant> = None;
     let mut turn_pages = 0usize;
-    let mut last_snapshot = Instant::now();
-    let mut snapshot_ticks = tokio::time::interval(snapshot_interval);
-    snapshot_ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
-    watcher.record_snapshot();
     loop {
         if *stop.borrow() {
             return Ok(());
-        }
-        if last_snapshot.elapsed() >= snapshot_interval {
-            watcher.record_snapshot();
-            last_snapshot = Instant::now();
         }
         let progress_target = *progress_rx.borrow_and_update();
         let allow_partial =
@@ -75,7 +77,7 @@ async fn publish_loop(watcher: &Watcher) -> Result<(), Error> {
             PublisherAction::AdvanceProgress { target } => {
                 batch_deadline = None;
                 turn_pages = 0;
-                watcher.publish(WatchPage {
+                watcher.publish(ChangePage {
                     events: Vec::new(),
                     revision: target,
                     compact_revision: watcher.mvcc.cached_compact_revision(),
@@ -92,10 +94,6 @@ async fn publish_loop(watcher: &Watcher) -> Result<(), Error> {
                     _ = progress_rx.changed() => {}
                     _ = notify.notified() => {}
                     _ = tokio::time::sleep_until(deadline) => {}
-                    _ = snapshot_ticks.tick() => {
-                        watcher.record_snapshot();
-                        last_snapshot = Instant::now();
-                    }
                 }
             }
             PublisherAction::WaitUntil(deadline) => {
@@ -107,10 +105,6 @@ async fn publish_loop(watcher: &Watcher) -> Result<(), Error> {
                     _ = progress_rx.changed() => {}
                     _ = notify.notified() => {}
                     _ = tokio::time::sleep_until(TokioInstant::from_std(deadline)) => {}
-                    _ = snapshot_ticks.tick() => {
-                        watcher.record_snapshot();
-                        last_snapshot = Instant::now();
-                    }
                 }
             }
             PublisherAction::Wait => {
@@ -121,10 +115,6 @@ async fn publish_loop(watcher: &Watcher) -> Result<(), Error> {
                     _ = stop.changed() => return Ok(()),
                     _ = progress_rx.changed() => {}
                     _ = notify.notified() => {}
-                    _ = snapshot_ticks.tick() => {
-                        watcher.record_snapshot();
-                        last_snapshot = Instant::now();
-                    }
                 }
             }
         }
@@ -138,7 +128,6 @@ async fn publish_batches(
 ) -> Result<(), Error> {
     let need_prev_kv = watcher.needs_prev_kv();
     let compact = watcher
-        .mvcc
         .hydrate_commit_batches(&mut batches, need_prev_kv)
         .await?;
 
@@ -146,7 +135,7 @@ async fn publish_batches(
     let max_rev = batches.last().map_or(0, |b| b.revision);
 
     if min_rev < compact {
-        watcher.publish(WatchPage {
+        watcher.publish(ChangePage {
             events: Vec::new(),
             revision: compact - 1,
             compact_revision: compact,
@@ -168,10 +157,10 @@ async fn publish_batches(
         let batch_size: usize = batch
             .events
             .iter()
-            .map(|(event, _)| event_bytes(event))
+            .map(|(event, _, _)| event_bytes(event))
             .sum();
         if !chunk_events.is_empty() && chunk_bytes + batch_size > page_bytes {
-            watcher.publish(WatchPage {
+            watcher.publish(ChangePage {
                 events: std::mem::take(&mut chunk_events),
                 revision: chunk_rev,
                 compact_revision: compact,
@@ -181,10 +170,10 @@ async fn publish_batches(
         }
         chunk_bytes += batch_size;
         chunk_rev = batch_rev;
-        chunk_events.extend(batch.events.into_iter().map(|(event, _)| event));
+        chunk_events.extend(batch.events.into_iter().map(|(event, _, _)| event));
     }
     if !chunk_events.is_empty() {
-        watcher.publish(WatchPage {
+        watcher.publish(ChangePage {
             events: chunk_events,
             revision: chunk_rev,
             compact_revision: compact,
@@ -194,7 +183,6 @@ async fn publish_batches(
 
     let published_rev = max_rev.max(compact - 1);
     watcher
-        .mvcc
         .commit_status()
         .finish_drain(published_rev, drained_bytes);
     Ok(())
@@ -217,7 +205,7 @@ async fn recover_dirty(
             .mvcc
             .change_page(cursor, target_v, None, need_prev_kv, watcher.page_limit())
             .await?;
-        watcher.mvcc.update_cache_from_page(&page);
+        watcher.update_cache_from_page(&page);
         let swept = page.revision;
         watcher.publish(page);
         if swept < cursor {
@@ -225,10 +213,8 @@ async fn recover_dirty(
         }
         cursor = swept + 1;
     }
-    watcher.mvcc.commit_status().finish_recovery(
-        snapshot_gen,
-        target_v,
-        kind == DirtyKind::NeedBarrier,
-    );
+    watcher
+        .commit_status()
+        .finish_recovery(snapshot_gen, target_v, kind == DirtyKind::NeedBarrier);
     Ok(())
 }

@@ -22,7 +22,7 @@ use super::write::Plan;
 use crate::apply::Applier;
 use crate::backend::BackendConfig;
 use crate::cluster_meta::{self, ClusterDb};
-use crate::command::{CasTxn, Compare, Mutation, RangeQuery};
+use crate::command::{CasTxn, ChangePageLimit, Compare, Mutation, RangeQuery};
 use crate::config::{
     CompactorConfig, ElectionConfig, FdbConfig, LeaseConfig, MvccConfig, WatchConfig,
 };
@@ -37,7 +37,7 @@ use crate::layout::{
 use crate::lessor::{Lessor, run_reaper};
 use crate::metrics::{TxOp, TxOutcome};
 use crate::mvcc::write::Protocol;
-use crate::mvcc::{Mvcc, RevokeStep, WatchPageLimit, now_ms};
+use crate::mvcc::{Mvcc, RevokeStep, now_ms};
 use crate::rev::CommitVersion;
 use crate::service::HeaderCtx;
 use crate::util::continue_key;
@@ -1400,12 +1400,8 @@ async fn test_at_most_once_retry_and_timeout() {
     assert!(emitted.contains(&("txn_cas".to_string(), "timeout".to_string())));
     assert!(emitted.contains(&("election_step_down".to_string(), "cancelled".to_string())));
 
-    let (miss_out, did_commit) = store
-        .cas_txn_committed(put_txn(key, b"v2", 999_999))
-        .await
-        .unwrap();
+    let miss_out = store.cas_txn(put_txn(key, b"v2", 999_999)).await.unwrap();
     assert!(!miss_out.succeeded);
-    assert!(!did_commit);
     assert_eq!(
         store.commit_status().latest_buffered_rev(),
         Some(head_after_commit)
@@ -2124,7 +2120,7 @@ async fn test_physical_compact() {
             head,
             None,
             true,
-            WatchPageLimit {
+            ChangePageLimit {
                 page_bytes: WatchConfig::default().page_bytes,
                 bucket_page: WatchConfig::default().bucket_page,
             },
@@ -2161,7 +2157,7 @@ async fn test_physical_compact() {
             store.current_revision().await.unwrap(),
             None,
             true,
-            WatchPageLimit {
+            ChangePageLimit {
                 page_bytes: WatchConfig::default().page_bytes,
                 bucket_page: WatchConfig::default().bucket_page,
             },
@@ -3169,7 +3165,7 @@ async fn test_stale_leader_historical_read_after_reclaim() {
             r3,
             None,
             true,
-            WatchPageLimit {
+            ChangePageLimit {
                 page_bytes: WatchConfig::default().page_bytes,
                 bucket_page: WatchConfig::default().bucket_page,
             },
@@ -3315,7 +3311,7 @@ async fn test_change_page_revision_alignment() {
                 head,
                 None,
                 true,
-                WatchPageLimit {
+                ChangePageLimit {
                     page_bytes: usize::MAX,
                     bucket_page: 2,
                 },
@@ -3352,7 +3348,7 @@ async fn test_change_page_revision_alignment() {
             head,
             None,
             true,
-            WatchPageLimit {
+            ChangePageLimit {
                 page_bytes: 1,
                 bucket_page: 64,
             },
@@ -3369,7 +3365,7 @@ async fn test_change_page_revision_alignment() {
             head,
             None,
             true,
-            WatchPageLimit {
+            ChangePageLimit {
                 page_bytes: 1,
                 bucket_page: 64,
             },
@@ -3399,7 +3395,7 @@ async fn test_change_page_revision_alignment() {
             wide_head,
             None,
             true,
-            WatchPageLimit {
+            ChangePageLimit {
                 page_bytes: 1,
                 bucket_page: 64,
             },
@@ -3422,7 +3418,7 @@ async fn test_change_page_revision_alignment() {
             wide_head,
             None,
             true,
-            WatchPageLimit {
+            ChangePageLimit {
                 page_bytes: 1,
                 bucket_page: 64,
             },

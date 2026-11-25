@@ -21,7 +21,7 @@ pub(crate) use tx::{
 pub(crate) use watch::{
     WatchSnapshot, record_watch_barrier, record_watch_cache_lookup, record_watch_commit_to_publish,
     record_watch_events_sent, record_watch_lagged_resync, record_watch_recent_lookup,
-    record_watch_session_killed, record_watch_snapshot, record_watch_wait_head,
+    record_watch_session_killed, record_watch_snapshot,
 };
 
 pub fn register_metric_descriptions() {

@@ -12,7 +12,6 @@ const WATCH_EVENTS_SENT_TOTAL: &str = "kubefoundation_watch_events_sent_total";
 const WATCH_LAGGED_RESYNC_TOTAL: &str = "kubefoundation_watch_lagged_resync_total";
 const WATCH_SESSIONS_KILLED_TOTAL: &str = "kubefoundation_watch_sessions_killed_total";
 const WATCH_COMMIT_TO_PUBLISH_SECONDS: &str = "kubefoundation_watch_commit_to_publish_seconds";
-const WATCH_WAIT_HEAD_SECONDS: &str = "kubefoundation_watch_wait_head_seconds";
 const WATCH_BARRIER_TOTAL: &str = "kubefoundation_watch_barrier_total";
 const WATCH_BUFFER_BYTES: &str = "kubefoundation_watch_buffer_bytes";
 const WATCH_BUFFER_LAG_SECONDS: &str = "kubefoundation_watch_buffer_lag_seconds";
@@ -61,16 +60,14 @@ pub(super) fn register_descriptions() {
         Unit::Seconds,
         "Latency from write commit to watch page publication"
     );
-    describe_histogram!(
-        WATCH_WAIT_HEAD_SECONDS,
-        Unit::Seconds,
-        "Time spent waiting for watch head in write path"
-    );
     describe_counter!(
         WATCH_BARRIER_TOTAL,
         Unit::Count,
         "Total watch publisher recovery barriers by reason"
     );
+    for reason in ["need_barrier", "stall", "buffer_offload"] {
+        counter!(WATCH_BARRIER_TOTAL, "reason" => reason).increment(0);
+    }
     describe_gauge!(
         WATCH_BUFFER_BYTES,
         Unit::Bytes,
@@ -138,10 +135,6 @@ pub(crate) fn record_watch_session_killed(reason: &'static str) {
 
 pub(crate) fn record_watch_commit_to_publish(duration: Duration) {
     histogram!(WATCH_COMMIT_TO_PUBLISH_SECONDS).record(duration.as_secs_f64());
-}
-
-pub(crate) fn record_watch_wait_head(duration: Duration) {
-    histogram!(WATCH_WAIT_HEAD_SECONDS).record(duration.as_secs_f64());
 }
 
 pub(crate) fn record_watch_barrier(reason: &'static str) {

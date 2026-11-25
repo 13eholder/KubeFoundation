@@ -1,3 +1,4 @@
+use std::sync::atomic::Ordering;
 use std::time::Instant;
 
 use bytes::Bytes;
@@ -41,7 +42,7 @@ pub(crate) struct MvccTxn<'a> {
     codec: RevisionCodec,
     rv: Option<i64>,
     prev_bytes: usize,
-    events: Vec<(Event, CommitVersion)>,
+    events: Vec<(Event, CommitVersion, i64)>,
 }
 
 impl<'a> MvccTxn<'a> {
@@ -131,6 +132,7 @@ impl<'a> MvccTxn<'a> {
         }
         let prev_live = old.filter(|prev| !prev.is_tombstone());
         let prev_commit = prev_live.map_or(CommitVersion::ZERO, |prev| prev.mod_commit);
+        let prev_rev = prev_live.map_or(0, |prev| self.codec.to_revision(prev.mod_commit));
         if let Some(prev) = prev_live {
             self.prev_bytes = self.prev_bytes.saturating_add(
                 key.len()
@@ -152,6 +154,7 @@ impl<'a> MvccTxn<'a> {
                 prev_kv: None,
             },
             prev_commit,
+            prev_rev,
         ));
         Ok(())
     }
@@ -179,6 +182,7 @@ impl<'a> MvccTxn<'a> {
                 .saturating_add(old.header.raw_len as usize)
                 .saturating_add(64),
         );
+        let prev_rev = self.codec.to_revision(old.mod_commit);
         self.events.push((
             Event {
                 kind: EventType::Delete,
@@ -193,6 +197,7 @@ impl<'a> MvccTxn<'a> {
                 prev_kv: None,
             },
             old.mod_commit,
+            prev_rev,
         ));
         Ok(())
     }
@@ -324,7 +329,9 @@ impl Mvcc {
                         let prev_bytes = txn.prev_bytes;
                         let guard = if notify_committed && !events.is_empty() {
                             let rv = txn.rv.expect("tracked event write must read version");
-                            let raw_min_rev = self.cluster.codec.max_revision(rv) + 1;
+                            let max_local = self.local_committed_max.load(Ordering::Acquire);
+                            let raw_min_rev =
+                                self.cluster.codec.max_revision(rv).max(max_local) + 1;
                             Some(self.commit_status.register_inflight(raw_min_rev))
                         } else {
                             events.clear();
@@ -352,17 +359,17 @@ impl Mvcc {
             {
                 let revision = commit.map(|cv| {
                     let rev = self.cluster.codec.to_revision(cv);
+                    self.local_committed_max.fetch_max(rev, Ordering::Release);
                     record_revision_current(rev);
                     if let Some(guard) = guard.take() {
                         guard.complete(
                             rev,
-                            CommitBatch {
-                                commit: cv,
-                                revision: rev,
-                                committed_at: Instant::now(),
+                            CommitBatch::new(
+                                rev,
+                                Instant::now(),
                                 prev_bytes,
-                                events: std::mem::take(&mut events),
-                            },
+                                std::mem::take(&mut events),
+                            ),
                         );
                     }
                     rev

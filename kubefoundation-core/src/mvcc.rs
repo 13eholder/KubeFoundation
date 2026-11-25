@@ -1,4 +1,3 @@
-mod cache;
 mod change;
 mod commit_status;
 mod compact;
@@ -13,8 +12,6 @@ mod write;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 
-pub(crate) use cache::ValueCache;
-pub(crate) use change::{WatchPage, WatchPageLimit};
 pub(crate) use commit_status::{CommitBatch, CommitStatus, DirtyKind, PublisherAction};
 pub(crate) use lease::{RevokeStep, now_ms};
 use range::PageCountCache;
@@ -22,7 +19,7 @@ pub(crate) use status::StorageStatus;
 
 use crate::Error;
 use crate::cluster_meta::ClusterDb;
-use crate::config::{MvccConfig, WatchConfig};
+use crate::config::MvccConfig;
 use crate::election::LeaderFence;
 use crate::fdb::{Tx, TxBudget};
 use crate::layout::{Layout, Meta, decode_i64};
@@ -34,9 +31,9 @@ pub(crate) struct Mvcc {
     fence: Arc<LeaderFence>,
     cluster: ClusterDb,
     config: MvccConfig,
-    watch_page_bytes: usize,
+    revoke_page_bytes: usize,
     commit_status: Arc<CommitStatus>,
-    value_cache: ValueCache,
+    local_committed_max: AtomicI64,
     compact_rev: AtomicI64,
     page_counts: Mutex<PageCountCache>,
 }
@@ -48,15 +45,25 @@ impl Mvcc {
         fence: Arc<LeaderFence>,
         config: MvccConfig,
     ) -> Result<Self, Error> {
-        Self::open_leader_with_watch(cluster, fence, config, WatchConfig::default()).await
+        let watch = crate::config::WatchConfig::default();
+        let (mvcc, _) = Self::open_leader_with_commit_status(
+            cluster,
+            fence,
+            config,
+            watch.page_bytes,
+            watch.publish_buffer_bytes,
+        )
+        .await?;
+        Ok(mvcc)
     }
 
-    pub(crate) async fn open_leader_with_watch(
+    pub(crate) async fn open_leader_with_commit_status(
         cluster: ClusterDb,
         fence: Arc<LeaderFence>,
         config: MvccConfig,
-        watch: WatchConfig,
-    ) -> Result<Self, Error> {
+        revoke_page_bytes: usize,
+        publish_buffer_bytes: usize,
+    ) -> Result<(Self, i64), Error> {
         let (rv, compact) = cluster
             .db
             .read(TxOp::Compact, TxBudget::SinglePoint, |tx| {
@@ -70,16 +77,17 @@ impl Mvcc {
             })
             .await?;
         let head = cluster.codec.max_revision(rv);
-        Ok(Self {
+        let mvcc = Self {
             fence,
             cluster,
             config,
-            watch_page_bytes: watch.page_bytes,
-            commit_status: Arc::new(CommitStatus::new(head, watch.publish_buffer_bytes)),
-            value_cache: ValueCache::new(watch.prev_kv_cache_bytes),
+            revoke_page_bytes,
+            commit_status: Arc::new(CommitStatus::new(head, publish_buffer_bytes)),
+            local_committed_max: AtomicI64::new(head),
             compact_rev: AtomicI64::new(compact),
             page_counts: Mutex::new(PageCountCache::new()),
-        })
+        };
+        Ok((mvcc, head))
     }
 
     pub(crate) fn cached_compact_revision(&self) -> i64 {

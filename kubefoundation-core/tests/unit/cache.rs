@@ -1,5 +1,4 @@
 use super::*;
-use crate::rev::RevisionCodec;
 
 fn make_kv(key: &[u8], val: &[u8], mod_rev: i64) -> KeyValue {
     KeyValue {
@@ -14,33 +13,33 @@ fn make_kv(key: &[u8], val: &[u8], mod_rev: i64) -> KeyValue {
 
 #[test]
 fn test_value_cache() {
-    let codec = RevisionCodec::new(0);
     let cache = ValueCache::new(16 * 512);
     let key = Bytes::from_static(b"/registry/pods/p1");
-    let c1 = codec.versionstamp(1);
-    let c2 = codec.versionstamp(2);
-    let c3 = codec.versionstamp(3);
 
-    cache.insert(key.clone(), c1, make_kv(&key, b"v1", 1));
-    assert_eq!(cache.get(&key, c1).unwrap().value.as_ref(), b"v1");
+    cache.insert(key.clone(), 1, make_kv(&key, b"v1", 1));
+    assert_eq!(cache.get(&key, 1).unwrap().value.as_ref(), b"v1");
 
-    cache.insert(key.clone(), c2, make_kv(&key, b"v2", 2));
-    assert!(cache.get(&key, c1).is_none());
-    assert_eq!(cache.get(&key, c2).unwrap().value.as_ref(), b"v2");
+    cache.insert(key.clone(), 2, make_kv(&key, b"v2", 2));
+    assert!(cache.get(&key, 1).is_none());
+    assert_eq!(cache.get(&key, 2).unwrap().value.as_ref(), b"v2");
 
     cache.remove(&key);
-    assert!(cache.get(&key, c2).is_none());
+    assert!(cache.get(&key, 2).is_none());
 
-    cache.insert(key.clone(), c3, make_kv(&key, b"v3", 3));
-    assert_eq!(cache.get(&key, c3).unwrap().value.as_ref(), b"v3");
+    cache.insert(key.clone(), 3, make_kv(&key, b"v3", 3));
+    assert_eq!(cache.get(&key, 3).unwrap().value.as_ref(), b"v3");
+    assert!(cache.get(&key, 2).is_none());
+
+    cache.remove(&key);
+    assert!(cache.get(&key, 3).is_none());
+    cache.insert(key.clone(), 4, make_kv(&key, b"v4", 4));
+    assert_eq!(cache.get(&key, 4).unwrap().value.as_ref(), b"v4");
+    assert!(cache.get(&key, 3).is_none());
 
     let big_val = vec![b'x'; 2048];
-    cache.insert(
-        key.clone(),
-        codec.versionstamp(4),
-        make_kv(&key, &big_val, 4),
-    );
-    assert!(cache.get(&key, c3).is_none());
+    cache.insert(key.clone(), 5, make_kv(&key, &big_val, 5));
+    assert!(cache.get(&key, 4).is_none());
+    assert!(cache.get(&key, 5).is_none());
 
     let mut same_shard_keys = Vec::new();
     let target_shard = shard_index(&key);
@@ -54,8 +53,8 @@ fn test_value_cache() {
         }
     }
     for (idx, k) in same_shard_keys.iter().enumerate() {
-        let c = codec.versionstamp(10 + idx as i64);
-        cache.insert(k.clone(), c, make_kv(k, &[b'a'; 120], 10 + idx as i64));
+        let rev = 10 + idx as i64;
+        cache.insert(k.clone(), rev, make_kv(k, &[b'a'; 120], rev));
     }
     let shard = cache.shards[target_shard].lock().unwrap();
     assert!(shard.used_bytes <= cache.shard_cap);

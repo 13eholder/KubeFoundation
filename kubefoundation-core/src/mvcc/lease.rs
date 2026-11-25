@@ -262,7 +262,7 @@ impl Mvcc {
                     .saturating_mul(2)
                     .saturating_add(record.header.raw_len as usize)
                     .saturating_add(REVOKE_EVENT_OVERHEAD);
-                if deleted > 0 && est_bytes + est > self.watch_page_bytes {
+                if deleted > 0 && est_bytes + est > self.revoke_page_bytes {
                     truncated = true;
                     break;
                 }

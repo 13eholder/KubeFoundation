@@ -9,10 +9,10 @@ use tokio::time::Instant as TokioInstant;
 use super::session::{Handle, SessionCmd, SyncMsg, Synced, Syncing};
 use super::sync::sync_task;
 use super::{StreamMsg, Watcher};
+use crate::command::ChangePage;
 use crate::metrics::{
     record_watch_events_sent, record_watch_lagged_resync, record_watch_recent_lookup,
 };
-use crate::mvcc::WatchPage;
 
 const SYNC_QUEUE: usize = 8;
 
@@ -109,14 +109,11 @@ impl SessionState {
             .handles
             .iter()
             .map(|(&id, h)| (id, h.start(), h.delivered()));
-        if !iter
-            .clone()
-            .all(|(_, start, delivered)| delivered >= target || start > target.saturating_add(1))
-        {
+        let Some(msgs) = take_ready_progress_from(target, iter) else {
             return Vec::new();
-        }
+        };
         self.pending_progress = None;
-        collect_ready_progress_msgs(target, iter)
+        msgs
     }
 
     fn has_progress_notify(&self) -> bool {
@@ -259,6 +256,19 @@ pub(super) async fn forward(
             }
         }
     }
+}
+
+fn take_ready_progress_from(
+    target: i64,
+    handles: impl Iterator<Item = (i64, i64, i64)> + Clone,
+) -> Option<Vec<StreamMsg>> {
+    if !handles
+        .clone()
+        .all(|(_, start, delivered)| delivered >= target || start > target.saturating_add(1))
+    {
+        return None;
+    }
+    Some(collect_ready_progress_msgs(target, handles))
 }
 
 fn collect_ready_progress_msgs(
@@ -580,7 +590,7 @@ async fn handle_sync(
 
 async fn handle_page(
     state: &mut SessionState,
-    page: &WatchPage,
+    page: &ChangePage,
     out_tx: &mpsc::Sender<StreamMsg>,
     sync_tx: &mpsc::Sender<SyncMsg>,
 ) -> bool {
@@ -672,7 +682,7 @@ async fn handle_page(
 
 fn handle_lagged(
     state: &mut SessionState,
-    page_rx: &mut broadcast::Receiver<Arc<WatchPage>>,
+    page_rx: &mut broadcast::Receiver<Arc<ChangePage>>,
     sync_tx: &mpsc::Sender<SyncMsg>,
 ) {
     let (new_rx, new_head) = state.watcher.subscribe();

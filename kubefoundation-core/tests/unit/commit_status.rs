@@ -1,13 +1,21 @@
 use super::*;
 
 fn make_batch(revision: i64, events_bytes_hint: usize, prev_bytes: usize) -> CommitBatch {
+    make_batch_at(revision, events_bytes_hint, prev_bytes, Instant::now())
+}
+
+fn make_batch_at(
+    revision: i64,
+    events_bytes_hint: usize,
+    prev_bytes: usize,
+    committed_at: Instant,
+) -> CommitBatch {
     let key = bytes::Bytes::from(vec![b'k'; events_bytes_hint]);
-    CommitBatch {
-        commit: CommitVersion::ZERO,
+    CommitBatch::new(
         revision,
-        committed_at: Instant::now(),
+        committed_at,
         prev_bytes,
-        events: vec![(
+        vec![(
             Event {
                 kind: crate::command::EventType::Put,
                 kv: crate::command::KeyValue {
@@ -21,8 +29,9 @@ fn make_batch(revision: i64, events_bytes_hint: usize, prev_bytes: usize) -> Com
                 prev_kv: None,
             },
             CommitVersion::ZERO,
+            0,
         )],
-    }
+    )
 }
 
 #[test]
@@ -45,12 +54,15 @@ fn test_commit_status_dirty_merge() {
 fn test_commit_status_buffer_offload() {
     let status = Arc::new(CommitStatus::new(0, 300));
     let g1 = status.register_inflight(1);
-    g1.complete(10, make_batch(10, 64, 0));
+    let b1 = make_batch(10, 64, 0);
+    let b1_bytes = b1.buf_bytes;
+    g1.complete(10, b1);
     let g2 = status.register_inflight(1);
     g2.complete(20, make_batch(20, 256, 0));
 
     let inner = status.inner.lock().unwrap();
     assert_eq!(inner.buffered.keys().copied().collect::<Vec<_>>(), vec![10]);
+    assert_eq!(inner.buffered_bytes, b1_bytes);
     let dirty = inner.dirty.unwrap();
     assert_eq!(dirty.kind, DirtyKind::SweepOnly);
     assert_eq!(dirty.from, 20);
@@ -68,7 +80,15 @@ fn test_commit_status_stall_and_gen() {
     let later = t0 + Duration::from_millis(60);
     let action = {
         let mut inner = status.inner.lock().unwrap();
-        inner.poll_action(1024, 0, Duration::from_millis(50), true, later)
+        let mut dropped = Discard::None;
+        inner.poll_action(
+            1024,
+            0,
+            Duration::from_millis(50),
+            true,
+            later,
+            &mut dropped,
+        )
     };
     let snap_gen = match action {
         PublisherAction::Recover {
@@ -88,7 +108,8 @@ fn test_commit_status_stall_and_gen() {
     drop(slow_guard);
 
     let mut inner = status.inner.lock().unwrap();
-    inner.finish_recovery(snap_gen, 8, false, later);
+    let mut dropped = Discard::None;
+    inner.finish_recovery(snap_gen, 8, false, later, &mut dropped);
     let dirty = inner.dirty.expect("concurrent NeedBarrier must remain");
     assert_eq!(dirty.kind, DirtyKind::NeedBarrier);
     assert!(inner.buffered.contains_key(&10));
@@ -108,7 +129,7 @@ fn test_commit_status_drain_includes_prev_bytes() {
             assert_eq!(batches[0].revision, 1);
             assert!(bytes >= 1024 * 1024);
             let (total_bytes, _) = status.metrics_snapshot();
-            assert_eq!(total_bytes, bytes + 4 * batch_bytes(&make_batch(2, 32, 0)));
+            assert_eq!(total_bytes, bytes + 4 * make_batch(2, 32, 0).buf_bytes);
             status.finish_drain(1, bytes);
         }
         _ => panic!("expected single prev-kv budgeted batch"),
@@ -188,6 +209,7 @@ fn test_commit_status_late_dedup_and_progress() {
 
     let g_late = status.register_inflight(12);
     g_late.complete(12, make_batch(12, 16, 0));
+    assert_eq!(status.metrics_snapshot().0, 0);
     assert!(matches!(
         status.poll_action(1024, 15, Duration::from_millis(50), true),
         PublisherAction::Wait
@@ -203,4 +225,54 @@ fn test_commit_status_late_dedup_and_progress() {
         status.poll_action(4096, 20, Duration::from_millis(50), false),
         PublisherAction::Publish { .. }
     ));
+}
+
+#[test]
+fn test_commit_status_draining_lag_and_recovery_bytes() {
+    let t0 = Instant::now();
+    let status = Arc::new(CommitStatus::new(5, 1024 * 1024));
+
+    let g1 = status.register_inflight(6);
+    g1.complete(6, make_batch_at(6, 32, 0, t0));
+    let (bytes, lag) = status.metrics_snapshot_at(t0 + Duration::from_millis(12));
+    assert!(bytes > 0);
+    assert_eq!(lag, Duration::from_millis(12));
+
+    let drained_bytes = match status.poll_action(4096, 0, Duration::from_millis(50), true) {
+        PublisherAction::Publish { batches, bytes } => {
+            assert_eq!(batches.len(), 1);
+            bytes
+        }
+        _ => panic!("expected Publish"),
+    };
+
+    let (during_bytes, during_lag) = status.metrics_snapshot_at(t0 + Duration::from_millis(45));
+    assert_eq!(during_bytes, drained_bytes);
+    assert_eq!(during_lag, Duration::from_millis(45));
+
+    status.finish_drain(6, drained_bytes);
+    assert_eq!(
+        status.metrics_snapshot_at(t0 + Duration::from_millis(60)),
+        (0, Duration::ZERO)
+    );
+
+    let g2 = status.register_inflight(7);
+    g2.complete(8, make_batch_at(8, 32, 0, t0 + Duration::from_millis(70)));
+    let g3 = status.register_inflight(9);
+    g3.complete(10, make_batch_at(10, 32, 0, t0 + Duration::from_millis(75)));
+    let mut g_bad = status.register_inflight(7);
+    g_bad.set_in_commit(true);
+    drop(g_bad);
+
+    let snap_gen = match status.poll_action(4096, 0, Duration::from_millis(50), true) {
+        PublisherAction::Recover { snapshot_gen, .. } => snapshot_gen,
+        _ => panic!("expected Recover"),
+    };
+    status.finish_recovery(snap_gen, 8, true);
+    let inner = status.inner.lock().unwrap();
+    assert_eq!(inner.buffered.keys().copied().collect::<Vec<_>>(), vec![10]);
+    assert_eq!(inner.buffered_bytes, make_batch(10, 32, 0).buf_bytes);
+    assert!(inner.dirty.is_none());
+    assert_eq!(inner.published_head, 8);
+    assert_eq!(inner.barrier_floor, 9);
 }

@@ -219,6 +219,14 @@ impl Session {
         self.control.create(request).await
     }
 
+    pub(crate) async fn progress(&self) -> Result<(), Error> {
+        self.control.progress().await
+    }
+
+    pub(crate) async fn cancel(&self, watch_id: i64) -> Result<(), Error> {
+        self.control.cancel(watch_id).await
+    }
+
     pub(crate) async fn recv(&mut self) -> Result<StreamMsg, Error> {
         self.receiver
             .recv()

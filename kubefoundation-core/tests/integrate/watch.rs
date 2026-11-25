@@ -16,22 +16,31 @@ use tokio::task::JoinHandle;
 use tonic::{Code, Request, Streaming};
 
 use super::{
-    bootstrap_backend, bootstrap_backend_with_watch, fdb, leased_put, new_store, pods_query,
-    put_txn, random_cluster, write_multi_put,
+    await_reclaimed, bootstrap_backend, bootstrap_backend_with_watch, fdb, leased_put, new_store,
+    pods_query, put_txn, random_cluster, step_down_store, write_multi_put,
 };
 use crate::Backend;
 use crate::apply::Applier;
-use crate::command::{EventType, KeyFilter, WatchCreate, WatchFilter};
+use crate::command::{ChangePageLimit, EventType, KeyFilter, WatchCreate, WatchFilter};
 use crate::config::WatchConfig;
-use crate::mvcc::{Mvcc, WatchPageLimit, now_ms};
-use crate::watcher::{StreamMsg, SyncMsg, Watcher, sync_task};
+use crate::mvcc::{Mvcc, now_ms};
+use crate::watcher::{Session, StreamMsg, SyncMsg, Watcher, sync_task};
 
-fn page_limit() -> WatchPageLimit {
+fn page_limit() -> ChangePageLimit {
     let cfg = WatchConfig::default();
-    WatchPageLimit {
+    ChangePageLimit {
         page_bytes: cfg.page_bytes,
         bucket_page: cfg.bucket_page,
     }
+}
+
+async fn new_watcher(
+    store: &Arc<Mvcc>,
+    stopped: watch::Receiver<bool>,
+    config: WatchConfig,
+) -> Arc<Watcher> {
+    let head = store.current_revision().await.unwrap();
+    Arc::new(Watcher::new(Arc::clone(store), head, stopped, config))
 }
 
 struct Server {
@@ -632,20 +641,17 @@ async fn wait_head_or_tailer(
 async fn test_watch_lagged_resync() {
     let store = Arc::new(new_store().await);
     let (_stop, stopped) = watch::channel(false);
-    let watcher = Arc::new(
-        Watcher::new(
-            Arc::clone(&store),
-            stopped,
-            WatchConfig {
-                broadcast_capacity: 2,
-                page_bytes: 1,
-                poll_interval_ms: 20,
-                ..WatchConfig::default()
-            },
-        )
-        .await
-        .unwrap(),
-    );
+    let watcher = new_watcher(
+        &store,
+        stopped,
+        WatchConfig {
+            broadcast_capacity: 2,
+            page_bytes: 1,
+            poll_interval_ms: 20,
+            ..WatchConfig::default()
+        },
+    )
+    .await;
     let runtime = Arc::clone(&watcher);
     let mut publisher = tokio::spawn(async move { crate::watcher::run_publisher(runtime).await });
     let mut session = watcher.session(1);
@@ -732,20 +738,17 @@ async fn test_watch_lagged_resync() {
 async fn test_watch_lagged_compacted() {
     let store = Arc::new(new_store().await);
     let (_stop, stopped) = watch::channel(false);
-    let watcher = Arc::new(
-        Watcher::new(
-            Arc::clone(&store),
-            stopped,
-            WatchConfig {
-                broadcast_capacity: 2,
-                page_bytes: 1,
-                poll_interval_ms: 20,
-                ..WatchConfig::default()
-            },
-        )
-        .await
-        .unwrap(),
-    );
+    let watcher = new_watcher(
+        &store,
+        stopped,
+        WatchConfig {
+            broadcast_capacity: 2,
+            page_bytes: 1,
+            poll_interval_ms: 20,
+            ..WatchConfig::default()
+        },
+    )
+    .await;
     let runtime = Arc::clone(&watcher);
     let mut publisher = tokio::spawn(async move { crate::watcher::run_publisher(runtime).await });
     let mut session = watcher.session(1);
@@ -884,18 +887,15 @@ async fn test_watch_need_prev_kv() {
 async fn test_watch_edge_transitions() {
     let store = Arc::new(new_store().await);
     let (_stop, stopped) = watch::channel(false);
-    let watcher = Arc::new(
-        Watcher::new(
-            Arc::clone(&store),
-            stopped,
-            WatchConfig {
-                broadcast_capacity: 2,
-                ..WatchConfig::default()
-            },
-        )
-        .await
-        .unwrap(),
-    );
+    let watcher = new_watcher(
+        &store,
+        stopped,
+        WatchConfig {
+            broadcast_capacity: 2,
+            ..WatchConfig::default()
+        },
+    )
+    .await;
     let base_head = watcher.head();
     let key = b"/registry/pods/edge-prev";
     let r1 = store
@@ -1056,11 +1056,7 @@ async fn test_watch_edge_transitions() {
 async fn test_watch_handoff_behind_local_head() {
     let store = Arc::new(new_store().await);
     let (_stop, stopped) = watch::channel(false);
-    let watcher = Arc::new(
-        Watcher::new(Arc::clone(&store), stopped, WatchConfig::default())
-            .await
-            .unwrap(),
-    );
+    let watcher = new_watcher(&store, stopped, WatchConfig::default()).await;
     let base_head = watcher.head();
     let key = b"/registry/pods/handoff-behind";
     let r1 = store
@@ -1591,18 +1587,15 @@ async fn test_watch_lease_revoke_batch_events() {
 async fn test_watch_barrier_recovery_and_stall_sweep() {
     let store = Arc::new(new_store().await);
     let (_stop, stopped) = watch::channel(false);
-    let watcher = Arc::new(
-        Watcher::new(
-            Arc::clone(&store),
-            stopped,
-            WatchConfig {
-                publish_barrier_ms: 40,
-                ..WatchConfig::default()
-            },
-        )
-        .await
-        .unwrap(),
-    );
+    let watcher = new_watcher(
+        &store,
+        stopped,
+        WatchConfig {
+            publish_barrier_ms: 40,
+            ..WatchConfig::default()
+        },
+    )
+    .await;
     let mut session = watcher.session(16);
     let key = b"/registry/pods/barrier-recover";
     session
@@ -1842,7 +1835,7 @@ async fn test_revoke_page_byte_budget_and_sync_scan() {
             hit_rev,
             &KeyFilter::Point(Bytes::from_static(target_key)),
             false,
-            WatchPageLimit {
+            ChangePageLimit {
                 page_bytes: 1024 * 1024,
                 bucket_page: 4,
             },
@@ -1858,11 +1851,7 @@ async fn test_revoke_page_byte_budget_and_sync_scan() {
 async fn test_watch_publisher_compact_split_and_idempotent_done() {
     let store = Arc::new(new_store().await);
     let (_stop, stopped) = watch::channel(false);
-    let watcher = Arc::new(
-        Watcher::new(Arc::clone(&store), stopped, WatchConfig::default())
-            .await
-            .unwrap(),
-    );
+    let watcher = new_watcher(&store, stopped, WatchConfig::default()).await;
 
     let mut expired_session = watcher.session(8);
     let key = b"/registry/pods/split-key";
@@ -1997,7 +1986,7 @@ async fn test_watch_sync_no_duplicate_across_bucket_frontier() {
             end_rev,
             &KeyFilter::Point(Bytes::copy_from_slice(target)),
             false,
-            WatchPageLimit {
+            ChangePageLimit {
                 page_bytes: 1024 * 1024,
                 bucket_page: 128,
             },
@@ -2006,4 +1995,1412 @@ async fn test_watch_sync_no_duplicate_across_bucket_frontier() {
         .unwrap();
     assert_eq!(page.events.len(), 1);
     assert_eq!(page.events[0].kv.mod_revision, target_rev);
+}
+
+async fn bootstrap_unstarted(
+    watch: WatchConfig,
+) -> (
+    u64,
+    Arc<Mvcc>,
+    Arc<crate::lessor::Lessor>,
+    Arc<Applier>,
+    Arc<Watcher>,
+    watch::Sender<bool>,
+) {
+    let cluster_id = random_cluster();
+    let cluster = crate::cluster_meta::ClusterDb::open(fdb(), cluster_id)
+        .await
+        .unwrap();
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let leadership = crate::election::campaign_until_leader(
+        &cluster.db,
+        &cluster.layout,
+        crate::config::ElectionConfig::default(),
+        stop_rx.clone(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let (mvcc, initial_head) = Mvcc::open_leader_with_commit_status(
+        cluster,
+        Arc::clone(&leadership.fence),
+        crate::config::MvccConfig::default(),
+        watch.page_bytes,
+        watch.publish_buffer_bytes,
+    )
+    .await
+    .unwrap();
+    let mvcc = Arc::new(mvcc);
+    let lessor =
+        crate::lessor::Lessor::recover(Arc::clone(&mvcc), crate::config::LeaseConfig::default())
+            .await
+            .unwrap();
+    let applier = Arc::new(Applier::new(
+        Arc::clone(&mvcc),
+        Arc::clone(&lessor),
+        crate::compactor::wake_channel(),
+    ));
+    let watcher = Arc::new(Watcher::new(
+        Arc::clone(&mvcc),
+        initial_head,
+        stop_rx,
+        watch,
+    ));
+    (cluster_id, mvcc, lessor, applier, watcher, stop_tx)
+}
+
+async fn drain_events_until_progress(
+    session: &mut Session,
+    min_progress: i64,
+    allow_canceled: bool,
+) -> Vec<crate::command::Event> {
+    session.progress().await.unwrap();
+    let mut events = Vec::new();
+    loop {
+        match tokio::time::timeout(Duration::from_secs(10), session.recv())
+            .await
+            .unwrap()
+            .unwrap()
+        {
+            StreamMsg::Event { events: batch, .. } => events.extend(batch),
+            StreamMsg::Progress { revision, .. } if revision >= min_progress => return events,
+            StreamMsg::Progress { .. } | StreamMsg::Created { .. } => {}
+            StreamMsg::Canceled { .. } if allow_canceled => return events,
+            StreamMsg::Canceled { .. } => panic!("unexpected Canceled during drain"),
+        }
+    }
+}
+
+struct LagRecorderState {
+    lags: std::sync::Mutex<Vec<(std::time::Instant, f64)>>,
+    hydrate_ops: std::sync::atomic::AtomicU64,
+    recent_hits: std::sync::atomic::AtomicU64,
+    lagged_resyncs: std::sync::atomic::AtomicU64,
+}
+
+struct LagGaugeHandle(Arc<LagRecorderState>);
+
+impl metrics::GaugeFn for LagGaugeHandle {
+    fn increment(&self, _value: f64) {}
+    fn decrement(&self, _value: f64) {}
+    fn set(&self, value: f64) {
+        self.0
+            .lags
+            .lock()
+            .unwrap()
+            .push((std::time::Instant::now(), value));
+    }
+}
+
+struct HydrateCounterHandle(Arc<LagRecorderState>);
+
+impl metrics::CounterFn for HydrateCounterHandle {
+    fn increment(&self, value: u64) {
+        self.0
+            .hydrate_ops
+            .fetch_add(value, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn absolute(&self, _value: u64) {}
+}
+
+struct RecentHitCounterHandle(Arc<LagRecorderState>);
+
+impl metrics::CounterFn for RecentHitCounterHandle {
+    fn increment(&self, value: u64) {
+        self.0
+            .recent_hits
+            .fetch_add(value, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn absolute(&self, _value: u64) {}
+}
+
+struct LaggedResyncCounterHandle(Arc<LagRecorderState>);
+
+impl metrics::CounterFn for LaggedResyncCounterHandle {
+    fn increment(&self, value: u64) {
+        self.0
+            .lagged_resyncs
+            .fetch_add(value, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn absolute(&self, _value: u64) {}
+}
+
+struct LagRecorder(Arc<LagRecorderState>);
+
+impl metrics::Recorder for LagRecorder {
+    fn describe_counter(
+        &self,
+        _key: metrics::KeyName,
+        _unit: Option<metrics::Unit>,
+        _description: metrics::SharedString,
+    ) {
+    }
+    fn describe_gauge(
+        &self,
+        _key: metrics::KeyName,
+        _unit: Option<metrics::Unit>,
+        _description: metrics::SharedString,
+    ) {
+    }
+    fn describe_histogram(
+        &self,
+        _key: metrics::KeyName,
+        _unit: Option<metrics::Unit>,
+        _description: metrics::SharedString,
+    ) {
+    }
+
+    fn register_counter(
+        &self,
+        key: &metrics::Key,
+        _metadata: &metrics::Metadata<'_>,
+    ) -> metrics::Counter {
+        if key.name() == "kubefoundation_tx_fdb_ops_total"
+            && key
+                .labels()
+                .any(|l| l.key() == "op" && l.value() == "watch_hydrate")
+        {
+            return metrics::Counter::from_arc(Arc::new(HydrateCounterHandle(Arc::clone(&self.0))));
+        }
+        if key.name() == "kubefoundation_watch_recent_lookups_total"
+            && key
+                .labels()
+                .any(|l| l.key() == "result" && l.value() == "hit")
+        {
+            return metrics::Counter::from_arc(Arc::new(RecentHitCounterHandle(Arc::clone(
+                &self.0,
+            ))));
+        }
+        if key.name() == "kubefoundation_watch_lagged_resync_total" {
+            return metrics::Counter::from_arc(Arc::new(LaggedResyncCounterHandle(Arc::clone(
+                &self.0,
+            ))));
+        }
+        metrics::Counter::noop()
+    }
+
+    fn register_gauge(
+        &self,
+        key: &metrics::Key,
+        _metadata: &metrics::Metadata<'_>,
+    ) -> metrics::Gauge {
+        if key.name() == "kubefoundation_watch_buffer_lag_seconds" {
+            return metrics::Gauge::from_arc(Arc::new(LagGaugeHandle(Arc::clone(&self.0))));
+        }
+        metrics::Gauge::noop()
+    }
+
+    fn register_histogram(
+        &self,
+        _key: &metrics::Key,
+        _metadata: &metrics::Metadata<'_>,
+    ) -> metrics::Histogram {
+        metrics::Histogram::noop()
+    }
+}
+
+#[tokio::test]
+async fn test_decoupled_start_r_and_start_zero_causal_visibility() {
+    let (_, _, _, applier, watcher, _stop_tx) = bootstrap_unstarted(WatchConfig::default()).await;
+    let prefix = KeyFilter::From(Bytes::from_static(b"/registry/pods/causal/"));
+
+    let r1 = applier
+        .txn(put_txn(b"/registry/pods/causal/k1", b"v1", 0))
+        .await
+        .unwrap()
+        .revision;
+    assert!(watcher.head() < r1);
+
+    let mut s_from_r1 = watcher.session(8);
+    s_from_r1
+        .create(WatchCreate {
+            filter: WatchFilter {
+                keys: prefix.clone(),
+                prev_kv: true,
+            },
+            start_revision: r1,
+            progress_notify: false,
+        })
+        .await
+        .unwrap();
+    let StreamMsg::Created { .. } = s_from_r1.recv().await.unwrap() else {
+        panic!("expected Created for s_from_r1");
+    };
+
+    let r2 = applier
+        .txn(put_txn(b"/registry/pods/causal/k2", b"v2", 0))
+        .await
+        .unwrap()
+        .revision;
+
+    let mut s_zero = watcher.session(8);
+    s_zero
+        .create(WatchCreate {
+            filter: WatchFilter {
+                keys: prefix,
+                prev_kv: false,
+            },
+            start_revision: 0,
+            progress_notify: false,
+        })
+        .await
+        .unwrap();
+    let StreamMsg::Created {
+        revision: created_rev,
+        ..
+    } = s_zero.recv().await.unwrap()
+    else {
+        panic!("expected Created for s_zero");
+    };
+    assert!(created_rev >= r2);
+
+    let r3 = applier
+        .txn(put_txn(b"/registry/pods/causal/k3", b"v3", 0))
+        .await
+        .unwrap()
+        .revision;
+
+    let publisher = tokio::spawn(crate::watcher::run_publisher(Arc::clone(&watcher)));
+    let r1_events = drain_events_until_progress(&mut s_from_r1, r3, false).await;
+    let zero_events = drain_events_until_progress(&mut s_zero, r3, false).await;
+
+    assert_eq!(
+        r1_events
+            .into_iter()
+            .map(|e| e.kv.mod_revision)
+            .collect::<Vec<_>>(),
+        vec![r1, r2, r3]
+    );
+    let zero_seen: Vec<i64> = zero_events.into_iter().map(|e| e.kv.mod_revision).collect();
+    assert_eq!(zero_seen, vec![r3]);
+    assert!(zero_seen.iter().all(|&rev| rev > created_rev));
+    publisher.abort();
+}
+
+#[test]
+fn test_decoupled_recent_prev_kv_downgrade_and_miss_resync() {
+    let state = Arc::new(LagRecorderState {
+        lags: std::sync::Mutex::new(Vec::new()),
+        hydrate_ops: std::sync::atomic::AtomicU64::new(0),
+        recent_hits: std::sync::atomic::AtomicU64::new(0),
+        lagged_resyncs: std::sync::atomic::AtomicU64::new(0),
+    });
+    let recorder = LagRecorder(Arc::clone(&state));
+    metrics::with_local_recorder(&recorder, || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let (_, _, _, applier, watcher, stop_tx) = bootstrap_unstarted(WatchConfig {
+                broadcast_capacity: 2,
+                page_bytes: 1,
+                recent_max_pages: 3,
+                poll_interval_ms: 20,
+                ..WatchConfig::default()
+            })
+            .await;
+            let key = b"/registry/pods/decoupled-recent";
+
+            let mut s_no_prev = watcher.session(8);
+            s_no_prev
+                .create(WatchCreate {
+                    filter: WatchFilter {
+                        keys: KeyFilter::Point(Bytes::from_static(key)),
+                        prev_kv: false,
+                    },
+                    start_revision: 0,
+                    progress_notify: false,
+                })
+                .await
+                .unwrap();
+            let _ = s_no_prev.recv().await.unwrap();
+
+            let r1 = applier.txn(put_txn(key, b"v1", 0)).await.unwrap().revision;
+            let r2 = applier.txn(put_txn(key, b"v2", r1)).await.unwrap().revision;
+            let r3 = applier.txn(put_txn(key, b"v3", r2)).await.unwrap().revision;
+
+            let publisher = tokio::spawn(crate::watcher::run_publisher(Arc::clone(&watcher)));
+            let initial_no_prev = drain_events_until_progress(&mut s_no_prev, r3, false).await;
+            assert_eq!(
+                initial_no_prev
+                    .into_iter()
+                    .map(|e| e.kv.mod_revision)
+                    .collect::<Vec<_>>(),
+                vec![r1, r2, r3]
+            );
+
+            let mut s_recent_hit = watcher.session(8);
+            s_recent_hit
+                .create(WatchCreate {
+                    filter: WatchFilter {
+                        keys: KeyFilter::Point(Bytes::from_static(key)),
+                        prev_kv: false,
+                    },
+                    start_revision: r2,
+                    progress_notify: false,
+                })
+                .await
+                .unwrap();
+            let _ = s_recent_hit.recv().await.unwrap();
+
+            let mut s_downgrade = watcher.session(8);
+            s_downgrade
+                .create(WatchCreate {
+                    filter: WatchFilter {
+                        keys: KeyFilter::Point(Bytes::from_static(key)),
+                        prev_kv: true,
+                    },
+                    start_revision: r2,
+                    progress_notify: false,
+                })
+                .await
+                .unwrap();
+            let _ = s_downgrade.recv().await.unwrap();
+
+            let mut s_miss = watcher.session(8);
+            s_miss
+                .create(WatchCreate {
+                    filter: WatchFilter {
+                        keys: KeyFilter::Point(Bytes::from_static(key)),
+                        prev_kv: true,
+                    },
+                    start_revision: r1,
+                    progress_notify: false,
+                })
+                .await
+                .unwrap();
+            let _ = s_miss.recv().await.unwrap();
+
+            let r4 = applier.txn(put_txn(key, b"v4", r3)).await.unwrap().revision;
+
+            let hit_events = drain_events_until_progress(&mut s_recent_hit, r4, false).await;
+            assert_eq!(hit_events.len(), 3);
+            assert!(
+                state.recent_hits.load(std::sync::atomic::Ordering::Relaxed) >= 1,
+                "expected recent buffer hit"
+            );
+
+            let downgraded = drain_events_until_progress(&mut s_downgrade, r4, false).await;
+            assert_eq!(
+                downgraded
+                    .iter()
+                    .map(|e| (
+                        e.kv.mod_revision,
+                        e.prev_kv.as_ref().map(|p| p.value.to_vec())
+                    ))
+                    .collect::<Vec<_>>(),
+                vec![
+                    (r2, Some(b"v1".to_vec())),
+                    (r3, Some(b"v2".to_vec())),
+                    (r4, Some(b"v3".to_vec())),
+                ]
+            );
+
+            let missed = drain_events_until_progress(&mut s_miss, r4, false).await;
+            assert_eq!(
+                missed
+                    .iter()
+                    .map(|e| (
+                        e.kv.mod_revision,
+                        e.prev_kv.as_ref().map(|p| p.value.to_vec())
+                    ))
+                    .collect::<Vec<_>>(),
+                vec![
+                    (r1, None),
+                    (r2, Some(b"v1".to_vec())),
+                    (r3, Some(b"v2".to_vec())),
+                    (r4, Some(b"v3".to_vec())),
+                ]
+            );
+
+            drop(s_no_prev);
+            drop(s_recent_hit);
+            drop(s_downgrade);
+            drop(s_miss);
+            state
+                .lagged_resyncs
+                .store(0, std::sync::atomic::Ordering::Relaxed);
+
+            let mut s_lag_prev = watcher.session(1);
+            s_lag_prev
+                .create(WatchCreate {
+                    filter: WatchFilter {
+                        keys: KeyFilter::Point(Bytes::from_static(key)),
+                        prev_kv: true,
+                    },
+                    start_revision: 0,
+                    progress_notify: false,
+                })
+                .await
+                .unwrap();
+            let _ = s_lag_prev.recv().await.unwrap();
+
+            let mut prev_rev = r4;
+            let mut tail_revs = Vec::new();
+            for i in 5..15usize {
+                let val = format!("v{i}");
+                prev_rev = applier
+                    .txn(put_txn(key, val.as_bytes(), prev_rev))
+                    .await
+                    .unwrap()
+                    .revision;
+                tail_revs.push((prev_rev, format!("v{}", i - 1).into_bytes()));
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            let r_last = prev_rev;
+            tokio::time::timeout(Duration::from_secs(5), watcher.wait_head(r_last))
+                .await
+                .unwrap();
+
+            let lagged = drain_events_until_progress(&mut s_lag_prev, r_last, false).await;
+            let expected_tail: Vec<(i64, Option<Vec<u8>>)> = tail_revs
+                .iter()
+                .map(|(rev, prev)| (*rev, Some(prev.clone())))
+                .collect();
+            assert_eq!(
+                lagged
+                    .iter()
+                    .map(|e| (
+                        e.kv.mod_revision,
+                        e.prev_kv.as_ref().map(|p| p.value.to_vec())
+                    ))
+                    .collect::<Vec<_>>(),
+                expected_tail
+            );
+            assert!(
+                state
+                    .lagged_resyncs
+                    .load(std::sync::atomic::Ordering::Relaxed)
+                    >= 1,
+                "expected s_lag_prev Lagged resync"
+            );
+
+            let _ = stop_tx.send(true);
+            let _ = publisher.await;
+        });
+    });
+}
+
+#[tokio::test]
+async fn test_decoupled_mixed_and_future_progress_while_lagging() {
+    let (_, _, _, applier, watcher, _stop_tx) = bootstrap_unstarted(WatchConfig::default()).await;
+    let r1 = applier
+        .txn(put_txn(b"/registry/pods/future-lag/k1", b"v1", 0))
+        .await
+        .unwrap()
+        .revision;
+    assert!(watcher.head() < r1);
+
+    let future_start = i64::MAX;
+    let mut session = watcher.session(8);
+    session
+        .create(WatchCreate {
+            filter: WatchFilter {
+                keys: KeyFilter::Point(Bytes::from_static(b"/registry/pods/future-lag/live")),
+                prev_kv: false,
+            },
+            start_revision: 0,
+            progress_notify: false,
+        })
+        .await
+        .unwrap();
+    let StreamMsg::Created { id: live_id, .. } = session.recv().await.unwrap() else {
+        panic!("expected Created for live");
+    };
+
+    session
+        .create(WatchCreate {
+            filter: WatchFilter {
+                keys: KeyFilter::Point(Bytes::from_static(b"/registry/pods/future-lag/fut")),
+                prev_kv: false,
+            },
+            start_revision: future_start,
+            progress_notify: false,
+        })
+        .await
+        .unwrap();
+    let StreamMsg::Created { id: future_id, .. } = session.recv().await.unwrap() else {
+        panic!("expected Created for future");
+    };
+
+    session.progress().await.unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(40), session.recv())
+            .await
+            .is_err()
+    );
+
+    let publisher = tokio::spawn(crate::watcher::run_publisher(Arc::clone(&watcher)));
+    let (pid, prev) = loop {
+        match tokio::time::timeout(Duration::from_secs(5), session.recv())
+            .await
+            .unwrap()
+            .unwrap()
+        {
+            StreamMsg::Progress { id, revision } => break (id, revision),
+            StreamMsg::Event { .. } => {}
+            StreamMsg::Created { .. } | StreamMsg::Canceled { .. } => {
+                panic!("unexpected stream msg")
+            }
+        }
+    };
+    assert_eq!(pid, live_id);
+    assert!(prev >= r1 && prev < future_start - 1);
+
+    session.cancel(live_id).await.unwrap();
+    let StreamMsg::Canceled { id, .. } = session.recv().await.unwrap() else {
+        panic!("expected cancel live");
+    };
+    assert_eq!(id, live_id);
+
+    session.progress().await.unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(60), session.recv())
+            .await
+            .is_err()
+    );
+
+    session.cancel(future_id).await.unwrap();
+    let StreamMsg::Canceled { id, .. } = session.recv().await.unwrap() else {
+        panic!("expected cancel future");
+    };
+    assert_eq!(id, future_id);
+    publisher.abort();
+}
+
+#[test]
+fn test_decoupled_snapshot_loop_draining_lag_and_zero_after_drain() {
+    let state = Arc::new(LagRecorderState {
+        lags: std::sync::Mutex::new(Vec::new()),
+        hydrate_ops: std::sync::atomic::AtomicU64::new(0),
+        recent_hits: std::sync::atomic::AtomicU64::new(0),
+        lagged_resyncs: std::sync::atomic::AtomicU64::new(0),
+    });
+    let recorder = LagRecorder(Arc::clone(&state));
+    metrics::with_local_recorder(&recorder, || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let cluster_id = random_cluster();
+            let seed_store = super::shared_store(cluster_id).await;
+            let mut revs = Vec::with_capacity(400);
+            for i in 0..400usize {
+                let key = format!("/registry/pods/lag-hydrate-{i:03}");
+                let r1 = seed_store
+                    .cas_txn(put_txn(key.as_bytes(), b"v1", 0))
+                    .await
+                    .unwrap()
+                    .revision;
+                revs.push((key, r1));
+            }
+            step_down_store(&seed_store).await.unwrap();
+            drop(seed_store);
+
+            let cluster = crate::cluster_meta::ClusterDb::open(fdb(), cluster_id)
+                .await
+                .unwrap();
+            let (stop_tx, stop_rx) = watch::channel(false);
+            let leadership = crate::election::campaign_until_leader(
+                &cluster.db,
+                &cluster.layout,
+                crate::config::ElectionConfig::default(),
+                stop_rx.clone(),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            let watch_cfg = WatchConfig {
+                prev_kv_cache_bytes: 0,
+                poll_interval_ms: 1,
+                publish_batch_ms: 0,
+                page_bytes: 1024,
+                publish_buffer_bytes: 16 * 1024 * 1024,
+                ..WatchConfig::default()
+            };
+            let (store, initial_head) = Mvcc::open_leader_with_commit_status(
+                cluster,
+                Arc::clone(&leadership.fence),
+                crate::config::MvccConfig::default(),
+                watch_cfg.page_bytes,
+                watch_cfg.publish_buffer_bytes,
+            )
+            .await
+            .unwrap();
+            let store = Arc::new(store);
+            let lessor = crate::lessor::Lessor::recover(
+                Arc::clone(&store),
+                crate::config::LeaseConfig::default(),
+            )
+            .await
+            .unwrap();
+            let applier = Arc::new(Applier::new(
+                Arc::clone(&store),
+                Arc::clone(&lessor),
+                crate::compactor::wake_channel(),
+            ));
+            let watcher = Arc::new(Watcher::new(
+                Arc::clone(&store),
+                initial_head,
+                stop_rx,
+                watch_cfg,
+            ));
+
+            let mut session = watcher.session(64);
+            session
+                .create(WatchCreate {
+                    filter: WatchFilter {
+                        keys: KeyFilter::From(Bytes::from_static(b"/registry/pods/lag-hydrate-")),
+                        prev_kv: true,
+                    },
+                    start_revision: 0,
+                    progress_notify: false,
+                })
+                .await
+                .unwrap();
+            let _ = session.recv().await.unwrap();
+
+            let mut last_rev = 0;
+            for (key, r1) in revs {
+                last_rev = applier
+                    .txn(put_txn(key.as_bytes(), b"v2", r1))
+                    .await
+                    .unwrap()
+                    .revision;
+            }
+            tokio::time::sleep(Duration::from_millis(6)).await;
+
+            let publisher = tokio::spawn(crate::watcher::run_publisher(Arc::clone(&watcher)));
+            let mut seen = Vec::new();
+            let mut draining_cutoff = None;
+            while seen.len() < 400 {
+                match tokio::time::timeout(Duration::from_secs(15), session.recv())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                {
+                    StreamMsg::Event { events, .. } => {
+                        for ev in events {
+                            assert_eq!(ev.prev_kv.as_ref().unwrap().value.as_ref(), b"v1");
+                            seen.push(ev.kv.mod_revision);
+                        }
+                        if seen.len() < 400 {
+                            draining_cutoff = Some(std::time::Instant::now());
+                        }
+                    }
+                    StreamMsg::Progress { .. } => {
+                        panic!("unexpected empty progress ahead of batches")
+                    }
+                    StreamMsg::Created { .. } | StreamMsg::Canceled { .. } => {
+                        panic!("unexpected stream msg")
+                    }
+                }
+            }
+            let tail = drain_events_until_progress(&mut session, last_rev, false).await;
+            assert!(tail.is_empty());
+            assert!(seen.windows(2).all(|w| w[0] < w[1]));
+            assert_eq!(*seen.last().unwrap(), last_rev);
+
+            let mut zero_seen = false;
+            for _ in 0..100 {
+                if state.lags.lock().unwrap().last().copied().map(|(_, v)| v) == Some(0.0) {
+                    zero_seen = true;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            let _ = stop_tx.send(true);
+            let _ = publisher.await;
+
+            let cutoff = draining_cutoff.unwrap();
+            let lags = state.lags.lock().unwrap();
+            let during_drain: Vec<f64> = lags
+                .iter()
+                .filter(|(ts, v)| *ts <= cutoff && *v > 0.0)
+                .map(|(_, v)| *v)
+                .collect();
+            assert!(
+                during_drain.len() >= 2,
+                "expected multiple positive lags during draining hydration: {lags:?}"
+            );
+            assert!(zero_seen, "expected zero buffer lag after drain: {lags:?}");
+            assert!(
+                state.hydrate_ops.load(std::sync::atomic::Ordering::Relaxed) > 0,
+                "expected watch_hydrate ops > 0"
+            );
+        });
+    });
+}
+
+#[tokio::test]
+async fn test_decoupled_buffer_offload_and_late_complete() {
+    let (_, store, _, applier, watcher, _stop_tx) = bootstrap_unstarted(WatchConfig {
+        publish_buffer_bytes: 512,
+        page_bytes: 1024 * 1024,
+        publish_barrier_ms: 40,
+        poll_interval_ms: 20,
+        ..WatchConfig::default()
+    })
+    .await;
+
+    let mut session = watcher.session(32);
+    session
+        .create(WatchCreate {
+            filter: WatchFilter {
+                keys: KeyFilter::From(Bytes::from_static(b"/registry/pods/offload/")),
+                prev_kv: true,
+            },
+            start_revision: 0,
+            progress_notify: false,
+        })
+        .await
+        .unwrap();
+    let _ = session.recv().await.unwrap();
+
+    let payload = vec![b'x'; 256];
+    let late_key = b"/registry/pods/offload/late";
+    let base = store.current_revision().await.unwrap();
+    let late_guard = store.commit_status().register_inflight(base + 1);
+    let late_txn = put_txn(late_key, b"late-val", 0);
+    let rev_late = store
+        .write(
+            crate::metrics::TxOp::TxnCas,
+            crate::mvcc::write::Protocol::AtMostOnce {
+                needs_versionstamp: true,
+                notify_committed: false,
+            },
+            crate::fdb::TxBudget::SinglePoint,
+            &late_txn,
+            |mvcc, cas, txn| Box::pin(mvcc.prepare_cas(txn, cas)),
+        )
+        .await
+        .unwrap()
+        .revision
+        .unwrap();
+    let late_batch = crate::mvcc::CommitBatch::new(
+        rev_late,
+        std::time::Instant::now(),
+        0,
+        vec![(
+            crate::command::Event {
+                kind: EventType::Put,
+                kv: crate::command::KeyValue {
+                    key: Bytes::from_static(late_key),
+                    create_revision: rev_late,
+                    mod_revision: rev_late,
+                    version: 1,
+                    value: Bytes::from_static(b"late-val"),
+                    lease: 0,
+                },
+                prev_kv: None,
+            },
+            crate::rev::CommitVersion::ZERO,
+            0,
+        )],
+    );
+
+    let mut expected = vec![rev_late];
+    for i in 0..8usize {
+        let key = format!("/registry/pods/offload/k{i}");
+        let rev = tokio::time::timeout(
+            Duration::from_secs(2),
+            applier.txn(put_txn(key.as_bytes(), &payload, 0)),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .revision;
+        expected.push(rev);
+    }
+    assert!(watcher.head() < rev_late);
+    assert_eq!(
+        store.commit_status().dirty_kind(),
+        Some(crate::mvcc::DirtyKind::SweepOnly)
+    );
+
+    let publisher = tokio::spawn(crate::watcher::run_publisher(Arc::clone(&watcher)));
+    let mut received = Vec::new();
+    while received.len() < expected.len() {
+        match tokio::time::timeout(Duration::from_secs(5), session.recv())
+            .await
+            .unwrap()
+            .unwrap()
+        {
+            StreamMsg::Event { events, .. } => {
+                received.extend(events.into_iter().map(|e| e.kv.mod_revision));
+            }
+            StreamMsg::Canceled { .. } => panic!("unexpected false Compacted"),
+            StreamMsg::Created { .. } | StreamMsg::Progress { .. } => {}
+        }
+    }
+    assert_eq!(received, expected);
+
+    late_guard.complete(rev_late, late_batch);
+    let r_tail = applier
+        .txn(put_txn(b"/registry/pods/offload/tail", b"tail", 0))
+        .await
+        .unwrap()
+        .revision;
+    let tail_events = drain_events_until_progress(&mut session, r_tail, false).await;
+    assert_eq!(
+        tail_events
+            .into_iter()
+            .map(|e| e.kv.mod_revision)
+            .collect::<Vec<_>>(),
+        vec![r_tail]
+    );
+    assert_eq!(store.commit_status().metrics_snapshot().0, 0);
+    publisher.abort();
+}
+
+#[test]
+fn test_decoupled_compact_and_reclaim_during_hydration() {
+    let state = Arc::new(LagRecorderState {
+        lags: std::sync::Mutex::new(Vec::new()),
+        hydrate_ops: std::sync::atomic::AtomicU64::new(0),
+        recent_hits: std::sync::atomic::AtomicU64::new(0),
+        lagged_resyncs: std::sync::atomic::AtomicU64::new(0),
+    });
+    let recorder = LagRecorder(Arc::clone(&state));
+    metrics::with_local_recorder(&recorder, || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let cluster_id = random_cluster();
+            let seed_store = super::shared_store(cluster_id).await;
+            let k_compacted = b"/registry/pods/compact-hydrate-old";
+            let k_kept = b"/registry/pods/compact-hydrate-kept";
+            let k_interleave = b"/registry/pods/compact-hydrate-interleave";
+
+            let r_old_seed = seed_store
+                .cas_txn(put_txn(k_compacted, b"old-v0", 0))
+                .await
+                .unwrap()
+                .revision;
+            let r_k1 = seed_store
+                .cas_txn(put_txn(k_kept, b"v1", 0))
+                .await
+                .unwrap()
+                .revision;
+            let r_k2 = seed_store
+                .cas_txn(put_txn(k_kept, b"v2", r_k1))
+                .await
+                .unwrap()
+                .revision;
+            let r_int1 = seed_store
+                .cas_txn(put_txn(k_interleave, b"int-v1", 0))
+                .await
+                .unwrap()
+                .revision;
+            step_down_store(&seed_store).await.unwrap();
+            drop(seed_store);
+
+            let cluster = crate::cluster_meta::ClusterDb::open(fdb(), cluster_id)
+                .await
+                .unwrap();
+            let (stop_tx, stop_rx) = watch::channel(false);
+            let leadership = crate::election::campaign_until_leader(
+                &cluster.db,
+                &cluster.layout,
+                crate::config::ElectionConfig::default(),
+                stop_rx.clone(),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            let watch_cfg = WatchConfig {
+                prev_kv_cache_bytes: 0,
+                publish_batch_ms: 0,
+                ..WatchConfig::default()
+            };
+            let (store, initial_head) = Mvcc::open_leader_with_commit_status(
+                cluster,
+                Arc::clone(&leadership.fence),
+                crate::config::MvccConfig::default(),
+                watch_cfg.page_bytes,
+                watch_cfg.publish_buffer_bytes,
+            )
+            .await
+            .unwrap();
+            let store = Arc::new(store);
+            let lessor = crate::lessor::Lessor::recover(
+                Arc::clone(&store),
+                crate::config::LeaseConfig::default(),
+            )
+            .await
+            .unwrap();
+            let applier = Arc::new(Applier::new(
+                Arc::clone(&store),
+                Arc::clone(&lessor),
+                crate::compactor::wake_channel(),
+            ));
+            let watcher = Arc::new(Watcher::new(
+                Arc::clone(&store),
+                initial_head,
+                stop_rx,
+                watch_cfg,
+            ));
+
+            let mut s_expired = watcher.session(8);
+            s_expired
+                .create(WatchCreate {
+                    filter: WatchFilter {
+                        keys: KeyFilter::Point(Bytes::from_static(k_compacted)),
+                        prev_kv: true,
+                    },
+                    start_revision: 0,
+                    progress_notify: false,
+                })
+                .await
+                .unwrap();
+            let _ = s_expired.recv().await.unwrap();
+
+            let r_mid = applier
+                .txn(put_txn(k_compacted, b"old-v1", r_old_seed))
+                .await
+                .unwrap()
+                .revision;
+            let r_int2 = applier
+                .txn(put_txn(k_interleave, b"int-v2", r_int1))
+                .await
+                .unwrap()
+                .revision;
+            let r3 = applier
+                .txn(put_txn(k_kept, b"v3", r_k2))
+                .await
+                .unwrap()
+                .revision;
+
+            let mut s_live = watcher.session(8);
+            s_live
+                .create(WatchCreate {
+                    filter: WatchFilter {
+                        keys: KeyFilter::Point(Bytes::from_static(k_kept)),
+                        prev_kv: true,
+                    },
+                    start_revision: r3,
+                    progress_notify: false,
+                })
+                .await
+                .unwrap();
+            let _ = s_live.recv().await.unwrap();
+
+            let tx_snap = store
+                .cluster
+                .db
+                .tx(crate::metrics::TxOp::WatchHydrate)
+                .unwrap();
+            let _ = tx_snap.get_read_version().await.unwrap();
+
+            store.compact(r3).await.unwrap();
+            assert!(r_mid < r3 && r_int2 < r3);
+            for bucket in 0..store.change_buckets() {
+                let mut cursor = None;
+                while let Some(next) = store
+                    .reclaim_step(bucket as i64, cursor.as_deref(), r3)
+                    .await
+                    .unwrap()
+                {
+                    cursor = Some(next);
+                }
+            }
+            await_reclaimed(&store, r3).await;
+
+            let snap_before = store
+                .read_missing_watch_values_for_test(
+                    &tx_snap,
+                    &[(
+                        Bytes::from_static(k_interleave),
+                        store.cluster.codec.versionstamp(r_int1),
+                        r_int2,
+                    )],
+                )
+                .await
+                .unwrap();
+            assert_eq!(snap_before.0, 0);
+            assert_eq!(snap_before.1[0].as_ref().unwrap().value.as_ref(), b"int-v1");
+            drop(tx_snap);
+
+            let snap_resolved = store
+                .resolve_watch_values(&[(
+                    Bytes::from_static(k_interleave),
+                    store.cluster.codec.versionstamp(r_int1),
+                    r_int2,
+                )])
+                .await
+                .unwrap();
+            assert_eq!(snap_resolved, (r3, vec![None]));
+            let err_after_compact = store
+                .resolve_watch_values(&[(
+                    Bytes::from_static(k_interleave),
+                    store.cluster.codec.versionstamp(r_int1),
+                    r3,
+                )])
+                .await
+                .unwrap_err();
+            assert!(matches!(err_after_compact, crate::Error::DataLoss(_)));
+
+            let publisher = tokio::spawn(crate::watcher::run_publisher(Arc::clone(&watcher)));
+            let canceled_rev = loop {
+                match tokio::time::timeout(Duration::from_secs(5), s_expired.recv())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                {
+                    StreamMsg::Canceled {
+                        compact_revision, ..
+                    } => break compact_revision,
+                    StreamMsg::Event { .. } => {
+                        panic!("expired watch must not receive compacted event")
+                    }
+                    StreamMsg::Created { .. } | StreamMsg::Progress { .. } => {}
+                }
+            };
+            assert_eq!(canceled_rev, r3);
+
+            let live_events = drain_events_until_progress(&mut s_live, r3, false).await;
+            assert_eq!(live_events.len(), 1);
+            assert_eq!(live_events[0].kv.mod_revision, r3);
+            assert_eq!(live_events[0].kv.value.as_ref(), b"v3");
+            assert_eq!(
+                live_events[0].prev_kv.as_ref().unwrap().value.as_ref(),
+                b"v2"
+            );
+            assert!(
+                state.hydrate_ops.load(std::sync::atomic::Ordering::Relaxed) > 0,
+                "expected watch_hydrate FDB miss read"
+            );
+
+            let _ = stop_tx.send(true);
+            let _ = publisher.await;
+        });
+    });
+}
+
+#[tokio::test]
+async fn test_conflict_barrier_commit_order_fencing() {
+    let (_, store, _, applier, watcher, _stop_tx) =
+        bootstrap_unstarted(WatchConfig::default()).await;
+    let prefix = KeyFilter::From(Bytes::from_static(b"/registry/pods/barrier-full/"));
+    let key_before = b"/registry/pods/barrier-full/before";
+    let key_after = b"/registry/pods/barrier-full/after";
+    let key_post = b"/registry/pods/barrier-full/post";
+
+    let mut session = watcher.session(16);
+    session
+        .create(WatchCreate {
+            filter: WatchFilter {
+                keys: prefix,
+                prev_kv: true,
+            },
+            start_revision: 0,
+            progress_notify: false,
+        })
+        .await
+        .unwrap();
+    let StreamMsg::Created { revision: base, .. } = session.recv().await.unwrap() else {
+        panic!("expected Created");
+    };
+
+    let tx_before = store.cluster.db.tx(crate::metrics::TxOp::TxnCas).unwrap();
+    let mut mtxn_before = store.new_txn(&tx_before);
+    assert!(matches!(
+        store
+            .prepare_cas(
+                &mut mtxn_before,
+                &put_txn(key_before, b"committed-first", 0)
+            )
+            .await
+            .unwrap(),
+        super::Plan::Commit(_)
+    ));
+    drop(mtxn_before);
+    tx_before.commit().await.unwrap();
+
+    let tx_after = store.cluster.db.tx(crate::metrics::TxOp::TxnCas).unwrap();
+    let mut mtxn_after = store.new_txn(&tx_after);
+    assert!(matches!(
+        store
+            .prepare_cas(&mut mtxn_after, &put_txn(key_after, b"stale-after", 0))
+            .await
+            .unwrap(),
+        super::Plan::Commit(_)
+    ));
+    drop(mtxn_after);
+
+    let mut g_unknown = store.commit_status().register_inflight(base + 1);
+    g_unknown.set_in_commit(true);
+    drop(g_unknown);
+    assert_eq!(
+        store.commit_status().dirty_kind(),
+        Some(crate::mvcc::DirtyKind::NeedBarrier)
+    );
+
+    let publisher = tokio::spawn(crate::watcher::run_publisher(Arc::clone(&watcher)));
+    let first = loop {
+        match tokio::time::timeout(Duration::from_secs(5), session.recv())
+            .await
+            .unwrap()
+            .unwrap()
+        {
+            StreamMsg::Event { events, .. } => break events,
+            StreamMsg::Created { .. } | StreamMsg::Progress { .. } => {}
+            StreamMsg::Canceled { .. } => panic!("unexpected cancel"),
+        }
+    };
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0].kv.key.as_ref(), key_before);
+
+    let late_err = tx_after.commit().await.unwrap_err();
+    assert!(late_err.is_retryable_not_committed());
+
+    let r_post = applier
+        .txn(put_txn(key_post, b"after-barrier", 0))
+        .await
+        .unwrap()
+        .revision;
+    let tail = drain_events_until_progress(&mut session, r_post, false).await;
+    assert_eq!(tail.len(), 1);
+    assert_eq!(tail[0].kv.key.as_ref(), key_post);
+    assert_eq!(tail[0].kv.mod_revision, r_post);
+    assert!(store.commit_status().dirty_kind().is_none());
+    publisher.abort();
+}
+
+#[tokio::test]
+async fn test_decoupled_same_revision_multi_events_pagination() {
+    let (_, store, _, applier, watcher, _stop_tx) = bootstrap_unstarted(WatchConfig {
+        page_bytes: 1,
+        sync_bucket_page: 2,
+        recent_max_pages: 0,
+        recent_bytes: 0,
+        broadcast_capacity: 4,
+        ..WatchConfig::default()
+    })
+    .await;
+    let same_bucket = super::keys_in_bucket("/registry/pods/multi-page/b0-", 0, 8);
+    let items: Vec<(&[u8], &[u8])> = same_bucket
+        .iter()
+        .enumerate()
+        .map(|(i, k)| {
+            (
+                k.as_slice(),
+                if i % 2 == 0 {
+                    b"v0".as_slice()
+                } else {
+                    b"v1".as_slice()
+                },
+            )
+        })
+        .collect();
+    let r_multi = write_multi_put(&store, &items).await;
+    let r_next = applier
+        .txn(put_txn(b"/registry/pods/multi-page/next", b"v8", 0))
+        .await
+        .unwrap()
+        .revision;
+
+    let publisher = tokio::spawn(crate::watcher::run_publisher(Arc::clone(&watcher)));
+    tokio::time::timeout(Duration::from_secs(5), watcher.wait_head(r_next))
+        .await
+        .unwrap();
+
+    let mut session = watcher.session(8);
+    session
+        .create(WatchCreate {
+            filter: WatchFilter {
+                keys: KeyFilter::From(Bytes::from_static(b"/registry/pods/multi-page/")),
+                prev_kv: false,
+            },
+            start_revision: r_multi,
+            progress_notify: false,
+        })
+        .await
+        .unwrap();
+    let _ = session.recv().await.unwrap();
+
+    let r_live = applier
+        .txn(put_txn(b"/registry/pods/multi-page/live", b"v9", 0))
+        .await
+        .unwrap()
+        .revision;
+    let events = drain_events_until_progress(&mut session, r_live, false).await;
+    let seen: Vec<(i64, Vec<u8>)> = events
+        .into_iter()
+        .map(|e| (e.kv.mod_revision, e.kv.key.to_vec()))
+        .collect();
+    let mut expected: Vec<(i64, Vec<u8>)> = items
+        .into_iter()
+        .map(|(k, _)| (r_multi, k.to_vec()))
+        .collect();
+    expected.push((r_next, b"/registry/pods/multi-page/next".to_vec()));
+    expected.push((r_live, b"/registry/pods/multi-page/live".to_vec()));
+    assert_eq!(seen, expected);
+    publisher.abort();
+}
+
+#[tokio::test]
+async fn test_decoupled_failover_resume_after_unpublished_commit() {
+    let cluster_id = random_cluster();
+    let cluster = crate::cluster_meta::ClusterDb::open(fdb(), cluster_id)
+        .await
+        .unwrap();
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let leadership = crate::election::campaign_until_leader(
+        &cluster.db,
+        &cluster.layout,
+        crate::config::ElectionConfig::default(),
+        stop_rx.clone(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let header_ctx = crate::service::HeaderCtx::new(cluster_id, leadership.fence.epoch());
+    let (mvcc, initial_head) = Mvcc::open_leader_with_commit_status(
+        cluster,
+        Arc::clone(&leadership.fence),
+        crate::config::MvccConfig::default(),
+        WatchConfig::default().page_bytes,
+        WatchConfig::default().publish_buffer_bytes,
+    )
+    .await
+    .unwrap();
+    let mvcc = Arc::new(mvcc);
+    let lessor =
+        crate::lessor::Lessor::recover(Arc::clone(&mvcc), crate::config::LeaseConfig::default())
+            .await
+            .unwrap();
+    let applier = Applier::new(
+        Arc::clone(&mvcc),
+        Arc::clone(&lessor),
+        crate::compactor::wake_channel(),
+    );
+    let watcher = Arc::new(Watcher::new(
+        Arc::clone(&mvcc),
+        initial_head,
+        stop_rx,
+        WatchConfig::default(),
+    ));
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let incoming = futures::stream::unfold(listener, |listener| async {
+        let accepted = listener.accept().await.map(|(stream, _)| stream);
+        Some((accepted, listener))
+    });
+    let (srv_stop_tx, srv_stop_rx) = oneshot::channel::<()>();
+    let old_server = tokio::spawn(
+        tonic::transport::Server::builder()
+            .add_service(WatchServer::new(crate::WatchService::new(
+                Arc::clone(&watcher),
+                header_ctx,
+            )))
+            .serve_with_incoming_shutdown(incoming, async {
+                let _ = srv_stop_rx.await;
+            }),
+    );
+
+    let mut old_client = WatchClient::connect(endpoint).await.unwrap();
+    let (old_tx, old_rx) = mpsc::channel(8);
+    let old_input =
+        futures::stream::unfold(old_rx, |mut rx| async { rx.recv().await.map(|m| (m, rx)) });
+    let mut old_req = Request::new(old_input);
+    old_req
+        .metadata_mut()
+        .insert("hasleader", "true".parse().unwrap());
+    let mut old_out = old_client.watch(old_req).await.unwrap().into_inner();
+    old_tx
+        .send(create(
+            b"/registry/pods/failover/",
+            b"/registry/pods/failover0",
+            0,
+        ))
+        .await
+        .unwrap();
+    let old_created = receive(&mut old_out).await;
+    assert!(old_created.created);
+    let confirmed_rev = old_created.header.unwrap().revision;
+
+    let r1 = applier
+        .txn(put_txn(b"/registry/pods/failover/k1", b"v1", 0))
+        .await
+        .unwrap()
+        .revision;
+    let r2 = applier
+        .txn(put_txn(b"/registry/pods/failover/k2", b"v2", 0))
+        .await
+        .unwrap()
+        .revision;
+    assert!(watcher.head() < r1);
+
+    let _ = stop_tx.send(true);
+    let _ = srv_stop_tx.send(());
+    drop(old_tx);
+    tokio::time::timeout(Duration::from_secs(5), old_server)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    match tokio::time::timeout(Duration::from_secs(2), old_out.message())
+        .await
+        .unwrap()
+    {
+        Ok(None) => {}
+        Err(status) if status.code() == Code::Unavailable => {}
+        other => panic!("unexpected old stream outcome on shutdown: {other:?}"),
+    }
+    step_down_store(&mvcc).await.unwrap();
+
+    let new_backend = bootstrap_backend(fdb(), cluster_id).await.unwrap();
+    let server = Server::from_backend(new_backend).await;
+    let (sender, mut output) = server.stream().await;
+    sender
+        .send(create(
+            b"/registry/pods/failover/",
+            b"/registry/pods/failover0",
+            confirmed_rev + 1,
+        ))
+        .await
+        .unwrap();
+    assert!(receive(&mut output).await.created);
+
+    let r3 = server
+        .applier
+        .txn(put_txn(b"/registry/pods/failover/k3", b"v3", 0))
+        .await
+        .unwrap()
+        .revision;
+    progress(&sender).await;
+
+    let mut seen = Vec::new();
+    loop {
+        let msg = receive(&mut output).await;
+        let is_empty_progress = msg.events.is_empty()
+            && !msg.created
+            && !msg.canceled
+            && msg.header.as_ref().is_some_and(|h| h.revision >= r3);
+        for ev in msg.events {
+            let kv = ev.kv.unwrap();
+            seen.push((kv.mod_revision, kv.key.to_vec(), kv.value.to_vec()));
+        }
+        if is_empty_progress {
+            break;
+        }
+    }
+    assert_eq!(
+        seen,
+        vec![
+            (r1, b"/registry/pods/failover/k1".to_vec(), b"v1".to_vec()),
+            (r2, b"/registry/pods/failover/k2".to_vec(), b"v2".to_vec()),
+            (r3, b"/registry/pods/failover/k3".to_vec(), b"v3".to_vec()),
+        ]
+    );
+    server.finish().await;
 }

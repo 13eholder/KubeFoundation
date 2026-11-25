@@ -41,3 +41,19 @@ fn test_collect_ready_progress_msgs() {
         Vec::new()
     );
 }
+
+#[test]
+fn test_take_ready_progress_future_boundary() {
+    let target = 100i64;
+    assert!(
+        take_ready_progress_from(target, [(1, 10, 100), (2, target + 1, 99)].into_iter(),)
+            .is_none()
+    );
+    let ready_at_t_plus_1 =
+        take_ready_progress_from(target, [(1, 10, 100), (2, target + 1, 100)].into_iter()).unwrap();
+    assert_eq!(progress_pairs(ready_at_t_plus_1), vec![(-1, 100)]);
+
+    let ready_at_t_plus_2 =
+        take_ready_progress_from(target, [(1, 10, 100), (2, target + 2, 100)].into_iter()).unwrap();
+    assert_eq!(progress_pairs(ready_at_t_plus_2), vec![(1, 100)]);
+}

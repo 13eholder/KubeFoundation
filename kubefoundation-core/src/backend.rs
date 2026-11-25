@@ -210,20 +210,23 @@ impl Backend {
 
         let (stop, receiver) = watch::channel(false);
         let (mvcc, lessor, watcher) = match tokio::time::timeout(remaining, async {
-            let mvcc = Arc::new(
-                Mvcc::open_leader_with_watch(
-                    cluster.clone(),
-                    Arc::clone(&leadership.fence),
-                    config.mvcc,
-                    config.watch,
-                )
-                .await?,
-            );
-            let (lessor, watcher) = futures::try_join!(
-                Lessor::recover(Arc::clone(&mvcc), config.lease),
-                Watcher::new(Arc::clone(&mvcc), receiver.clone(), config.watch),
-            )?;
-            Ok::<_, Error>((mvcc, lessor, Arc::new(watcher)))
+            let (mvcc, initial_head) = Mvcc::open_leader_with_commit_status(
+                cluster.clone(),
+                Arc::clone(&leadership.fence),
+                config.mvcc,
+                config.watch.page_bytes,
+                config.watch.publish_buffer_bytes,
+            )
+            .await?;
+            let mvcc = Arc::new(mvcc);
+            let lessor = Lessor::recover(Arc::clone(&mvcc), config.lease).await?;
+            let watcher = Arc::new(Watcher::new(
+                Arc::clone(&mvcc),
+                initial_head,
+                receiver.clone(),
+                config.watch,
+            ));
+            Ok::<_, Error>((mvcc, lessor, watcher))
         })
         .await
         {
@@ -240,14 +243,11 @@ impl Backend {
         leadership.lease_anchor = anchor;
 
         let compactor_wake = compactor::wake_channel();
-        let applier = Arc::new(
-            Applier::new(
-                Arc::clone(&mvcc),
-                Arc::clone(&lessor),
-                compactor_wake.clone(),
-            )
-            .with_watcher(Arc::clone(&watcher)),
-        );
+        let applier = Arc::new(Applier::new(
+            Arc::clone(&mvcc),
+            Arc::clone(&lessor),
+            compactor_wake.clone(),
+        ));
 
         let mut tasks = TaskGroup::new(stop);
         tasks.spawn(

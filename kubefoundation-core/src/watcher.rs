@@ -1,3 +1,4 @@
+mod cache;
 mod forward;
 mod publisher;
 mod session;
@@ -8,21 +9,28 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use bytes::Bytes;
+use cache::ValueCache;
 pub(crate) use publisher::run as run_publisher;
 pub(crate) use session::SessionControl;
-#[cfg(all(test, feature = "fdb-tests"))]
-pub(crate) use session::SyncMsg;
 use session::{CloseState, SessionHandle};
+#[cfg(all(test, feature = "fdb-tests"))]
+pub(crate) use session::{Session, SyncMsg};
 #[cfg(all(test, feature = "fdb-tests"))]
 pub(crate) use sync::sync_task;
 use tokio::sync::{broadcast, watch};
 use tokio::task::AbortHandle;
 
 use crate::Error;
-use crate::command::{Event, WatchFilter, event_bytes};
+use crate::command::{
+    ChangePage, ChangePageLimit, Event, EventType, KeyValue, WatchFilter, event_bytes,
+};
 use crate::config::WatchConfig;
-use crate::metrics::{WatchSnapshot, record_watch_session_killed, record_watch_snapshot};
-use crate::mvcc::{Mvcc, WatchPage, WatchPageLimit};
+use crate::metrics::{
+    WatchSnapshot, record_watch_cache_lookup, record_watch_session_killed, record_watch_snapshot,
+};
+use crate::mvcc::{CommitBatch, CommitStatus, Mvcc};
+use crate::rev::CommitVersion;
 
 const RECENT_PAGE_OVERHEAD: usize = 128;
 
@@ -49,7 +57,7 @@ pub(crate) enum StreamMsg {
 
 struct RecentPage {
     start_rev: i64,
-    page: Arc<WatchPage>,
+    page: Arc<ChangePage>,
     bytes: usize,
     published_at: Instant,
 }
@@ -59,11 +67,13 @@ struct PublishGate {
     recent_start: i64,
     recent_bytes: usize,
     recent: VecDeque<RecentPage>,
-    page_tx: broadcast::Sender<Arc<WatchPage>>,
+    page_tx: broadcast::Sender<Arc<ChangePage>>,
 }
 
 pub(crate) struct Watcher {
     mvcc: Arc<Mvcc>,
+    commit_status: Arc<CommitStatus>,
+    value_cache: ValueCache,
     stop: watch::Receiver<bool>,
     config: WatchConfig,
     publish_gate: Mutex<PublishGate>,
@@ -78,22 +88,25 @@ pub(crate) struct Watcher {
 }
 
 impl Watcher {
-    pub(crate) async fn new(
+    pub(crate) fn new(
         mvcc: Arc<Mvcc>,
+        initial_head: i64,
         stop: watch::Receiver<bool>,
         config: WatchConfig,
-    ) -> Result<Self, Error> {
-        let head = mvcc.current_revision().await?;
+    ) -> Self {
+        let commit_status = Arc::clone(mvcc.commit_status());
         let (page_tx, _) = broadcast::channel(config.broadcast_capacity);
-        let (head_tx, _) = watch::channel(head);
-        let (progress_target, _) = watch::channel(head);
-        Ok(Self {
+        let (head_tx, _) = watch::channel(initial_head);
+        let (progress_target, _) = watch::channel(initial_head);
+        Self {
             mvcc,
+            commit_status,
+            value_cache: ValueCache::new(config.prev_kv_cache_bytes),
             stop,
             config,
             publish_gate: Mutex::new(PublishGate {
-                head,
-                recent_start: head + 1,
+                head: initial_head,
+                recent_start: initial_head + 1,
                 recent_bytes: 0,
                 recent: VecDeque::new(),
                 page_tx,
@@ -106,7 +119,11 @@ impl Watcher {
             syncing_watchers: AtomicUsize::new(0),
             synced_watchers: AtomicUsize::new(0),
             prev_kv_watchers: AtomicUsize::new(0),
-        })
+        }
+    }
+
+    pub(crate) fn commit_status(&self) -> &Arc<CommitStatus> {
+        &self.commit_status
     }
 
     pub(crate) fn request_progress(&self, target: i64) {
@@ -132,15 +149,15 @@ impl Watcher {
         self.config.output_queue
     }
 
-    pub(crate) fn page_limit(&self) -> WatchPageLimit {
-        WatchPageLimit {
+    pub(crate) fn page_limit(&self) -> ChangePageLimit {
+        ChangePageLimit {
             page_bytes: self.config.page_bytes,
             bucket_page: self.config.bucket_page,
         }
     }
 
-    pub(crate) fn sync_page_limit(&self) -> WatchPageLimit {
-        WatchPageLimit {
+    pub(crate) fn sync_page_limit(&self) -> ChangePageLimit {
+        ChangePageLimit {
             page_bytes: self.config.page_bytes,
             bucket_page: self.config.sync_bucket_page,
         }
@@ -162,7 +179,7 @@ impl Watcher {
         self.prev_kv_watchers.load(Ordering::Acquire) > 0
     }
 
-    fn subscribe(&self) -> (broadcast::Receiver<Arc<WatchPage>>, i64) {
+    fn subscribe(&self) -> (broadcast::Receiver<Arc<ChangePage>>, i64) {
         let gate = self
             .publish_gate
             .lock()
@@ -276,7 +293,7 @@ impl Watcher {
     }
 
     pub(crate) fn record_snapshot(&self) {
-        let (buffer_bytes, buffer_lag) = self.mvcc.commit_status().metrics_snapshot();
+        let (buffer_bytes, buffer_lag) = self.commit_status.metrics_snapshot();
         let recent_window = self
             .publish_gate
             .lock()
@@ -301,7 +318,7 @@ impl Watcher {
         start: i64,
         end: i64,
         filter: &WatchFilter,
-    ) -> Option<Result<Vec<Arc<WatchPage>>, i64>> {
+    ) -> Option<Result<Vec<Arc<ChangePage>>, i64>> {
         let compact = self.mvcc.cached_compact_revision();
         if start < compact {
             return Some(Err(compact));
@@ -336,7 +353,85 @@ impl Watcher {
         Some(Ok(pages))
     }
 
-    pub(crate) fn publish(&self, page: WatchPage) {
+    pub(crate) async fn hydrate_commit_batches(
+        &self,
+        batches: &mut [CommitBatch],
+        need_prev_kv: bool,
+    ) -> Result<i64, Error> {
+        let mut slice_latest: HashMap<Bytes, (i64, Option<KeyValue>)> = HashMap::new();
+        let mut missing_locs: Vec<(usize, usize)> = Vec::new();
+        let mut missing_keys: Vec<(Bytes, CommitVersion, i64)> = Vec::new();
+
+        for (batch_idx, batch) in batches.iter_mut().enumerate() {
+            let rev = batch.revision;
+            for (ev_idx, (event, prev_commit, prev_rev)) in batch.events.iter_mut().enumerate() {
+                event.kv.mod_revision = rev;
+                if event.kind == EventType::Put && event.kv.create_revision == 0 {
+                    event.kv.create_revision = rev;
+                }
+                if need_prev_kv && *prev_commit != CommitVersion::ZERO {
+                    if let Some((cached_rev, cached_val)) = slice_latest.get(&event.kv.key)
+                        && *cached_rev == *prev_rev
+                    {
+                        record_watch_cache_lookup(true);
+                        event.prev_kv = cached_val.clone();
+                    } else if let Some(kv) = self.value_cache.get(&event.kv.key, *prev_rev) {
+                        record_watch_cache_lookup(true);
+                        event.prev_kv = Some(kv);
+                    } else {
+                        record_watch_cache_lookup(false);
+                        missing_locs.push((batch_idx, ev_idx));
+                        missing_keys.push((event.kv.key.clone(), *prev_commit, rev));
+                    }
+                }
+                let next_val = (event.kind == EventType::Put).then(|| event.kv.clone());
+                slice_latest.insert(event.kv.key.clone(), (rev, next_val));
+            }
+        }
+
+        let compact = if !missing_keys.is_empty() {
+            let (compact, resolved) = self.mvcc.resolve_watch_values(&missing_keys).await?;
+            for ((batch_idx, ev_idx), prev_kv) in missing_locs.into_iter().zip(resolved) {
+                batches[batch_idx].events[ev_idx].0.prev_kv = prev_kv;
+            }
+            compact
+        } else {
+            self.mvcc.cached_compact_revision()
+        };
+
+        for batch in batches.iter() {
+            for (event, _, _) in &batch.events {
+                match event.kind {
+                    EventType::Put => {
+                        self.value_cache.insert(
+                            event.kv.key.clone(),
+                            event.kv.mod_revision,
+                            event.kv.clone(),
+                        );
+                    }
+                    EventType::Delete => self.value_cache.remove(&event.kv.key),
+                }
+            }
+        }
+        Ok(compact)
+    }
+
+    pub(crate) fn update_cache_from_page(&self, page: &ChangePage) {
+        for event in &page.events {
+            match event.kind {
+                EventType::Put => {
+                    self.value_cache.insert(
+                        event.kv.key.clone(),
+                        event.kv.mod_revision,
+                        event.kv.clone(),
+                    );
+                }
+                EventType::Delete => self.value_cache.remove(&event.kv.key),
+            }
+        }
+    }
+
+    pub(crate) fn publish(&self, page: ChangePage) {
         let rev = page.revision;
         let bytes = page
             .events
@@ -385,7 +480,10 @@ impl Watcher {
             });
         }
     }
+}
 
+#[cfg(all(test, feature = "fdb-tests"))]
+impl Watcher {
     pub(crate) async fn wait_head(&self, target: i64) {
         let mut head = self.head_tx.subscribe();
         let mut stop = self.stop.clone();
@@ -404,10 +502,7 @@ impl Watcher {
             }
         }
     }
-}
 
-#[cfg(all(test, feature = "fdb-tests"))]
-impl Watcher {
     pub(crate) fn watcher_counts(&self) -> (usize, usize) {
         (
             self.syncing_watchers.load(Ordering::Relaxed),

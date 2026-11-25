@@ -167,6 +167,7 @@ async fn serve(config: Config, metrics_handle: PrometheusHandle) -> Result<(), S
 
             let (stop, stopped) = tokio::sync::oneshot::channel();
             let server = tonic::transport::Server::builder()
+                .http2_adaptive_window(Some(true))
                 .add_service(KvServer::new(backend.kv_service()))
                 .add_service(LeaseServer::new(backend.lease_service()))
                 .add_service(WatchServer::new(backend.watch_service()))

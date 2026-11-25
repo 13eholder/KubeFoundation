@@ -1,19 +1,19 @@
-use std::collections::HashMap;
 use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
 use futures::{StreamExt, TryStreamExt, stream};
 use tokio::time::Instant as TokioInstant;
 
-use super::commit_status::CommitBatch;
 use super::{Mvcc, read_meta};
 use crate::Error;
-use crate::command::{Event, EventType, KeyFilter, KeyValue, event_bytes};
+use crate::command::{
+    ChangePage, ChangePageLimit, Event, EventType, KeyFilter, KeyValue, event_bytes,
+};
 use crate::fdb::{
     RangeOption, StreamingMode, Tx, TxBudget, WritePolicy, WriteStep, run_at, timeout_opt,
 };
 use crate::layout::{CHANGE_BUCKETS, ChangeRecord, Meta, OP_PUT, ValueHeader, change_bucket};
-use crate::metrics::{TxOp, record_watch_cache_lookup};
+use crate::metrics::TxOp;
 use crate::rev::CommitVersion;
 use crate::util::continue_key;
 
@@ -25,20 +25,6 @@ const MAX_SYNC_TX_DURATION: Duration = Duration::from_millis(2000);
 struct PageReadBudget {
     max_rounds: usize,
     duration: Option<Duration>,
-}
-
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct WatchPageLimit {
-    pub(crate) page_bytes: usize,
-    pub(crate) bucket_page: usize,
-}
-
-#[derive(Debug)]
-pub(crate) struct WatchPage {
-    pub(crate) events: Vec<Event>,
-    pub(crate) revision: i64,
-    pub(crate) compact_revision: i64,
-    pub(crate) has_prev_kv: bool,
 }
 
 impl Mvcc {
@@ -108,7 +94,7 @@ impl Mvcc {
         }
         self.cluster
             .db
-            .read(TxOp::WatchPage, TxBudget::Unbounded, |tx| async move {
+            .read(TxOp::WatchHydrate, TxBudget::Unbounded, |tx| async move {
                 self.read_missing_watch_values(&tx, missing).await
             })
             .await
@@ -151,11 +137,11 @@ impl Mvcc {
         target: i64,
         filter: Option<&KeyFilter>,
         need_prev_kv: bool,
-        limit: WatchPageLimit,
-    ) -> Result<WatchPage, Error> {
+        limit: ChangePageLimit,
+    ) -> Result<ChangePage, Error> {
         self.cluster
             .db
-            .read(TxOp::WatchPage, TxBudget::Unbounded, |tx| async move {
+            .read(TxOp::WatchRecover, TxBudget::Unbounded, |tx| async move {
                 self.read_watch_page_budgeted(
                     &tx,
                     start,
@@ -179,11 +165,11 @@ impl Mvcc {
         target: i64,
         filter: &KeyFilter,
         need_prev_kv: bool,
-        limit: WatchPageLimit,
-    ) -> Result<WatchPage, Error> {
+        limit: ChangePageLimit,
+    ) -> Result<ChangePage, Error> {
         self.cluster
             .db
-            .read(TxOp::WatchPage, TxBudget::Unbounded, |tx| async move {
+            .read(TxOp::WatchSync, TxBudget::Unbounded, |tx| async move {
                 self.read_watch_page_budgeted(
                     &tx,
                     start,
@@ -209,12 +195,12 @@ impl Mvcc {
         target: i64,
         filter: Option<&KeyFilter>,
         need_prev_kv: bool,
-        limit: WatchPageLimit,
+        limit: ChangePageLimit,
         scan_budget: PageReadBudget,
-    ) -> Result<WatchPage, Error> {
+    ) -> Result<ChangePage, Error> {
         let cached_compact = self.cached_compact_revision();
         if start < cached_compact {
-            return Ok(WatchPage {
+            return Ok(ChangePage {
                 events: Vec::new(),
                 revision: cached_compact - 1,
                 compact_revision: cached_compact,
@@ -235,7 +221,7 @@ impl Mvcc {
         let (rv, compact) = init_res?;
         self.advance_compact_revision(compact);
         if start < compact {
-            return Ok(WatchPage {
+            return Ok(ChangePage {
                 events: Vec::new(),
                 revision: compact - 1,
                 compact_revision: compact,
@@ -245,7 +231,7 @@ impl Mvcc {
 
         let current = self.cluster.codec.max_revision(rv);
         let target = target.min(current);
-        let mut page = WatchPage {
+        let mut page = ChangePage {
             events: Vec::new(),
             revision: target,
             compact_revision: compact,
@@ -492,13 +478,7 @@ impl Mvcc {
         let revision = self.cluster.codec.to_revision(commit);
         let current = async {
             if change.op == OP_PUT {
-                if let Some(kv) = self.value_cache.get(&change.key, commit) {
-                    record_watch_cache_lookup(true);
-                    Ok(kv)
-                } else {
-                    record_watch_cache_lookup(false);
-                    self.read_watch_value(tx, &change.key, commit).await
-                }
+                self.read_watch_value(tx, &change.key, commit).await
             } else {
                 Ok(KeyValue {
                     key: change.key.clone(),
@@ -513,11 +493,7 @@ impl Mvcc {
         let previous = async {
             if !need_prev_kv || change.prev_commit == CommitVersion::ZERO || change.prev_tombstone {
                 Ok(None)
-            } else if let Some(kv) = self.value_cache.get(&change.key, change.prev_commit) {
-                record_watch_cache_lookup(true);
-                Ok(Some(kv))
             } else {
-                record_watch_cache_lookup(false);
                 self.read_watch_value(tx, &change.key, change.prev_commit)
                     .await
                     .map(Some)
@@ -616,80 +592,13 @@ impl Mvcc {
     }
 }
 
+#[cfg(all(test, feature = "fdb-tests"))]
 impl Mvcc {
-    pub(crate) async fn hydrate_commit_batches(
+    pub(crate) async fn read_missing_watch_values_for_test(
         &self,
-        batches: &mut [CommitBatch],
-        need_prev_kv: bool,
-    ) -> Result<i64, Error> {
-        let mut slice_latest: HashMap<Bytes, (CommitVersion, Option<KeyValue>)> = HashMap::new();
-        let mut missing_locs: Vec<(usize, usize)> = Vec::new();
-        let mut missing_keys: Vec<(Bytes, CommitVersion, i64)> = Vec::new();
-
-        for (batch_idx, batch) in batches.iter_mut().enumerate() {
-            let rev = batch.revision;
-            for (ev_idx, (event, prev_commit)) in batch.events.iter_mut().enumerate() {
-                event.kv.mod_revision = rev;
-                if event.kind == EventType::Put && event.kv.create_revision == 0 {
-                    event.kv.create_revision = rev;
-                }
-                if need_prev_kv && *prev_commit != CommitVersion::ZERO {
-                    if let Some((cached_commit, cached_val)) = slice_latest.get(&event.kv.key)
-                        && *cached_commit == *prev_commit
-                    {
-                        record_watch_cache_lookup(true);
-                        event.prev_kv = cached_val.clone();
-                    } else if let Some(kv) = self.value_cache.get(&event.kv.key, *prev_commit) {
-                        record_watch_cache_lookup(true);
-                        event.prev_kv = Some(kv);
-                    } else {
-                        record_watch_cache_lookup(false);
-                        missing_locs.push((batch_idx, ev_idx));
-                        missing_keys.push((event.kv.key.clone(), *prev_commit, rev));
-                    }
-                }
-                let next_val = (event.kind == EventType::Put).then(|| event.kv.clone());
-                slice_latest.insert(event.kv.key.clone(), (batch.commit, next_val));
-            }
-        }
-
-        let compact = if !missing_keys.is_empty() {
-            let (compact, resolved) = self.resolve_watch_values(&missing_keys).await?;
-            for ((batch_idx, ev_idx), prev_kv) in missing_locs.into_iter().zip(resolved) {
-                batches[batch_idx].events[ev_idx].0.prev_kv = prev_kv;
-            }
-            compact
-        } else {
-            self.cached_compact_revision()
-        };
-
-        for batch in batches.iter() {
-            for (event, _) in &batch.events {
-                match event.kind {
-                    EventType::Put => {
-                        self.value_cache.insert(
-                            event.kv.key.clone(),
-                            batch.commit,
-                            event.kv.clone(),
-                        );
-                    }
-                    EventType::Delete => self.value_cache.remove(&event.kv.key),
-                }
-            }
-        }
-        Ok(compact)
-    }
-
-    pub(crate) fn update_cache_from_page(&self, page: &WatchPage) {
-        for event in &page.events {
-            match event.kind {
-                EventType::Put => {
-                    let commit = self.cluster.codec.versionstamp(event.kv.mod_revision);
-                    self.value_cache
-                        .insert(event.kv.key.clone(), commit, event.kv.clone());
-                }
-                EventType::Delete => self.value_cache.remove(&event.kv.key),
-            }
-        }
+        tx: &Tx,
+        missing: &[(Bytes, CommitVersion, i64)],
+    ) -> Result<(i64, Vec<Option<KeyValue>>), Error> {
+        self.read_missing_watch_values(tx, missing).await
     }
 }
