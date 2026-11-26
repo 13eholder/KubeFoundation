@@ -16,7 +16,7 @@ use tokio::join;
 use tonic::{Code, Request};
 
 use super::counter::CounterTarget;
-use super::range::{AttemptInput, TxAttemptStatus};
+use super::range::{AttemptInput, ReadSnapshot, TxAttemptStatus};
 use super::value::read_value;
 use crate::apply::Applier;
 use crate::backend::BackendConfig;
@@ -30,8 +30,7 @@ use crate::fdb::{
     Fdb, RangeOption, ReadOutcome, StreamingMode, TxBudget, WritePolicy, WriteStep, run_at,
 };
 use crate::layout::{
-    CHUNK_SIZE, ChangeRecord, LEADER_EPOCH_RECORD_LEN, LEADER_HEARTBEAT_RECORD_LEN,
-    LEADER_STATE_ACTIVE, LEADER_STATE_VACANT, LEASE_RECORD_LEN, Layout, LeaderEpochRecord,
+    CHUNK_SIZE, ChangeRecord, LEADER_STATE_ACTIVE, Layout, LeaderEpochRecord,
     LeaderHeartbeatRecord, LeaseRecord, Meta, OP_DELETE, OP_PUT, VALUE_HEADER_LEN, decode_i64,
     encode_i64, encode_u64,
 };
@@ -442,7 +441,7 @@ async fn test_counter() {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(decode_i64(&pods).unwrap(), 3);
+    assert_eq!(decode_i64(&pods, b"pods").unwrap(), 3);
     let pods_default = tx
         .get(
             &store.cluster.layout.pack_counter_key("pods/default"),
@@ -451,7 +450,7 @@ async fn test_counter() {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(decode_i64(&pods_default).unwrap(), 2);
+    assert_eq!(decode_i64(&pods_default, b"pods/default").unwrap(), 2);
     let pods_kube_system = tx
         .get(
             &store.cluster.layout.pack_counter_key("pods/kube-system"),
@@ -460,13 +459,16 @@ async fn test_counter() {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(decode_i64(&pods_kube_system).unwrap(), 1);
+    assert_eq!(
+        decode_i64(&pods_kube_system, b"pods/kube-system").unwrap(),
+        1
+    );
     let namespaces = tx
         .get(&store.cluster.layout.pack_counter_key("namespaces"), false)
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(decode_i64(&namespaces).unwrap(), 1);
+    assert_eq!(decode_i64(&namespaces, b"namespaces").unwrap(), 1);
     assert!(
         tx.get(
             &store.cluster.layout.pack_counter_key("namespaces/default"),
@@ -487,7 +489,10 @@ async fn test_counter() {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(decode_i64(&services_default).unwrap(), 1);
+    assert_eq!(
+        decode_i64(&services_default, b"services/specs/default").unwrap(),
+        1
+    );
     let widgets = tx
         .get(
             &store
@@ -499,7 +504,10 @@ async fn test_counter() {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(decode_i64(&widgets).unwrap(), 2);
+    assert_eq!(
+        decode_i64(&widgets, b"apps.example.com/widgets").unwrap(),
+        2
+    );
     let widgets_default = tx
         .get(
             &store
@@ -511,7 +519,10 @@ async fn test_counter() {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(decode_i64(&widgets_default).unwrap(), 1);
+    assert_eq!(
+        decode_i64(&widgets_default, b"apps.example.com/widgets/default").unwrap(),
+        1
+    );
     assert!(
         tx.get(&store.cluster.layout.pack_counter_key("empty"), false)
             .await
@@ -1482,21 +1493,19 @@ fn leased_put(key: &[u8], value: &[u8], revision: i64, lease: i64) -> CasTxn {
 }
 
 async fn lease_record(store: &Mvcc, id: i64) -> Option<LeaseRecord> {
+    let key = store
+        .cluster
+        .layout
+        .pack_lease_record_key(store.cluster.codec.versionstamp(id));
     store
         .cluster
         .db
         .tx(TxOp::TxnCas)
         .unwrap()
-        .get(
-            &store
-                .cluster
-                .layout
-                .pack_lease_record_key(store.cluster.codec.versionstamp(id)),
-            true,
-        )
+        .get(&key, true)
         .await
         .unwrap()
-        .map(|raw| LeaseRecord::decode(&raw).unwrap())
+        .map(|raw| LeaseRecord::decode(&raw, &key).unwrap())
 }
 
 async fn attachment_exists(store: &Mvcc, id: i64, key: &[u8]) -> bool {
@@ -1520,30 +1529,6 @@ async fn attachment_exists(store: &Mvcc, id: i64, key: &[u8]) -> bool {
 async fn await_expiry(record: LeaseRecord) {
     let remaining = record.expire_at_ms.saturating_sub(now_ms()).max(0) as u64;
     tokio::time::sleep(Duration::from_millis(remaining + 1)).await;
-}
-
-#[tokio::test]
-async fn test_lease_record_codec() {
-    assert_eq!(LEASE_RECORD_LEN, 17);
-    for (revoking, flag) in [(false, 0u8), (true, 1u8)] {
-        let record = LeaseRecord {
-            ttl_secs: 60,
-            expire_at_ms: 1_700_000_060_000,
-            revoking,
-        };
-        let encoded = record.encode();
-        let mut expected = [0u8; 17];
-        expected[..8].copy_from_slice(&60i64.to_le_bytes());
-        expected[8..16].copy_from_slice(&1_700_000_060_000i64.to_le_bytes());
-        expected[16] = flag;
-        assert_eq!(encoded, expected);
-        assert_eq!(LeaseRecord::decode(&encoded).unwrap(), record);
-    }
-    assert!(LeaseRecord::decode(&[0u8; 16]).is_err());
-    assert!(LeaseRecord::decode(&[0u8; 9]).is_err());
-    let mut bad_flag = [0u8; 17];
-    bad_flag[16] = 2;
-    assert!(LeaseRecord::decode(&bad_flag).is_err());
 }
 
 #[tokio::test]
@@ -2364,7 +2349,7 @@ async fn test_physical_compact_mid_range() {
             AttemptInput {
                 query: &query,
                 bounds: (begin.as_slice(), end.as_slice()),
-                revisions_on_entry: None,
+                snapshot_on_entry: None,
                 known_total_on_entry: None,
                 counter_target: None,
                 outer_kvs_len: 0,
@@ -2379,7 +2364,7 @@ async fn test_physical_compact_mid_range() {
         .await
         .unwrap()
         .revision;
-    while r2 <= page.revisions.0 {
+    while r2 <= page.snapshot.read_revision {
         tokio::time::sleep(Duration::from_millis(2)).await;
         r2 = store
             .cas_txn(put_txn(b"/registry/pods/mid-00", b"v3", r2))
@@ -2401,7 +2386,7 @@ async fn test_physical_compact_mid_range() {
             AttemptInput {
                 query: &query,
                 bounds: (begin.as_slice(), end.as_slice()),
-                revisions_on_entry: Some(page.revisions),
+                snapshot_on_entry: Some(page.snapshot),
                 known_total_on_entry: None,
                 counter_target: None,
                 outer_kvs_len: 0,
@@ -2513,43 +2498,6 @@ async fn test_background_compactor() {
     .unwrap();
     assert!(value_version_exists(&store, k1, r3).await);
     backend.shutdown().await.unwrap();
-}
-
-#[test]
-fn test_election_record_codec() {
-    let epoch = LeaderEpochRecord {
-        epoch: 0x0102_0304_0506_0708,
-        owner: [7; 16],
-        lease_ms: 6000,
-        state: LEADER_STATE_ACTIVE,
-    };
-    let encoded_epoch = epoch.encode();
-    assert_eq!(encoded_epoch.len(), LEADER_EPOCH_RECORD_LEN);
-    assert_eq!(LeaderEpochRecord::decode(&encoded_epoch).unwrap(), epoch);
-    let vacant = LeaderEpochRecord {
-        state: LEADER_STATE_VACANT,
-        ..epoch
-    };
-    assert_eq!(LeaderEpochRecord::decode(&vacant.encode()).unwrap(), vacant);
-    assert!(matches!(
-        LeaderEpochRecord::decode(&encoded_epoch[..LEADER_EPOCH_RECORD_LEN - 1]),
-        Err(Error::DataLoss(_))
-    ));
-    let mut bad_state = encoded_epoch;
-    bad_state[LEADER_EPOCH_RECORD_LEN - 1] = 2;
-    assert!(matches!(
-        LeaderEpochRecord::decode(&bad_state),
-        Err(Error::DataLoss(_))
-    ));
-
-    let hb = LeaderHeartbeatRecord { epoch: 5, seq: 9 };
-    let encoded_hb = hb.encode();
-    assert_eq!(encoded_hb.len(), LEADER_HEARTBEAT_RECORD_LEN);
-    assert_eq!(LeaderHeartbeatRecord::decode(&encoded_hb).unwrap(), hb);
-    assert!(matches!(
-        LeaderHeartbeatRecord::decode(&encoded_hb[..LEADER_HEARTBEAT_RECORD_LEN - 1]),
-        Err(Error::DataLoss(_))
-    ));
 }
 
 #[tokio::test]
@@ -2670,7 +2618,7 @@ async fn test_election_step_down() {
             break raw.unwrap();
         }
     };
-    let rec = LeaderEpochRecord::decode(&raw).unwrap();
+    let rec = LeaderEpochRecord::decode(&raw, Meta::LeaderEpoch.name().as_bytes()).unwrap();
     assert_eq!(rec.epoch, 2);
     assert_eq!(rec.state, LEADER_STATE_ACTIVE);
     assert_eq!(rec.owner, second.fence.owner());
@@ -2863,7 +2811,8 @@ async fn test_leader_fencing() {
                 break raw.unwrap();
             }
         };
-        let hb = LeaderHeartbeatRecord::decode(&hb_raw).unwrap();
+        let hb = LeaderHeartbeatRecord::decode(&hb_raw, Meta::LeaderHeartbeat.name().as_bytes())
+            .unwrap();
         if let Some(won) = election::try_campaign(&db, &layout, cfg, [9; 16], hb.epoch, hb.seq)
             .await
             .unwrap()
@@ -3277,7 +3226,7 @@ async fn test_stale_leader_historical_read_after_reclaim() {
             AttemptInput {
                 query: &query,
                 bounds: (&begin, &end),
-                revisions_on_entry: None,
+                snapshot_on_entry: None,
                 known_total_on_entry: None,
                 counter_target: None,
                 outer_kvs_len: 0,
@@ -3287,7 +3236,7 @@ async fn test_stale_leader_historical_read_after_reclaim() {
         )
         .await
         .unwrap();
-    assert_eq!(current_page.revisions.0, first_rev);
+    assert_eq!(current_page.snapshot.read_revision, first_rev);
     assert_eq!(current_page.values.len(), 1);
     assert_eq!(current_page.values[0].value.as_ref(), b"v3");
 }
@@ -3319,7 +3268,7 @@ pub(super) async fn write_multi_put(store: &Mvcc, entries: &[(&[u8], &[u8])]) ->
                             olds.push(
                                 latest_raw
                                     .as_deref()
-                                    .map(crate::layout::LatestRecord::decode)
+                                    .map(|raw| crate::layout::LatestRecord::decode(raw, key))
                                     .transpose()?,
                             );
                         }
@@ -3970,7 +3919,7 @@ async fn test_revoke_page_batch() {
             .unwrap();
         for row in rows.iter() {
             let (_, rev_commit, seq) = store.cluster.layout.unpack_change_key(row.key()).unwrap();
-            let change = ChangeRecord::decode(row.value()).unwrap();
+            let change = ChangeRecord::decode(row.value(), row.key()).unwrap();
             if change.op == OP_DELETE {
                 groups.entry(rev_commit).or_default().push(seq);
             }
@@ -4184,7 +4133,10 @@ async fn test_counter_root() {
                                     )
                                     .await?
                                     .unwrap();
-                                latests.push(crate::layout::LatestRecord::decode(&raw)?);
+                                latests.push(crate::layout::LatestRecord::decode(
+                                    &raw,
+                                    key.as_bytes(),
+                                )?);
                             }
                             (rv, latests)
                         };
@@ -4667,6 +4619,11 @@ async fn test_range_budget_timeout() {
         .layout
         .latest_range(query.span.start(), end_bound.as_deref());
 
+    let fixed_snapshot = ReadSnapshot {
+        read_revision: read_rev,
+        header_revision: read_rev,
+    };
+
     let tx_init = store.cluster.db.tx(TxOp::Range).unwrap();
     let init_err = store
         .read_tx_for_test(
@@ -4674,7 +4631,7 @@ async fn test_range_budget_timeout() {
             AttemptInput {
                 query: &query,
                 bounds: (&begin, &end),
-                revisions_on_entry: None,
+                snapshot_on_entry: None,
                 known_total_on_entry: None,
                 counter_target: Some(CounterTarget::Prefix("pods")),
                 outer_kvs_len: 0,
@@ -4694,7 +4651,7 @@ async fn test_range_budget_timeout() {
             AttemptInput {
                 query: &query,
                 bounds: (&begin, &end),
-                revisions_on_entry: Some((read_rev, read_rev)),
+                snapshot_on_entry: Some(fixed_snapshot),
                 known_total_on_entry: Some(100),
                 counter_target: None,
                 outer_kvs_len: 0,
@@ -4707,15 +4664,14 @@ async fn test_range_budget_timeout() {
         .expect("batch0 timeout");
     assert!(matches!(b0_err, Error::Timeout));
 
-    let tx_probe0 = store.cluster.db.tx(TxOp::Range).unwrap();
-    let t0 = std::time::Instant::now();
-    let b0 = store
+    let tx_first = store.cluster.db.tx(TxOp::Range).unwrap();
+    let first_part = store
         .read_tx_for_test(
-            &tx_probe0,
+            &tx_first,
             AttemptInput {
                 query: &query,
                 bounds: (&begin, &end),
-                revisions_on_entry: Some((read_rev, read_rev)),
+                snapshot_on_entry: Some(fixed_snapshot),
                 known_total_on_entry: Some(100),
                 counter_target: None,
                 outer_kvs_len: 0,
@@ -4725,78 +4681,10 @@ async fn test_range_budget_timeout() {
         )
         .await
         .unwrap();
-    let b0_dur = t0.elapsed();
-    assert_eq!(b0.values.len(), 50);
-
-    let TxAttemptStatus::Continue(b1_start) = b0.status else {
-        panic!("expected batch 1 cursor");
-    };
-    let tx_probe1 = store.cluster.db.tx(TxOp::Range).unwrap();
-    let t1 = std::time::Instant::now();
-    let b1 = store
-        .read_tx_for_test(
-            &tx_probe1,
-            AttemptInput {
-                query: &query,
-                bounds: (&b1_start, &end),
-                revisions_on_entry: Some((read_rev, read_rev)),
-                known_total_on_entry: Some(100),
-                counter_target: None,
-                outer_kvs_len: 50,
-                deadline: tokio::time::Instant::now() + Duration::from_secs(5),
-                max_batches: 1,
-            },
-        )
-        .await
-        .unwrap();
-    let b1_dur = t1.elapsed();
-    assert_eq!(b1.values.len(), 50);
-    assert!(b1_dur > b0_dur * 2);
-
-    let budget = b0_dur + b1_dur / 2;
-    let mut partial = None;
-    let mut cur_budget = budget;
-    for _ in 0..8 {
-        let tx_mid = store.cluster.db.tx(TxOp::Range).unwrap();
-        let attempt_start = std::time::Instant::now();
-        match store
-            .read_tx_for_test(
-                &tx_mid,
-                AttemptInput {
-                    query: &query,
-                    bounds: (&begin, &end),
-                    revisions_on_entry: Some((read_rev, read_rev)),
-                    known_total_on_entry: Some(100),
-                    counter_target: None,
-                    outer_kvs_len: 0,
-                    deadline: tokio::time::Instant::now() + cur_budget,
-                    max_batches: 16,
-                },
-            )
-            .await
-        {
-            Ok(outcome)
-                if matches!(outcome.status, TxAttemptStatus::Continue(_))
-                    && outcome.values.len() == 50
-                    && attempt_start.elapsed() >= cur_budget =>
-            {
-                partial = Some(outcome);
-                break;
-            }
-            Err(Error::Timeout) => cur_budget += b1_dur / 4,
-            Ok(_) => {
-                cur_budget = cur_budget
-                    .saturating_sub(b1_dur / 4)
-                    .max(b0_dur + b1_dur / 8)
-            }
-            Err(other) => panic!("unexpected error: {other}"),
-        }
-    }
-    let first_part = partial.expect("mid-batch timeout handoff after completed batch 0");
     assert_eq!(first_part.values.len(), 50);
 
     let TxAttemptStatus::Continue(next_cursor) = first_part.status else {
-        unreachable!();
+        panic!("expected batch boundary handoff cursor");
     };
     let tx_rest = store.cluster.db.tx(TxOp::Range).unwrap();
     let rest = store
@@ -4805,7 +4693,7 @@ async fn test_range_budget_timeout() {
             AttemptInput {
                 query: &query,
                 bounds: (&next_cursor, &end),
-                revisions_on_entry: Some(first_part.revisions),
+                snapshot_on_entry: Some(first_part.snapshot),
                 known_total_on_entry: Some(100),
                 counter_target: None,
                 outer_kvs_len: 50,

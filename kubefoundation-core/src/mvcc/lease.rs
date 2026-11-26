@@ -224,7 +224,7 @@ impl Mvcc {
                 return Ok(WriteStep::Done(RevokeStep::Done));
             };
 
-            let mut record = LeaseRecord::decode(&raw_record)?;
+            let mut record = LeaseRecord::decode(&raw_record, &record_key)?;
             if !record.revoking {
                 if expiry_ms != record.expire_at_ms {
                     return Err(Error::data_loss("lease expiry index mismatch", &expiry_key));
@@ -262,7 +262,10 @@ impl Mvcc {
                     let raw = tx
                         .get(&self.cluster.layout.pack_latest_key(&key), false)
                         .await?;
-                    let latest = raw.as_deref().map(LatestRecord::decode).transpose()?;
+                    let latest = raw
+                        .as_deref()
+                        .map(|raw| LatestRecord::decode(raw, &key))
+                        .transpose()?;
                     Ok::<_, Error>((key, latest))
                 })
                 .buffered(super::BG_SCAN_CONCURRENCY)

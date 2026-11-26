@@ -56,12 +56,12 @@ impl LatestRecord {
         buf
     }
 
-    pub(crate) fn decode(bytes: &[u8]) -> Result<Self, Error> {
+    pub(crate) fn decode(bytes: &[u8], key: &[u8]) -> Result<Self, Error> {
         let (record, used): (Self, usize) =
             bincode::serde::decode_from_slice(bytes, VALUE_CODEC)
-                .map_err(|_| Error::data_loss("bad latest record", &[]))?;
+                .map_err(|_| Error::data_loss("bad latest record", key))?;
         if used != bytes.len() {
-            return Err(Error::data_loss("bad latest record length", &[]));
+            return Err(Error::data_loss("bad latest record length", key));
         }
         Ok(record)
     }

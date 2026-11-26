@@ -30,6 +30,26 @@ struct PageReadBudget {
     duration: Option<Duration>,
 }
 
+struct RevisionGroup {
+    revision: i64,
+    changes: Vec<(CommitVersion, ChangeRecord)>,
+}
+
+fn timeout_partial(
+    start: i64,
+    last_completed_rev: Option<i64>,
+    pending_rev: i64,
+    events: Vec<Event>,
+) -> Result<(i64, Vec<Event>), Error> {
+    if let Some(rev) = last_completed_rev {
+        return Ok((rev, events));
+    }
+    if pending_rev > start {
+        return Ok((pending_rev - 1, Vec::new()));
+    }
+    Err(Error::Timeout)
+}
+
 impl Mvcc {
     pub(crate) async fn current_revision(&self) -> Result<i64, Error> {
         let mut reader = self
@@ -280,16 +300,48 @@ impl Mvcc {
 
         let current = self.cluster.codec.max_revision(rv);
         let target = target.min(current);
-        let mut page = ChangePage {
-            events: Vec::new(),
-            revision: target,
-            compact_revision: compact,
-            has_prev_kv: need_prev_kv,
-        };
         if start > target {
-            return Ok(page);
+            return Ok(ChangePage {
+                events: Vec::new(),
+                revision: target,
+                compact_revision: compact,
+                has_prev_kv: need_prev_kv,
+            });
         }
 
+        let (covered_rev, groups) = self
+            .scan_complete_change_groups(tx, start, target, filter, limit, scan_budget, deadline)
+            .await?;
+        let (revision, events) = self
+            .hydrate_revision_groups(
+                tx,
+                start,
+                covered_rev,
+                &groups,
+                need_prev_kv,
+                limit.page_bytes,
+                deadline,
+            )
+            .await?;
+        Ok(ChangePage {
+            events,
+            revision,
+            compact_revision: compact,
+            has_prev_kv: need_prev_kv,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn scan_complete_change_groups(
+        &self,
+        tx: &Tx,
+        start: i64,
+        target: i64,
+        filter: Option<&KeySpan>,
+        limit: ChangePageLimit,
+        scan_budget: PageReadBudget,
+        deadline: Option<TokioInstant>,
+    ) -> Result<(i64, Vec<RevisionGroup>), Error> {
         let point = filter.and_then(KeySpan::point_key).map(change_bucket);
         let buckets: Vec<i64> = point
             .map_or(0..CHANGE_BUCKETS as i64, |bucket| bucket..bucket + 1)
@@ -354,99 +406,127 @@ impl Mvcc {
         }
 
         let completed_frontier = bucket_frontiers.iter().copied().min().unwrap_or(target);
-        page.revision = page.revision.min(completed_frontier);
+        let covered_rev = target.min(completed_frontier);
         changes.sort_unstable_by_key(|(commit, seq, _)| (*commit, *seq));
 
-        let matched: Vec<(CommitVersion, ChangeRecord)> = changes
-            .into_iter()
-            .take_while(|(commit, _, _)| self.cluster.codec.to_revision(*commit) <= page.revision)
-            .map(|(commit, _, change)| (commit, change))
-            .collect();
+        let mut groups: Vec<RevisionGroup> = Vec::new();
+        for (commit, _, change) in changes {
+            let revision = self.cluster.codec.to_revision(commit);
+            if revision > covered_rev {
+                break;
+            }
+            if let Some(last) = groups.last_mut()
+                && last.revision == revision
+            {
+                last.changes.push((commit, change));
+            } else {
+                groups.push(RevisionGroup {
+                    revision,
+                    changes: vec![(commit, change)],
+                });
+            }
+        }
+        Ok((covered_rev, groups))
+    }
 
-        let mut idx = 0;
-        let mut bytes = 0;
-        let mut cutoff_rev = None;
-        while idx < matched.len() {
-            let batch_end = if let Some(cutoff) = cutoff_rev {
-                let mut end = idx;
-                while end < matched.len()
-                    && end - idx < WATCH_EVENT_CONCURRENCY
-                    && self.cluster.codec.to_revision(matched[end].0) == cutoff
-                {
-                    end += 1;
+    #[allow(clippy::too_many_arguments)]
+    async fn hydrate_revision_groups(
+        &self,
+        tx: &Tx,
+        start: i64,
+        covered_rev: i64,
+        groups: &[RevisionGroup],
+        need_prev_kv: bool,
+        page_bytes: usize,
+        deadline: Option<TokioInstant>,
+    ) -> Result<(i64, Vec<Event>), Error> {
+        let mut events = Vec::new();
+        let mut bytes = 0usize;
+        let mut last_completed_rev = None;
+        let mut group_idx = 0usize;
+
+        while group_idx < groups.len() {
+            if groups[group_idx].changes.len() > WATCH_EVENT_CONCURRENCY {
+                let group = &groups[group_idx];
+                let mut group_events = Vec::with_capacity(group.changes.len());
+                for chunk in group.changes.chunks(WATCH_EVENT_CONCURRENCY) {
+                    let Some(chunk_res) = timeout_opt(deadline, async {
+                        stream::iter(0..chunk.len())
+                            .map(|i| {
+                                let (commit, change) = &chunk[i];
+                                self.read_watch_event(tx, *commit, change, need_prev_kv)
+                            })
+                            .buffered(WATCH_EVENT_CONCURRENCY)
+                            .try_collect::<Vec<_>>()
+                            .await
+                    })
+                    .await
+                    else {
+                        return timeout_partial(start, last_completed_rev, group.revision, events);
+                    };
+                    group_events.extend(chunk_res?);
                 }
-                if end == idx {
+                for event in group_events {
+                    bytes += event_bytes(&event);
+                    events.push(event);
+                }
+                last_completed_rev = Some(group.revision);
+                group_idx += 1;
+                if bytes >= page_bytes {
+                    return Ok((group.revision, events));
+                }
+                continue;
+            }
+
+            let batch_start = group_idx;
+            let mut flat_refs: Vec<(CommitVersion, &ChangeRecord)> = Vec::new();
+            while group_idx < groups.len() {
+                let len = groups[group_idx].changes.len();
+                if !flat_refs.is_empty() && flat_refs.len() + len > WATCH_EVENT_CONCURRENCY {
                     break;
                 }
-                end
-            } else {
-                (idx + WATCH_EVENT_CONCURRENCY).min(matched.len())
-            };
-            let batch_res = timeout_opt(deadline, async {
-                stream::iter(idx..batch_end)
+                for (commit, change) in &groups[group_idx].changes {
+                    flat_refs.push((*commit, change));
+                }
+                group_idx += 1;
+            }
+
+            let Some(batch_res) = timeout_opt(deadline, async {
+                stream::iter(0..flat_refs.len())
                     .map(|i| {
-                        let (commit, change) = &matched[i];
-                        self.read_watch_event(tx, *commit, change, need_prev_kv)
+                        let (commit, change) = flat_refs[i];
+                        self.read_watch_event(tx, commit, change, need_prev_kv)
                     })
                     .buffered(WATCH_EVENT_CONCURRENCY)
                     .try_collect::<Vec<_>>()
                     .await
             })
-            .await;
-            let Some(batch_res) = batch_res else {
-                if let Some(last_rev) = page.events.last().map(|ev| ev.kv.mod_revision) {
-                    let remaining_same_rev = idx < matched.len()
-                        && self.cluster.codec.to_revision(matched[idx].0) == last_rev;
-                    let trimmed_rev = if remaining_same_rev {
-                        while page
-                            .events
-                            .last()
-                            .is_some_and(|ev| ev.kv.mod_revision == last_rev)
-                        {
-                            page.events.pop();
-                        }
-                        last_rev - 1
-                    } else {
-                        last_rev
-                    };
-                    if trimmed_rev < start {
-                        return Err(Error::Timeout);
-                    }
-                    page.revision = trimmed_rev;
-                    return Ok(page);
-                }
-                let first_matched_rev = self.cluster.codec.to_revision(matched[0].0);
-                if first_matched_rev > start {
-                    page.revision = first_matched_rev - 1;
-                    return Ok(page);
-                }
-                return Err(Error::Timeout);
+            .await
+            else {
+                return timeout_partial(
+                    start,
+                    last_completed_rev,
+                    groups[batch_start].revision,
+                    events,
+                );
             };
-            let batch = batch_res?;
-            idx = batch_end;
-            let mut stop = false;
-            for event in batch {
-                let revision = event.kv.mod_revision;
-                if let Some(cutoff) = cutoff_rev
-                    && revision > cutoff
-                {
-                    stop = true;
-                    break;
+            let mut hydrated = batch_res?.into_iter();
+            for group in &groups[batch_start..group_idx] {
+                for _ in 0..group.changes.len() {
+                    let event = hydrated
+                        .next()
+                        .expect("hydrated count matches change count");
+                    bytes += event_bytes(&event);
+                    events.push(event);
                 }
-                bytes += event_bytes(&event);
-                page.events.push(event);
-                if cutoff_rev.is_none() && bytes >= limit.page_bytes {
-                    cutoff_rev = Some(revision);
+                last_completed_rev = Some(group.revision);
+                if bytes >= page_bytes {
+                    return Ok((group.revision, events));
                 }
             }
-            if stop {
-                break;
-            }
         }
-        if let Some(cutoff) = cutoff_rev {
-            page.revision = cutoff;
-        }
-        Ok(page)
+
+        Ok((covered_rev, events))
     }
 
     async fn read_bucket_page(
@@ -476,7 +556,7 @@ impl Mvcc {
         let mut rows = Vec::with_capacity(batch.len());
         for row in batch.iter() {
             let (_, commit, seq) = self.cluster.layout.unpack_change_key(row.key())?;
-            let change = ChangeRecord::decode(row.value())?;
+            let change = ChangeRecord::decode(row.value(), row.key())?;
             rows.push((commit, seq, change));
         }
         if !batch.more() {
@@ -507,7 +587,7 @@ impl Mvcc {
                 .await?;
             for row in batch.iter() {
                 let (_, commit, seq) = self.cluster.layout.unpack_change_key(row.key())?;
-                let change = ChangeRecord::decode(row.value())?;
+                let change = ChangeRecord::decode(row.value(), row.key())?;
                 rows.push((commit, seq, change));
             }
             if batch.more() {

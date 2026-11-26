@@ -3,6 +3,7 @@ mod compact;
 mod counter;
 mod kv;
 mod lease;
+mod page_cache;
 mod range;
 mod status;
 mod value;
@@ -12,7 +13,7 @@ use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 
 pub(crate) use lease::{ExpiredLease, ExpiredLeases, RevokeStep};
-use range::PageCountCache;
+use page_cache::PageCountCache;
 pub(crate) use status::StorageStatus;
 
 use crate::Error;
@@ -37,7 +38,7 @@ pub(crate) struct Mvcc {
 
 impl Mvcc {
     pub(crate) async fn read_head(cluster: &ClusterDb) -> Result<(i64, i64), Error> {
-        let mut reader = cluster.db.read_tx(TxOp::Compact, TxBudget::SinglePoint)?;
+        let mut reader = cluster.db.read_tx(TxOp::WatchHead, TxBudget::SinglePoint)?;
         loop {
             let res = run_at(reader.deadline(), async {
                 let tx = reader.tx();
@@ -101,11 +102,12 @@ impl Mvcc {
 }
 
 async fn read_meta(tx: &Tx, layout: &Layout, name: Meta, snapshot: bool) -> Result<i64, Error> {
+    let key = name.name().as_bytes();
     let raw = tx
         .get(&layout.pack_meta_key(name), snapshot)
         .await?
-        .ok_or_else(|| Error::data_loss(&format!("missing {}", name.name()), b""))?;
-    decode_i64(&raw)
+        .ok_or_else(|| Error::data_loss(&format!("missing {}", name.name()), key))?;
+    decode_i64(&raw, key)
 }
 
 #[cfg(test)]

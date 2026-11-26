@@ -16,7 +16,8 @@ pub(crate) use storage::{
     record_storage_status,
 };
 pub(crate) use tx::{
-    RetryReason, TxOp, TxOutcome, record_main_thread_busyness, record_tx_finish, record_tx_retry,
+    RetryReason, TxCounters, TxOp, TxOutcome, record_main_thread_busyness, record_tx_finish,
+    record_tx_retry,
 };
 pub(crate) use watch::{
     WatchSnapshot, record_watch_barrier, record_watch_cache_lookup, record_watch_commit_to_publish,

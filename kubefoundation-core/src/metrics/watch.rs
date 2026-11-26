@@ -65,7 +65,7 @@ pub(super) fn register_descriptions() {
         Unit::Count,
         "Total watch publisher recovery barriers by reason"
     );
-    for reason in ["need_barrier", "stall", "buffer_offload"] {
+    for reason in ["unknown_commit", "stall", "buffer_offload"] {
         counter!(WATCH_BARRIER_TOTAL, "reason" => reason).increment(0);
     }
     describe_gauge!(

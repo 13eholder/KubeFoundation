@@ -26,7 +26,7 @@ pub(crate) enum DirtyReason {
 impl DirtyReason {
     pub(crate) fn as_str(self) -> &'static str {
         match self {
-            Self::UnknownCommit => "need_barrier",
+            Self::UnknownCommit => "unknown_commit",
             Self::Stall => "stall",
             Self::BufferOffload => "buffer_offload",
         }

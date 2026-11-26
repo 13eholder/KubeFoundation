@@ -4,12 +4,12 @@ use tokio::sync::watch;
 use tokio::time::Instant;
 
 use super::renew::classify_renew;
-use super::{Leadership, remaining_lease_or_lost, renew_once};
+use super::{LeaderFence, Leadership, remaining_lease_or_lost, renew_once};
 use crate::Error;
 use crate::config::ElectionConfig;
 use crate::fdb::Fdb;
 use crate::layout::Layout;
-use crate::util::wait_flag;
+use crate::util::wait_stop;
 
 pub(crate) async fn run(
     db: Fdb,
@@ -38,8 +38,8 @@ pub(crate) async fn run(
         if Instant::now() < deadline {
             tokio::select! {
                 biased;
-                _ = wait_flag(&mut stop) => return Ok(()),
-                _ = wait_flag(&mut lost_rx) => return Err(Error::LeadershipLost),
+                _ = wait_stop(&mut stop) => return Ok(()),
+                _ = LeaderFence::wait_lost(&mut lost_rx) => return Err(Error::LeadershipLost),
                 _ = tokio::time::sleep_until(deadline) => {}
             }
         }
@@ -49,8 +49,8 @@ pub(crate) async fn run(
         let attempt_started = Instant::now();
         let renew_res = tokio::select! {
             biased;
-            _ = wait_flag(&mut stop) => return Ok(()),
-            _ = wait_flag(&mut lost_rx) => return Err(Error::LeadershipLost),
+            _ = wait_stop(&mut stop) => return Ok(()),
+            _ = LeaderFence::wait_lost(&mut lost_rx) => return Err(Error::LeadershipLost),
             res = renew_once(&db, &layout, &leadership, lease_deadline) => res,
         };
 

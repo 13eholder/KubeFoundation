@@ -9,8 +9,6 @@ pub enum Error {
     Compacted,
     #[error("etcdserver: mvcc: required revision is a future revision")]
     FutureRevision,
-    #[error("etcdserver: request is too large")]
-    RequestTooLarge,
     #[error("etcdserver: request timed out")]
     Timeout,
     #[error("etcdserver: leader changed")]

@@ -8,10 +8,10 @@ mod value;
 pub(crate) use change::{CHANGE_BUCKETS, ChangeRecord, OP_DELETE, OP_PUT, change_bucket};
 use foundationdb::tuple::Subspace;
 pub(crate) use latest::LatestRecord;
-#[cfg(all(test, feature = "fdb-tests"))]
+#[cfg(test)]
 pub(crate) use lease::LEASE_RECORD_LEN;
 pub(crate) use lease::{LEASE_REVOKING_EXPIRY_MS, LeaseRecord};
-#[cfg(all(test, feature = "fdb-tests"))]
+#[cfg(test)]
 pub(crate) use meta::{LEADER_EPOCH_RECORD_LEN, LEADER_HEARTBEAT_RECORD_LEN};
 pub(crate) use meta::{
     LEADER_STATE_ACTIVE, LEADER_STATE_VACANT, LeaderEpochRecord, LeaderHeartbeatRecord, Meta,
@@ -43,10 +43,10 @@ pub(crate) fn encode_i64(value: i64) -> [u8; 8] {
     value.to_le_bytes()
 }
 
-pub(crate) fn decode_i64(bytes: &[u8]) -> Result<i64, Error> {
+pub(crate) fn decode_i64(bytes: &[u8], key: &[u8]) -> Result<i64, Error> {
     let raw: [u8; 8] = bytes
         .try_into()
-        .map_err(|_| Error::data_loss("bad i64", b""))?;
+        .map_err(|_| Error::data_loss("bad i64", key))?;
     Ok(i64::from_le_bytes(raw))
 }
 
@@ -54,10 +54,10 @@ pub(crate) fn encode_u64(value: u64) -> [u8; 8] {
     value.to_le_bytes()
 }
 
-pub(crate) fn decode_u64(bytes: &[u8]) -> Result<u64, Error> {
+pub(crate) fn decode_u64(bytes: &[u8], key: &[u8]) -> Result<u64, Error> {
     let raw: [u8; 8] = bytes
         .try_into()
-        .map_err(|_| Error::data_loss("bad u64", b""))?;
+        .map_err(|_| Error::data_loss("bad u64", key))?;
     Ok(u64::from_le_bytes(raw))
 }
 
@@ -108,3 +108,7 @@ pub(crate) struct KeyValueMeta {
     pub(crate) chunks: u16,
     pub(crate) lease: i64,
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/layout.rs"]
+mod tests;

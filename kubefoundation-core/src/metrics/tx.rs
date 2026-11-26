@@ -4,7 +4,15 @@ use metrics::{
     Unit, counter, describe_counter, describe_gauge, describe_histogram, gauge, histogram,
 };
 
-use crate::fdb::TxCounters;
+pub(crate) struct TxCounters {
+    pub(crate) bytes_read: u64,
+    pub(crate) bytes_written: u64,
+    pub(crate) call_get: u64,
+    pub(crate) call_set: u64,
+    pub(crate) call_clear: u64,
+    pub(crate) call_clear_range: u64,
+    pub(crate) call_atomic_op: u64,
+}
 
 const TX_DURATION_SECONDS: &str = "kubefoundation_tx_duration_seconds";
 const TX_ATTEMPTS: &str = "kubefoundation_tx_attempts";
@@ -108,7 +116,7 @@ pub(crate) enum RetryReason {
 impl RetryReason {
     pub(crate) fn as_str(self) -> &'static str {
         match self {
-            RetryReason::NotCommitted => "not_committed_1020",
+            RetryReason::NotCommitted => "retryable_not_committed",
             RetryReason::MaybeCommitted => "maybe_committed",
             RetryReason::Retryable => "retryable",
         }

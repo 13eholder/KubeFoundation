@@ -53,21 +53,26 @@ pub(crate) async fn ensure_cluster_meta(db: &Fdb, layout: &Layout) -> Result<i64
                     Err(err) => Err(Error::from(err)),
                 },
                 Ok(Some(base)) => match tx.get(&layout.pack_meta_key(Meta::Schema), false).await {
-                    Ok(Some(schema_raw)) => match decode_u64(&schema_raw) {
-                        Ok(schema) if schema == SCHEMA_VERSION => {
-                            decode_i64(&base).map(WriteStep::Done)
+                    Ok(Some(schema_raw)) => {
+                        match decode_u64(&schema_raw, Meta::Schema.name().as_bytes()) {
+                            Ok(schema) if schema == SCHEMA_VERSION => {
+                                decode_i64(&base, Meta::Base.name().as_bytes()).map(WriteStep::Done)
+                            }
+                            Ok(schema) => {
+                                tracing::error!(
+                                    "schema mismatch, expect {}, actual {}",
+                                    SCHEMA_VERSION,
+                                    schema
+                                );
+                                Err(Error::Internal("schema mismatch".into()))
+                            }
+                            Err(err) => Err(err),
                         }
-                        Ok(schema) => {
-                            tracing::error!(
-                                "schema mismatch, expect {}, actual {}",
-                                SCHEMA_VERSION,
-                                schema
-                            );
-                            Err(Error::Internal("schema mismatch".into()))
-                        }
-                        Err(err) => Err(err),
-                    },
-                    Ok(None) => Err(Error::data_loss("missing schema", b"")),
+                    }
+                    Ok(None) => Err(Error::data_loss(
+                        "missing schema",
+                        Meta::Schema.name().as_bytes(),
+                    )),
                     Err(err) => Err(Error::from(err)),
                 },
                 Err(err) => Err(Error::from(err)),

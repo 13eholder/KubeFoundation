@@ -1,5 +1,4 @@
-use std::collections::HashMap;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use bytes::Bytes;
 use futures::{StreamExt, TryStreamExt, stream};
@@ -7,6 +6,7 @@ use tokio::time::{Instant as TokioInstant, timeout_at};
 
 use super::Mvcc;
 use super::counter::{CounterTarget, counter_target, read_counter};
+use super::page_cache::PageCountKey;
 use super::value::read_kv;
 use crate::Error;
 use crate::command::{KeyValue, RangeQuery, RangeResult};
@@ -19,79 +19,10 @@ use crate::util::continue_key;
 const MAX_RANGE_TX_DURATION: Duration = Duration::from_millis(2000);
 const MAX_RANGE_TX_BATCHES: usize = 16;
 
-const PAGE_COUNT_CACHE_CAPACITY: usize = 1024;
-const PAGE_COUNT_CACHE_TTL: Duration = Duration::from_secs(300);
-
-#[derive(Clone, PartialEq, Eq, Hash)]
-struct PageCountKey {
-    start: Bytes,
-    end: Option<Bytes>,
-    revision: i64,
-}
-
-struct PageCountEntry {
-    remaining: i64,
-    inserted_at: Instant,
-    last_used: u64,
-}
-
-pub(super) struct PageCountCache {
-    entries: HashMap<PageCountKey, PageCountEntry>,
-    clock: u64,
-}
-
-impl PageCountCache {
-    pub(super) fn new() -> Self {
-        Self {
-            entries: HashMap::new(),
-            clock: 0,
-        }
-    }
-
-    fn get(&mut self, key: &PageCountKey) -> Option<i64> {
-        let now = Instant::now();
-        let expired = self.entries.get(key).is_some_and(|entry| {
-            now.saturating_duration_since(entry.inserted_at) >= PAGE_COUNT_CACHE_TTL
-        });
-        if expired {
-            self.entries.remove(key);
-            return None;
-        }
-        let entry = self.entries.get_mut(key)?;
-        self.clock += 1;
-        entry.last_used = self.clock;
-        Some(entry.remaining)
-    }
-
-    fn insert(&mut self, key: PageCountKey, remaining: i64) {
-        if remaining <= 0 {
-            return;
-        }
-        let now = Instant::now();
-        if !self.entries.contains_key(&key) && self.entries.len() >= PAGE_COUNT_CACHE_CAPACITY {
-            self.entries.retain(|_, entry| {
-                now.saturating_duration_since(entry.inserted_at) < PAGE_COUNT_CACHE_TTL
-            });
-            if self.entries.len() >= PAGE_COUNT_CACHE_CAPACITY
-                && let Some(evict) = self
-                    .entries
-                    .iter()
-                    .min_by_key(|(_, entry)| entry.last_used)
-                    .map(|(k, _)| k.clone())
-            {
-                self.entries.remove(&evict);
-            }
-        }
-        self.clock += 1;
-        self.entries.insert(
-            key,
-            PageCountEntry {
-                remaining,
-                inserted_at: now,
-                last_used: self.clock,
-            },
-        );
-    }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct ReadSnapshot {
+    pub(super) read_revision: i64,
+    pub(super) header_revision: i64,
 }
 
 async fn historical_visible_at(
@@ -115,7 +46,7 @@ async fn historical_visible_at(
         .await?
         .ok_or_else(|| Error::data_loss("missing chunk0", key))?;
 
-    Ok(ValueHeader::decode(&raw)?.view(commit, codec.to_revision(commit)))
+    Ok(ValueHeader::decode(&raw, key)?.view(commit, codec.to_revision(commit)))
 }
 
 async fn visible_at(
@@ -147,8 +78,8 @@ pub(super) enum TxAttemptStatus {
     Continue(Vec<u8>),
 }
 
-pub(super) struct TxAttemptOutcome {
-    pub(super) revisions: (i64, i64),
+pub(super) struct AttemptDelta {
+    pub(super) snapshot: ReadSnapshot,
     known_total: Option<i64>,
     pub(super) values: Vec<KeyValue>,
     live_count: i64,
@@ -158,7 +89,7 @@ pub(super) struct TxAttemptOutcome {
 pub(super) struct AttemptInput<'a> {
     pub(super) query: &'a RangeQuery,
     pub(super) bounds: (&'a [u8], &'a [u8]),
-    pub(super) revisions_on_entry: Option<(i64, i64)>,
+    pub(super) snapshot_on_entry: Option<ReadSnapshot>,
     pub(super) known_total_on_entry: Option<i64>,
     pub(super) counter_target: Option<CounterTarget<'a>>,
     pub(super) outer_kvs_len: i64,
@@ -172,6 +103,34 @@ struct BatchInput<'a> {
     check_compact: bool,
     remaining: i64,
     stop_at_limit: bool,
+}
+
+struct ScanState {
+    cursor: Vec<u8>,
+    snapshot: Option<ReadSnapshot>,
+    known_total: Option<i64>,
+    kvs: Vec<KeyValue>,
+    live_count: i64,
+}
+
+impl ScanState {
+    fn new(cursor: Vec<u8>, known_total: Option<i64>) -> Self {
+        Self {
+            cursor,
+            snapshot: None,
+            known_total,
+            kvs: Vec::new(),
+            live_count: 0,
+        }
+    }
+
+    fn absorb(&mut self, delta: AttemptDelta) -> TxAttemptStatus {
+        self.snapshot = Some(delta.snapshot);
+        self.known_total = delta.known_total;
+        self.live_count += delta.live_count;
+        self.kvs.extend(delta.values);
+        delta.status
+    }
 }
 
 struct RangeScan<'a> {
@@ -222,17 +181,13 @@ impl<'a> RangeScan<'a> {
             } else {
                 None
             };
-        let mut cursor = self.initial_cursor.clone();
-        let mut revisions = None;
-        let mut known_total = cached_count;
-        let mut kvs = Vec::new();
-        let mut live_count = 0i64;
+        let mut state = ScanState::new(self.initial_cursor.clone(), cached_count);
 
         loop {
-            let attempt = {
-                let cursor_ref = cursor.as_slice();
+            let delta = {
+                let cursor_ref = state.cursor.as_slice();
                 let stop_ref = self.stop.as_slice();
-                let outer_kvs_len = kvs.len() as i64;
+                let outer_kvs_len = state.kvs.len() as i64;
                 let mut reader = self.mvcc.cluster.db.read_tx(TxOp::Range, self.budget)?;
                 loop {
                     let res = run_at(
@@ -242,8 +197,8 @@ impl<'a> RangeScan<'a> {
                             AttemptInput {
                                 query: self.query,
                                 bounds: (cursor_ref, stop_ref),
-                                revisions_on_entry: revisions,
-                                known_total_on_entry: known_total,
+                                snapshot_on_entry: state.snapshot,
+                                known_total_on_entry: state.known_total,
                                 counter_target: self.counter_target,
                                 outer_kvs_len,
                                 deadline: TokioInstant::now() + MAX_RANGE_TX_DURATION,
@@ -252,23 +207,18 @@ impl<'a> RangeScan<'a> {
                         ),
                     )
                     .await;
-                    if let ReadOutcome::Done(attempt) = reader.step(res).await? {
-                        break attempt;
+                    if let ReadOutcome::Done(delta) = reader.step(res).await? {
+                        break delta;
                     }
                 }
             };
 
-            revisions = Some(attempt.revisions);
-            known_total = attempt.known_total;
-            live_count += attempt.live_count;
-            kvs.extend(attempt.values);
-
-            match attempt.status {
-                TxAttemptStatus::Continue(next) => cursor = next,
+            match state.absorb(delta) {
+                TxAttemptStatus::Continue(next) => state.cursor = next,
                 TxAttemptStatus::Done => break,
                 TxAttemptStatus::Exhausted => {
-                    if let Some(total) = known_total
-                        && live_count != total
+                    if let Some(total) = state.known_total
+                        && state.live_count != total
                     {
                         return Err(Error::data_loss(
                             "range counter mismatch",
@@ -280,23 +230,24 @@ impl<'a> RangeScan<'a> {
             }
         }
 
-        let (read_revision, header_revision) =
-            revisions.expect("range_scan completes at least one attempt");
-        let count = known_total.unwrap_or(live_count);
-        let more = !self.query.count_only && self.query.limit > 0 && count > kvs.len() as i64;
-        if more && let Some(last) = kvs.last() {
+        let snapshot = state
+            .snapshot
+            .expect("range_scan completes at least one attempt");
+        let count = state.known_total.unwrap_or(state.live_count);
+        let more = !self.query.count_only && self.query.limit > 0 && count > state.kvs.len() as i64;
+        if more && let Some(last) = state.kvs.last() {
             self.mvcc.record_page_count(
                 continue_key(&last.key),
                 self.query.span.end(),
-                read_revision,
-                count - kvs.len() as i64,
+                snapshot.read_revision,
+                count - state.kvs.len() as i64,
             );
         }
         Ok(RangeResult {
-            kvs,
+            kvs: state.kvs,
             more,
             count,
-            revision: header_revision,
+            revision: snapshot.header_revision,
         })
     }
 }
@@ -338,10 +289,10 @@ impl Mvcc {
         })
     }
 
-    async fn resolve_revisions(&self, tx: &Tx, revision: i64) -> Result<(i64, i64), Error> {
+    async fn resolve_snapshot(&self, tx: &Tx, revision: i64) -> Result<ReadSnapshot, Error> {
         let rv = tx.get_read_version().await?;
         let current = self.cluster.codec.max_revision(rv);
-        let resolved = if revision > 0 {
+        let read_revision = if revision > 0 {
             if revision > current {
                 return Err(Error::FutureRevision);
             }
@@ -349,7 +300,10 @@ impl Mvcc {
         } else {
             current
         };
-        Ok((resolved, current))
+        Ok(ReadSnapshot {
+            read_revision,
+            header_revision: current,
+        })
     }
 
     async fn check_compact_revision(&self, tx: &Tx, read_revision: i64) -> Result<(), Error> {
@@ -364,19 +318,19 @@ impl Mvcc {
         &self,
         tx: &Tx,
         input: AttemptInput<'_>,
-    ) -> Result<TxAttemptOutcome, Error> {
+    ) -> Result<AttemptDelta, Error> {
         let AttemptInput {
             query,
             bounds,
-            revisions_on_entry,
+            snapshot_on_entry,
             known_total_on_entry,
             counter_target,
             outer_kvs_len,
             deadline,
             max_batches,
         } = input;
-        let (revisions, known_total) = timeout_at(deadline, async {
-            match revisions_on_entry {
+        let (snapshot, known_total) = timeout_at(deadline, async {
+            match snapshot_on_entry {
                 Some(fixed) => Ok::<_, Error>((fixed, known_total_on_entry)),
                 None => match counter_target {
                     Some(target) => {
@@ -385,10 +339,16 @@ impl Mvcc {
                             read_counter(tx, &self.cluster.layout, target),
                         )?;
                         let current = self.cluster.codec.max_revision(rv);
-                        Ok(((current, current), Some(count)))
+                        Ok((
+                            ReadSnapshot {
+                                read_revision: current,
+                                header_revision: current,
+                            },
+                            Some(count),
+                        ))
                     }
                     None => {
-                        let resolved = self.resolve_revisions(tx, query.revision).await?;
+                        let resolved = self.resolve_snapshot(tx, query.revision).await?;
                         Ok((resolved, known_total_on_entry))
                     }
                 },
@@ -397,8 +357,8 @@ impl Mvcc {
         .await
         .map_err(|_| Error::Timeout)??;
 
-        let (read_revision, _) = revisions;
-        let need_compact = query.revision > 0 || revisions_on_entry.is_some();
+        let read_revision = snapshot.read_revision;
+        let need_compact = query.revision > 0 || snapshot_on_entry.is_some();
         if need_compact && read_revision < self.cached_compact_revision() {
             return Err(Error::Compacted);
         }
@@ -416,8 +376,8 @@ impl Mvcc {
         };
 
         if target_live == Some(0) {
-            return Ok(TxAttemptOutcome {
-                revisions,
+            return Ok(AttemptDelta {
+                snapshot,
                 known_total,
                 values: Vec::new(),
                 live_count: 0,
@@ -431,8 +391,8 @@ impl Mvcc {
                     .await
                     .map_err(|_| Error::Timeout)??;
             }
-            return Ok(TxAttemptOutcome {
-                revisions,
+            return Ok(AttemptDelta {
+                snapshot,
                 known_total,
                 values: Vec::new(),
                 live_count: 0,
@@ -447,8 +407,8 @@ impl Mvcc {
 
         loop {
             if batches > 0 && (TokioInstant::now() >= deadline || batches >= max_batches) {
-                return Ok(TxAttemptOutcome {
-                    revisions,
+                return Ok(AttemptDelta {
+                    snapshot,
                     known_total,
                     values: local_kvs,
                     live_count: local_live,
@@ -489,8 +449,8 @@ impl Mvcc {
                     if batches == 0 {
                         return Err(Error::Timeout);
                     }
-                    return Ok(TxAttemptOutcome {
-                        revisions,
+                    return Ok(AttemptDelta {
+                        snapshot,
                         known_total,
                         values: local_kvs,
                         live_count: local_live,
@@ -507,8 +467,8 @@ impl Mvcc {
                 || target_live
                     .is_some_and(|target| outer_kvs_len + local_kvs.len() as i64 >= target)
             {
-                return Ok(TxAttemptOutcome {
-                    revisions,
+                return Ok(AttemptDelta {
+                    snapshot,
                     known_total,
                     values: local_kvs,
                     live_count: local_live,
@@ -519,8 +479,8 @@ impl Mvcc {
             match page.next_cursor {
                 Some(next) => local_cursor = next,
                 None => {
-                    return Ok(TxAttemptOutcome {
-                        revisions,
+                    return Ok(AttemptDelta {
+                        snapshot,
                         known_total,
                         values: local_kvs,
                         live_count: local_live,
@@ -613,7 +573,7 @@ impl Mvcc {
                 let batch = &batch;
                 async move {
                     let key = self.cluster.layout.unpack_latest_key(batch[index].key())?;
-                    let latest = LatestRecord::decode(batch[index].value())?;
+                    let latest = LatestRecord::decode(batch[index].value(), &key)?;
                     let visible = visible_at(
                         tx,
                         &self.cluster.layout,
@@ -659,7 +619,7 @@ impl Mvcc {
         } else if batch.more() {
             let last = batch
                 .last()
-                .ok_or_else(|| Error::data_loss("empty scan batch with more", b""))?;
+                .ok_or_else(|| Error::data_loss("empty scan batch with more", bounds.0))?;
             Some(continue_key(last.key()).to_vec())
         } else {
             None
@@ -680,7 +640,7 @@ impl Mvcc {
         &self,
         tx: &Tx,
         input: AttemptInput<'_>,
-    ) -> Result<TxAttemptOutcome, Error> {
+    ) -> Result<AttemptDelta, Error> {
         self.read_tx_attempt(tx, input).await
     }
 }

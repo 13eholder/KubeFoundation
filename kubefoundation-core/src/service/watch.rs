@@ -12,7 +12,7 @@ use tonic::{Request, Response, Status, Streaming};
 use super::{HeaderCtx, into_proto_kv, into_status};
 use crate::Error;
 use crate::command::{Event, EventType, KeySpan, WatchCreate, WatchFilter};
-use crate::util::wait_flag;
+use crate::util::wait_stop;
 use crate::watcher::{SessionControl, StreamMsg, Watcher};
 
 pub struct WatchService {
@@ -211,7 +211,7 @@ async fn finish_inbound(
         Err(InboundError::Protocol(error)) => {
             tokio::select! {
                 biased;
-                _ = wait_flag(stop) => Err(stopped(require_leader)),
+                _ = wait_stop(stop) => Err(stopped(require_leader)),
                 _ = watch_resp_tx.send(Err(error)) => Ok(false),
             }
         }
@@ -237,7 +237,7 @@ async fn run_stream(
     loop {
         let permit = tokio::select! {
             biased;
-            _ = wait_flag(&mut stop) => return Err(stopped(require_leader)),
+            _ = wait_stop(&mut stop) => return Err(stopped(require_leader)),
             result = &mut inbound, if reading => {
                 reading = false;
                 if finish_inbound(result, &mut stop, &watch_resp_tx, require_leader).await? {
@@ -252,7 +252,7 @@ async fn run_stream(
         };
         tokio::select! {
             biased;
-            _ = wait_flag(&mut stop) => return Err(stopped(require_leader)),
+            _ = wait_stop(&mut stop) => return Err(stopped(require_leader)),
             result = &mut inbound, if reading => {
                 drop(permit);
                 reading = false;

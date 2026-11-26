@@ -45,11 +45,13 @@ pub(super) async fn observe_and_watch(
 
             let epoch_rec = epoch_raw
                 .as_deref()
-                .map(LeaderEpochRecord::decode)
+                .map(|raw| LeaderEpochRecord::decode(raw, Meta::LeaderEpoch.name().as_bytes()))
                 .transpose()?;
             let hb_rec = hb_raw
                 .as_deref()
-                .map(LeaderHeartbeatRecord::decode)
+                .map(|raw| {
+                    LeaderHeartbeatRecord::decode(raw, Meta::LeaderHeartbeat.name().as_bytes())
+                })
                 .transpose()?;
 
             let Some(epoch_rec) = epoch_rec else {

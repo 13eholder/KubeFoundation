@@ -9,7 +9,7 @@ pub(super) fn to_status(error: &Error) -> Status {
             Status::out_of_range(error.to_string())
         }
         Error::LeaseNotFound => Status::not_found(error.to_string()),
-        Error::RequestTooLarge | Error::Invalid(_) => Status::invalid_argument(error.to_string()),
+        Error::Invalid(_) => Status::invalid_argument(error.to_string()),
         Error::Timeout | Error::LeadershipLost => Status::unavailable(error.to_string()),
         Error::Unsupported(_) => Status::unimplemented(error.to_string()),
         Error::DataLoss(_) => Status::new(tonic::Code::DataLoss, error.to_string()),

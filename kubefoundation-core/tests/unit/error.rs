@@ -17,10 +17,6 @@ fn test_error_message() {
         msg(&Error::FutureRevision),
         "etcdserver: mvcc: required revision is a future revision"
     );
-    assert_eq!(
-        msg(&Error::RequestTooLarge),
-        "etcdserver: request is too large"
-    );
     assert_eq!(msg(&Error::Timeout), "etcdserver: request timed out");
     assert_eq!(msg(&Error::LeadershipLost), "etcdserver: leader changed");
     assert_eq!(
@@ -37,10 +33,6 @@ fn test_error_message() {
 fn test_error_code() {
     assert_eq!(to_status(&Error::Compacted).code(), Code::OutOfRange);
     assert_eq!(to_status(&Error::FutureRevision).code(), Code::OutOfRange);
-    assert_eq!(
-        to_status(&Error::RequestTooLarge).code(),
-        Code::InvalidArgument
-    );
     assert_eq!(to_status(&Error::Timeout).code(), Code::Unavailable);
     assert_eq!(to_status(&Error::LeadershipLost).code(), Code::Unavailable);
     assert_eq!(to_status(&Error::LeaseNotFound).code(), Code::NotFound);

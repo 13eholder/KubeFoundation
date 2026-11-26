@@ -46,7 +46,11 @@ pub(super) async fn read_counter(
         CounterTarget::Prefix(prefix) => {
             let key = layout.pack_counter_key(prefix);
             let raw = tx.get(&key, true).await?;
-            let count = raw.as_deref().map(decode_i64).transpose()?.unwrap_or(0);
+            let count = raw
+                .as_deref()
+                .map(|raw| decode_i64(raw, &key))
+                .transpose()?
+                .unwrap_or(0);
             if count < 0 {
                 return Err(Error::data_loss("negative counter value", &key));
             }
@@ -69,7 +73,7 @@ pub(super) async fn read_counter(
                 for row in batch.iter() {
                     let prefix = layout.unpack_counter_key(row.key())?;
                     if !prefix.contains('/') {
-                        let count = decode_i64(row.value())?;
+                        let count = decode_i64(row.value(), row.key())?;
                         if count < 0 {
                             return Err(Error::data_loss("negative counter value", row.key()));
                         }
@@ -84,7 +88,7 @@ pub(super) async fn read_counter(
                 cursor = continue_key(
                     batch
                         .last()
-                        .ok_or_else(|| Error::data_loss("empty counter batch with more", b""))?
+                        .ok_or_else(|| Error::data_loss("empty counter batch with more", &cursor))?
                         .key(),
                 )
                 .to_vec();

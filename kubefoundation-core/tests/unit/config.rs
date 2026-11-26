@@ -30,7 +30,7 @@ fn test_config_load() {
     assert_eq!(cfg.watch.page_bytes, 1024 * 1024);
     assert_eq!(cfg.watch.bucket_page, 16);
     assert_eq!(cfg.watch.sync_bucket_page, 128);
-    assert_eq!(cfg.watch.poll_interval_ms, 1000);
+    assert_eq!(cfg.watch.metrics_interval_ms, 1000);
     assert_eq!(cfg.watch.progress_interval_ms, 10_000);
     assert_eq!(cfg.watch.event_queue, 1024);
     assert_eq!(cfg.watch.output_queue, 1024);
@@ -39,7 +39,7 @@ fn test_config_load() {
     assert_eq!(cfg.watch.recent_bytes, 32 * 1024 * 1024);
     assert_eq!(cfg.watch.recent_max_pages, 256);
     assert_eq!(cfg.watch.publish_batch_ms, 3);
-    assert_eq!(cfg.watch.publish_barrier_ms, 50);
+    assert_eq!(cfg.watch.publish_stall_ms, 50);
     assert_eq!(cfg.server.loss_drain_timeout_ms, 250);
     assert_eq!(cfg.server.graceful_drain_timeout_ms, 5000);
 
@@ -51,7 +51,7 @@ fn test_config_load() {
          [mvcc]\nscan_batch = 512\nscan_concurrency = 16\ncompact_batch = 128\n\
          [compactor]\ninterval_ms = 60000\nconcurrency = 16\n\
          [lease]\nrevoke_batch = 500\nrevoke_page_bytes = 524288\nscan_interval_ms = 30000\n\
-         [watch]\nbroadcast_capacity = 128\npage_bytes = 262144\nbucket_page = 32\nsync_bucket_page = 64\npoll_interval_ms = 50\nprogress_interval_ms = 5000\nevent_queue = 512\noutput_queue = 2048\nprev_kv_cache_bytes = 67108864\npublish_buffer_bytes = 33554432\nrecent_bytes = 16777216\nrecent_max_pages = 128\npublish_batch_ms = 5\npublish_barrier_ms = 80\n\
+         [watch]\nbroadcast_capacity = 128\npage_bytes = 262144\nbucket_page = 32\nsync_bucket_page = 64\nmetrics_interval_ms = 50\nprogress_interval_ms = 5000\nevent_queue = 512\noutput_queue = 2048\nprev_kv_cache_bytes = 67108864\npublish_buffer_bytes = 33554432\nrecent_bytes = 16777216\nrecent_max_pages = 128\npublish_batch_ms = 5\npublish_stall_ms = 80\n\
          [server]\nloss_drain_timeout_ms = 500\ngraceful_drain_timeout_ms = 10000",
     )
     .unwrap();
@@ -73,7 +73,7 @@ fn test_config_load() {
     assert_eq!(custom.watch.page_bytes, 262_144);
     assert_eq!(custom.watch.bucket_page, 32);
     assert_eq!(custom.watch.sync_bucket_page, 64);
-    assert_eq!(custom.watch.poll_interval_ms, 50);
+    assert_eq!(custom.watch.metrics_interval_ms, 50);
     assert_eq!(custom.watch.progress_interval_ms, 5000);
     assert_eq!(custom.watch.event_queue, 512);
     assert_eq!(custom.watch.output_queue, 2048);
@@ -82,7 +82,7 @@ fn test_config_load() {
     assert_eq!(custom.watch.recent_bytes, 16_777_216);
     assert_eq!(custom.watch.recent_max_pages, 128);
     assert_eq!(custom.watch.publish_batch_ms, 5);
-    assert_eq!(custom.watch.publish_barrier_ms, 80);
+    assert_eq!(custom.watch.publish_stall_ms, 80);
     assert_eq!(custom.server.loss_drain_timeout_ms, 500);
     assert_eq!(custom.server.graceful_drain_timeout_ms, 10_000);
 
@@ -178,12 +178,12 @@ fn test_invalid_values() {
         "[watch]\npage_bytes = 0",
         "[watch]\nbucket_page = 0",
         "[watch]\nsync_bucket_page = 0",
-        "[watch]\npoll_interval_ms = 0",
+        "[watch]\nmetrics_interval_ms = 0",
         "[watch]\nprogress_interval_ms = 0",
         "[watch]\nevent_queue = 0",
         "[watch]\noutput_queue = 0",
         "[watch]\npublish_buffer_bytes = 0",
-        "[watch]\npublish_barrier_ms = 0",
+        "[watch]\npublish_stall_ms = 0",
         "[server]\nloss_drain_timeout_ms = 0",
         "[server]\ngraceful_drain_timeout_ms = 0",
     ] {
@@ -214,4 +214,15 @@ fn test_invalid_values() {
         .is_err()
     );
     assert!(Config::load("listen:\n  client: 127.0.0.1:12379").is_err());
+}
+
+#[tokio::test]
+async fn test_cluster_session_open_validates_config() {
+    let mut cfg = Config::load(&config("cluster_id = 42", "")).unwrap();
+    cfg.cluster_id = 0;
+    let err = kubefoundation_core::ClusterSession::open(&cfg)
+        .await
+        .err()
+        .expect("invalid config must fail before fdb start");
+    assert!(matches!(err, kubefoundation_core::Error::Invalid(_)));
 }

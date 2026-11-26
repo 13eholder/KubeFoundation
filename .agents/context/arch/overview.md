@@ -1,6 +1,6 @@
 # 设计文档与核心约束基线
 
-> 来源核验状态：基于 `AGENTS.md`、`README.md`、`kubefoundation-proto` 与 `kubefoundation-core` 源码直接提取（核验日期：2026-11-19）；无独立的持久化 ADR 或追踪中的 `.agents/docs/` 设计文档。
+> 来源核验状态：基于 `AGENTS.md`、`README.md`、`kubefoundation-proto` 与 `kubefoundation-core` 源码直接提取（核验日期：2026-11-26）；无独立的持久化 ADR 或追踪中的 `.agents/docs/` 设计文档。
 
 ## 1. 项目目标与定位（已确立规范）
 
@@ -36,7 +36,7 @@
 
 ### 3.2 FDB 子空间布局（[layout.rs](../../../kubefoundation-core/src/layout.rs) 与 `layout/*.rs`）
 
-全部键位于 `Subspace::from(cluster_id)` 下，当前 `SCHEMA_VERSION = 13`：
+全部键位于 `Subspace::from(cluster_id)` 下，当前 `SCHEMA_VERSION = 14`：
 
 | 子空间常量    | ID  | Key Tuple 结构                     | Value / 用途                                                                                                                     |
 | ------------- | --- | ---------------------------------- | -------------------------------------------------------------------------------------------------------------------------------- |
@@ -45,13 +45,13 @@
 | `SUB_CHANGE`  | `3` | `(bucket, Versionstamp)`           | 按 `fnv1a32(key) % 128` 分桶记录 `ChangeRecord`（`op`、`prev_tombstone`、`prev_commit`、`key`），`Versionstamp.user_version` 为事务内递增事件序号（`0..u16::MAX`），支撑同事务多事件有序 Watch 与增量物理压缩 |
 | `SUB_COUNTER` | `4` | `(prefix,)`                        | 仅针对 `/registry/<prefix>/...` 键使用 FDB `MutationType::Add` 原子维护层级计数，支撑无过滤当前态 `count_only` O(1) 读取         |
 | `SUB_META`    | `5` | `(name,)`                          | `schema`、`base`、`compact_revision`、`leader_epoch`（33B）、`leader_heartbeat`（16B）                                           |
-| `SUB_LEASE`   | `6` | `(kind, ...)`                      | `1`: `(vs,)` → 租约记录 `LeaseRecord`（17B 定长 `{ ttl_secs, expire_at_ms, revoking }`）；`3`: `(vs, key)` 绑定键集合；到期排序由活跃 leader 内存 `LeaseTable::expiry` 维护 |
+| `SUB_LEASE`   | `6` | `(kind, ...)`                      | `1`: `(vs,)` → 租约记录 `LeaseRecord`（17B 定长 `{ ttl_secs, expire_at_ms, revoking }`）；`2`: `(expiry_ms, vs)` → 持久到期索引（Active 存 `expire_at_ms`，Revoking 迁移至 `0` 置顶）；`3`: `(vs, key)` 绑定键集合 |
 
 ## 4. 配置分段与关键设计取舍
 
-- **配置分段（[config.rs](../../../kubefoundation-core/src/config.rs)）**：按子系统拆分为 `[mvcc]`（`scan_batch = 1000`、`scan_concurrency = 256`、`compact_batch = 64`）、`[compactor]`（`interval_ms = 300_000`、`concurrency = 8`）与 `[lease]`（`revoke_batch = 1000`、`reconcile_interval_ms = 60_000`）。
-- **单进程 Active-Standby 选主（[election.rs](../../../kubefoundation-core/src/election.rs)、[config.rs](../../../kubefoundation-core/src/config.rs)）**：集群同时仅允许一个活跃 Leader 对外提供服务，默认 `lease_ms = 15000`、`renew_interval_ms = 3000`、`self_fence_ms = 12000`；所有写入和后台清理事务均校验 `Mvcc::fence_leader` 防止脑裂。`LeaseTable`、`Watcher` 广播管道与 `Mvcc::compact_rev` 缓存均为单 Leader 进程内状态。
-- **Watch 去中心化广播与读写解耦（[watcher.rs](../../../kubefoundation-core/src/watcher.rs)）**：写路径 `Applier::txn` 在 FDB 提交与写入 `CommitStatus` 后立即返回，不阻塞等待 Watch 发布；`watcher::run_publisher` 由单一串行 `publish_loop`（微批聚合、基于 `(Bytes, mod_revision)` 的独占内存 `ValueCache` 水合与有界 `broadcast<Arc<ChangePage>>` 1-to-N 零拷贝扇出）和并发 `snapshot_loop` 驱动；慢消费会话触发 `Lagged` 时原地降级为 `Syncing` 直读 FDB 历史窗口追赶，仅在 FDB 真实压实水位越界时发送带 `compact_revision` 的 `Canceled`。
+- **配置分段（[config.rs](../../../kubefoundation-core/src/config.rs)）**：按子系统拆分为 `[mvcc]`（`scan_batch = 1000`、`scan_concurrency = 256`、`compact_batch = 64`）、`[compactor]`（`interval_ms = 300_000`、`concurrency = 8`）、`[lease]`（`revoke_batch = 1000`、`revoke_page_bytes = 1 MiB`、`scan_interval_ms = 60_000`）与 `[watch]`（`metrics_interval_ms = 1000`、`progress_interval_ms = 10_000`、`publish_batch_ms = 3`、`publish_stall_ms = 50` 等）。
+- **单进程 Active-Standby 选主（[election.rs](../../../kubefoundation-core/src/election.rs)、[config.rs](../../../kubefoundation-core/src/config.rs)）**：集群同时仅允许一个活跃 Leader 对外提供服务，默认 `lease_ms = 15000`、`renew_interval_ms = 3000`、`self_fence_ms = 12000`；所有写入和后台清理事务均校验 `Mvcc::fence_leader` 防止脑裂。`CommitStatus`、`Watcher` 广播管道、`PageCountCache` 与 `Mvcc::compact_rev` 缓存均为单 Leader 进程内状态；Lease 状态与到期排序以 FDB 持久索引为唯一事实源。
+- **Watch 去中心化广播与读写解耦（[watcher.rs](../../../kubefoundation-core/src/watcher.rs)、[commit.rs](../../../kubefoundation-core/src/commit.rs)）**：写路径 `Applier::txn` 在 FDB 提交与写入 `CommitStatus` 后立即返回，不阻塞等待 Watch 发布；`watcher::run_publisher` 由单一串行 `publish_loop`（微批聚合、独占无锁 `ValueCache` 水合、有界 `broadcast<Arc<ChangePage>>` 1-to-N 零拷贝扇出与统一屏障恢复）和并发 `snapshot_loop` 驱动；慢消费会话触发 `Lagged` 时原地降级为 `SyncingWatcher` 直读 FDB 历史窗口追赶，仅在 FDB 真实压实水位越界时发送带 `compact_revision` 的 `Canceled`。
 - **不追踪历史设计文档（已确立规范）**：`.agents/docs/` 保留在 [.gitignore](../../../.gitignore) 中不纳入版本追踪；设计基线以本文件及当前源码实现为准。
 - **待确认**：
   - 仓库尚无正式 ADR 索引或 SLA/容量约束说明（例如单键最大 value 大小与 FDB 10MB 事务限制的显式上界约束仅在 [domain/foundationdb.md](../domain/foundationdb.md) 说明，代码中尚未见专门配置项；当前单个 `revoke_batch = 1000` 事务若挂载超大 value 且开启 `prev_kv` 推送 Watch 暂未分片 `WatchResponse.fragment`）。

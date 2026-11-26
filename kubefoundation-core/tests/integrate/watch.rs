@@ -654,7 +654,7 @@ async fn test_watch_lagged_resync() {
         WatchConfig {
             broadcast_capacity: 2,
             page_bytes: 1,
-            poll_interval_ms: 20,
+            metrics_interval_ms: 20,
             ..WatchConfig::default()
         },
     )
@@ -749,7 +749,7 @@ async fn test_watch_lagged_compacted() {
         WatchConfig {
             broadcast_capacity: 2,
             page_bytes: 1,
-            poll_interval_ms: 20,
+            metrics_interval_ms: 20,
             ..WatchConfig::default()
         },
     )
@@ -1339,7 +1339,7 @@ async fn test_watch_progress_order() {
     let server = Server::start_with_watch(WatchConfig {
         event_queue: 2,
         output_queue: 2,
-        poll_interval_ms: 10,
+        metrics_interval_ms: 10,
         ..WatchConfig::default()
     })
     .await;
@@ -1488,7 +1488,7 @@ async fn test_watch_future_progress() {
 #[tokio::test]
 async fn test_watch_idle_progress() {
     let watch = WatchConfig {
-        poll_interval_ms: 10_000,
+        metrics_interval_ms: 10_000,
         ..WatchConfig::default()
     };
     let server = Server::start_with_watch(watch).await;
@@ -1614,7 +1614,7 @@ async fn test_watch_barrier_recovery_and_stall_sweep() {
         &store,
         stopped,
         WatchConfig {
-            publish_barrier_ms: 40,
+            publish_stall_ms: 40,
             ..WatchConfig::default()
         },
     )
@@ -2372,7 +2372,7 @@ fn test_decoupled_recent_prev_kv_downgrade_and_miss_resync() {
                 broadcast_capacity: 2,
                 page_bytes: 1,
                 recent_max_pages: 3,
-                poll_interval_ms: 20,
+                metrics_interval_ms: 20,
                 ..WatchConfig::default()
             })
             .await;
@@ -2705,7 +2705,7 @@ fn test_decoupled_snapshot_loop_draining_lag_and_zero_after_drain() {
             .unwrap();
             let watch_cfg = WatchConfig {
                 prev_kv_cache_bytes: 0,
-                poll_interval_ms: 1,
+                metrics_interval_ms: 1,
                 publish_batch_ms: 0,
                 page_bytes: 1024,
                 publish_buffer_bytes: 16 * 1024 * 1024,
@@ -2832,8 +2832,8 @@ async fn test_decoupled_buffer_offload_and_late_complete() {
     let (_, store, _, applier, watcher, _stop_tx) = bootstrap_unstarted(WatchConfig {
         publish_buffer_bytes: 512,
         page_bytes: 1024 * 1024,
-        publish_barrier_ms: 40,
-        poll_interval_ms: 20,
+        publish_stall_ms: 40,
+        metrics_interval_ms: 20,
         ..WatchConfig::default()
     })
     .await;

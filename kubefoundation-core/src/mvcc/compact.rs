@@ -156,7 +156,7 @@ impl Mvcc {
         let mut delete_candidates: HashMap<Bytes, CommitVersion> = HashMap::new();
         for row in batch.iter() {
             let (_, commit, _) = self.cluster.layout.unpack_change_key(row.key())?;
-            let change = ChangeRecord::decode(row.value())?;
+            let change = ChangeRecord::decode(row.value(), row.key())?;
             if !change.prev_tombstone && change.prev_commit != CommitVersion::ZERO {
                 let (val_begin, val_end) = self
                     .cluster
@@ -180,7 +180,7 @@ impl Mvcc {
                 let Some(raw) = tx.get(&latest_key, false).await? else {
                     return Ok::<_, Error>(None);
                 };
-                let latest = LatestRecord::decode(&raw)?;
+                let latest = LatestRecord::decode(&raw, &key)?;
                 Ok(
                     (latest.is_tombstone() && latest.mod_commit == delete_commit)
                         .then_some(latest_key),
@@ -197,7 +197,7 @@ impl Mvcc {
         let next = if batch.more() {
             let last = batch
                 .last()
-                .ok_or_else(|| Error::data_loss("empty compact batch with more", b""))?;
+                .ok_or_else(|| Error::data_loss("empty compact batch with more", cursor))?;
             Some(continue_key(last.key()).to_vec())
         } else {
             None

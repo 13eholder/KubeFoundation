@@ -10,18 +10,8 @@ use tokio::time::Instant as TokioInstant;
 
 use super::error::outcome_from_error;
 use crate::Error;
-use crate::metrics::{TxOp, TxOutcome, record_tx_finish};
+use crate::metrics::{TxCounters, TxOp, TxOutcome, record_tx_finish};
 use crate::util::continue_key;
-
-pub(crate) struct TxCounters {
-    pub(crate) bytes_read: u64,
-    pub(crate) bytes_written: u64,
-    pub(crate) call_get: u64,
-    pub(crate) call_set: u64,
-    pub(crate) call_clear: u64,
-    pub(crate) call_clear_range: u64,
-    pub(crate) call_atomic_op: u64,
-}
 
 pub(super) struct TxState {
     pub(super) op: TxOp,

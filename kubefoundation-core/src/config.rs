@@ -24,7 +24,7 @@ const DEFAULT_WATCH_BROADCAST_CAPACITY: usize = 64;
 const DEFAULT_WATCH_PAGE_BYTES: usize = 1024 * 1024;
 const DEFAULT_WATCH_BUCKET_PAGE: usize = 16;
 const DEFAULT_WATCH_SYNC_BUCKET_PAGE: usize = 128;
-const DEFAULT_WATCH_POLL_INTERVAL_MS: u64 = 1000;
+const DEFAULT_WATCH_METRICS_INTERVAL_MS: u64 = 1000;
 const DEFAULT_WATCH_PROGRESS_INTERVAL_MS: u64 = 10_000;
 const DEFAULT_WATCH_EVENT_QUEUE: usize = 1024;
 const DEFAULT_WATCH_OUTPUT_QUEUE: usize = 1024;
@@ -33,7 +33,7 @@ const DEFAULT_WATCH_PUBLISH_BUFFER_BYTES: usize = 128 * 1024 * 1024;
 const DEFAULT_WATCH_RECENT_BYTES: usize = 32 * 1024 * 1024;
 const DEFAULT_WATCH_RECENT_MAX_PAGES: usize = 256;
 const DEFAULT_WATCH_PUBLISH_BATCH_MS: u64 = 3;
-const DEFAULT_WATCH_PUBLISH_BARRIER_MS: u64 = 50;
+const DEFAULT_WATCH_PUBLISH_STALL_MS: u64 = 50;
 
 const DEFAULT_LOSS_DRAIN_TIMEOUT_MS: u64 = 250;
 const DEFAULT_GRACEFUL_DRAIN_TIMEOUT_MS: u64 = 5000;
@@ -171,7 +171,7 @@ pub struct WatchConfig {
     pub page_bytes: usize,
     pub bucket_page: usize,
     pub sync_bucket_page: usize,
-    pub poll_interval_ms: u64,
+    pub metrics_interval_ms: u64,
     pub progress_interval_ms: u64,
     pub event_queue: usize,
     pub output_queue: usize,
@@ -180,7 +180,7 @@ pub struct WatchConfig {
     pub recent_bytes: usize,
     pub recent_max_pages: usize,
     pub publish_batch_ms: u64,
-    pub publish_barrier_ms: u64,
+    pub publish_stall_ms: u64,
 }
 
 impl Default for WatchConfig {
@@ -190,7 +190,7 @@ impl Default for WatchConfig {
             page_bytes: DEFAULT_WATCH_PAGE_BYTES,
             bucket_page: DEFAULT_WATCH_BUCKET_PAGE,
             sync_bucket_page: DEFAULT_WATCH_SYNC_BUCKET_PAGE,
-            poll_interval_ms: DEFAULT_WATCH_POLL_INTERVAL_MS,
+            metrics_interval_ms: DEFAULT_WATCH_METRICS_INTERVAL_MS,
             progress_interval_ms: DEFAULT_WATCH_PROGRESS_INTERVAL_MS,
             event_queue: DEFAULT_WATCH_EVENT_QUEUE,
             output_queue: DEFAULT_WATCH_OUTPUT_QUEUE,
@@ -199,7 +199,7 @@ impl Default for WatchConfig {
             recent_bytes: DEFAULT_WATCH_RECENT_BYTES,
             recent_max_pages: DEFAULT_WATCH_RECENT_MAX_PAGES,
             publish_batch_ms: DEFAULT_WATCH_PUBLISH_BATCH_MS,
-            publish_barrier_ms: DEFAULT_WATCH_PUBLISH_BARRIER_MS,
+            publish_stall_ms: DEFAULT_WATCH_PUBLISH_STALL_MS,
         }
     }
 }
@@ -258,7 +258,7 @@ impl Config {
         Ok(cfg)
     }
 
-    fn validate(&self) -> Result<(), Error> {
+    pub(crate) fn validate(&self) -> Result<(), Error> {
         if self.cluster_id == 0 {
             return Err(Error::Invalid("cluster_id must not be zero"));
         }
@@ -334,8 +334,8 @@ impl Config {
         if self.watch.sync_bucket_page == 0 {
             return Err(Error::Invalid("watch.sync_bucket_page must be positive"));
         }
-        if self.watch.poll_interval_ms == 0 {
-            return Err(Error::Invalid("watch.poll_interval_ms must be positive"));
+        if self.watch.metrics_interval_ms == 0 {
+            return Err(Error::Invalid("watch.metrics_interval_ms must be positive"));
         }
         if self.watch.progress_interval_ms == 0 {
             return Err(Error::Invalid(
@@ -353,8 +353,8 @@ impl Config {
                 "watch.publish_buffer_bytes must be positive",
             ));
         }
-        if self.watch.publish_barrier_ms == 0 {
-            return Err(Error::Invalid("watch.publish_barrier_ms must be positive"));
+        if self.watch.publish_stall_ms == 0 {
+            return Err(Error::Invalid("watch.publish_stall_ms must be positive"));
         }
         if self.server.loss_drain_timeout_ms == 0 {
             return Err(Error::Invalid(

@@ -27,7 +27,7 @@ pub(crate) async fn run(watcher: Arc<Watcher>) -> Result<(), Error> {
 }
 
 async fn snapshot_loop(watcher: &Watcher) {
-    let interval = Duration::from_millis(watcher.config.poll_interval_ms);
+    let interval = Duration::from_millis(watcher.config.metrics_interval_ms);
     let mut ticks = tokio::time::interval(interval);
     ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
@@ -43,7 +43,7 @@ async fn publish_loop(watcher: &Watcher) -> Result<(), Error> {
     let notify = status.notify();
     let page_bytes = watcher.config.page_bytes;
     let batch_window = Duration::from_millis(watcher.config.publish_batch_ms);
-    let stall_delay = Duration::from_millis(watcher.config.publish_barrier_ms);
+    let stall_delay = Duration::from_millis(watcher.config.publish_stall_ms);
     let mut cache = ValueCache::new(watcher.config.prev_kv_cache_bytes);
     let mut batch_deadline: Option<TokioInstant> = None;
     let mut turn_pages = 0usize;
@@ -91,7 +91,7 @@ async fn publish_loop(watcher: &Watcher) -> Result<(), Error> {
                 let deadline = *batch_deadline.get_or_insert_with(|| first_at + batch_window);
                 tokio::select! {
                     biased;
-                    _ = stop.changed() => return Ok(()),
+                    _ = util::wait_stop(&mut stop) => return Ok(()),
                     _ = progress_rx.changed() => {}
                     _ = notify.notified() => {}
                     _ = tokio::time::sleep_until(deadline) => {}
@@ -102,7 +102,7 @@ async fn publish_loop(watcher: &Watcher) -> Result<(), Error> {
                 batch_deadline = None;
                 tokio::select! {
                     biased;
-                    _ = stop.changed() => return Ok(()),
+                    _ = util::wait_stop(&mut stop) => return Ok(()),
                     _ = progress_rx.changed() => {}
                     _ = notify.notified() => {}
                     _ = tokio::time::sleep_until(deadline) => {}
@@ -113,7 +113,7 @@ async fn publish_loop(watcher: &Watcher) -> Result<(), Error> {
                 batch_deadline = None;
                 tokio::select! {
                     biased;
-                    _ = stop.changed() => return Ok(()),
+                    _ = util::wait_stop(&mut stop) => return Ok(()),
                     _ = progress_rx.changed() => {}
                     _ = notify.notified() => {}
                 }

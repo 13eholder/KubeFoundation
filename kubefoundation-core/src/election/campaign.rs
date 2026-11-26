@@ -17,7 +17,7 @@ use crate::metrics::{
     LeaderTransition, RecoveryOutcome, RetryReason, TxOp, record_campaign_recovery,
     record_campaign_unknown, record_leader_state, record_leader_transition, record_tx_retry,
 };
-use crate::util::{sleep_or_stop, wait_flag};
+use crate::util::{sleep_or_stop, wait_stop};
 
 const CAMPAIGN_RESOLVE_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -43,7 +43,7 @@ pub(crate) async fn campaign_until_leader(
             let mut stop_obs = stop.clone();
             tokio::select! {
                 biased;
-                _ = wait_flag(&mut stop_obs) => return Ok(None),
+                _ = wait_stop(&mut stop_obs) => return Ok(None),
                 res = observe_and_watch(db, layout, cfg, &mut observed, &mut last_progress) => res,
             }
         };
@@ -68,7 +68,7 @@ pub(crate) async fn campaign_until_leader(
             } => {
                 let watch_err = tokio::select! {
                     biased;
-                    _ = stop.changed() => return Ok(None),
+                    _ = wait_stop(&mut stop) => return Ok(None),
                     res = w_epoch => res.is_err(),
                     res = w_hb => res.is_err(),
                     _ = tokio::time::sleep_until(deadline) => false,
@@ -85,7 +85,7 @@ pub(crate) async fn campaign_until_leader(
                     let mut stop_camp = stop.clone();
                     tokio::select! {
                         biased;
-                        _ = wait_flag(&mut stop_camp) => return Ok(None),
+                        _ = wait_stop(&mut stop_camp) => return Ok(None),
                         res = try_campaign(db, layout, cfg, owner, prev_epoch, prev_seq) => res,
                     }
                 };
@@ -207,11 +207,11 @@ async fn prepare_campaign(
 
     let epoch_rec = epoch_raw
         .as_deref()
-        .map(LeaderEpochRecord::decode)
+        .map(|raw| LeaderEpochRecord::decode(raw, Meta::LeaderEpoch.name().as_bytes()))
         .transpose()?;
     let hb_rec = hb_raw
         .as_deref()
-        .map(LeaderHeartbeatRecord::decode)
+        .map(|raw| LeaderHeartbeatRecord::decode(raw, Meta::LeaderHeartbeat.name().as_bytes()))
         .transpose()?;
 
     let matched = match (prev_epoch, epoch_rec) {
@@ -259,7 +259,7 @@ async fn resolve_campaign(
         let res = run_at(writer.deadline(), async {
             let tx = writer.tx();
             if let Some(raw) = tx.get(epoch_key, false).await? {
-                let rec = LeaderEpochRecord::decode(&raw)?;
+                let rec = LeaderEpochRecord::decode(&raw, Meta::LeaderEpoch.name().as_bytes())?;
                 if fence.matches(&rec) {
                     return Ok(WriteStep::Done(true));
                 }

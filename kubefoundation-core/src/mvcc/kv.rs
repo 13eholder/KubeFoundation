@@ -56,7 +56,7 @@ impl Mvcc {
         )?;
         let latest = latest_raw
             .as_deref()
-            .map(LatestRecord::decode)
+            .map(|raw| LatestRecord::decode(raw, &cas.key))
             .transpose()?;
         let live = latest.as_ref().filter(|record| !record.is_tombstone());
         let matched = match cas.compare {
@@ -101,7 +101,11 @@ impl Mvcc {
             }
             Mutation::Put { value, lease } => {
                 if *lease != 0 {
-                    let record = lease_raw.as_deref().map(LeaseRecord::decode).transpose()?;
+                    let lease_key = lease_key.as_deref().unwrap_or(&cas.key);
+                    let record = lease_raw
+                        .as_deref()
+                        .map(|raw| LeaseRecord::decode(raw, lease_key))
+                        .transpose()?;
                     if !matches!(record, Some(record) if !record.revoking) {
                         return Err(Error::LeaseNotFound);
                     }

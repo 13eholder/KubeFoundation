@@ -9,7 +9,7 @@ use crate::apply::Applier;
 use crate::cluster_meta::ClusterDb;
 use crate::commit::CommitStatus;
 use crate::config::{CompactorConfig, ElectionConfig, LeaseConfig, MvccConfig, WatchConfig};
-use crate::election::{self, Leadership};
+use crate::election::{self, LeaderFence, Leadership};
 use crate::fdb::{self, Fdb};
 use crate::lessor::{self, Lessor};
 use crate::metrics::record_main_thread_busyness;
@@ -62,6 +62,7 @@ impl ClusterSession {
     }
 
     pub async fn open(config: &Config) -> Result<Self, Error> {
+        config.validate()?;
         let (network, database) = fdb::start(&config.cluster_file)?;
         let db = Fdb::new(database, Arc::new(network), config.fdb.max_attempts);
         let cluster = ClusterDb::open(db, config.cluster_id).await?;
@@ -94,7 +95,7 @@ impl ClusterSession {
         let step_down_timeout = Duration::from_millis(self.config.election.step_down_timeout_ms);
         tokio::select! {
             biased;
-            _ = util::wait_flag(&mut stop) => {
+            _ = util::wait_stop(&mut stop) => {
                 let _ = election::step_down(
                     &cluster.db,
                     &cluster.layout,
@@ -146,7 +147,7 @@ impl TaskGroup {
     async fn wait(&mut self, lost: &mut watch::Receiver<bool>) -> Result<(), Error> {
         let joined = tokio::select! {
             Some(joined) = self.tasks.join_next() => joined,
-            _ = util::wait_flag(lost) => {
+            _ = LeaderFence::wait_lost(lost) => {
                 self.request_stop();
                 return Err(Error::LeadershipLost);
             }

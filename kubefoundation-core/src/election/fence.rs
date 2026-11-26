@@ -45,6 +45,18 @@ impl LeaderFence {
         self.lost.subscribe()
     }
 
+    pub(crate) async fn wait_lost(rx: &mut watch::Receiver<bool>) {
+        if *rx.borrow() {
+            return;
+        }
+        while rx.changed().await.is_ok() {
+            if *rx.borrow() {
+                return;
+            }
+        }
+        std::future::pending::<()>().await
+    }
+
     pub(crate) async fn check(&self, tx: &Tx, layout: &Layout) -> Result<(), Error> {
         if self.is_lost() {
             return Err(Error::LeadershipLost);
@@ -56,7 +68,7 @@ impl LeaderFence {
             self.mark_lost();
             return Err(Error::LeadershipLost);
         };
-        let record = LeaderEpochRecord::decode(&raw)?;
+        let record = LeaderEpochRecord::decode(&raw, Meta::LeaderEpoch.name().as_bytes())?;
         if !self.matches(&record) {
             self.mark_lost();
             return Err(Error::LeadershipLost);

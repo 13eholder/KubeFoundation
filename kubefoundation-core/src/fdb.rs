@@ -12,7 +12,7 @@ use foundationdb::{Database, Transaction, TransactionMetrics};
 pub(crate) use foundationdb::{FdbError, KeySelector, RangeOption};
 use tokio::time::{Instant as TokioInstant, timeout_at};
 use tx::apply_tx_timeout;
-pub(crate) use tx::{Tx, TxCounters, TxGuard};
+pub(crate) use tx::{Tx, TxGuard};
 
 use crate::Error;
 use crate::metrics::{RetryReason, TxOp, record_tx_retry};

@@ -50,7 +50,7 @@ pub(crate) async fn step_down(
             let Some(raw) = tx.get(&epoch_key, false).await? else {
                 return Ok(WriteStep::Done(false));
             };
-            let mut rec = LeaderEpochRecord::decode(&raw)?;
+            let mut rec = LeaderEpochRecord::decode(&raw, Meta::LeaderEpoch.name().as_bytes())?;
             if !fence.matches(&rec) {
                 return Ok(WriteStep::Done(false));
             }

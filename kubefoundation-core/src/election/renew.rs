@@ -134,7 +134,7 @@ async fn prepare_renew(
     let Some(epoch_raw) = epoch_raw else {
         return Err(Error::LeadershipLost);
     };
-    let epoch_rec = LeaderEpochRecord::decode(&epoch_raw)?;
+    let epoch_rec = LeaderEpochRecord::decode(&epoch_raw, Meta::LeaderEpoch.name().as_bytes())?;
     if !leadership.fence.matches(&epoch_rec) {
         return Err(Error::LeadershipLost);
     }
@@ -142,7 +142,7 @@ async fn prepare_renew(
     let epoch = leadership.fence.epoch();
     let cur_seq = hb_raw
         .as_deref()
-        .map(LeaderHeartbeatRecord::decode)
+        .map(|raw| LeaderHeartbeatRecord::decode(raw, Meta::LeaderHeartbeat.name().as_bytes()))
         .transpose()?
         .filter(|hb| hb.epoch == epoch)
         .map_or(0, |hb| hb.seq);

@@ -150,7 +150,7 @@ async fn read_chunks(
                     if chunk != 0 {
                         return Err(Error::data_loss("missing value header", key));
                     }
-                    let decoded = ValueHeader::decode(row.value())?;
+                    let decoded = ValueHeader::decode(row.value(), key)?;
                     if decoded.version == 0 {
                         return Err(Error::data_loss("unexpected tombstone in value", key));
                     }

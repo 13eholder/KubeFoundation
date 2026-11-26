@@ -48,14 +48,14 @@ impl LeaderEpochRecord {
         bytes
     }
 
-    pub(crate) fn decode(bytes: &[u8]) -> Result<Self, Error> {
+    pub(crate) fn decode(bytes: &[u8], key: &[u8]) -> Result<Self, Error> {
         if bytes.len() != LEADER_EPOCH_RECORD_LEN {
-            return Err(Error::data_loss("bad leader epoch record length", &[]));
+            return Err(Error::data_loss("bad leader epoch record length", key));
         }
         let (record, _): (Self, _) = bincode::serde::decode_from_slice(bytes, VALUE_CODEC)
-            .map_err(|_| Error::data_loss("bad leader epoch record", &[]))?;
+            .map_err(|_| Error::data_loss("bad leader epoch record", key))?;
         if record.state != LEADER_STATE_VACANT && record.state != LEADER_STATE_ACTIVE {
-            return Err(Error::data_loss("bad leader state", &[]));
+            return Err(Error::data_loss("bad leader state", key));
         }
         Ok(record)
     }
@@ -75,13 +75,13 @@ impl LeaderHeartbeatRecord {
         bytes
     }
 
-    pub(crate) fn decode(bytes: &[u8]) -> Result<Self, Error> {
+    pub(crate) fn decode(bytes: &[u8], key: &[u8]) -> Result<Self, Error> {
         if bytes.len() != LEADER_HEARTBEAT_RECORD_LEN {
-            return Err(Error::data_loss("bad leader heartbeat record length", &[]));
+            return Err(Error::data_loss("bad leader heartbeat record length", key));
         }
         bincode::serde::decode_from_slice(bytes, VALUE_CODEC)
             .map(|(record, _)| record)
-            .map_err(|_| Error::data_loss("bad leader heartbeat record", &[]))
+            .map_err(|_| Error::data_loss("bad leader heartbeat record", key))
     }
 }
 

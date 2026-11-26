@@ -136,12 +136,12 @@ impl LeaseRecord {
         bytes
     }
 
-    pub(crate) fn decode(bytes: &[u8]) -> Result<Self, Error> {
+    pub(crate) fn decode(bytes: &[u8], key: &[u8]) -> Result<Self, Error> {
         if bytes.len() != LEASE_RECORD_LEN {
-            return Err(Error::data_loss("bad lease record length", &[]));
+            return Err(Error::data_loss("bad lease record length", key));
         }
         bincode::serde::decode_from_slice(bytes, VALUE_CODEC)
             .map(|(record, _)| record)
-            .map_err(|_| Error::data_loss("bad lease record", &[]))
+            .map_err(|_| Error::data_loss("bad lease record", key))
     }
 }
