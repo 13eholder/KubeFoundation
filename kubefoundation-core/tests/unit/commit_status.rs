@@ -51,6 +51,31 @@ fn test_commit_status_dirty_merge() {
 }
 
 #[test]
+fn test_commit_status_failed_attempt() {
+    let status = Arc::new(CommitStatus::new(5, 1024 * 1024));
+    let mut failed = status.register_inflight(6);
+    failed.set_in_commit(true);
+    let ready = status.register_inflight(7);
+    ready.complete(10, make_batch(10, 16, 0));
+
+    failed.set_in_commit(false);
+    match status.poll_action(1024, 0, Duration::from_millis(50), true) {
+        PublisherAction::Publish { batches, bytes } => {
+            assert_eq!(batches.len(), 1);
+            assert_eq!(batches[0].revision, 10);
+            status.finish_drain(10, bytes);
+        }
+        _ => panic!("expected publication before retry backoff completes"),
+    }
+
+    drop(failed);
+    assert!(matches!(
+        status.poll_action(1024, 10, Duration::from_millis(50), true),
+        PublisherAction::Wait
+    ));
+}
+
+#[test]
 fn test_commit_status_buffer_offload() {
     let status = Arc::new(CommitStatus::new(0, 300));
     let g1 = status.register_inflight(1);

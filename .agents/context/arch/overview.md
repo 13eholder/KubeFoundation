@@ -51,7 +51,7 @@
 
 - **配置分段（[config.rs](../../../kubefoundation-core/src/config.rs)）**：按子系统拆分为 `[mvcc]`（`scan_batch = 1000`、`scan_concurrency = 256`、`compact_batch = 64`）、`[compactor]`（`interval_ms = 300_000`、`concurrency = 8`）与 `[lease]`（`revoke_batch = 1000`、`reconcile_interval_ms = 60_000`）。
 - **单进程 Active-Standby 选主（[election.rs](../../../kubefoundation-core/src/election.rs)、[config.rs](../../../kubefoundation-core/src/config.rs)）**：集群同时仅允许一个活跃 Leader 对外提供服务，默认 `lease_ms = 15000`、`renew_interval_ms = 3000`、`self_fence_ms = 12000`；所有写入和后台清理事务均校验 `Mvcc::fence_leader` 防止脑裂。`LeaseTable`、`Watcher` 广播管道与 `Mvcc::compact_rev` 缓存均为单 Leader 进程内状态。
-- **Watch 去中心化广播与慢消费降级（[watcher.rs](../../../kubefoundation-core/src/watcher.rs)）**：取消共享大缓存，改为有界 `broadcast<Arc<WatchPage>>`（默认 `broadcast_capacity = 64` 页）1-to-N 零拷贝扇出；慢消费会话触发 `Lagged` 时原地降级为 `Syncing` 直读 FDB 历史窗口追赶，仅在 FDB 真实压实水位越界时发送带 `compact_revision` 的 `Canceled`。
+- **Watch 去中心化广播与读写解耦（[watcher.rs](../../../kubefoundation-core/src/watcher.rs)）**：写路径 `Applier::txn` 在 FDB 提交与写入 `CommitStatus` 后立即返回，不阻塞等待 Watch 发布；`watcher::run_publisher` 由单一串行 `publish_loop`（微批聚合、基于 `(Bytes, mod_revision)` 的独占内存 `ValueCache` 水合与有界 `broadcast<Arc<ChangePage>>` 1-to-N 零拷贝扇出）和并发 `snapshot_loop` 驱动；慢消费会话触发 `Lagged` 时原地降级为 `Syncing` 直读 FDB 历史窗口追赶，仅在 FDB 真实压实水位越界时发送带 `compact_revision` 的 `Canceled`。
 - **不追踪历史设计文档（已确立规范）**：`.agents/docs/` 保留在 [.gitignore](../../../.gitignore) 中不纳入版本追踪；设计基线以本文件及当前源码实现为准。
 - **待确认**：
   - 仓库尚无正式 ADR 索引或 SLA/容量约束说明（例如单键最大 value 大小与 FDB 10MB 事务限制的显式上界约束仅在 [domain/foundationdb.md](../domain/foundationdb.md) 说明，代码中尚未见专门配置项；当前单个 `revoke_batch = 1000` 事务若挂载超大 value 且开启 `prev_kv` 推送 Watch 暂未分片 `WatchResponse.fragment`）。

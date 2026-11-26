@@ -544,6 +544,10 @@ pub(crate) struct CommitGuard {
 impl CommitGuard {
     pub(crate) fn set_in_commit(&mut self, in_commit: bool) {
         self.in_commit = in_commit;
+        if !in_commit && self.active {
+            self.active = false;
+            self.status.abort_inflight(self.id, self.min_rev, false);
+        }
     }
 
     pub(crate) fn complete(mut self, revision: i64, batch: CommitBatch) {
