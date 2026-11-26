@@ -63,7 +63,7 @@ impl ClusterSession {
 
     pub async fn open(config: &Config) -> Result<Self, Error> {
         config.validate()?;
-        let (network, database) = fdb::start(&config.cluster_file)?;
+        let (network, database) = fdb::start(&config.fdb.cluster_file)?;
         let db = Fdb::new(database, Arc::new(network), config.fdb.max_attempts);
         let cluster = ClusterDb::open(db, config.cluster_id).await?;
         Ok(Self {
@@ -211,42 +211,36 @@ impl Backend {
         let remaining = leadership.remaining_or_lost(self_fence)?;
 
         let (stop, receiver) = watch::channel(false);
-        let (mvcc, lessor, watcher) = match tokio::time::timeout(remaining, async {
-            let (head, compact) = Mvcc::read_head(&cluster).await?;
-            let commit_tracker =
-                Arc::new(CommitTracker::new(head, config.watch.publish_buffer_bytes));
-            let mvcc = Arc::new(Mvcc::open_leader(
-                cluster.clone(),
-                Arc::clone(&leadership.fence),
-                config.mvcc,
-                Arc::clone(&commit_tracker),
-                compact,
-            ));
-            let lessor = Arc::new(Lessor::new(Arc::clone(&mvcc), config.lease));
-            let watcher = Arc::new(Watcher::new(
-                Arc::clone(&mvcc),
-                commit_tracker,
-                head,
-                receiver.clone(),
-                config.watch,
-            ));
-            Ok::<_, Error>((mvcc, lessor, watcher))
-        })
-        .await
+        let (head, compact) = match tokio::time::timeout(remaining, Mvcc::read_head(&cluster)).await
         {
-            Ok(Ok((mvcc, lessor, watcher))) => (mvcc, lessor, watcher),
+            Ok(Ok(pair)) => pair,
             Ok(Err(err)) => return Err(err),
             Err(_) => {
                 leadership.fence.mark_lost();
                 return Err(Error::LeadershipLost);
             }
         };
+        let commit_tracker = Arc::new(CommitTracker::new(head, config.watch.publish_buffer_bytes));
+        let mvcc = Arc::new(Mvcc::open_leader(
+            cluster.clone(),
+            Arc::clone(&leadership.fence),
+            config.mvcc,
+            Arc::clone(&commit_tracker),
+            compact,
+        ));
+        let lessor = Arc::new(Lessor::new(Arc::clone(&mvcc), config.lease));
+        let compactor = Arc::new(Compactor::new(Arc::clone(&mvcc), config.compactor));
+        let watcher = Arc::new(Watcher::new(
+            Arc::clone(&mvcc),
+            commit_tracker,
+            head,
+            receiver.clone(),
+            config.watch,
+        ));
 
         let anchor =
             election::confirm_leader(&cluster.db, &cluster.layout, &leadership, self_fence).await?;
         leadership.lease_anchor = anchor;
-
-        let compactor = Arc::new(Compactor::new(Arc::clone(&mvcc), config.compactor));
 
         let mut tasks = TaskGroup::new(stop);
         tasks.spawn(

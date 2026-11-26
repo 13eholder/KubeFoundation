@@ -65,6 +65,10 @@ fn test_error_code() {
         Code::InvalidArgument
     );
     assert_eq!(
+        into_status(Error::Config("x".into())).code(),
+        Code::InvalidArgument
+    );
+    assert_eq!(
         into_status(Error::DataLoss("x".into())).code(),
         Code::DataLoss
     );

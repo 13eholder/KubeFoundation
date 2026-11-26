@@ -12,7 +12,7 @@ fn test_config_load() {
     assert_eq!(cfg.cluster_id, 42);
     assert_eq!(cfg.listen_client.to_string(), "127.0.0.1:12379");
     assert_eq!(cfg.listen_admin, None);
-    assert_eq!(cfg.cluster_file, "var/fdb.cluster");
+    assert_eq!(cfg.fdb.cluster_file, "var/fdb.cluster");
     assert_eq!(cfg.fdb.max_attempts, 6);
     assert_eq!(cfg.election.lease_ms, 15_000);
     assert_eq!(cfg.election.renew_interval_ms, 3000);
@@ -218,7 +218,10 @@ fn test_invalid_values() {
         )
         .is_err()
     );
-    assert!(Config::load("listen:\n  client: 127.0.0.1:12379").is_err());
+    let parse_err = Config::load("listen:\n  client: 127.0.0.1:12379").unwrap_err();
+    assert!(matches!(parse_err, kubefoundation_core::Error::Config(_)));
+    let valid_err = Config::load(&config("cluster_id = 0", "")).unwrap_err();
+    assert!(matches!(valid_err, kubefoundation_core::Error::Invalid(_)));
 }
 
 #[tokio::test]

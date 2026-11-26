@@ -44,7 +44,14 @@ impl RevisionCodec {
     }
 
     fn shift(&self, commit_version: i64, low: u16) -> i64 {
-        (commit_version - self.base) << 16 | low as i64
+        let delta = commit_version
+            .checked_sub(self.base)
+            .expect("commit version precedes cluster base");
+        assert!(
+            (0..((1i64 << 47) - 1)).contains(&delta),
+            "revision codec version space exhausted"
+        );
+        (delta << 16) | i64::from(low)
     }
 
     pub(crate) fn to_revision(self, commit: CommitVersion) -> i64 {

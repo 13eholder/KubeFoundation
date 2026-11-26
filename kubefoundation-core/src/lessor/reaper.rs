@@ -6,7 +6,7 @@ use tokio::sync::watch;
 use super::Lessor;
 use crate::Error;
 use crate::mvcc::ExpiredLeases;
-use crate::util::{BG_RETRY_BACKOFF, now_ms, run_until_stop, sleep_or_stop};
+use crate::util::{BG_RETRY_BACKOFF, now_ms, run_until_stop};
 
 const EXPIRED_SCAN_BATCH: usize = 64;
 
@@ -14,10 +14,10 @@ pub(crate) async fn run_reaper(
     lessor: Arc<Lessor>,
     stop: watch::Receiver<bool>,
 ) -> Result<(), Error> {
-    run_until_stop(stop.clone(), reap_loop(&lessor, stop)).await
+    run_until_stop(stop, reap_loop(&lessor)).await
 }
 
-async fn reap_loop(lessor: &Lessor, mut stop: watch::Receiver<bool>) -> Result<(), Error> {
+async fn reap_loop(lessor: &Lessor) -> Result<(), Error> {
     loop {
         let notified = lessor.wake.notified();
         tokio::pin!(notified);
@@ -31,9 +31,7 @@ async fn reap_loop(lessor: &Lessor, mut stop: watch::Receiver<bool>) -> Result<(
             Ok(scan) => scan,
             Err(err) if err.is_transient() => {
                 tracing::warn!("lease reaper scan failed, retrying: {err}");
-                if sleep_or_stop(BG_RETRY_BACKOFF, &mut stop).await {
-                    return Ok(());
-                }
+                tokio::time::sleep(BG_RETRY_BACKOFF).await;
                 continue;
             }
             Err(err) => return Err(err),
@@ -46,9 +44,7 @@ async fn reap_loop(lessor: &Lessor, mut stop: watch::Receiver<bool>) -> Result<(
                         Ok(()) => {}
                         Err(err) if err.is_transient() => {
                             tracing::warn!("lease reaper revoke failed, retrying: {err}");
-                            if sleep_or_stop(BG_RETRY_BACKOFF, &mut stop).await {
-                                return Ok(());
-                            }
+                            tokio::time::sleep(BG_RETRY_BACKOFF).await;
                             break;
                         }
                         Err(err) => return Err(err),

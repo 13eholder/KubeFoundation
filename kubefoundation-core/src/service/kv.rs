@@ -10,7 +10,6 @@ use kubefoundation_proto::etcdserverpb::{
     DeleteRangeResponse, PutRequest, PutResponse, RangeRequest, RangeResponse, ResponseOp,
     TxnRequest, TxnResponse,
 };
-use tonic::codegen::async_trait;
 use tonic::{Request, Response, Status};
 
 use super::{HeaderCtx, into_proto_kv, into_status};
@@ -198,7 +197,7 @@ fn check_delete(del: &DeleteRangeRequest) -> Result<(), Error> {
     Ok(())
 }
 
-#[async_trait]
+#[tonic::async_trait]
 impl Kv for KvService {
     async fn range(
         &self,

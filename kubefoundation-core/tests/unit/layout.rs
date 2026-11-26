@@ -8,7 +8,7 @@ use super::{
     VALUE_HEADER_LEN, ValueHeader,
 };
 use crate::Error;
-use crate::rev::CommitVersion;
+use crate::rev::{CommitVersion, RevisionCodec};
 
 #[test]
 fn test_lease_record_codec() {
@@ -181,4 +181,31 @@ fn test_change_value_and_latest_codec() {
         LatestRecord::decode(&encoded_latest[..LATEST_RECORD_LEN - 1], b"lat"),
         Err(Error::DataLoss(_))
     ));
+}
+
+#[test]
+fn test_revision_codec_bounds() {
+    let base = 1_000_000i64;
+    let codec = RevisionCodec::new(base);
+    let max_delta = (1i64 << 47) - 2;
+    let max_rev = codec.max_revision(base + max_delta);
+    assert!(max_rev > 0);
+    assert!(max_rev.checked_add(1).is_some());
+    let vs = codec.versionstamp(max_rev);
+    assert_eq!(codec.to_revision(vs), max_rev);
+}
+
+#[test]
+#[should_panic(expected = "revision codec version space exhausted")]
+fn test_revision_codec_exhausted() {
+    let base = 1_000_000i64;
+    let codec = RevisionCodec::new(base);
+    let _ = codec.max_revision(base + (1i64 << 47) - 1);
+}
+
+#[test]
+#[should_panic(expected = "revision codec version space exhausted")]
+fn test_revision_codec_precedes_base() {
+    let codec = RevisionCodec::new(1_000_000);
+    let _ = codec.max_revision(999_999);
 }

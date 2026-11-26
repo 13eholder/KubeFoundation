@@ -51,14 +51,14 @@ fn main() -> ExitCode {
 }
 
 fn run(config_path: &str) -> Result<(), String> {
-    let text = std::fs::read_to_string(config_path)
-        .map_err(|e| format!("failed to read config {config_path}: {e}"))?;
-    let config = Config::load(&text).map_err(|e| format!("invalid config: {e}"))?;
-
     tracing_subscriber::fmt()
         .json()
         .with_writer(std::io::stderr)
         .init();
+
+    let text = std::fs::read_to_string(config_path)
+        .map_err(|e| format!("failed to read config {config_path}: {e}"))?;
+    let config = Config::load(&text).map_err(|e| format!("invalid config: {e}"))?;
 
     let metrics_handle = admin::init_metrics()?;
 

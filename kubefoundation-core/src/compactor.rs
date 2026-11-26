@@ -37,10 +37,10 @@ pub(crate) async fn run_compactor(
     compactor: Arc<Compactor>,
     stop: watch::Receiver<bool>,
 ) -> Result<(), Error> {
-    util::run_until_stop(stop.clone(), compact_loop(&compactor, stop)).await
+    util::run_until_stop(stop, compact_loop(&compactor)).await
 }
 
-async fn compact_loop(compactor: &Compactor, mut stop: watch::Receiver<bool>) -> Result<(), Error> {
+async fn compact_loop(compactor: &Compactor) -> Result<(), Error> {
     let interval = Duration::from_millis(compactor.config.interval_ms);
     let concurrency = compactor.config.concurrency;
     let mut last_reclaimed = 0;
@@ -53,9 +53,7 @@ async fn compact_loop(compactor: &Compactor, mut stop: watch::Receiver<bool>) ->
             Ok(compact) => compact,
             Err(err) if err.is_transient() => {
                 tracing::warn!("compactor read compact revision failed, retrying: {err}");
-                if util::sleep_or_stop(util::BG_RETRY_BACKOFF, &mut stop).await {
-                    return Ok(());
-                }
+                tokio::time::sleep(util::BG_RETRY_BACKOFF).await;
                 continue;
             }
             Err(err) => return Err(err),
@@ -70,9 +68,7 @@ async fn compact_loop(compactor: &Compactor, mut stop: watch::Receiver<bool>) ->
                 }
                 Err(err) if err.is_transient() => {
                     tracing::warn!("compactor reclaim failed, retrying: {err}");
-                    if util::sleep_or_stop(util::BG_RETRY_BACKOFF, &mut stop).await {
-                        return Ok(());
-                    }
+                    tokio::time::sleep(util::BG_RETRY_BACKOFF).await;
                     continue;
                 }
                 Err(err) => return Err(err),

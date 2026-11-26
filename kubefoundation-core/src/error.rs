@@ -21,6 +21,8 @@ pub enum Error {
     Unsupported(&'static str),
     #[error("etcdserver: invalid request: {0}")]
     Invalid(&'static str),
+    #[error("etcdserver: invalid config: {0}")]
+    Config(String),
     #[error("etcdserver: data loss or corruption detected: {0}")]
     DataLoss(String),
     #[error("etcdserver: internal error: {0}")]
