@@ -24,6 +24,7 @@ concurrency = 8
 
 [lease]
 revoke_batch = 1000
+revoke_page_bytes = 1048576
 reconcile_interval_ms = 60000
 
 [watch]

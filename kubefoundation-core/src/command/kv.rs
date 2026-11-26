@@ -1,5 +1,67 @@
 use bytes::Bytes;
 
+use crate::util::continue_key;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum KeySpan {
+    Point(Bytes),
+    Range { start: Bytes, end: Bytes },
+    From(Bytes),
+}
+
+impl KeySpan {
+    pub(crate) fn from_bounds(key: Bytes, range_end: Bytes) -> Self {
+        if range_end.is_empty() {
+            Self::Point(key)
+        } else if range_end.as_ref() == b"\0" {
+            let start = if key.as_ref() == b"\0" {
+                Bytes::new()
+            } else {
+                key
+            };
+            Self::From(start)
+        } else {
+            Self::Range {
+                start: key,
+                end: range_end,
+            }
+        }
+    }
+
+    pub(crate) fn start(&self) -> &[u8] {
+        match self {
+            Self::Point(key) | Self::From(key) | Self::Range { start: key, .. } => key,
+        }
+    }
+
+    pub(crate) fn end(&self) -> Option<Bytes> {
+        match self {
+            Self::Point(key) => Some(continue_key(key)),
+            Self::Range { end, .. } => Some(end.clone()),
+            Self::From(_) => None,
+        }
+    }
+
+    pub(crate) fn point_key(&self) -> Option<&[u8]> {
+        match self {
+            Self::Point(key) => Some(key),
+            Self::From(_) | Self::Range { .. } => None,
+        }
+    }
+
+    pub(crate) fn is_point(&self) -> bool {
+        matches!(self, Self::Point(_))
+    }
+
+    pub(crate) fn matches(&self, key: &[u8]) -> bool {
+        match self {
+            Self::Point(target) => key == target.as_ref(),
+            Self::From(start) => key >= start.as_ref(),
+            Self::Range { start, end } => key >= start.as_ref() && key < end.as_ref(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct KeyValue {
     pub(crate) key: Bytes,
@@ -12,8 +74,7 @@ pub(crate) struct KeyValue {
 
 #[derive(Debug, Clone)]
 pub(crate) struct RangeQuery {
-    pub(crate) start: Bytes,
-    pub(crate) end: Option<Bytes>,
+    pub(crate) span: KeySpan,
     pub(crate) revision: i64,
     pub(crate) limit: i64,
     pub(crate) keys_only: bool,

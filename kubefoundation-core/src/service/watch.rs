@@ -11,7 +11,7 @@ use tonic::{Request, Response, Status, Streaming};
 
 use super::{HeaderCtx, into_proto_kv, into_status};
 use crate::Error;
-use crate::command::{Event, EventType, KeyFilter, WatchCreate, WatchFilter};
+use crate::command::{Event, EventType, KeySpan, WatchCreate, WatchFilter};
 use crate::util::wait_flag;
 use crate::watcher::{SessionControl, StreamMsg, Watcher};
 
@@ -92,7 +92,7 @@ pub(super) fn to_watch(request: WatchCreateRequest) -> Result<WatchCreate, Error
     }
     Ok(WatchCreate {
         filter: WatchFilter {
-            keys: KeyFilter::from_bounds(request.key, request.range_end),
+            keys: KeySpan::from_bounds(request.key, request.range_end),
             prev_kv: request.prev_kv,
         },
         start_revision: request.start_revision,
@@ -195,6 +195,25 @@ async fn read_requests(
     }
 }
 
+async fn finish_inbound(
+    result: Result<(), InboundError>,
+    stop: &mut tokio::sync::watch::Receiver<bool>,
+    watch_resp_tx: &mpsc::Sender<Result<WatchResponse, Error>>,
+    require_leader: bool,
+) -> Result<bool, Status> {
+    match result {
+        Ok(()) => Ok(true),
+        Err(InboundError::Protocol(error)) => {
+            tokio::select! {
+                biased;
+                _ = wait_flag(stop) => Err(stopped(require_leader)),
+                _ = watch_resp_tx.send(Err(error)) => Ok(false),
+            }
+        }
+        Err(InboundError::Status(status)) => Err(status),
+    }
+}
+
 async fn run_stream(
     watcher: Arc<Watcher>,
     header: HeaderCtx,
@@ -216,17 +235,10 @@ async fn run_stream(
             _ = wait_flag(&mut stop) => return Err(stopped(require_leader)),
             result = &mut inbound, if reading => {
                 reading = false;
-                match result {
-                    Ok(()) => continue,
-                    Err(InboundError::Protocol(error)) => {
-                        tokio::select! {
-                            biased;
-                            _ = wait_flag(&mut stop) => return Err(stopped(require_leader)),
-                            _ = watch_resp_tx.send(Err(error)) => return Ok(()),
-                        }
-                    }
-                    Err(InboundError::Status(status)) => return Err(status),
+                if finish_inbound(result, &mut stop, &watch_resp_tx, require_leader).await? {
+                    continue;
                 }
+                return Ok(());
             }
             permit = watch_resp_tx.reserve() => match permit {
                 Ok(permit) => permit,
@@ -239,16 +251,8 @@ async fn run_stream(
             result = &mut inbound, if reading => {
                 drop(permit);
                 reading = false;
-                match result {
-                    Ok(()) => {}
-                    Err(InboundError::Protocol(error)) => {
-                        tokio::select! {
-                            biased;
-                            _ = wait_flag(&mut stop) => return Err(stopped(require_leader)),
-                            _ = watch_resp_tx.send(Err(error)) => return Ok(()),
-                        }
-                    }
-                    Err(InboundError::Status(status)) => return Err(status),
+                if !finish_inbound(result, &mut stop, &watch_resp_tx, require_leader).await? {
+                    return Ok(());
                 }
             }
             msg = events.recv() => match msg.map_err(into_status)? {

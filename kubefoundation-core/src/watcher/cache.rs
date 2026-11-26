@@ -3,10 +3,10 @@ use std::sync::Mutex;
 
 use bytes::Bytes;
 
-use crate::command::KeyValue;
+use crate::command::{ENTRY_OVERHEAD_BYTES, KeyValue};
+use crate::util::fnv1a64;
 
 const SHARDS: usize = 16;
-const ENTRY_OVERHEAD: usize = 128;
 
 struct CacheEntry {
     mod_revision: i64,
@@ -77,7 +77,7 @@ impl ValueCache {
         let bytes = key
             .len()
             .saturating_add(kv.value.len())
-            .saturating_add(ENTRY_OVERHEAD);
+            .saturating_add(ENTRY_OVERHEAD_BYTES);
         let mut shard = self.shards[shard_index(&key)]
             .lock()
             .expect("value cache shard lock poisoned");
@@ -132,12 +132,7 @@ impl ValueCache {
 }
 
 fn shard_index(key: &[u8]) -> usize {
-    let mut hash = 0xcbf2_9ce4_8422_2325u64;
-    for &byte in key {
-        hash ^= u64::from(byte);
-        hash = hash.wrapping_mul(0x0100_0000_01b3);
-    }
-    (hash as usize) & (SHARDS - 1)
+    (fnv1a64(key) as usize) & (SHARDS - 1)
 }
 
 #[cfg(test)]

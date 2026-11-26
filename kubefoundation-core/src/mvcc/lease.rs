@@ -1,11 +1,12 @@
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::collections::HashMap;
 
 use futures::{StreamExt, TryStreamExt, stream};
 
 use super::Mvcc;
-use super::write::{MvccTxn, Plan, Protocol};
+use super::write::{MvccTxn, WriteSpec};
 use crate::Error;
-use crate::fdb::{MutationType, RangeOption, StreamingMode, TxBudget};
+use crate::command::REVOKE_EVENT_OVERHEAD_BYTES;
+use crate::fdb::{MutationType, RangeOption, StreamingMode, TxBudget, WriteStep};
 use crate::layout::{LatestRecord, LeaseRecord};
 use crate::metrics::TxOp;
 use crate::rev::CommitVersion;
@@ -22,24 +23,12 @@ pub(crate) struct LeasePage {
     pub(crate) next: Option<Vec<u8>>,
 }
 
-pub(crate) fn now_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .expect("system clock precedes Unix epoch")
-        .as_millis()
-        .try_into()
-        .expect("Unix milliseconds fit i64")
-}
-
 impl Mvcc {
     pub(crate) async fn put_lease(&self, ttl_secs: i64, expire_at_ms: i64) -> Result<i64, Error> {
         let committed = self
             .write(
                 TxOp::LeaseGrant,
-                Protocol::AtMostOnce {
-                    needs_versionstamp: true,
-                    notify_committed: false,
-                },
+                WriteSpec::LEASE_GRANT,
                 TxBudget::SinglePoint,
                 &(ttl_secs, expire_at_ms),
                 |mvcc, &(ttl_secs, expire_at_ms), txn| {
@@ -57,7 +46,7 @@ impl Mvcc {
         txn: &mut MvccTxn<'_>,
         ttl_secs: i64,
         expire_at_ms: i64,
-    ) -> Result<Plan<()>, Error> {
+    ) -> Result<WriteStep<()>, Error> {
         let tx = txn.tx();
         futures::try_join!(
             async { tx.get_read_version().await.map_err(Error::from) },
@@ -73,7 +62,7 @@ impl Mvcc {
             &record.encode(),
             MutationType::SetVersionstampedKey,
         );
-        Ok(Plan::Commit(()))
+        Ok(WriteStep::Commit(()))
     }
 
     pub(crate) async fn load_leases(&self, cursor: Option<&[u8]>) -> Result<LeasePage, Error> {
@@ -120,12 +109,26 @@ impl Mvcc {
         Ok(LeasePage { leases, next })
     }
 
+    pub(crate) async fn load_all_leases(&self) -> Result<HashMap<i64, LeaseRecord>, Error> {
+        let mut leases = HashMap::new();
+        let mut cursor = None;
+        loop {
+            let page = self.load_leases(cursor.as_deref()).await?;
+            for (id, record) in page.leases {
+                leases.insert(id, record);
+            }
+            if page.next.is_none() {
+                break;
+            }
+            cursor = page.next;
+        }
+        Ok(leases)
+    }
+
     pub(crate) async fn mark_lease_revoking(&self, id: i64) -> Result<(), Error> {
         self.write(
             TxOp::LeaseMarkRevoking,
-            Protocol::Idempotent {
-                notify_committed: false,
-            },
+            WriteSpec::idempotent(false),
             TxBudget::SinglePoint,
             &id,
             |mvcc, &id, txn| {
@@ -139,15 +142,15 @@ impl Mvcc {
                         tx.get(&key, false).await.map_err(Error::from)
                     })?;
                     let Some(raw) = raw else {
-                        return Ok(Plan::Done(()));
+                        return Ok(WriteStep::Done(()));
                     };
                     let mut record = LeaseRecord::decode(&raw)?;
                     if record.revoking {
-                        return Ok(Plan::Done(()));
+                        return Ok(WriteStep::Done(()));
                     }
                     record.revoking = true;
                     tx.set(&key, &record.encode());
-                    Ok(Plan::Commit(()))
+                    Ok(WriteStep::Commit(()))
                 })
             },
         )
@@ -158,9 +161,7 @@ impl Mvcc {
     pub(crate) async fn delete_lease(&self, id: i64) -> Result<(), Error> {
         self.write(
             TxOp::LeaseDelete,
-            Protocol::Idempotent {
-                notify_committed: false,
-            },
+            WriteSpec::idempotent(false),
             TxBudget::SinglePoint,
             &id,
             |mvcc, &id, txn| {
@@ -169,7 +170,7 @@ impl Mvcc {
                     mvcc.fence_leader(tx).await?;
                     let commit = mvcc.cluster.codec.versionstamp(id);
                     tx.clear(&mvcc.cluster.layout.pack_lease_record_key(commit));
-                    Ok(Plan::Commit(()))
+                    Ok(WriteStep::Commit(()))
                 })
             },
         )
@@ -177,18 +178,21 @@ impl Mvcc {
         Ok(())
     }
 
-    pub(crate) async fn revoke_page(&self, id: i64, batch: usize) -> Result<RevokeStep, Error> {
+    pub(crate) async fn revoke_page(
+        &self,
+        id: i64,
+        batch: usize,
+        page_bytes: usize,
+    ) -> Result<RevokeStep, Error> {
         let commit = self.cluster.codec.versionstamp(id);
         let committed = self
             .write(
                 TxOp::LeaseRevokePage,
-                Protocol::Idempotent {
-                    notify_committed: true,
-                },
+                WriteSpec::idempotent(true),
                 TxBudget::Unbounded,
-                &(id, commit, batch),
-                |mvcc, &(id, commit, batch), txn| {
-                    Box::pin(mvcc.prepare_revoke_page(txn, id, commit, batch))
+                &(id, commit, batch, page_bytes),
+                |mvcc, &(id, commit, batch, page_bytes), txn| {
+                    Box::pin(mvcc.prepare_revoke_page(txn, id, commit, batch, page_bytes))
                 },
             )
             .await?;
@@ -201,9 +205,8 @@ impl Mvcc {
         id: i64,
         commit: CommitVersion,
         batch: usize,
-    ) -> Result<Plan<RevokeStep>, Error> {
-        const REVOKE_EVENT_OVERHEAD: usize = 96;
-
+        page_bytes: usize,
+    ) -> Result<WriteStep<RevokeStep>, Error> {
         let (rv, more, records) = {
             let tx = txn.tx();
             let (rv, ()) = futures::try_join!(
@@ -223,7 +226,7 @@ impl Mvcc {
                 )
                 .await?;
             if rows.is_empty() {
-                return Ok(Plan::Done(RevokeStep::Done));
+                return Ok(WriteStep::Done(RevokeStep::Done));
             }
             let more = rows.more();
             let mut keys = Vec::with_capacity(rows.len());
@@ -261,8 +264,8 @@ impl Mvcc {
                     .len()
                     .saturating_mul(2)
                     .saturating_add(record.header.raw_len as usize)
-                    .saturating_add(REVOKE_EVENT_OVERHEAD);
-                if deleted > 0 && est_bytes + est > self.revoke_page_bytes {
+                    .saturating_add(REVOKE_EVENT_OVERHEAD_BYTES);
+                if deleted > 0 && est_bytes + est > page_bytes {
                     truncated = true;
                     break;
                 }
@@ -273,7 +276,7 @@ impl Mvcc {
                 txn.detach(id, &key);
             }
         }
-        Ok(Plan::Commit(if more || truncated {
+        Ok(WriteStep::Commit(if more || truncated {
             RevokeStep::Continue
         } else {
             RevokeStep::Done

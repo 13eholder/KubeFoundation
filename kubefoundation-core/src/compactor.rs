@@ -4,10 +4,10 @@ use std::time::Duration;
 use futures::{StreamExt, TryStreamExt, stream};
 use tokio::sync::{Notify, watch};
 
-use crate::Error;
 use crate::config::CompactorConfig;
 use crate::metrics::record_compact_revisions;
 use crate::mvcc::Mvcc;
+use crate::{Error, util};
 
 #[derive(Clone)]
 pub(crate) struct CompactorWake(Arc<Notify>);
@@ -26,16 +26,18 @@ pub(crate) async fn run(
     mvcc: Arc<Mvcc>,
     wake: CompactorWake,
     config: CompactorConfig,
-    mut stop: watch::Receiver<bool>,
+    stop: watch::Receiver<bool>,
 ) -> Result<(), Error> {
-    if *stop.borrow() {
-        return Ok(());
-    }
-    tokio::select! {
-        biased;
-        _ = stop.changed() => Ok(()),
-        result = compact_loop(&mvcc, &wake, Duration::from_millis(config.interval_ms), config.concurrency) => result,
-    }
+    util::run_until_stop(
+        stop,
+        compact_loop(
+            &mvcc,
+            &wake,
+            Duration::from_millis(config.interval_ms),
+            config.concurrency,
+        ),
+    )
+    .await
 }
 
 async fn compact_loop(

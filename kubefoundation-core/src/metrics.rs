@@ -9,10 +9,10 @@ pub(crate) use leader::{
     LeaderTransition, RenewOutcome, record_leader_renew, record_leader_state,
     record_leader_transition,
 };
-pub(crate) use lease::record_lessor_reap;
+pub(crate) use lease::{ReapOutcome, record_lessor_reap};
 pub(crate) use recovery::{RecoveryOutcome, record_campaign_recovery, record_campaign_unknown};
 pub(crate) use storage::{
-    record_compact_revisions, record_compactor_batch, record_revision_current,
+    ReclaimOutcome, record_compact_revisions, record_compactor_batch, record_revision_current,
     record_storage_status,
 };
 pub(crate) use tx::{

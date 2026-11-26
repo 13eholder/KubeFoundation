@@ -13,6 +13,16 @@ use crate::Error;
 use crate::metrics::{TxOp, TxOutcome, record_tx_finish};
 use crate::util::continue_key;
 
+pub(crate) struct TxCounters {
+    pub(crate) bytes_read: u64,
+    pub(crate) bytes_written: u64,
+    pub(crate) call_get: u64,
+    pub(crate) call_set: u64,
+    pub(crate) call_clear: u64,
+    pub(crate) call_clear_range: u64,
+    pub(crate) call_atomic_op: u64,
+}
+
 pub(super) struct TxState {
     pub(super) op: TxOp,
     pub(super) metrics: TransactionMetrics,
@@ -42,12 +52,22 @@ impl TxState {
         }
         self.emitted = true;
         let report = self.metrics.get_metrics_data();
+        let total = &report.total;
+        let counters = TxCounters {
+            bytes_read: total.bytes_read,
+            bytes_written: total.bytes_written,
+            call_get: total.call_get,
+            call_set: total.call_set,
+            call_clear: total.call_clear,
+            call_clear_range: total.call_clear_range,
+            call_atomic_op: total.call_atomic_op,
+        };
         record_tx_finish(
             self.op,
             outcome,
             self.started.elapsed(),
             self.attempts,
-            &report.total,
+            &counters,
             self.approx_size_bytes,
         );
     }

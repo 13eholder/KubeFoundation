@@ -1,18 +1,20 @@
 mod reaper;
+mod reconcile;
 mod table;
 
-use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-pub(crate) use reaper::{run_reaper, run_reconcile};
+pub(crate) use reaper::run_reaper;
+pub(crate) use reconcile::run_reconcile;
 use table::{LeaseId, LeaseTable, Phase};
 use tokio::sync::Notify;
 
 use crate::Error;
 use crate::config::LeaseConfig;
-use crate::metrics::record_lessor_reap;
-use crate::mvcc::{Mvcc, RevokeStep, now_ms};
+use crate::metrics::{ReapOutcome, record_lessor_reap};
+use crate::mvcc::{Mvcc, RevokeStep};
+use crate::util::now_ms;
 
 const MIN_LEASE_TTL_SECS: i64 = 5;
 const MAX_LEASE_TTL_SECS: i64 = 9_000_000_000;
@@ -28,20 +30,12 @@ pub(crate) struct Lessor {
 impl Lessor {
     pub(crate) async fn recover(mvcc: Arc<Mvcc>, config: LeaseConfig) -> Result<Arc<Self>, Error> {
         let mut table = LeaseTable::new();
-        let mut cursor = None;
-        loop {
-            let page = mvcc.load_leases(cursor.as_deref()).await?;
-            for (id, record) in page.leases {
-                if record.revoking {
-                    table.insert_revoking(id);
-                } else {
-                    table.insert_active(id, record.expire_at_ms);
-                }
+        for (id, record) in mvcc.load_all_leases().await? {
+            if record.revoking {
+                table.insert_revoking(id);
+            } else {
+                table.insert_active(id, record.expire_at_ms);
             }
-            if page.next.is_none() {
-                break;
-            }
-            cursor = page.next;
         }
         Ok(Arc::new(Self {
             mvcc,
@@ -80,18 +74,7 @@ impl Lessor {
             table.next_gen
         };
 
-        let mut fdb_leases = HashMap::new();
-        let mut cursor = None;
-        loop {
-            let page = self.mvcc.load_leases(cursor.as_deref()).await?;
-            for (id, record) in page.leases {
-                fdb_leases.insert(id, record);
-            }
-            if page.next.is_none() {
-                break;
-            }
-            cursor = page.next;
-        }
+        let fdb_leases = self.mvcc.load_all_leases().await?;
 
         let mut adopted = false;
         {
@@ -141,24 +124,28 @@ impl Lessor {
 
     async fn revoke_lease(&self, id: LeaseId) -> Result<(), Error> {
         if let Err(err) = self.mvcc.mark_lease_revoking(id).await {
-            record_lessor_reap("error");
+            record_lessor_reap(ReapOutcome::Error);
             return Err(err);
         }
         loop {
-            match self.mvcc.revoke_page(id, self.config.revoke_batch).await {
+            match self
+                .mvcc
+                .revoke_page(id, self.config.revoke_batch, self.config.revoke_page_bytes)
+                .await
+            {
                 Ok(RevokeStep::Continue) => {}
                 Ok(RevokeStep::Done) => break,
                 Err(err) => {
-                    record_lessor_reap("error");
+                    record_lessor_reap(ReapOutcome::Error);
                     return Err(err);
                 }
             }
         }
         if let Err(err) = self.mvcc.delete_lease(id).await {
-            record_lessor_reap("error");
+            record_lessor_reap(ReapOutcome::Error);
             return Err(err);
         }
-        record_lessor_reap("ok");
+        record_lessor_reap(ReapOutcome::Ok);
         let now = now_ms();
         let min_deleted_at = now - self.recently_deleted_ttl_ms();
         self.table

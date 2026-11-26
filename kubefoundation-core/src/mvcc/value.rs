@@ -3,9 +3,14 @@ use bytes::{Bytes, BytesMut};
 use crate::Error;
 use crate::command::KeyValue;
 use crate::fdb::{RangeOption, StreamingMode, Tx};
-use crate::layout::{KeyValueMeta, Layout};
-use crate::rev::CommitVersion;
+use crate::layout::{KeyValueMeta, Layout, ValueHeader};
+use crate::rev::{CommitVersion, RevisionCodec};
 use crate::util::continue_key;
+
+enum ChunkScan {
+    NeedHeader,
+    Header { chunks: usize, raw_len: usize },
+}
 
 pub(super) async fn read_kv(
     tx: &Tx,
@@ -27,6 +32,28 @@ pub(super) async fn read_kv(
     } else {
         Bytes::new()
     };
+    Ok(KeyValue {
+        key: key.clone(),
+        value,
+        create_revision: meta.create_rev,
+        mod_revision: meta.mod_rev,
+        version: meta.version,
+        lease: meta.lease,
+    })
+}
+
+pub(super) async fn read_version_value(
+    tx: &Tx,
+    layout: &Layout,
+    codec: RevisionCodec,
+    key: &Bytes,
+    commit: CommitVersion,
+) -> Result<KeyValue, Error> {
+    let (header, value) = read_chunks(tx, layout, key, commit, ChunkScan::NeedHeader).await?;
+    let header = header.expect("header scan produces ValueHeader");
+    let meta = header
+        .view(commit, codec.to_revision(commit))
+        .ok_or_else(|| Error::data_loss("unexpected tombstone in value", key))?;
     Ok(KeyValue {
         key: key.clone(),
         value,
@@ -60,14 +87,52 @@ pub(super) async fn read_value(
         return Ok(Bytes::from_owner(chunk));
     }
 
-    let mut buffer = BytesMut::with_capacity(raw_len);
-    let mut remaining = chunks;
-    let (mut cursor, stop) = layout.value_chunks_range(key, commit, 1);
+    let (_, value) = read_chunks(
+        tx,
+        layout,
+        key,
+        commit,
+        ChunkScan::Header { chunks, raw_len },
+    )
+    .await?;
+    Ok(value)
+}
+
+async fn read_chunks(
+    tx: &Tx,
+    layout: &Layout,
+    key: &Bytes,
+    commit: CommitVersion,
+    scan: ChunkScan,
+) -> Result<(Option<ValueHeader>, Bytes), Error> {
+    let (mut cursor, stop, initial_limit) = match scan {
+        ChunkScan::NeedHeader => {
+            let (begin, end) = layout.value_version_range(key, commit);
+            (begin, end, None)
+        }
+        ChunkScan::Header { chunks, .. } => {
+            let (begin, end) = layout.value_chunks_range(key, commit, 1);
+            (begin, end, Some(chunks))
+        }
+    };
+    let mut header = None;
+    let mut expected = match scan {
+        ChunkScan::NeedHeader => None,
+        ChunkScan::Header { chunks, raw_len } => Some((chunks, raw_len)),
+    };
+    let mut buffer = match scan {
+        ChunkScan::NeedHeader => BytesMut::new(),
+        ChunkScan::Header { raw_len, .. } => BytesMut::with_capacity(raw_len),
+    };
+    let mut expected_chunk = 1i64;
+    let mut received_chunks = 0usize;
+
     loop {
+        let limit = initial_limit.map(|_| expected.map_or(0, |(c, _)| c) - received_chunks);
         let batch = tx
             .get_range(
                 &RangeOption {
-                    limit: Some(remaining),
+                    limit,
                     mode: StreamingMode::WantAll,
                     ..RangeOption::from((cursor.as_slice(), stop.as_slice()))
                 },
@@ -75,26 +140,51 @@ pub(super) async fn read_value(
                 true,
             )
             .await?;
-
         if batch.is_empty() {
             break;
         }
-
         for row in batch.iter() {
-            buffer.extend_from_slice(row.value());
+            let (_, _, chunk) = layout.unpack_value_key(row.key())?;
+            match expected {
+                None => {
+                    if chunk != 0 {
+                        return Err(Error::data_loss("missing value header", key));
+                    }
+                    let decoded = ValueHeader::decode(row.value())?;
+                    if decoded.version == 0 {
+                        return Err(Error::data_loss("unexpected tombstone in value", key));
+                    }
+                    if decoded.chunks > 0 {
+                        buffer.reserve(decoded.raw_len as usize);
+                    }
+                    expected = Some((decoded.chunks as usize, decoded.raw_len as usize));
+                    header = Some(decoded);
+                }
+                Some((chunks, _)) => {
+                    if received_chunks >= chunks || chunk != expected_chunk {
+                        return Err(Error::data_loss("unexpected value chunk", key));
+                    }
+                    buffer.extend_from_slice(row.value());
+                    expected_chunk += 1;
+                    received_chunks += 1;
+                }
+            }
         }
-
-        remaining -= batch.len();
-        if remaining == 0 || !batch.more() {
+        let (chunks, _) = expected.expect("nonempty batch initialized expected header");
+        if received_chunks >= chunks || !batch.more() {
             break;
         }
-
         cursor = continue_key(batch.last().expect("nonempty value batch").key()).to_vec();
     }
 
-    if buffer.len() != raw_len {
+    let (chunks, raw_len) =
+        expected.ok_or_else(|| Error::data_loss("missing value header", key))?;
+    if received_chunks != chunks {
         return Err(Error::data_loss("missing value chunk", key));
     }
+    if buffer.len() != raw_len {
+        return Err(Error::data_loss("invalid chunk length", key));
+    }
 
-    Ok(buffer.freeze())
+    Ok((header, buffer.freeze()))
 }

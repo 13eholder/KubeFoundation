@@ -56,7 +56,7 @@ pub(crate) async fn sync_task(
         {
             Ok(page) => page,
             Err(error) => {
-                watcher.kill_session(session_id, error, "sync_error");
+                watcher.registry.kill(session_id, error, "sync_error");
                 return;
             }
         };

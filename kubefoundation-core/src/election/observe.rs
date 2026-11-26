@@ -4,7 +4,7 @@ use tokio::time::Instant;
 
 use crate::Error;
 use crate::config::ElectionConfig;
-use crate::fdb::{Fdb, FdbError, TxBudget, WriteStep, run_at};
+use crate::fdb::{Fdb, FdbError, StepOutcome, TxBudget, WritePolicy, WriteStep, run_at};
 use crate::layout::{LEADER_STATE_VACANT, Layout, LeaderEpochRecord, LeaderHeartbeatRecord, Meta};
 use crate::metrics::{TxOp, record_leader_state};
 
@@ -95,8 +95,13 @@ pub(super) async fn observe_and_watch(
             }))
         })
         .await;
-        if let Some(outcome) = w.step(res).await? {
-            return Ok(outcome);
+        match w.step(WritePolicy::Idempotent, false, res, |_| {}).await? {
+            StepOutcome::Retry => {}
+            StepOutcome::Committed { value: outcome, .. } => return Ok(outcome),
+            StepOutcome::CommitUnknown => {
+                w.timeout();
+                return Err(Error::Timeout);
+            }
         }
     }
 }

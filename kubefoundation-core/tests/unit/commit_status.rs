@@ -15,8 +15,8 @@ fn make_batch_at(
         revision,
         committed_at,
         prev_bytes,
-        vec![(
-            Event {
+        vec![PendingEvent {
+            event: Event {
                 kind: crate::command::EventType::Put,
                 kv: crate::command::KeyValue {
                     key,
@@ -28,9 +28,9 @@ fn make_batch_at(
                 },
                 prev_kv: None,
             },
-            CommitVersion::ZERO,
-            0,
-        )],
+            prev_commit: CommitVersion::ZERO,
+            prev_rev: 0,
+        }],
     )
 }
 

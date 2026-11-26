@@ -1,5 +1,5 @@
 use crate::Error;
-use crate::command::RangeQuery;
+use crate::command::{KeySpan, RangeQuery};
 use crate::fdb::{MutationType, RangeOption, StreamingMode, Tx};
 use crate::layout::{Layout, decode_i64, encode_i64};
 use crate::util::continue_key;
@@ -21,8 +21,11 @@ pub(crate) fn counter_target(query: &RangeQuery) -> Option<CounterTarget<'_>> {
     if query.revision != 0 {
         return None;
     }
-    let start = query.start.as_ref();
-    let end = query.end.as_deref()?;
+    let KeySpan::Range { start, end } = &query.span else {
+        return None;
+    };
+    let start = start.as_ref();
+    let end = end.as_ref();
     if start == REGISTRY_PREFIX && end == REGISTRY_END {
         return Some(CounterTarget::Root);
     }

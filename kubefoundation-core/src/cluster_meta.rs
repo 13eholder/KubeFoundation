@@ -1,5 +1,5 @@
 use crate::Error;
-use crate::fdb::{Fdb, TxBudget, WriteStep, not_committed_error, run_at};
+use crate::fdb::{Fdb, StepOutcome, TxBudget, WritePolicy, WriteStep, not_committed_error, run_at};
 use crate::layout::{Layout, Meta, SCHEMA_VERSION, decode_i64, decode_u64, encode_i64, encode_u64};
 use crate::metrics::TxOp;
 use crate::rev::RevisionCodec;
@@ -74,8 +74,16 @@ pub(crate) async fn ensure_cluster_meta(db: &Fdb, layout: &Layout) -> Result<i64
             }
         })
         .await;
-        if let Some(done) = writer.step(res).await? {
-            break done;
+        match writer
+            .step(WritePolicy::Idempotent, false, res, |_| {})
+            .await?
+        {
+            StepOutcome::Retry => {}
+            StepOutcome::Committed { value: done, .. } => break done,
+            StepOutcome::CommitUnknown => {
+                writer.timeout();
+                return Err(Error::Timeout);
+            }
         }
     };
     match existing {

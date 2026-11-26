@@ -102,9 +102,10 @@ impl Watcher {
         let (out_tx, out_rx) = mpsc::channel(capacity);
         let (cmd_tx, cmd_rx) = mpsc::channel(capacity);
         let close_state = Arc::new(Mutex::new(CloseState::Open));
-        let session_id = self.register_session(Arc::clone(&close_state));
+        let session_id = self.registry.register(Arc::clone(&close_state));
         let task = tokio::spawn(forward(Arc::clone(self), session_id, cmd_rx, out_tx));
-        self.attach_forwarder(session_id, task.abort_handle());
+        self.registry
+            .attach_forwarder(session_id, task.abort_handle());
 
         Session {
             control: SessionControl {
@@ -198,7 +199,7 @@ impl SessionReceiver {
 
 impl Drop for SessionReceiver {
     fn drop(&mut self) {
-        self.watcher.remove_session(self.session_id);
+        self.watcher.registry.remove(self.session_id);
     }
 }
 
@@ -210,27 +211,5 @@ pub(crate) struct Session {
 impl Session {
     pub(crate) fn split(self) -> (SessionControl, SessionReceiver) {
         (self.control, self.receiver)
-    }
-}
-
-#[cfg(all(test, feature = "fdb-tests"))]
-impl Session {
-    pub(crate) async fn create(&self, request: WatchCreate) -> Result<(), Error> {
-        self.control.create(request).await
-    }
-
-    pub(crate) async fn progress(&self) -> Result<(), Error> {
-        self.control.progress().await
-    }
-
-    pub(crate) async fn cancel(&self, watch_id: i64) -> Result<(), Error> {
-        self.control.cancel(watch_id).await
-    }
-
-    pub(crate) async fn recv(&mut self) -> Result<StreamMsg, Error> {
-        self.receiver
-            .recv()
-            .await?
-            .ok_or_else(|| Error::Internal("watch session closed".into()))
     }
 }

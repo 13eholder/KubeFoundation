@@ -48,6 +48,21 @@ pub(crate) fn record_compact_revisions(compacted: i64, reclaimed: i64) {
     gauge!(REVISION_RECLAIMED).set(reclaimed as f64);
 }
 
-pub(crate) fn record_compactor_batch(outcome: &'static str) {
-    counter!(COMPACTOR_RECLAIMED_BATCHES_TOTAL, "outcome" => outcome).increment(1);
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReclaimOutcome {
+    Ok,
+    Error,
+}
+
+impl ReclaimOutcome {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            ReclaimOutcome::Ok => "ok",
+            ReclaimOutcome::Error => "error",
+        }
+    }
+}
+
+pub(crate) fn record_compactor_batch(outcome: ReclaimOutcome) {
+    counter!(COMPACTOR_RECLAIMED_BATCHES_TOTAL, "outcome" => outcome.as_str()).increment(1);
 }

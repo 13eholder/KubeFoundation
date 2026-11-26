@@ -3,12 +3,12 @@ use std::collections::HashMap;
 use bytes::Bytes;
 use futures::{StreamExt, TryStreamExt, stream};
 
-use super::write::{Plan, Protocol};
-use super::{Mvcc, read_meta};
+use super::Mvcc;
+use super::write::WriteSpec;
 use crate::Error;
-use crate::fdb::{RangeOption, StreamingMode, Tx, TxBudget};
+use crate::fdb::{RangeOption, StreamingMode, Tx, TxBudget, WriteStep};
 use crate::layout::{CHANGE_BUCKETS, ChangeRecord, LatestRecord, Meta, OP_DELETE, encode_i64};
-use crate::metrics::{TxOp, record_compactor_batch};
+use crate::metrics::{ReclaimOutcome, TxOp, record_compactor_batch};
 use crate::rev::CommitVersion;
 use crate::util::continue_key;
 
@@ -25,15 +25,12 @@ impl Mvcc {
         let committed = self
             .write(
                 TxOp::Compact,
-                Protocol::AtMostOnce {
-                    needs_versionstamp: false,
-                    notify_committed: false,
-                },
+                WriteSpec::COMPACT,
                 TxBudget::SinglePoint,
                 &revision,
                 |mvcc, &revision, txn| {
                     let fut = mvcc.prepare_compact(txn.tx(), revision);
-                    Box::pin(async move { fut.await.map(Plan::Commit) })
+                    Box::pin(async move { fut.await.map(WriteStep::Commit) })
                 },
             )
             .await?;
@@ -42,15 +39,12 @@ impl Mvcc {
     }
 
     pub(crate) async fn compact_revision(&self) -> Result<i64, Error> {
-        let compact = self
-            .cluster
+        self.cluster
             .db
             .read(TxOp::Compact, TxBudget::SinglePoint, |tx| async move {
-                read_meta(&tx, &self.cluster.layout, Meta::CompactRevision, true).await
+                self.refresh_compact_revision(&tx, true).await
             })
-            .await?;
-        self.advance_compact_revision(compact);
-        Ok(compact)
+            .await
     }
 
     pub(crate) fn change_buckets(&self) -> usize {
@@ -76,17 +70,15 @@ impl Mvcc {
         let res = self
             .write(
                 TxOp::CompactReclaim,
-                Protocol::Idempotent {
-                    notify_committed: false,
-                },
+                WriteSpec::idempotent(false),
                 TxBudget::Unbounded,
                 &bounds,
                 |mvcc, (start, end), txn| {
                     let fut = mvcc.prepare_reclaim_bucket(txn.tx(), start, end);
                     Box::pin(async move {
                         match fut.await {
-                            Ok(BucketStep::Done) => Ok(Plan::Done(None)),
-                            Ok(BucketStep::Cleared(next)) => Ok(Plan::Commit(Some(next))),
+                            Ok(BucketStep::Done) => Ok(WriteStep::Done(None)),
+                            Ok(BucketStep::Cleared(next)) => Ok(WriteStep::Commit(Some(next))),
                             Err(err) => Err(err),
                         }
                     })
@@ -97,12 +89,12 @@ impl Mvcc {
             Ok(committed) => match committed.value {
                 None => Ok(None),
                 Some(next) => {
-                    record_compactor_batch("ok");
+                    record_compactor_batch(ReclaimOutcome::Ok);
                     Ok(next)
                 }
             },
             Err(err) => {
-                record_compactor_batch("error");
+                record_compactor_batch(ReclaimOutcome::Error);
                 Err(err)
             }
         }
@@ -188,9 +180,8 @@ impl Mvcc {
         let (read_version, (), compact) = futures::try_join!(
             async { tx.get_read_version().await.map_err(Error::from) },
             self.fence_leader(tx),
-            read_meta(tx, &self.cluster.layout, Meta::CompactRevision, false),
+            self.refresh_compact_revision(tx, false),
         )?;
-        self.advance_compact_revision(compact);
         let current = self.cluster.codec.max_revision(read_version);
         if revision > current {
             return Err(Error::FutureRevision);

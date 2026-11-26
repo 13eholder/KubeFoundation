@@ -12,8 +12,10 @@ mod write;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 
+#[cfg(all(test, feature = "fdb-tests"))]
+pub(crate) use commit_status::PendingEvent;
 pub(crate) use commit_status::{CommitBatch, CommitStatus, DirtyKind, PublisherAction};
-pub(crate) use lease::{RevokeStep, now_ms};
+pub(crate) use lease::RevokeStep;
 use range::PageCountCache;
 pub(crate) use status::StorageStatus;
 
@@ -31,7 +33,6 @@ pub(crate) struct Mvcc {
     fence: Arc<LeaderFence>,
     cluster: ClusterDb,
     config: MvccConfig,
-    revoke_page_bytes: usize,
     commit_status: Arc<CommitStatus>,
     local_committed_max: AtomicI64,
     compact_rev: AtomicI64,
@@ -39,31 +40,7 @@ pub(crate) struct Mvcc {
 }
 
 impl Mvcc {
-    #[cfg(all(test, feature = "fdb-tests"))]
-    pub(crate) async fn open_leader(
-        cluster: ClusterDb,
-        fence: Arc<LeaderFence>,
-        config: MvccConfig,
-    ) -> Result<Self, Error> {
-        let watch = crate::config::WatchConfig::default();
-        let (mvcc, _) = Self::open_leader_with_commit_status(
-            cluster,
-            fence,
-            config,
-            watch.page_bytes,
-            watch.publish_buffer_bytes,
-        )
-        .await?;
-        Ok(mvcc)
-    }
-
-    pub(crate) async fn open_leader_with_commit_status(
-        cluster: ClusterDb,
-        fence: Arc<LeaderFence>,
-        config: MvccConfig,
-        revoke_page_bytes: usize,
-        publish_buffer_bytes: usize,
-    ) -> Result<(Self, i64), Error> {
+    pub(crate) async fn read_head(cluster: &ClusterDb) -> Result<(i64, i64), Error> {
         let (rv, compact) = cluster
             .db
             .read(TxOp::Compact, TxBudget::SinglePoint, |tx| {
@@ -76,18 +53,26 @@ impl Mvcc {
                 }
             })
             .await?;
-        let head = cluster.codec.max_revision(rv);
-        let mvcc = Self {
+        Ok((cluster.codec.max_revision(rv), compact))
+    }
+
+    pub(crate) fn open_leader(
+        cluster: ClusterDb,
+        fence: Arc<LeaderFence>,
+        config: MvccConfig,
+        commit_status: Arc<CommitStatus>,
+        head: i64,
+        compact: i64,
+    ) -> Self {
+        Self {
             fence,
             cluster,
             config,
-            revoke_page_bytes,
-            commit_status: Arc::new(CommitStatus::new(head, publish_buffer_bytes)),
+            commit_status,
             local_committed_max: AtomicI64::new(head),
             compact_rev: AtomicI64::new(compact),
             page_counts: Mutex::new(PageCountCache::new()),
-        };
-        Ok((mvcc, head))
+        }
     }
 
     pub(crate) fn cached_compact_revision(&self) -> i64 {
@@ -98,14 +83,23 @@ impl Mvcc {
         self.compact_rev.fetch_max(revision, Ordering::AcqRel);
     }
 
-    pub(crate) fn status_handle(&self) -> StorageStatus {
-        StorageStatus::new(self.cluster.clone())
+    pub(super) async fn refresh_compact_revision(
+        &self,
+        tx: &Tx,
+        snapshot: bool,
+    ) -> Result<i64, Error> {
+        let compact = read_meta(tx, &self.cluster.layout, Meta::CompactRevision, snapshot).await?;
+        self.advance_compact_revision(compact);
+        Ok(compact)
     }
 
     pub(crate) async fn fence_leader(&self, tx: &Tx) -> Result<(), Error> {
         self.fence.check(tx, &self.cluster.layout).await
     }
+}
 
+#[cfg(all(test, feature = "fdb-tests"))]
+impl Mvcc {
     pub(crate) fn commit_status(&self) -> &Arc<CommitStatus> {
         &self.commit_status
     }

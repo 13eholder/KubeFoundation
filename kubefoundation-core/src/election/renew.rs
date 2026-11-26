@@ -4,7 +4,9 @@ use tokio::time::Instant;
 
 use super::{Leadership, is_transient, remaining_lease, remaining_lease_or_lost};
 use crate::Error;
-use crate::fdb::{Fdb, SINGLE_OP_TIMEOUT, Tx, TxBudget, WriteStep, run_at};
+use crate::fdb::{
+    Fdb, SINGLE_OP_TIMEOUT, StepOutcome, Tx, TxBudget, WritePolicy, WriteStep, run_at,
+};
 use crate::layout::{Layout, LeaderEpochRecord, LeaderHeartbeatRecord, Meta};
 use crate::metrics::{RenewOutcome, TxOp, record_leader_renew};
 
@@ -111,8 +113,13 @@ pub(crate) async fn renew_once(
         )
         .await
         .map(WriteStep::Commit);
-        if let Some(()) = w.step(res).await? {
-            return Ok(());
+        match w.step(WritePolicy::Idempotent, false, res, |_| {}).await? {
+            StepOutcome::Retry => {}
+            StepOutcome::Committed { value: (), .. } => return Ok(()),
+            StepOutcome::CommitUnknown => {
+                w.timeout();
+                return Err(Error::Timeout);
+            }
         }
     }
 }

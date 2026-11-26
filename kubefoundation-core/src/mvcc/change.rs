@@ -1,18 +1,21 @@
 use std::time::Duration;
 
-use bytes::{Bytes, BytesMut};
+use bytes::Bytes;
 use futures::{StreamExt, TryStreamExt, stream};
 use tokio::time::Instant as TokioInstant;
 
-use super::{Mvcc, read_meta};
+use super::Mvcc;
+use super::value::read_version_value;
 use crate::Error;
 use crate::command::{
-    ChangePage, ChangePageLimit, Event, EventType, KeyFilter, KeyValue, event_bytes,
+    ChangePage, ChangePageLimit, Event, EventType, KV_OVERHEAD_BYTES, KeySpan, KeyValue,
+    event_bytes,
 };
 use crate::fdb::{
-    RangeOption, StreamingMode, Tx, TxBudget, WritePolicy, WriteStep, run_at, timeout_opt,
+    RangeOption, StepOutcome, StreamingMode, Tx, TxBudget, WritePolicy, WriteStep, run_at,
+    timeout_opt,
 };
-use crate::layout::{CHANGE_BUCKETS, ChangeRecord, Meta, OP_PUT, ValueHeader, change_bucket};
+use crate::layout::{CHANGE_BUCKETS, ChangeRecord, Meta, OP_PUT, change_bucket};
 use crate::metrics::TxOp;
 use crate::rev::CommitVersion;
 use crate::util::continue_key;
@@ -41,26 +44,23 @@ impl Mvcc {
     }
 
     pub(crate) async fn watch_create_snapshot(&self) -> Result<(i64, i64), Error> {
-        let (current, compact) = self
-            .cluster
+        self.cluster
             .db
             .read(TxOp::WatchHead, TxBudget::SinglePoint, |tx| async move {
                 let (rv, compact) = futures::try_join!(
                     async { tx.get_read_version().await.map_err(Error::from) },
-                    read_meta(&tx, &self.cluster.layout, Meta::CompactRevision, true),
+                    self.refresh_compact_revision(&tx, true),
                 )?;
                 Ok((self.cluster.codec.max_revision(rv), compact))
             })
-            .await?;
-        self.advance_compact_revision(compact);
-        Ok((current, compact))
+            .await
     }
 
     pub(crate) async fn conflict_barrier_revision(&self) -> Result<i64, Error> {
         let mut writer = self
             .cluster
             .db
-            .write_tx(TxOp::WatchHead, TxBudget::SinglePoint)?;
+            .write_tx(TxOp::WatchBarrier, TxBudget::SinglePoint)?;
         loop {
             let res = {
                 let tx = writer.tx();
@@ -72,14 +72,24 @@ impl Mvcc {
                 })
                 .await
             };
-            if let Some(((), _, cv)) = writer
-                .step_with_tracked(WritePolicy::Idempotent, false, res, |_| {})
+            match writer
+                .step(WritePolicy::Idempotent, false, res, |_| {})
                 .await?
             {
-                if cv > 0 {
-                    return Ok(self.cluster.codec.max_revision(cv));
+                StepOutcome::Retry => {}
+                StepOutcome::Committed {
+                    committed_version: cv,
+                    ..
+                } => {
+                    if cv > 0 {
+                        return Ok(self.cluster.codec.max_revision(cv));
+                    }
+                    return self.current_revision().await;
                 }
-                return self.current_revision().await;
+                StepOutcome::CommitUnknown => {
+                    writer.timeout();
+                    return Err(Error::Timeout);
+                }
             }
         }
     }
@@ -105,21 +115,24 @@ impl Mvcc {
         tx: &Tx,
         missing: &[(Bytes, CommitVersion, i64)],
     ) -> Result<(i64, Vec<Option<KeyValue>>), Error> {
-        let (compact_res, values) = futures::join!(
-            read_meta(tx, &self.cluster.layout, Meta::CompactRevision, true),
-            async {
+        let (compact_res, values) =
+            futures::join!(self.refresh_compact_revision(tx, true), async {
                 stream::iter(0..missing.len())
                     .map(|idx| {
                         let (key, commit, _) = &missing[idx];
-                        self.read_watch_value(tx, key, *commit)
+                        read_version_value(
+                            tx,
+                            &self.cluster.layout,
+                            self.cluster.codec,
+                            key,
+                            *commit,
+                        )
                     })
                     .buffered(WATCH_EVENT_CONCURRENCY)
                     .collect::<Vec<_>>()
                     .await
-            }
-        );
+            });
         let compact = compact_res?;
-        self.advance_compact_revision(compact);
         let mut out = Vec::with_capacity(values.len());
         for (res, (_, _, mod_rev)) in values.into_iter().zip(missing.iter()) {
             match res {
@@ -135,7 +148,7 @@ impl Mvcc {
         &self,
         start: i64,
         target: i64,
-        filter: Option<&KeyFilter>,
+        filter: Option<&KeySpan>,
         need_prev_kv: bool,
         limit: ChangePageLimit,
     ) -> Result<ChangePage, Error> {
@@ -163,7 +176,7 @@ impl Mvcc {
         &self,
         start: i64,
         target: i64,
-        filter: &KeyFilter,
+        filter: &KeySpan,
         need_prev_kv: bool,
         limit: ChangePageLimit,
     ) -> Result<ChangePage, Error> {
@@ -193,7 +206,7 @@ impl Mvcc {
         tx: &Tx,
         start: i64,
         target: i64,
-        filter: Option<&KeyFilter>,
+        filter: Option<&KeySpan>,
         need_prev_kv: bool,
         limit: ChangePageLimit,
         scan_budget: PageReadBudget,
@@ -211,7 +224,7 @@ impl Mvcc {
         let Some(init_res) = timeout_opt(deadline, async {
             futures::try_join!(
                 async { tx.get_read_version().await.map_err(Error::from) },
-                read_meta(tx, &self.cluster.layout, Meta::CompactRevision, true),
+                self.refresh_compact_revision(tx, true),
             )
         })
         .await
@@ -219,7 +232,6 @@ impl Mvcc {
             return Err(Error::Timeout);
         };
         let (rv, compact) = init_res?;
-        self.advance_compact_revision(compact);
         if start < compact {
             return Ok(ChangePage {
                 events: Vec::new(),
@@ -241,7 +253,7 @@ impl Mvcc {
             return Ok(page);
         }
 
-        let point = filter.and_then(KeyFilter::point_key).map(change_bucket);
+        let point = filter.and_then(KeySpan::point_key).map(change_bucket);
         let buckets: Vec<i64> = point
             .map_or(0..CHANGE_BUCKETS as i64, |bucket| bucket..bucket + 1)
             .collect();
@@ -288,7 +300,7 @@ impl Mvcc {
                         continue;
                     }
                     if filter.is_none_or(|f| f.matches(&change.key)) {
-                        change_bytes += change.key.len() + 64;
+                        change_bytes += change.key.len() + KV_OVERHEAD_BYTES;
                         changes.push((commit, seq, change));
                     }
                 }
@@ -478,7 +490,14 @@ impl Mvcc {
         let revision = self.cluster.codec.to_revision(commit);
         let current = async {
             if change.op == OP_PUT {
-                self.read_watch_value(tx, &change.key, commit).await
+                read_version_value(
+                    tx,
+                    &self.cluster.layout,
+                    self.cluster.codec,
+                    &change.key,
+                    commit,
+                )
+                .await
             } else {
                 Ok(KeyValue {
                     key: change.key.clone(),
@@ -494,9 +513,15 @@ impl Mvcc {
             if !need_prev_kv || change.prev_commit == CommitVersion::ZERO || change.prev_tombstone {
                 Ok(None)
             } else {
-                self.read_watch_value(tx, &change.key, change.prev_commit)
-                    .await
-                    .map(Some)
+                read_version_value(
+                    tx,
+                    &self.cluster.layout,
+                    self.cluster.codec,
+                    &change.key,
+                    change.prev_commit,
+                )
+                .await
+                .map(Some)
             }
         };
         let (kv, prev_kv) = futures::try_join!(current, previous)?;
@@ -508,86 +533,6 @@ impl Mvcc {
             },
             kv,
             prev_kv,
-        })
-    }
-
-    async fn read_watch_value(
-        &self,
-        tx: &Tx,
-        key: &Bytes,
-        commit: CommitVersion,
-    ) -> Result<KeyValue, Error> {
-        let (mut cursor, stop) = self.cluster.layout.value_version_range(key, commit);
-        let mut header_meta = None;
-        let mut buffer = BytesMut::new();
-        let mut expected_chunk = 1i64;
-        let mut received_chunks = 0usize;
-
-        loop {
-            let batch = tx
-                .get_range(
-                    &RangeOption {
-                        mode: StreamingMode::WantAll,
-                        ..RangeOption::from((cursor.as_slice(), stop.as_slice()))
-                    },
-                    1,
-                    true,
-                )
-                .await?;
-            if batch.is_empty() {
-                break;
-            }
-            for row in batch.iter() {
-                let (_, _, chunk) = self.cluster.layout.unpack_value_key(row.key())?;
-                match header_meta {
-                    None => {
-                        if chunk != 0 {
-                            return Err(Error::data_loss("missing watch value header", key));
-                        }
-                        let header = ValueHeader::decode(row.value())?;
-                        let meta = header
-                            .view(commit, self.cluster.codec.to_revision(commit))
-                            .ok_or_else(|| {
-                                Error::data_loss("unexpected tombstone in watch value", key)
-                            })?;
-                        if meta.chunks > 0 {
-                            buffer.reserve(meta.raw_len as usize);
-                        }
-                        header_meta = Some(meta);
-                    }
-                    Some(meta) => {
-                        if received_chunks >= meta.chunks as usize || chunk != expected_chunk {
-                            return Err(Error::data_loss("unexpected value chunk", key));
-                        }
-                        buffer.extend_from_slice(row.value());
-                        expected_chunk += 1;
-                        received_chunks += 1;
-                    }
-                }
-            }
-            let meta = header_meta.expect("nonempty batch initialized header meta");
-            if received_chunks >= meta.chunks as usize || !batch.more() {
-                break;
-            }
-            cursor = continue_key(batch.last().expect("nonempty value batch").key()).to_vec();
-        }
-
-        let meta =
-            header_meta.ok_or_else(|| Error::data_loss("missing watch value header", key))?;
-        if received_chunks != meta.chunks as usize {
-            return Err(Error::data_loss("missing value chunk", key));
-        }
-        if buffer.len() != meta.raw_len as usize {
-            return Err(Error::data_loss("invalid chunk length", key));
-        }
-
-        Ok(KeyValue {
-            key: key.clone(),
-            value: buffer.freeze(),
-            create_revision: meta.create_rev,
-            mod_revision: meta.mod_rev,
-            version: meta.version,
-            lease: meta.lease,
         })
     }
 }

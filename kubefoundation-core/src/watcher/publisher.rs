@@ -4,24 +4,21 @@ use std::time::Duration;
 use tokio::time::Instant as TokioInstant;
 
 use super::Watcher;
-use crate::Error;
 use crate::command::{ChangePage, Event, event_bytes};
 use crate::metrics::{record_watch_barrier, record_watch_commit_to_publish};
 use crate::mvcc::{CommitBatch, DirtyKind, PublisherAction};
+use crate::{Error, util};
 
 const PUBLISH_TURN_BUDGET: usize = 16;
 
 pub(crate) async fn run(watcher: Arc<Watcher>) -> Result<(), Error> {
-    let mut stop = watcher.subscribe_stop();
-    if *stop.borrow() {
-        return Ok(());
-    }
-    tokio::select! {
-        biased;
-        _ = stop.changed() => Ok(()),
-        result = publish_loop(&watcher) => result,
-        _ = snapshot_loop(&watcher) => Ok(()),
-    }
+    util::run_until_stop(watcher.subscribe_stop(), async {
+        tokio::select! {
+            result = publish_loop(&watcher) => result,
+            _ = snapshot_loop(&watcher) => Ok(()),
+        }
+    })
+    .await
 }
 
 async fn snapshot_loop(watcher: &Watcher) {
@@ -86,8 +83,7 @@ async fn publish_loop(watcher: &Watcher) -> Result<(), Error> {
             }
             PublisherAction::WaitBatch { first_at } => {
                 turn_pages = 0;
-                let deadline = *batch_deadline
-                    .get_or_insert_with(|| TokioInstant::from_std(first_at) + batch_window);
+                let deadline = *batch_deadline.get_or_insert_with(|| first_at + batch_window);
                 tokio::select! {
                     biased;
                     _ = stop.changed() => return Ok(()),
@@ -104,7 +100,7 @@ async fn publish_loop(watcher: &Watcher) -> Result<(), Error> {
                     _ = stop.changed() => return Ok(()),
                     _ = progress_rx.changed() => {}
                     _ = notify.notified() => {}
-                    _ = tokio::time::sleep_until(TokioInstant::from_std(deadline)) => {}
+                    _ = tokio::time::sleep_until(deadline) => {}
                 }
             }
             PublisherAction::Wait => {
@@ -157,7 +153,7 @@ async fn publish_batches(
         let batch_size: usize = batch
             .events
             .iter()
-            .map(|(event, _, _)| event_bytes(event))
+            .map(|pending| event_bytes(&pending.event))
             .sum();
         if !chunk_events.is_empty() && chunk_bytes + batch_size > page_bytes {
             watcher.publish(ChangePage {
@@ -170,7 +166,7 @@ async fn publish_batches(
         }
         chunk_bytes += batch_size;
         chunk_rev = batch_rev;
-        chunk_events.extend(batch.events.into_iter().map(|(event, _, _)| event));
+        chunk_events.extend(batch.events.into_iter().map(|pending| pending.event));
     }
     if !chunk_events.is_empty() {
         watcher.publish(ChangePage {

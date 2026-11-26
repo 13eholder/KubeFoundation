@@ -24,6 +24,7 @@ fn test_config_load() {
     assert_eq!(cfg.compactor.interval_ms, 300_000);
     assert_eq!(cfg.compactor.concurrency, 8);
     assert_eq!(cfg.lease.revoke_batch, 1000);
+    assert_eq!(cfg.lease.revoke_page_bytes, 1024 * 1024);
     assert_eq!(cfg.lease.reconcile_interval_ms, 60_000);
     assert_eq!(cfg.watch.broadcast_capacity, 64);
     assert_eq!(cfg.watch.page_bytes, 1024 * 1024);
@@ -49,7 +50,7 @@ fn test_config_load() {
          [election]\nlease_ms = 9000\nrenew_interval_ms = 2000\nself_fence_ms = 7000\nstep_down_timeout_ms = 2000\n\
          [mvcc]\nscan_batch = 512\nscan_concurrency = 16\ncompact_batch = 128\n\
          [compactor]\ninterval_ms = 60000\nconcurrency = 16\n\
-         [lease]\nrevoke_batch = 500\nreconcile_interval_ms = 30000\n\
+         [lease]\nrevoke_batch = 500\nrevoke_page_bytes = 524288\nreconcile_interval_ms = 30000\n\
          [watch]\nbroadcast_capacity = 128\npage_bytes = 262144\nbucket_page = 32\nsync_bucket_page = 64\npoll_interval_ms = 50\nprogress_interval_ms = 5000\nevent_queue = 512\noutput_queue = 2048\nprev_kv_cache_bytes = 67108864\npublish_buffer_bytes = 33554432\nrecent_bytes = 16777216\nrecent_max_pages = 128\npublish_batch_ms = 5\npublish_barrier_ms = 80\n\
          [server]\nloss_drain_timeout_ms = 500\ngraceful_drain_timeout_ms = 10000",
     )
@@ -66,6 +67,7 @@ fn test_config_load() {
     assert_eq!(custom.compactor.interval_ms, 60_000);
     assert_eq!(custom.compactor.concurrency, 16);
     assert_eq!(custom.lease.revoke_batch, 500);
+    assert_eq!(custom.lease.revoke_page_bytes, 524_288);
     assert_eq!(custom.lease.reconcile_interval_ms, 30_000);
     assert_eq!(custom.watch.broadcast_capacity, 128);
     assert_eq!(custom.watch.page_bytes, 262_144);
@@ -170,6 +172,7 @@ fn test_invalid_values() {
         "[compactor]\ninterval_ms = 0",
         "[compactor]\nconcurrency = 0",
         "[lease]\nrevoke_batch = 0",
+        "[lease]\nrevoke_page_bytes = 0",
         "[lease]\nreconcile_interval_ms = 0",
         "[watch]\nbroadcast_capacity = 0",
         "[watch]\npage_bytes = 0",

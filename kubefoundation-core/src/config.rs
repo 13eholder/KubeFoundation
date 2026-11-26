@@ -17,6 +17,7 @@ const DEFAULT_COMPACT_BATCH: usize = 64;
 const DEFAULT_COMPACTOR_INTERVAL_MS: u64 = 300_000;
 const DEFAULT_COMPACTOR_CONCURRENCY: usize = 8;
 const DEFAULT_REVOKE_BATCH: usize = 1000;
+const DEFAULT_REVOKE_PAGE_BYTES: usize = 1024 * 1024;
 const DEFAULT_RECONCILE_INTERVAL_MS: u64 = 60_000;
 
 const DEFAULT_WATCH_BROADCAST_CAPACITY: usize = 64;
@@ -69,10 +70,16 @@ struct ListenFile {
 struct FdbFile {
     #[serde(rename = "clusterFile")]
     cluster_file: String,
-    max_attempts: Option<usize>,
+    #[serde(default = "default_fdb_max_attempts")]
+    max_attempts: usize,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+fn default_fdb_max_attempts() -> usize {
+    DEFAULT_FDB_MAX_ATTEMPTS
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct FdbConfig {
     pub max_attempts: usize,
 }
@@ -143,6 +150,7 @@ impl Default for CompactorConfig {
 #[serde(default, deny_unknown_fields)]
 pub struct LeaseConfig {
     pub revoke_batch: usize,
+    pub revoke_page_bytes: usize,
     pub reconcile_interval_ms: u64,
 }
 
@@ -150,6 +158,7 @@ impl Default for LeaseConfig {
     fn default() -> Self {
         Self {
             revoke_batch: DEFAULT_REVOKE_BATCH,
+            revoke_page_bytes: DEFAULT_REVOKE_PAGE_BYTES,
             reconcile_interval_ms: DEFAULT_RECONCILE_INTERVAL_MS,
         }
     }
@@ -230,14 +239,13 @@ impl Config {
     pub fn load(text: &str) -> Result<Self, Error> {
         let file: ConfigFile =
             toml::from_str(text).map_err(|e| Error::Invalid(invalid_config(e)))?;
-        let fdb_defaults = FdbConfig::default();
         let cfg = Self {
             cluster_id: file.cluster_id,
             listen_client: file.listen.client,
             listen_admin: file.listen.admin,
             cluster_file: file.fdb.cluster_file,
             fdb: FdbConfig {
-                max_attempts: file.fdb.max_attempts.unwrap_or(fdb_defaults.max_attempts),
+                max_attempts: file.fdb.max_attempts,
             },
             election: file.election,
             mvcc: file.mvcc,
@@ -307,6 +315,9 @@ impl Config {
         }
         if self.lease.revoke_batch == 0 {
             return Err(Error::Invalid("lease.revoke_batch must be positive"));
+        }
+        if self.lease.revoke_page_bytes == 0 {
+            return Err(Error::Invalid("lease.revoke_page_bytes must be positive"));
         }
         if self.lease.reconcile_interval_ms == 0 {
             return Err(Error::Invalid(

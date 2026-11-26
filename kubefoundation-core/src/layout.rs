@@ -66,10 +66,10 @@ pub(crate) struct Layout {
     root: Subspace,
     latest: Subspace,
     value: Subspace,
-    pub(crate) change: Subspace,
+    change: Subspace,
     counter: Subspace,
     meta: Subspace,
-    pub(crate) lease: Subspace,
+    lease: Subspace,
 }
 
 impl Layout {
@@ -88,6 +88,13 @@ impl Layout {
 
     pub(crate) fn cluster_range(&self) -> (Vec<u8>, Vec<u8>) {
         self.root.range()
+    }
+}
+
+#[cfg(all(test, feature = "fdb-tests"))]
+impl Layout {
+    pub(crate) fn change_range(&self) -> (Vec<u8>, Vec<u8>) {
+        self.change.range()
     }
 }
 

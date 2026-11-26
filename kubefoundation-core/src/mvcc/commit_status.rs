@@ -1,11 +1,19 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use tokio::sync::Notify;
+use tokio::time::Instant;
 
-use crate::command::{Event, event_bytes};
+use crate::command::{BATCH_OVERHEAD_BYTES, Event, event_bytes};
 use crate::rev::CommitVersion;
+
+#[derive(Debug, Clone)]
+pub(crate) struct PendingEvent {
+    pub(crate) event: Event,
+    pub(crate) prev_commit: CommitVersion,
+    pub(crate) prev_rev: i64,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum DirtyKind {
@@ -15,7 +23,7 @@ pub(crate) enum DirtyKind {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DirtyReason {
-    NeedBarrier,
+    UnknownCommit,
     Stall,
     BufferOffload,
 }
@@ -23,7 +31,7 @@ pub(crate) enum DirtyReason {
 impl DirtyReason {
     pub(crate) fn as_str(self) -> &'static str {
         match self {
-            Self::NeedBarrier => "need_barrier",
+            Self::UnknownCommit => "need_barrier",
             Self::Stall => "stall",
             Self::BufferOffload => "buffer_offload",
         }
@@ -36,7 +44,7 @@ pub(crate) struct CommitBatch {
     pub(crate) committed_at: Instant,
     pub(crate) buf_bytes: usize,
     pub(crate) page_bytes: usize,
-    pub(crate) events: Vec<(Event, CommitVersion, i64)>,
+    pub(crate) events: Vec<PendingEvent>,
 }
 
 impl CommitBatch {
@@ -44,13 +52,13 @@ impl CommitBatch {
         revision: i64,
         committed_at: Instant,
         prev_bytes: usize,
-        events: Vec<(Event, CommitVersion, i64)>,
+        events: Vec<PendingEvent>,
     ) -> Self {
         let buf_bytes = events
             .iter()
-            .map(|(event, _, _)| event_bytes(event))
+            .map(|pending| event_bytes(&pending.event))
             .sum::<usize>()
-            .saturating_add(64);
+            .saturating_add(BATCH_OVERHEAD_BYTES);
         let page_bytes = buf_bytes.saturating_add(prev_bytes);
         Self {
             revision,
@@ -168,7 +176,7 @@ impl Inner {
         let slot = self.inflight.remove(&id);
         if in_commit {
             let from = slot.map_or(min_rev, |s| s.min_rev).max(min_rev);
-            self.mark_dirty(from, DirtyKind::NeedBarrier, DirtyReason::NeedBarrier);
+            self.mark_dirty(from, DirtyKind::NeedBarrier, DirtyReason::UnknownCommit);
         }
     }
 
@@ -181,16 +189,11 @@ impl Inner {
         let drain_limit = page_bytes.min(self.max_buffered_bytes);
         let mut drained = Vec::new();
         let mut drained_page_bytes = 0usize;
-        while let Some((&rev, _)) = self.buffered.first_key_value() {
+        while let Some((&rev, batch)) = self.buffered.first_key_value() {
             if rev > safe {
                 break;
             }
-            let next_page_bytes = self
-                .buffered
-                .values()
-                .next()
-                .expect("buffered entry exists")
-                .page_bytes;
+            let next_page_bytes = batch.page_bytes;
             if drained.is_empty() && next_page_bytes > self.max_buffered_bytes {
                 let (_, batch) = self.buffered.pop_first().expect("buffered entry missing");
                 self.buffered_bytes -= batch.buf_bytes;

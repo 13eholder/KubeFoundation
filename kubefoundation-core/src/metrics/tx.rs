@@ -1,9 +1,10 @@
 use std::time::Duration;
 
-use foundationdb::metrics::CounterMetrics;
 use metrics::{
     Unit, counter, describe_counter, describe_gauge, describe_histogram, gauge, histogram,
 };
+
+use crate::fdb::TxCounters;
 
 const TX_DURATION_SECONDS: &str = "kubefoundation_tx_duration_seconds";
 const TX_ATTEMPTS: &str = "kubefoundation_tx_attempts";
@@ -23,6 +24,7 @@ pub(crate) enum TxOp {
     Compact,
     CompactReclaim,
     WatchHead,
+    WatchBarrier,
     WatchHydrate,
     WatchSync,
     WatchRecover,
@@ -48,6 +50,7 @@ impl TxOp {
             TxOp::Compact => "compact",
             TxOp::CompactReclaim => "compact_reclaim",
             TxOp::WatchHead => "watch_head",
+            TxOp::WatchBarrier => "watch_barrier",
             TxOp::WatchHydrate => "watch_hydrate",
             TxOp::WatchSync => "watch_sync",
             TxOp::WatchRecover => "watch_recover",
@@ -170,7 +173,7 @@ pub(crate) fn record_tx_finish(
     outcome: TxOutcome,
     duration: Duration,
     attempts: u32,
-    totals: &CounterMetrics,
+    totals: &TxCounters,
     approx_size_bytes: Option<i64>,
 ) {
     let op_str = op.as_str();

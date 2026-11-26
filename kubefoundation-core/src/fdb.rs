@@ -12,10 +12,10 @@ use foundationdb::{Database, Transaction, TransactionMetrics};
 pub(crate) use foundationdb::{FdbError, KeySelector, RangeOption};
 use tokio::time::{Instant as TokioInstant, timeout_at};
 use tx::apply_tx_timeout;
-pub(crate) use tx::{Tx, TxGuard};
+pub(crate) use tx::{Tx, TxCounters, TxGuard};
 
 use crate::Error;
-use crate::metrics::{TxOp, record_tx_retry};
+use crate::metrics::{RetryReason, TxOp, record_tx_retry};
 use crate::rev::CommitVersion;
 
 pub(crate) const SINGLE_OP_TIMEOUT: Duration = Duration::from_secs(5);
@@ -48,8 +48,30 @@ pub(crate) enum WriteStep<T> {
     Done(T),
 }
 
+#[derive(Debug)]
+pub(crate) enum StepOutcome<T> {
+    Retry,
+    Committed {
+        value: T,
+        commit: Option<CommitVersion>,
+        committed_version: i64,
+    },
+    CommitUnknown,
+}
+
 pub(crate) fn is_expired(deadline: Option<TokioInstant>) -> bool {
     deadline.is_some_and(|d| TokioInstant::now() >= d)
+}
+
+pub(crate) fn check_budget(
+    deadline: Option<TokioInstant>,
+    guard: &mut TxGuard,
+) -> Result<(), Error> {
+    if is_expired(deadline) {
+        guard.timeout();
+        return Err(Error::Timeout);
+    }
+    Ok(())
 }
 
 pub(crate) async fn timeout_opt<F>(deadline: Option<TokioInstant>, fut: F) -> Option<F::Output>
@@ -92,53 +114,48 @@ impl WriteTx<'_> {
         self.deadline
     }
 
+    pub(crate) fn into_guard(self) -> TxGuard {
+        self.guard
+    }
+
+    pub(crate) fn timeout(&mut self) {
+        self.guard.timeout();
+    }
+
+    fn check_budget(&mut self) -> Result<(), Error> {
+        check_budget(self.deadline, &mut self.guard)
+    }
+
     pub(crate) async fn step<T>(
-        &mut self,
-        result: Result<WriteStep<T>, Error>,
-    ) -> Result<Option<T>, Error> {
-        self.step_with(WritePolicy::Idempotent, false, result)
-            .await
-            .map(|opt| opt.map(|(value, _)| value))
-    }
-
-    pub(crate) async fn step_with<T>(
-        &mut self,
-        policy: WritePolicy,
-        fetch_versionstamp: bool,
-        result: Result<WriteStep<T>, Error>,
-    ) -> Result<Option<(T, Option<CommitVersion>)>, Error> {
-        self.step_with_tracked(policy, fetch_versionstamp, result, |_| {})
-            .await
-            .map(|opt| opt.map(|(value, commit, _)| (value, commit)))
-    }
-
-    pub(crate) async fn step_with_tracked<T>(
         &mut self,
         policy: WritePolicy,
         fetch_versionstamp: bool,
         result: Result<WriteStep<T>, Error>,
         mut on_in_commit: impl FnMut(bool),
-    ) -> Result<Option<(T, Option<CommitVersion>, i64)>, Error> {
+    ) -> Result<StepOutcome<T>, Error> {
         let tx = self.tx.take().expect("write transaction missing");
         let value = match result {
             Ok(WriteStep::Done(value)) => {
-                if is_expired(self.deadline) {
-                    self.guard.timeout();
-                    return Err(Error::Timeout);
-                }
+                self.check_budget()?;
                 self.guard.ok();
-                return Ok(Some((value, None, 0)));
+                return Ok(StepOutcome::Committed {
+                    value,
+                    commit: None,
+                    committed_version: 0,
+                });
             }
             Ok(WriteStep::Commit(value)) => {
-                if is_expired(self.deadline) {
-                    self.guard.timeout();
-                    return Err(Error::Timeout);
-                }
+                self.check_budget()?;
                 value
             }
+            Err(Error::Fdb(fdb_err)) if fdb_err.is_retryable() => {
+                let reason = retry_reason_from_fdb(&fdb_err);
+                self.drive_retry(reason, tx.on_error(fdb_err)).await?;
+                return Ok(StepOutcome::Retry);
+            }
             Err(error) => {
-                self.retry_prepare(tx, error).await?;
-                return Ok(None);
+                self.guard.fail(&error);
+                return Err(error);
             }
         };
 
@@ -161,7 +178,13 @@ impl WriteTx<'_> {
 
         match commit_res {
             Ok(committed) => {
-                let committed_version = committed.committed_version()?;
+                let committed_version = match committed.committed_version() {
+                    Ok(cv) => cv,
+                    Err(err) => {
+                        self.guard.fail(&err);
+                        return Err(err);
+                    }
+                };
                 let commit = match versionstamp {
                     Some(vs) => match timeout_opt(self.deadline, vs).await {
                         Some(Ok(stamp)) => {
@@ -172,21 +195,19 @@ impl WriteTx<'_> {
                             Some(CommitVersion::from_vs10(&vs10))
                         }
                         Some(Err(_)) | None => match policy {
-                            WritePolicy::AtMostOnce => {
-                                self.guard.timeout();
-                                return Err(Error::Timeout);
-                            }
+                            WritePolicy::AtMostOnce => return Ok(StepOutcome::CommitUnknown),
                             WritePolicy::Idempotent => None,
                         },
                     },
                     None => None,
                 };
-                if is_expired(self.deadline) {
-                    self.guard.timeout();
-                    return Err(Error::Timeout);
-                }
+                self.check_budget()?;
                 self.guard.ok();
-                Ok(Some((value, commit, committed_version)))
+                Ok(StepOutcome::Committed {
+                    value,
+                    commit,
+                    committed_version,
+                })
             }
             Err(error) => {
                 if error.is_retryable_not_committed() {
@@ -198,77 +219,46 @@ impl WriteTx<'_> {
                 };
                 if !can_retry {
                     if policy == WritePolicy::AtMostOnce && error.is_maybe_committed() {
-                        self.guard.timeout();
-                        return Err(Error::Timeout);
+                        return Ok(StepOutcome::CommitUnknown);
                     }
                     let err = error.into_error();
                     self.guard.fail(&err);
                     return Err(err);
                 }
-                if self.attempt >= self.db.max_attempts || is_expired(self.deadline) {
-                    self.guard.timeout();
-                    return Err(Error::Timeout);
-                }
-                record_tx_retry(self.guard.op(), retry_reason_from_fdb(&error));
-                self.guard.inc_attempt();
-                let Some(on_err_res) = timeout_opt(self.deadline, error.on_error()).await else {
-                    self.guard.timeout();
-                    return Err(Error::Timeout);
-                };
-                let next = match on_err_res {
-                    Ok(next) => next,
-                    Err(err) => {
-                        let error = Error::from(err);
-                        self.guard.fail(&error);
-                        return Err(error);
-                    }
-                };
-                if is_expired(self.deadline) {
-                    self.guard.timeout();
-                    return Err(Error::Timeout);
-                }
-                self.attempt += 1;
-                self.tx = Some(next);
-                Ok(None)
+                let reason = retry_reason_from_fdb(&error);
+                self.drive_retry(reason, error.on_error()).await?;
+                Ok(StepOutcome::Retry)
             }
         }
     }
 
-    async fn retry_prepare(&mut self, tx: Tx, error: Error) -> Result<(), Error> {
-        match error {
-            Error::Fdb(fdb_err) if fdb_err.is_retryable() => {
-                if self.attempt >= self.db.max_attempts || is_expired(self.deadline) {
-                    self.guard.timeout();
-                    return Err(Error::Timeout);
-                }
-                record_tx_retry(self.guard.op(), retry_reason_from_fdb(&fdb_err));
-                self.guard.inc_attempt();
-                let Some(on_err_res) = timeout_opt(self.deadline, tx.on_error(fdb_err)).await
-                else {
-                    self.guard.timeout();
-                    return Err(Error::Timeout);
-                };
-                let next = match on_err_res {
-                    Ok(next) => next,
-                    Err(err) => {
-                        let error = Error::from(err);
-                        self.guard.fail(&error);
-                        return Err(error);
-                    }
-                };
-                if is_expired(self.deadline) {
-                    self.guard.timeout();
-                    return Err(Error::Timeout);
-                }
-                self.attempt += 1;
-                self.tx = Some(next);
-                Ok(())
-            }
-            error => {
-                self.guard.fail(&error);
-                Err(error)
-            }
+    async fn drive_retry(
+        &mut self,
+        reason: RetryReason,
+        on_error: impl Future<Output = Result<Tx, FdbError>>,
+    ) -> Result<(), Error> {
+        if self.attempt >= self.db.max_attempts || is_expired(self.deadline) {
+            self.guard.timeout();
+            return Err(Error::Timeout);
         }
+        record_tx_retry(self.guard.op(), reason);
+        self.guard.inc_attempt();
+        let Some(on_err_res) = timeout_opt(self.deadline, on_error).await else {
+            self.guard.timeout();
+            return Err(Error::Timeout);
+        };
+        let next = match on_err_res {
+            Ok(next) => next,
+            Err(err) => {
+                let error = Error::from(err);
+                self.guard.fail(&error);
+                return Err(error);
+            }
+        };
+        self.check_budget()?;
+        self.attempt += 1;
+        self.tx = Some(next);
+        Ok(())
     }
 }
 
@@ -294,10 +284,6 @@ impl Fdb {
         }
     }
 
-    pub(crate) fn max_attempts(&self) -> usize {
-        self.max_attempts
-    }
-
     fn create_instrumented_trx(
         &self,
         metrics: TransactionMetrics,
@@ -306,12 +292,6 @@ impl Fdb {
             err.get_fdb_error()
                 .expect("create_instrumented_trx returned non-fdb error")
         })
-    }
-
-    pub(crate) fn begin_tx(&self, op: TxOp) -> Result<(Tx, TxGuard), FdbError> {
-        let guard = TxGuard::new(op);
-        let inner = self.create_instrumented_trx(guard.metrics())?;
-        Ok((Tx { inner }, guard))
     }
 
     pub(crate) fn recreate_tx(&self, guard: &TxGuard) -> Result<Tx, FdbError> {
@@ -422,34 +402,23 @@ impl Fdb {
 }
 
 #[cfg(all(test, feature = "fdb-tests"))]
+impl WriteTx<'_> {
+    pub(crate) fn guard(&self) -> &TxGuard {
+        &self.guard
+    }
+}
+
+#[cfg(all(test, feature = "fdb-tests"))]
 impl Fdb {
+    pub(crate) fn begin_tx(&self, op: TxOp) -> Result<(Tx, TxGuard), FdbError> {
+        let guard = TxGuard::new(op);
+        let inner = self.create_instrumented_trx(guard.metrics())?;
+        Ok((Tx { inner }, guard))
+    }
+
     pub(crate) fn tx(&self, op: TxOp) -> Result<Tx, FdbError> {
         let _ = op;
         let inner = self.create_instrumented_trx(TransactionMetrics::new())?;
         Ok(Tx { inner })
-    }
-
-    pub(crate) async fn read_at_for_test<T, Fut>(
-        &self,
-        op: TxOp,
-        deadline: TokioInstant,
-        f: impl FnMut(Tx) -> Fut,
-    ) -> Result<T, Error>
-    where
-        Fut: Future<Output = Result<T, Error>> + Send,
-    {
-        self.read_at(op, Some(deadline), f).await
-    }
-
-    pub(crate) fn write_tx_at_for_test(
-        &self,
-        op: TxOp,
-        deadline: TokioInstant,
-    ) -> Result<WriteTx<'_>, Error> {
-        self.write_tx_at(op, Some(deadline))
-    }
-
-    pub(crate) fn write_tx_guard_for_test<'a>(&self, writer: &'a WriteTx<'_>) -> &'a TxGuard {
-        &writer.guard
     }
 }

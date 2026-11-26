@@ -18,11 +18,11 @@ use tonic::{Code, Request};
 use super::counter::CounterTarget;
 use super::range::{AttemptInput, TxAttemptStatus};
 use super::value::read_value;
-use super::write::Plan;
+use super::write::WriteSpec;
 use crate::apply::Applier;
 use crate::backend::BackendConfig;
 use crate::cluster_meta::{self, ClusterDb};
-use crate::command::{CasTxn, ChangePageLimit, Compare, Mutation, RangeQuery};
+use crate::command::{CasTxn, ChangePageLimit, Compare, KeySpan, Mutation, RangeQuery};
 use crate::config::{
     CompactorConfig, ElectionConfig, FdbConfig, LeaseConfig, MvccConfig, WatchConfig,
 };
@@ -36,11 +36,10 @@ use crate::layout::{
 };
 use crate::lessor::{Lessor, run_reaper};
 use crate::metrics::{TxOp, TxOutcome};
-use crate::mvcc::write::Protocol;
-use crate::mvcc::{Mvcc, RevokeStep, now_ms};
+use crate::mvcc::{Mvcc, RevokeStep};
 use crate::rev::CommitVersion;
 use crate::service::HeaderCtx;
-use crate::util::continue_key;
+use crate::util::{continue_key, now_ms};
 use crate::{Backend, Error, LeaseService, compactor, election};
 
 const CLUSTER_FILE: &str = "../var/fdb.cluster";
@@ -65,6 +64,21 @@ async fn bootstrap_store(db: Fdb, cluster_id: u64) -> Result<Mvcc, Error> {
     bootstrap_store_with_mvcc(db, cluster_id, MvccConfig::default()).await
 }
 
+async fn open_mvcc_leader(
+    cluster: ClusterDb,
+    fence: Arc<crate::election::LeaderFence>,
+    mvcc: MvccConfig,
+) -> Result<Mvcc, Error> {
+    let (head, compact) = Mvcc::read_head(&cluster).await?;
+    let status = Arc::new(crate::mvcc::CommitStatus::new(
+        head,
+        WatchConfig::default().publish_buffer_bytes,
+    ));
+    Ok(Mvcc::open_leader(
+        cluster, fence, mvcc, status, head, compact,
+    ))
+}
+
 async fn bootstrap_store_with_mvcc(
     db: Fdb,
     cluster_id: u64,
@@ -80,7 +94,7 @@ async fn bootstrap_store_with_mvcc(
     )
     .await?
     .ok_or_else(|| Error::Internal("election canceled during bootstrap".into()))?;
-    Mvcc::open_leader(cluster, Arc::clone(&leadership.fence), mvcc).await
+    open_mvcc_leader(cluster, Arc::clone(&leadership.fence), mvcc).await
 }
 
 async fn step_down_store(store: &Mvcc) -> Result<(), Error> {
@@ -178,11 +192,8 @@ fn version_txn(key: &[u8], value: &[u8], version: i64) -> CasTxn {
 }
 
 fn point_query(key: &[u8]) -> RangeQuery {
-    let mut end = key.to_vec();
-    end.push(0);
     RangeQuery {
-        start: Bytes::copy_from_slice(key),
-        end: Some(Bytes::from(end)),
+        span: KeySpan::Point(Bytes::copy_from_slice(key)),
         revision: 0,
         limit: 0,
         keys_only: false,
@@ -192,8 +203,10 @@ fn point_query(key: &[u8]) -> RangeQuery {
 
 fn pods_query(count_only: bool, limit: i64) -> RangeQuery {
     RangeQuery {
-        start: Bytes::from_static(b"/registry/pods/"),
-        end: Some(Bytes::from_static(b"/registry/pods0")),
+        span: KeySpan::Range {
+            start: Bytes::from_static(b"/registry/pods/"),
+            end: Bytes::from_static(b"/registry/pods0"),
+        },
         revision: 0,
         limit,
         keys_only: false,
@@ -315,7 +328,7 @@ async fn test_kv_roundtrip() {
         .get_range(
             &RangeOption {
                 mode: StreamingMode::WantAll,
-                ..RangeOption::from(store.cluster.layout.change.range())
+                ..RangeOption::from(store.cluster.layout.change_range())
             },
             1,
             true,
@@ -512,8 +525,10 @@ async fn test_counter() {
 
 fn count_prefix_query(prefix: &'static [u8], end: &'static [u8], revision: i64) -> RangeQuery {
     RangeQuery {
-        start: Bytes::from_static(prefix),
-        end: Some(Bytes::from_static(end)),
+        span: KeySpan::Range {
+            start: Bytes::from_static(prefix),
+            end: Bytes::from_static(end),
+        },
         revision,
         limit: 0,
         keys_only: false,
@@ -714,7 +729,12 @@ async fn test_fast_path_count() {
             .count,
         2
     );
-    while store.revoke_page(lease_id, 256).await.unwrap() == RevokeStep::Continue {}
+    while store
+        .revoke_page(lease_id, 256, LeaseConfig::default().revoke_page_bytes)
+        .await
+        .unwrap()
+        == RevokeStep::Continue
+    {}
     store.delete_lease(lease_id).await.unwrap();
     assert_eq!(store.range(pods_query(true, 0)).await.unwrap().count, 2);
     assert_eq!(
@@ -856,7 +876,10 @@ async fn test_pagination() {
     let mut cursor = Bytes::from_static(b"/registry/pods/");
     loop {
         let mut page = pods_query(false, 500);
-        page.start = cursor;
+        page.span = KeySpan::Range {
+            start: cursor,
+            end: Bytes::from_static(b"/registry/pods0"),
+        };
         page.revision = revision;
         let res = store.range(page).await.unwrap();
         assert_eq!(res.count, remaining);
@@ -1229,13 +1252,10 @@ async fn test_at_most_once_retry_and_timeout() {
     let retry_deadline = tokio::time::Instant::now() + Duration::from_millis(500);
     let ctx = (key.as_slice(), &attempt);
     let committed = store
-        .write_at_for_test(
+        .write(
             TxOp::TxnCas,
-            Protocol::AtMostOnce {
-                needs_versionstamp: true,
-                notify_committed: true,
-            },
-            retry_deadline,
+            WriteSpec::CAS,
+            TxBudget::Deadline(retry_deadline),
             &ctx,
             |mvcc, &(key_ref, attempt), txn| {
                 Box::pin(async move {
@@ -1258,7 +1278,7 @@ async fn test_at_most_once_retry_and_timeout() {
                         0,
                         None,
                     )?;
-                    Ok(Plan::Commit(cur))
+                    Ok(WriteStep::Commit(cur))
                 })
             },
         )
@@ -1276,7 +1296,7 @@ async fn test_at_most_once_retry_and_timeout() {
     let err = store
         .cluster
         .db
-        .write_tx_at_for_test(TxOp::TxnCas, past)
+        .write_tx(TxOp::TxnCas, TxBudget::Deadline(past))
         .err()
         .expect("expired deadline must fail");
     assert!(matches!(err, Error::Timeout));
@@ -1284,13 +1304,10 @@ async fn test_at_most_once_retry_and_timeout() {
     let expired_key = b"/registry/pods/at-most-once-expired";
     let near = tokio::time::Instant::now() + Duration::from_millis(50);
     let err = store
-        .write_at_for_test(
+        .write(
             TxOp::TxnCas,
-            Protocol::AtMostOnce {
-                needs_versionstamp: true,
-                notify_committed: true,
-            },
-            near,
+            WriteSpec::CAS,
+            TxBudget::Deadline(near),
             expired_key.as_slice(),
             |_, key_ref, txn| {
                 Box::pin(async move {
@@ -1303,7 +1320,7 @@ async fn test_at_most_once_retry_and_timeout() {
                         None,
                     )?;
                     tokio::time::sleep(Duration::from_millis(70)).await;
-                    Ok(Plan::Commit(()))
+                    Ok(WriteStep::Commit(()))
                 })
             },
         )
@@ -1321,24 +1338,21 @@ async fn test_at_most_once_retry_and_timeout() {
     );
 
     let done_expired = store
-        .write_at_for_test(
+        .write(
             TxOp::TxnCas,
-            Protocol::AtMostOnce {
-                needs_versionstamp: true,
-                notify_committed: true,
-            },
-            tokio::time::Instant::now() + Duration::from_millis(40),
+            WriteSpec::CAS,
+            TxBudget::Deadline(tokio::time::Instant::now() + Duration::from_millis(40)),
             &(),
             |_, (), _| {
                 Box::pin(async move {
                     tokio::time::sleep(Duration::from_millis(60)).await;
-                    Ok(Plan::Done(()))
+                    Ok(WriteStep::Done(()))
                 })
             },
         )
         .await
         .err()
-        .expect("expired Plan::Done must timeout");
+        .expect("expired WriteStep::Done must timeout");
     assert!(matches!(done_expired, Error::Timeout));
 
     let events = Arc::new(Mutex::new(Vec::new()));
@@ -1348,7 +1362,7 @@ async fn test_at_most_once_retry_and_timeout() {
     let mut expired_writer = store
         .cluster
         .db
-        .write_tx_at_for_test(TxOp::TxnCas, near)
+        .write_tx(TxOp::TxnCas, TxBudget::Deadline(near))
         .unwrap();
     let mut mtxn = store.new_txn(expired_writer.tx());
     mtxn.put(
@@ -1360,18 +1374,16 @@ async fn test_at_most_once_retry_and_timeout() {
     .unwrap();
     tokio::time::sleep(Duration::from_millis(60)).await;
     let err = expired_writer
-        .step_with(WritePolicy::AtMostOnce, true, Ok(WriteStep::Commit(())))
+        .step(
+            WritePolicy::AtMostOnce,
+            true,
+            Ok(WriteStep::Commit(())),
+            |_| {},
+        )
         .await
         .unwrap_err();
     assert!(matches!(err, Error::Timeout));
-    assert_eq!(
-        store
-            .cluster
-            .db
-            .write_tx_guard_for_test(&expired_writer)
-            .outcome(),
-        Some(TxOutcome::Timeout)
-    );
+    assert_eq!(expired_writer.guard().outcome(), Some(TxOutcome::Timeout));
     metrics::with_local_recorder(&recorder, || drop(expired_writer));
     assert_eq!(
         store.range(point_query(expired_key)).await.unwrap().count,
@@ -1386,14 +1398,7 @@ async fn test_at_most_once_retry_and_timeout() {
             TxBudget::Deadline(tokio::time::Instant::now() + Duration::from_secs(1)),
         )
         .unwrap();
-    assert_eq!(
-        store
-            .cluster
-            .db
-            .write_tx_guard_for_test(&cancelled_writer)
-            .outcome(),
-        None
-    );
+    assert_eq!(cancelled_writer.guard().outcome(), None);
     metrics::with_local_recorder(&recorder, || drop(cancelled_writer));
 
     let emitted = events.lock().unwrap().clone();
@@ -1441,7 +1446,7 @@ async fn test_resolve_campaign_boundaries() {
             .unwrap()
             .unwrap();
     assert_eq!(recovered.fence.epoch(), 1);
-    assert_eq!(recovered.fence.owner, [2; 16]);
+    assert_eq!(recovered.fence.owner(), [2; 16]);
 
     let preempted = election::resolve_campaign_for_test(&db, &layout, 1, [3; 16], valid)
         .await
@@ -1553,7 +1558,7 @@ async fn test_lease_grant() {
     let tx = store.cluster.db.tx(TxOp::TxnCas).unwrap();
     assert!(
         tx.get_range(
-            &RangeOption::from(store.cluster.layout.change.range()),
+            &RangeOption::from(store.cluster.layout.change_range()),
             1,
             true
         )
@@ -1825,7 +1830,7 @@ async fn test_lessor_shared_lease() {
     eprintln!("1000-key shared lease reclaimed in {:?}", started.elapsed());
     assert_eq!(store.range(pods_query(true, 1)).await.unwrap().count, 0);
     assert!(store.load_leases(None).await.unwrap().leases.is_empty());
-    let (mut begin, end) = store.cluster.layout.change.range();
+    let (mut begin, end) = store.cluster.layout.change_range();
     let mut puts = std::collections::BTreeMap::new();
     let mut deletes = std::collections::BTreeMap::new();
     loop {
@@ -2587,7 +2592,7 @@ async fn test_election_step_down() {
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert!(!standby.is_finished());
 
-    let store = Mvcc::open_leader(
+    let store = open_mvcc_leader(
         ClusterDb::new(db.clone(), cluster_id, base),
         Arc::clone(&first.fence),
         MvccConfig::default(),
@@ -2616,7 +2621,7 @@ async fn test_election_step_down() {
     let rec = LeaderEpochRecord::decode(&raw).unwrap();
     assert_eq!(rec.epoch, 2);
     assert_eq!(rec.state, LEADER_STATE_ACTIVE);
-    assert_eq!(rec.owner, second.fence.owner);
+    assert_eq!(rec.owner, second.fence.owner());
 }
 
 #[tokio::test]
@@ -2767,7 +2772,7 @@ async fn test_leader_fencing() {
         .await
         .unwrap()
         .unwrap();
-    let old_store = Mvcc::open_leader(
+    let old_store = open_mvcc_leader(
         ClusterDb::new(db.clone(), cluster_id, base),
         Arc::clone(&first.fence),
         MvccConfig::default(),
@@ -2810,7 +2815,7 @@ async fn test_leader_fencing() {
         }
     };
     assert_eq!(second.fence.epoch(), 2);
-    let new_store = Mvcc::open_leader(
+    let new_store = open_mvcc_leader(
         ClusterDb::new(db.clone(), cluster_id, base),
         Arc::clone(&second.fence),
         MvccConfig::default(),
@@ -3001,7 +3006,10 @@ async fn test_pagination_cache() {
         .unwrap();
 
     let mut exact = pods_query(false, 300);
-    exact.start = next_cursor.clone();
+    exact.span = KeySpan::Range {
+        start: next_cursor.clone(),
+        end: Bytes::from_static(b"/registry/pods0"),
+    };
     exact.revision = rev;
     let exact_res = store.range(exact.clone()).await.unwrap();
     assert_eq!(exact_res.count, 300);
@@ -3014,7 +3022,10 @@ async fn test_pagination_cache() {
     assert!(!retry_res.more);
 
     let mut smaller = pods_query(false, 200);
-    smaller.start = next_cursor;
+    smaller.span = KeySpan::Range {
+        start: next_cursor,
+        end: Bytes::from_static(b"/registry/pods0"),
+    };
     smaller.revision = rev;
     smaller.keys_only = true;
     let mid = store.range(smaller).await.unwrap();
@@ -3024,7 +3035,10 @@ async fn test_pagination_cache() {
     assert!(mid.kvs.iter().all(|kv| kv.value.is_empty()));
 
     let mut tail = pods_query(false, 200);
-    tail.start = continue_key(&mid.kvs.last().unwrap().key);
+    tail.span = KeySpan::Range {
+        start: continue_key(&mid.kvs.last().unwrap().key),
+        end: Bytes::from_static(b"/registry/pods0"),
+    };
     tail.revision = rev;
     let tail_res = store.range(tail.clone()).await.unwrap();
     assert_eq!(tail_res.count, 100);
@@ -3086,14 +3100,14 @@ async fn test_stale_leader_historical_read_after_reclaim() {
         .await
         .unwrap()
         .unwrap();
-    let old_range_store = Mvcc::open_leader(
+    let old_range_store = open_mvcc_leader(
         ClusterDb::new(db.clone(), cluster_id, base),
         Arc::clone(&first.fence),
         MvccConfig::default(),
     )
     .await
     .unwrap();
-    let old_watch_store = Mvcc::open_leader(
+    let old_watch_store = open_mvcc_leader(
         ClusterDb::new(db.clone(), cluster_id, base),
         Arc::clone(&first.fence),
         MvccConfig::default(),
@@ -3118,7 +3132,7 @@ async fn test_stale_leader_historical_read_after_reclaim() {
         .unwrap()
         .unwrap();
     assert_eq!(second.fence.epoch(), 2);
-    let new_store = Mvcc::open_leader(
+    let new_store = open_mvcc_leader(
         ClusterDb::new(db, cluster_id, base),
         Arc::clone(&second.fence),
         MvccConfig::default(),
@@ -3218,10 +3232,7 @@ pub(super) async fn write_multi_put(store: &Mvcc, entries: &[(&[u8], &[u8])]) ->
     store
         .write(
             TxOp::TxnCas,
-            crate::mvcc::write::Protocol::AtMostOnce {
-                needs_versionstamp: true,
-                notify_committed: true,
-            },
+            WriteSpec::CAS,
             TxBudget::SinglePoint,
             &items,
             |mvcc, items, txn| {
@@ -3250,7 +3261,7 @@ pub(super) async fn write_multi_put(store: &Mvcc, entries: &[(&[u8], &[u8])]) ->
                     for ((key, value), old) in items.iter().zip(olds) {
                         txn.put(key, value, 0, old.as_ref())?;
                     }
-                    Ok(Plan::Commit(()))
+                    Ok(WriteStep::Commit(()))
                 })
             },
         )
@@ -3451,7 +3462,7 @@ async fn test_reclaim_step_mid_commit() {
     .await
     .unwrap()
     .unwrap();
-    let store = Mvcc::open_leader(cluster, leadership.fence, cfg)
+    let store = open_mvcc_leader(cluster, leadership.fence, cfg)
         .await
         .unwrap();
 
@@ -3512,7 +3523,7 @@ async fn test_lease_mark_revoking_conflict() {
             .prepare_cas(&mut early_mtxn, &leased_put(early_key, b"early", 0, id))
             .await
             .unwrap(),
-        Plan::Commit(_)
+        WriteStep::Commit(_)
     ));
 
     let late_tx = store.cluster.db.tx(TxOp::TxnCas).unwrap();
@@ -3522,7 +3533,7 @@ async fn test_lease_mark_revoking_conflict() {
             .prepare_cas(&mut late_mtxn, &leased_put(late_key, b"late", 0, id))
             .await
             .unwrap(),
-        Plan::Commit(_)
+        WriteStep::Commit(_)
     ));
 
     let after_delete_tx = store.cluster.db.tx(TxOp::TxnCas).unwrap();
@@ -3535,7 +3546,7 @@ async fn test_lease_mark_revoking_conflict() {
             )
             .await
             .unwrap(),
-        Plan::Commit(_)
+        WriteStep::Commit(_)
     ));
 
     early_tx.commit().await.unwrap();
@@ -3567,7 +3578,12 @@ async fn test_lease_mark_revoking_conflict() {
     assert!(!mismatch.succeeded);
     assert_eq!(mismatch.kv.unwrap().value.as_ref(), b"v1");
 
-    while store.revoke_page(id, 256).await.unwrap() == RevokeStep::Continue {}
+    while store
+        .revoke_page(id, 256, LeaseConfig::default().revoke_page_bytes)
+        .await
+        .unwrap()
+        == RevokeStep::Continue
+    {}
     store.delete_lease(id).await.unwrap();
     assert_eq!(store.range(point_query(existing)).await.unwrap().count, 0);
     assert_eq!(store.range(point_query(early_key)).await.unwrap().count, 0);
@@ -3716,7 +3732,12 @@ async fn test_revoke_page_batch() {
     let mut steps = 0usize;
     loop {
         steps += 1;
-        if store.revoke_page(id, 256).await.unwrap() == RevokeStep::Done {
+        if store
+            .revoke_page(id, 256, LeaseConfig::default().revoke_page_bytes)
+            .await
+            .unwrap()
+            == RevokeStep::Done
+        {
             break;
         }
     }
@@ -3743,7 +3764,7 @@ async fn test_revoke_page_batch() {
             .is_empty()
     );
 
-    let (mut begin, end) = store.cluster.layout.change.range();
+    let (mut begin, end) = store.cluster.layout.change_range();
     let mut groups: std::collections::BTreeMap<CommitVersion, Vec<u16>> =
         std::collections::BTreeMap::new();
     loop {
@@ -3830,7 +3851,13 @@ async fn test_revoke_page_stale_attachments() {
     }
     tx.commit().await.unwrap();
 
-    assert_eq!(store.revoke_page(id, 256).await.unwrap(), RevokeStep::Done);
+    assert_eq!(
+        store
+            .revoke_page(id, 256, LeaseConfig::default().revoke_page_bytes)
+            .await
+            .unwrap(),
+        RevokeStep::Done
+    );
     store.delete_lease(id).await.unwrap();
 
     assert_eq!(store.range(point_query(k_live)).await.unwrap().count, 0);
@@ -3867,16 +3894,20 @@ async fn test_revoke_page_stale_attachments() {
 async fn test_counter_root() {
     let store = new_store().await;
     let root_count = || RangeQuery {
-        start: Bytes::from_static(b"/registry/"),
-        end: Some(Bytes::from_static(b"/registry0")),
+        span: KeySpan::Range {
+            start: Bytes::from_static(b"/registry/"),
+            end: Bytes::from_static(b"/registry0"),
+        },
         revision: 0,
         limit: 0,
         keys_only: false,
         count_only: true,
     };
     let root_list = |limit: i64| RangeQuery {
-        start: Bytes::from_static(b"/registry/"),
-        end: Some(Bytes::from_static(b"/registry0")),
+        span: KeySpan::Range {
+            start: Bytes::from_static(b"/registry/"),
+            end: Bytes::from_static(b"/registry0"),
+        },
         revision: 0,
         limit,
         keys_only: false,
@@ -3936,10 +3967,7 @@ async fn test_counter_root() {
         store
             .write(
                 TxOp::TxnCas,
-                crate::mvcc::write::Protocol::AtMostOnce {
-                    needs_versionstamp: true,
-                    notify_committed: true,
-                },
+                WriteSpec::CAS,
                 TxBudget::SinglePoint,
                 chunk,
                 |mvcc, keys, txn| {
@@ -3967,7 +3995,7 @@ async fn test_counter_root() {
                         for (key, latest) in keys.iter().zip(latests) {
                             txn.delete(&Bytes::copy_from_slice(key.as_bytes()), &latest)?;
                         }
-                        Ok(Plan::Commit(()))
+                        Ok(WriteStep::Commit(()))
                     })
                 },
             )
@@ -4022,8 +4050,10 @@ async fn test_counter_data_loss() {
         Err(Error::DataLoss(_))
     ));
     let root_count = RangeQuery {
-        start: Bytes::from_static(b"/registry/"),
-        end: Some(Bytes::from_static(b"/registry0")),
+        span: KeySpan::Range {
+            start: Bytes::from_static(b"/registry/"),
+            end: Bytes::from_static(b"/registry0"),
+        },
         revision: 0,
         limit: 0,
         keys_only: false,
@@ -4077,8 +4107,10 @@ async fn test_range_counter_pagination() {
 
     let first = store
         .range(RangeQuery {
-            start: Bytes::from_static(b"/registry/pods/ns/"),
-            end: Some(Bytes::from_static(b"/registry/pods/ns0")),
+            span: KeySpan::Range {
+                start: Bytes::from_static(b"/registry/pods/ns/"),
+                end: Bytes::from_static(b"/registry/pods/ns0"),
+            },
             revision: 0,
             limit: 5,
             keys_only: false,
@@ -4101,8 +4133,10 @@ async fn test_range_counter_pagination() {
 
     let second = store
         .range(RangeQuery {
-            start: continue_key(&first.kvs.last().unwrap().key),
-            end: Some(Bytes::from_static(b"/registry/pods/ns0")),
+            span: KeySpan::Range {
+                start: continue_key(&first.kvs.last().unwrap().key),
+                end: Bytes::from_static(b"/registry/pods/ns0"),
+            },
             revision: first.revision,
             limit: 5,
             keys_only: false,
@@ -4116,8 +4150,10 @@ async fn test_range_counter_pagination() {
 
     let third = store
         .range(RangeQuery {
-            start: continue_key(&second.kvs.last().unwrap().key),
-            end: Some(Bytes::from_static(b"/registry/pods/ns0")),
+            span: KeySpan::Range {
+                start: continue_key(&second.kvs.last().unwrap().key),
+                end: Bytes::from_static(b"/registry/pods/ns0"),
+            },
             revision: first.revision,
             limit: 5,
             keys_only: false,
@@ -4131,8 +4167,10 @@ async fn test_range_counter_pagination() {
 
     let hist_count = store
         .range(RangeQuery {
-            start: Bytes::from_static(b"/registry/pods/ns/"),
-            end: Some(Bytes::from_static(b"/registry/pods/ns0")),
+            span: KeySpan::Range {
+                start: Bytes::from_static(b"/registry/pods/ns/"),
+                end: Bytes::from_static(b"/registry/pods/ns0"),
+            },
             revision: first.revision,
             limit: 0,
             keys_only: false,
@@ -4146,8 +4184,10 @@ async fn test_range_counter_pagination() {
 
     let non_dir_count = store
         .range(RangeQuery {
-            start: Bytes::from_static(b"/registry/pods/ns/k02"),
-            end: Some(Bytes::from_static(b"/registry/pods/ns/k10")),
+            span: KeySpan::Range {
+                start: Bytes::from_static(b"/registry/pods/ns/k02"),
+                end: Bytes::from_static(b"/registry/pods/ns/k10"),
+            },
             revision: 0,
             limit: 0,
             keys_only: false,
@@ -4161,8 +4201,10 @@ async fn test_range_counter_pagination() {
 
     let non_dir_page = store
         .range(RangeQuery {
-            start: Bytes::from_static(b"/registry/pods/ns/k02"),
-            end: Some(Bytes::from_static(b"/registry/pods/ns/k10")),
+            span: KeySpan::Range {
+                start: Bytes::from_static(b"/registry/pods/ns/k02"),
+                end: Bytes::from_static(b"/registry/pods/ns/k10"),
+            },
             revision: 0,
             limit: 3,
             keys_only: false,
@@ -4176,8 +4218,10 @@ async fn test_range_counter_pagination() {
 
     let full_hist = store
         .range(RangeQuery {
-            start: Bytes::from_static(b"/registry/pods/ns/"),
-            end: Some(Bytes::from_static(b"/registry/pods/ns0")),
+            span: KeySpan::Range {
+                start: Bytes::from_static(b"/registry/pods/ns/"),
+                end: Bytes::from_static(b"/registry/pods/ns0"),
+            },
             revision: first.revision,
             limit: 0,
             keys_only: false,
@@ -4191,8 +4235,10 @@ async fn test_range_counter_pagination() {
 
     let full_cur = store
         .range(RangeQuery {
-            start: Bytes::from_static(b"/registry/pods/ns/"),
-            end: Some(Bytes::from_static(b"/registry/pods/ns0")),
+            span: KeySpan::Range {
+                start: Bytes::from_static(b"/registry/pods/ns/"),
+                end: Bytes::from_static(b"/registry/pods/ns0"),
+            },
             revision: 0,
             limit: 0,
             keys_only: false,
@@ -4223,8 +4269,10 @@ async fn test_range_empty_tombstones() {
     for limit in [0, 5] {
         let res = store
             .range(RangeQuery {
-                start: Bytes::from_static(b"/registry/pods/empty-ns/"),
-                end: Some(Bytes::from_static(b"/registry/pods/empty-ns0")),
+                span: KeySpan::Range {
+                    start: Bytes::from_static(b"/registry/pods/empty-ns/"),
+                    end: Bytes::from_static(b"/registry/pods/empty-ns0"),
+                },
                 revision: 0,
                 limit,
                 keys_only: false,
@@ -4265,8 +4313,10 @@ async fn test_range_final_batch_truncate() {
 
     let second = store
         .range(RangeQuery {
-            start: continue_key(&first.kvs.last().unwrap().key),
-            end: Some(Bytes::from_static(b"/registry/pods0")),
+            span: KeySpan::Range {
+                start: continue_key(&first.kvs.last().unwrap().key),
+                end: Bytes::from_static(b"/registry/pods0"),
+            },
             revision: first.revision,
             limit: 5,
             keys_only: false,
@@ -4338,8 +4388,10 @@ async fn test_range_multi_tx_handoff() {
 
     let cache_hit_compacted = store
         .range(RangeQuery {
-            start: continue_key(&first.kvs.last().unwrap().key),
-            end: Some(Bytes::from_static(b"/registry/pods0")),
+            span: KeySpan::Range {
+                start: continue_key(&first.kvs.last().unwrap().key),
+                end: Bytes::from_static(b"/registry/pods0"),
+            },
             revision: first.revision,
             limit: 10,
             keys_only: false,
@@ -4351,8 +4403,10 @@ async fn test_range_multi_tx_handoff() {
 
     let cache_miss_compacted = store
         .range(RangeQuery {
-            start: Bytes::from_static(b"/registry/pods/h01"),
-            end: Some(Bytes::from_static(b"/registry/pods0")),
+            span: KeySpan::Range {
+                start: Bytes::from_static(b"/registry/pods/h01"),
+                end: Bytes::from_static(b"/registry/pods0"),
+            },
             revision: write_rev,
             limit: 5,
             keys_only: false,
@@ -4404,18 +4458,21 @@ async fn test_range_budget_timeout() {
     let count_err = store
         .cluster
         .db
-        .read_at_for_test(TxOp::RangeCounter, past, |tx| async move {
-            tx.get_read_version().await.map_err(Error::from)
-        })
+        .read(
+            TxOp::RangeCounter,
+            TxBudget::Deadline(past),
+            |tx| async move { tx.get_read_version().await.map_err(Error::from) },
+        )
         .await
         .unwrap_err();
     assert!(matches!(count_err, Error::Timeout));
 
     let query = pods_query(false, 0);
+    let end_bound = query.span.end();
     let (begin, end) = store
         .cluster
         .layout
-        .latest_range(&query.start, query.end.as_deref());
+        .latest_range(query.span.start(), end_bound.as_deref());
 
     let tx_init = store.cluster.db.tx(TxOp::Range).unwrap();
     let init_err = store

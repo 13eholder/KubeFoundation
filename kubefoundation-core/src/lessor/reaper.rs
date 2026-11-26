@@ -2,24 +2,16 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::sync::watch;
-use tokio::time::{Instant, MissedTickBehavior, interval_at};
 
 use super::Lessor;
 use crate::Error;
-use crate::mvcc::now_ms;
+use crate::util::{now_ms, run_until_stop};
 
 pub(crate) async fn run_reaper(
     lessor: Arc<Lessor>,
-    mut stop: watch::Receiver<bool>,
+    stop: watch::Receiver<bool>,
 ) -> Result<(), Error> {
-    if *stop.borrow() {
-        return Ok(());
-    }
-    tokio::select! {
-        biased;
-        _ = stop.changed() => Ok(()),
-        result = reap_loop(&lessor) => result,
-    }
+    run_until_stop(stop, reap_loop(&lessor)).await
 }
 
 async fn reap_loop(lessor: &Lessor) -> Result<(), Error> {
@@ -48,29 +40,5 @@ async fn reap_loop(lessor: &Lessor) -> Result<(), Error> {
             }
             None => notified.await,
         }
-    }
-}
-
-pub(crate) async fn run_reconcile(
-    lessor: Arc<Lessor>,
-    mut stop: watch::Receiver<bool>,
-) -> Result<(), Error> {
-    if *stop.borrow() {
-        return Ok(());
-    }
-    tokio::select! {
-        biased;
-        _ = stop.changed() => Ok(()),
-        result = reconcile_loop(&lessor) => result,
-    }
-}
-
-async fn reconcile_loop(lessor: &Lessor) -> Result<(), Error> {
-    let period = lessor.reconcile_interval();
-    let mut ticks = interval_at(Instant::now() + period, period);
-    ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
-    loop {
-        ticks.tick().await;
-        lessor.reconcile().await?;
     }
 }

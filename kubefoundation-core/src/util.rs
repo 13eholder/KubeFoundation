@@ -1,4 +1,5 @@
-use std::time::Duration;
+use std::future::Future;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use tokio::sync::watch;
@@ -17,6 +18,38 @@ pub(crate) fn fnv1a32(data: &[u8]) -> u32 {
         hash = hash.wrapping_mul(0x0100_0193);
     }
     hash
+}
+
+pub(crate) fn fnv1a64(data: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in data {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    hash
+}
+
+pub(crate) fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("system clock precedes Unix epoch")
+        .as_millis()
+        .try_into()
+        .expect("Unix milliseconds fit i64")
+}
+
+pub(crate) async fn run_until_stop<E>(
+    mut stop: watch::Receiver<bool>,
+    fut: impl Future<Output = Result<(), E>>,
+) -> Result<(), E> {
+    if *stop.borrow() {
+        return Ok(());
+    }
+    tokio::select! {
+        biased;
+        _ = stop.changed() => Ok(()),
+        result = fut => result,
+    }
 }
 
 pub(crate) async fn wait_flag(rx: &mut watch::Receiver<bool>) {

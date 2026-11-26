@@ -7,7 +7,7 @@ use crate::metrics::{LeaderTransition, record_leader_state, record_leader_transi
 
 pub(crate) struct LeaderFence {
     epoch: u64,
-    pub(crate) owner: [u8; 16],
+    owner: [u8; 16],
     lost: watch::Sender<bool>,
 }
 
@@ -62,5 +62,12 @@ impl LeaderFence {
             return Err(Error::LeadershipLost);
         }
         Ok(())
+    }
+}
+
+#[cfg(all(test, feature = "fdb-tests"))]
+impl LeaderFence {
+    pub(crate) fn owner(&self) -> [u8; 16] {
+        self.owner
     }
 }

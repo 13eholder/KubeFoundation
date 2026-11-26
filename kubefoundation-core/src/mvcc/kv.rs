@@ -1,9 +1,9 @@
 use super::Mvcc;
 use super::value::read_kv;
-use super::write::{MvccTxn, Plan, Protocol};
+use super::write::{MvccTxn, WriteSpec};
 use crate::Error;
 use crate::command::{CasTxn, Compare, Mutation, TxnOutcome};
-use crate::fdb::TxBudget;
+use crate::fdb::{TxBudget, WriteStep};
 use crate::layout::{LatestRecord, LeaseRecord};
 use crate::metrics::TxOp;
 
@@ -12,10 +12,7 @@ impl Mvcc {
         let committed = self
             .write(
                 TxOp::TxnCas,
-                Protocol::AtMostOnce {
-                    needs_versionstamp: true,
-                    notify_committed: true,
-                },
+                WriteSpec::CAS,
                 TxBudget::SinglePoint,
                 &cas,
                 |mvcc, cas, txn| Box::pin(mvcc.prepare_cas(txn, cas)),
@@ -32,7 +29,7 @@ impl Mvcc {
         &self,
         txn: &mut MvccTxn<'_>,
         cas: &CasTxn,
-    ) -> Result<Plan<TxnOutcome>, Error> {
+    ) -> Result<WriteStep<TxnOutcome>, Error> {
         let tx = txn.tx();
         let lease_key = match &cas.then {
             Mutation::Put { lease, .. } if *lease > 0 => Some(
@@ -90,14 +87,14 @@ impl Mvcc {
                 outcome.kv =
                     Some(read_kv(tx, &self.cluster.layout, &cas.key, &visible, true).await?);
             }
-            return Ok(Plan::Done(outcome));
+            return Ok(WriteStep::Done(outcome));
         }
 
         txn.set_read_version(rv);
         match &cas.then {
             Mutation::Delete => {
                 let Some(record) = live else {
-                    return Ok(Plan::Done(outcome));
+                    return Ok(WriteStep::Done(outcome));
                 };
                 txn.delete(&cas.key, record)?;
                 outcome.deleted = 1;
@@ -112,6 +109,6 @@ impl Mvcc {
                 txn.put(&cas.key, value, *lease, latest.as_ref())?;
             }
         }
-        Ok(Plan::Commit(outcome))
+        Ok(WriteStep::Commit(outcome))
     }
 }

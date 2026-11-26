@@ -8,7 +8,7 @@ use kubefoundation_proto::etcdserverpb::{
 
 use super::kv::{to_cas, to_query};
 use crate::Error;
-use crate::command::{Compare, Mutation};
+use crate::command::{Compare, KeySpan, Mutation};
 
 fn range(key: &[u8], end: &[u8]) -> RangeRequest {
     RangeRequest {
@@ -66,18 +66,28 @@ fn cas_request(key: &[u8], rev: i64) -> TxnRequest {
 #[test]
 fn test_range_conversion() {
     let q = to_query(&range(b"\x00", b"\x00")).unwrap();
-    assert_eq!(q.start, Bytes::new());
-    assert_eq!(q.end, None);
+    assert_eq!(q.span, KeySpan::From(Bytes::new()));
+    assert_eq!(q.span.start(), b"");
+    assert_eq!(q.span.end(), None);
 
     let q = to_query(&range(b"a", b"\x00")).unwrap();
-    assert_eq!(q.start, Bytes::from_static(b"a"));
-    assert_eq!(q.end, None);
+    assert_eq!(q.span, KeySpan::From(Bytes::from_static(b"a")));
+    assert_eq!(q.span.start(), b"a");
+    assert_eq!(q.span.end(), None);
 
     let q = to_query(&range(b"a", b"")).unwrap();
-    assert_eq!(q.end, Some(Bytes::from_static(b"a\x00")));
+    assert_eq!(q.span, KeySpan::Point(Bytes::from_static(b"a")));
+    assert_eq!(q.span.end(), Some(Bytes::from_static(b"a\x00")));
 
     let q = to_query(&range(b"a", b"a")).unwrap();
-    assert_eq!(q.end, Some(Bytes::from_static(b"a")));
+    assert_eq!(
+        q.span,
+        KeySpan::Range {
+            start: Bytes::from_static(b"a"),
+            end: Bytes::from_static(b"a"),
+        }
+    );
+    assert_eq!(q.span.end(), Some(Bytes::from_static(b"a")));
 
     let mut req = range(b"a", b"b");
     req.sort_order = range_request::SortOrder::Ascend as i32;

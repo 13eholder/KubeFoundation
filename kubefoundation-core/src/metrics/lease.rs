@@ -10,6 +10,21 @@ pub(super) fn register_descriptions() {
     );
 }
 
-pub(crate) fn record_lessor_reap(outcome: &'static str) {
-    counter!(LESSOR_REAPED_LEASES_TOTAL, "outcome" => outcome).increment(1);
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReapOutcome {
+    Ok,
+    Error,
+}
+
+impl ReapOutcome {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            ReapOutcome::Ok => "ok",
+            ReapOutcome::Error => "error",
+        }
+    }
+}
+
+pub(crate) fn record_lessor_reap(outcome: ReapOutcome) {
+    counter!(LESSOR_REAPED_LEASES_TOTAL, "outcome" => outcome.as_str()).increment(1);
 }

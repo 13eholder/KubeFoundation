@@ -17,7 +17,7 @@ pub(crate) use renewer::run as renew_loop;
 use tokio::time::Instant;
 
 use crate::Error;
-use crate::fdb::{Fdb, TxBudget, WriteStep, run_at};
+use crate::fdb::{Fdb, StepOutcome, TxBudget, WritePolicy, WriteStep, run_at};
 use crate::layout::{LEADER_STATE_VACANT, Layout, LeaderEpochRecord, Meta};
 use crate::metrics::{LeaderTransition, TxOp, record_leader_state, record_leader_transition};
 
@@ -59,8 +59,13 @@ pub(crate) async fn step_down(
             Ok(WriteStep::Commit(true))
         })
         .await;
-        if let Some(done) = w.step(res).await? {
-            break done;
+        match w.step(WritePolicy::Idempotent, false, res, |_| {}).await? {
+            StepOutcome::Retry => {}
+            StepOutcome::Committed { value: done, .. } => break done,
+            StepOutcome::CommitUnknown => {
+                w.timeout();
+                return Err(Error::Timeout);
+            }
         }
     };
     if stepped_down {

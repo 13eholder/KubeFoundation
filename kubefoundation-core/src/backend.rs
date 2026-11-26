@@ -12,12 +12,10 @@ use crate::election::{self, Leadership};
 use crate::fdb::{self, Fdb};
 use crate::lessor::{self, Lessor};
 use crate::metrics::record_main_thread_busyness;
-use crate::mvcc::{Mvcc, StorageStatus};
-use crate::service::HeaderCtx;
+use crate::mvcc::{CommitStatus, Mvcc, StorageStatus};
+use crate::service::{HeaderCtx, KvService, LeaseService, MaintenanceService, WatchService};
 use crate::watcher::Watcher;
-use crate::{
-    Config, Error, KvService, LeaseService, MaintenanceService, WatchService, compactor, util,
-};
+use crate::{Config, Error, compactor, util};
 
 #[derive(Clone, Copy, Default)]
 pub(crate) struct BackendConfig {
@@ -186,9 +184,11 @@ impl Drop for TaskGroup {
 }
 
 pub struct Backend {
+    #[cfg(all(test, feature = "fdb-tests"))]
     pub(crate) mvcc: Arc<Mvcc>,
     pub(crate) applier: Arc<Applier>,
     cluster: ClusterDb,
+    storage: StorageStatus,
     header: HeaderCtx,
     leadership: Leadership,
     step_down_timeout: Duration,
@@ -210,19 +210,22 @@ impl Backend {
 
         let (stop, receiver) = watch::channel(false);
         let (mvcc, lessor, watcher) = match tokio::time::timeout(remaining, async {
-            let (mvcc, initial_head) = Mvcc::open_leader_with_commit_status(
+            let (head, compact) = Mvcc::read_head(&cluster).await?;
+            let commit_status =
+                Arc::new(CommitStatus::new(head, config.watch.publish_buffer_bytes));
+            let mvcc = Arc::new(Mvcc::open_leader(
                 cluster.clone(),
                 Arc::clone(&leadership.fence),
                 config.mvcc,
-                config.watch.page_bytes,
-                config.watch.publish_buffer_bytes,
-            )
-            .await?;
-            let mvcc = Arc::new(mvcc);
+                Arc::clone(&commit_status),
+                head,
+                compact,
+            ));
             let lessor = Lessor::recover(Arc::clone(&mvcc), config.lease).await?;
             let watcher = Arc::new(Watcher::new(
                 Arc::clone(&mvcc),
-                initial_head,
+                commit_status,
+                head,
                 receiver.clone(),
                 config.watch,
             ));
@@ -282,10 +285,13 @@ impl Backend {
             ),
         );
 
+        let storage = StorageStatus::new(cluster.clone());
         Ok(Self {
+            #[cfg(all(test, feature = "fdb-tests"))]
             mvcc,
             applier,
             cluster,
+            storage,
             header,
             leadership,
             step_down_timeout: Duration::from_millis(config.election.step_down_timeout_ms),
@@ -307,7 +313,7 @@ impl Backend {
     }
 
     pub fn maintenance_service(&self) -> MaintenanceService {
-        MaintenanceService::new(self.mvcc.status_handle(), self.header)
+        MaintenanceService::new(self.storage.clone(), self.header)
     }
 
     pub fn request_shutdown(&self) {

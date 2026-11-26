@@ -1,12 +1,19 @@
 use bytes::Bytes;
 
 use super::counter::{CounterTarget, counter_target};
-use crate::command::RangeQuery;
+use crate::command::{KeySpan, RangeQuery};
 
 fn query(start: &str, end: Option<&str>) -> RangeQuery {
+    let start = Bytes::copy_from_slice(start.as_bytes());
+    let span = match end {
+        Some(end) => KeySpan::Range {
+            start,
+            end: Bytes::copy_from_slice(end.as_bytes()),
+        },
+        None => KeySpan::From(start),
+    };
     RangeQuery {
-        start: Bytes::copy_from_slice(start.as_bytes()),
-        end: end.map(|e| Bytes::copy_from_slice(e.as_bytes())),
+        span,
         revision: 0,
         count_only: true,
         limit: 0,
@@ -93,8 +100,10 @@ fn test_fast_path() {
     }
 
     let mut base = RangeQuery {
-        start: Bytes::from_static(b"/registry/pods/"),
-        end: Some(Bytes::from_static(b"/registry/pods0")),
+        span: KeySpan::Range {
+            start: Bytes::from_static(b"/registry/pods/"),
+            end: Bytes::from_static(b"/registry/pods0"),
+        },
         revision: 1,
         count_only: true,
         limit: 0,
@@ -106,12 +115,16 @@ fn test_fast_path() {
     base.count_only = false;
     assert_eq!(counter_target(&base), Some(CounterTarget::Prefix("pods")));
 
-    base.start = Bytes::from_static(b"/registry/");
-    base.end = Some(Bytes::from_static(b"/registry0"));
+    base.span = KeySpan::Range {
+        start: Bytes::from_static(b"/registry/"),
+        end: Bytes::from_static(b"/registry0"),
+    };
     assert_eq!(counter_target(&base), Some(CounterTarget::Root));
 
-    base.start = Bytes::from_static(b"/registry/pods/");
-    base.end = Some(Bytes::from_static(b"/registry/pods0"));
+    base.span = KeySpan::Range {
+        start: Bytes::from_static(b"/registry/pods/"),
+        end: Bytes::from_static(b"/registry/pods0"),
+    };
     base.count_only = true;
     base.limit = 10;
     assert_eq!(counter_target(&base), Some(CounterTarget::Prefix("pods")));

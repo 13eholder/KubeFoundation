@@ -1,6 +1,5 @@
 use std::sync::Arc;
 
-use bytes::Bytes;
 use kubefoundation_proto::etcdserverpb::compare::{CompareResult, CompareTarget, TargetUnion};
 use kubefoundation_proto::etcdserverpb::kv_server::Kv;
 use kubefoundation_proto::etcdserverpb::range_request::{SortOrder, SortTarget};
@@ -8,8 +7,8 @@ use kubefoundation_proto::etcdserverpb::request_op::Request as OpRequest;
 use kubefoundation_proto::etcdserverpb::response_op::Response as OpResponse;
 use kubefoundation_proto::etcdserverpb::{
     CompactionRequest, CompactionResponse, Compare as ProtoCompare, DeleteRangeRequest,
-    DeleteRangeResponse, PutRequest, PutResponse, RangeRequest, RangeResponse, ResponseHeader,
-    ResponseOp, TxnRequest, TxnResponse,
+    DeleteRangeResponse, PutRequest, PutResponse, RangeRequest, RangeResponse, ResponseOp,
+    TxnRequest, TxnResponse,
 };
 use tonic::codegen::async_trait;
 use tonic::{Request, Response, Status};
@@ -17,8 +16,7 @@ use tonic::{Request, Response, Status};
 use super::{HeaderCtx, into_proto_kv, into_status, to_status};
 use crate::Error;
 use crate::apply::Applier;
-use crate::command::{CasTxn, Compare, Mutation, RangeQuery};
-use crate::util::continue_key;
+use crate::command::{CasTxn, Compare, KeySpan, Mutation, RangeQuery};
 
 pub struct KvService {
     applier: Arc<Applier>,
@@ -28,10 +26,6 @@ pub struct KvService {
 impl KvService {
     pub(crate) fn new(applier: Arc<Applier>, header: HeaderCtx) -> Self {
         Self { applier, header }
-    }
-
-    fn header(&self, revision: i64) -> ResponseHeader {
-        self.header.header(revision)
     }
 }
 
@@ -60,24 +54,8 @@ pub(super) fn to_query(req: &RangeRequest) -> Result<RangeQuery, Error> {
     if has_revision_filters(req) {
         return Err(Error::Unsupported("revision filters are not supported"));
     }
-    let sentinel = Bytes::from_static(b"\x00");
-    let unbounded = req.range_end == sentinel;
-    let key = req.key.clone();
-    let start = if unbounded && key == sentinel {
-        Bytes::new()
-    } else {
-        key.clone()
-    };
-    let end = if unbounded {
-        None
-    } else if req.range_end.is_empty() {
-        Some(continue_key(&key))
-    } else {
-        Some(req.range_end.clone())
-    };
     Ok(RangeQuery {
-        start,
-        end,
+        span: KeySpan::from_bounds(req.key.clone(), req.range_end.clone()),
         revision: req.revision,
         limit: req.limit,
         keys_only: req.keys_only,
@@ -223,7 +201,7 @@ impl Kv for KvService {
         let inner = request.into_inner();
         let query = to_query(&inner).map_err(into_status)?;
         let result = self.applier.range(query).await.map_err(into_status)?;
-        let header = self.header(result.revision);
+        let header = self.header.header(result.revision);
         Ok(Response::new(RangeResponse {
             header: Some(header),
             kvs: result.kvs.into_iter().map(into_proto_kv).collect(),
@@ -253,7 +231,7 @@ impl Kv for KvService {
         let get_on_failure = cas.get_on_failure;
         let is_put = matches!(cas.then, Mutation::Put { .. });
         let outcome = self.applier.txn(cas).await.map_err(into_status)?;
-        let header = self.header(outcome.revision);
+        let header = self.header.header(outcome.revision);
         let responses = if outcome.succeeded {
             if is_put {
                 vec![ResponseOp {
@@ -306,7 +284,7 @@ impl Kv for KvService {
             .await
             .map_err(into_status)?;
         Ok(Response::new(CompactionResponse {
-            header: Some(self.header(revision)),
+            header: Some(self.header.header(revision)),
         }))
     }
 }

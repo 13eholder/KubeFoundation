@@ -38,21 +38,23 @@ impl SessionState {
     }
 
     fn insert_synced(&mut self, watch_id: i64, synced: Synced) {
-        self.watcher.add_synced(synced.filter.prev_kv);
+        self.watcher
+            .adjust_watchers(0, 1, isize::from(synced.filter.prev_kv));
         if let Some(prev) = self.handles.insert(watch_id, Handle::Synced(synced)) {
             self.account_removed(prev);
         }
     }
 
     fn insert_syncing(&mut self, watch_id: i64, syncing: Syncing) {
-        self.watcher.add_syncing(syncing.prev_kv);
+        self.watcher
+            .adjust_watchers(1, 0, isize::from(syncing.prev_kv));
         if let Some(prev) = self.handles.insert(watch_id, Handle::Syncing(syncing)) {
             self.account_removed(prev);
         }
     }
 
     fn promote_to_synced(&mut self, watch_id: i64, synced: Synced) {
-        self.watcher.promote_to_synced();
+        self.watcher.adjust_watchers(-1, 1, 0);
         self.handles.insert(watch_id, Handle::Synced(synced));
     }
 
@@ -77,7 +79,7 @@ impl SessionState {
             next,
             sync_tx.clone(),
         ));
-        self.watcher.downgrade_to_syncing();
+        self.watcher.adjust_watchers(1, -1, 0);
         self.handles.insert(
             watch_id,
             Handle::Syncing(Syncing {
@@ -157,7 +159,7 @@ impl Drop for SessionState {
         for (_, handle) in self.handles.drain() {
             account_removed(&self.watcher, handle);
         }
-        self.watcher.detach_session(self.session_id);
+        self.watcher.registry.detach(self.session_id);
     }
 }
 
@@ -165,10 +167,10 @@ fn account_removed(watcher: &Watcher, handle: Handle) {
     match handle {
         Handle::Syncing(syncing) => {
             syncing.task.abort();
-            watcher.sub_syncing(syncing.prev_kv);
+            watcher.adjust_watchers(-1, 0, -isize::from(syncing.prev_kv));
         }
         Handle::Synced(synced) => {
-            watcher.sub_synced(synced.filter.prev_kv);
+            watcher.adjust_watchers(0, -1, -isize::from(synced.filter.prev_kv));
         }
     }
 }
@@ -203,7 +205,7 @@ pub(super) async fn forward(
                         }
                     }
                     None => {
-                        state.watcher.close_session(session_id);
+                        state.watcher.registry.close(session_id);
                         return;
                     }
                 }
@@ -318,7 +320,7 @@ fn collect_ready_progress_msgs(
 
 async fn send_out(state: &SessionState, out_tx: &mpsc::Sender<StreamMsg>, msg: StreamMsg) -> bool {
     if out_tx.send(msg).await.is_err() {
-        state.watcher.detach_session(state.session_id);
+        state.watcher.registry.detach(state.session_id);
         return false;
     }
     true
@@ -350,132 +352,7 @@ async fn handle_cmd(
             request,
             current,
             compact,
-        } => {
-            let start = if request.start_revision == 0 {
-                current + 1
-            } else {
-                request.start_revision
-            };
-            let watch_id = state.next_watch_id;
-            state.next_watch_id += 1;
-            if !send_out(
-                state,
-                out_tx,
-                StreamMsg::Created {
-                    id: watch_id,
-                    revision: current,
-                },
-            )
-            .await
-            {
-                return false;
-            }
-            if start < compact {
-                return send_out(
-                    state,
-                    out_tx,
-                    StreamMsg::Canceled {
-                        id: watch_id,
-                        revision: current,
-                        compact_revision: compact,
-                    },
-                )
-                .await;
-            }
-            if start > state.local_head {
-                state.insert_synced(
-                    watch_id,
-                    Synced {
-                        start,
-                        replayed: start - 1,
-                        delivered: state.local_head,
-                        filter: request.filter,
-                        progress_notify: request.progress_notify,
-                    },
-                );
-            } else {
-                match state
-                    .watcher
-                    .replay_recent(start, state.local_head, &request.filter)
-                {
-                    Some(Err(compact_revision)) => {
-                        return send_out(
-                            state,
-                            out_tx,
-                            StreamMsg::Canceled {
-                                id: watch_id,
-                                revision: current.max(state.local_head),
-                                compact_revision,
-                            },
-                        )
-                        .await;
-                    }
-                    Some(Ok(pages)) => {
-                        record_watch_recent_lookup(true);
-                        for page in pages {
-                            let events: Vec<_> = page
-                                .events
-                                .iter()
-                                .filter(|event| request.filter.matches(event, start))
-                                .map(|event| request.filter.project(event))
-                                .collect();
-                            if !events.is_empty() {
-                                let count = events.len();
-                                if !send_out(
-                                    state,
-                                    out_tx,
-                                    StreamMsg::Event {
-                                        id: watch_id,
-                                        revision: page.revision,
-                                        events,
-                                    },
-                                )
-                                .await
-                                {
-                                    return false;
-                                }
-                                record_watch_events_sent(count);
-                            }
-                        }
-                        state.insert_synced(
-                            watch_id,
-                            Synced {
-                                start,
-                                replayed: state.local_head,
-                                delivered: state.local_head,
-                                filter: request.filter,
-                                progress_notify: request.progress_notify,
-                            },
-                        );
-                    }
-                    None => {
-                        record_watch_recent_lookup(false);
-                        let prev_kv = request.filter.prev_kv;
-                        let progress_notify = request.progress_notify;
-                        let task = tokio::spawn(sync_task(
-                            Arc::clone(&state.watcher),
-                            state.session_id,
-                            watch_id,
-                            request.filter,
-                            progress_notify,
-                            start,
-                            sync_tx.clone(),
-                        ));
-                        state.insert_syncing(
-                            watch_id,
-                            Syncing {
-                                task: task.abort_handle(),
-                                start,
-                                delivered: start - 1,
-                                prev_kv,
-                                progress_notify,
-                            },
-                        );
-                    }
-                }
-            }
-            true
-        }
+        } => create_watch(state, request, current, compact, out_tx, sync_tx).await,
         SessionCmd::Cancel { watch_id } => {
             state.remove_handle(watch_id);
             send_out(
@@ -494,6 +371,141 @@ async fn handle_cmd(
                 state
                     .pending_progress
                     .map_or(target, |prev| prev.max(target)),
+            );
+            true
+        }
+    }
+}
+
+async fn create_watch(
+    state: &mut SessionState,
+    request: crate::command::WatchCreate,
+    current: i64,
+    compact: i64,
+    out_tx: &mpsc::Sender<StreamMsg>,
+    sync_tx: &mpsc::Sender<SyncMsg>,
+) -> bool {
+    let start = if request.start_revision == 0 {
+        current + 1
+    } else {
+        request.start_revision
+    };
+    let watch_id = state.next_watch_id;
+    state.next_watch_id += 1;
+    if !send_out(
+        state,
+        out_tx,
+        StreamMsg::Created {
+            id: watch_id,
+            revision: current,
+        },
+    )
+    .await
+    {
+        return false;
+    }
+    if start < compact {
+        return send_out(
+            state,
+            out_tx,
+            StreamMsg::Canceled {
+                id: watch_id,
+                revision: current,
+                compact_revision: compact,
+            },
+        )
+        .await;
+    }
+    if start > state.local_head {
+        state.insert_synced(
+            watch_id,
+            Synced {
+                start,
+                replayed: start - 1,
+                delivered: state.local_head,
+                filter: request.filter,
+                progress_notify: request.progress_notify,
+            },
+        );
+        return true;
+    }
+    match state
+        .watcher
+        .replay_recent(start, state.local_head, &request.filter)
+    {
+        Some(Err(compact_revision)) => {
+            send_out(
+                state,
+                out_tx,
+                StreamMsg::Canceled {
+                    id: watch_id,
+                    revision: current.max(state.local_head),
+                    compact_revision,
+                },
+            )
+            .await
+        }
+        Some(Ok(pages)) => {
+            record_watch_recent_lookup(true);
+            for page in pages {
+                let events: Vec<_> = page
+                    .events
+                    .iter()
+                    .filter(|event| request.filter.matches(event, start))
+                    .map(|event| request.filter.project(event))
+                    .collect();
+                if !events.is_empty() {
+                    let count = events.len();
+                    if !send_out(
+                        state,
+                        out_tx,
+                        StreamMsg::Event {
+                            id: watch_id,
+                            revision: page.revision,
+                            events,
+                        },
+                    )
+                    .await
+                    {
+                        return false;
+                    }
+                    record_watch_events_sent(count);
+                }
+            }
+            state.insert_synced(
+                watch_id,
+                Synced {
+                    start,
+                    replayed: state.local_head,
+                    delivered: state.local_head,
+                    filter: request.filter,
+                    progress_notify: request.progress_notify,
+                },
+            );
+            true
+        }
+        None => {
+            record_watch_recent_lookup(false);
+            let prev_kv = request.filter.prev_kv;
+            let progress_notify = request.progress_notify;
+            let task = tokio::spawn(sync_task(
+                Arc::clone(&state.watcher),
+                state.session_id,
+                watch_id,
+                request.filter,
+                progress_notify,
+                start,
+                sync_tx.clone(),
+            ));
+            state.insert_syncing(
+                watch_id,
+                Syncing {
+                    task: task.abort_handle(),
+                    start,
+                    delivered: start - 1,
+                    prev_kv,
+                    progress_notify,
+                },
             );
             true
         }
