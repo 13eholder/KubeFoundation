@@ -11,6 +11,7 @@ mod write;
 
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 pub(crate) use lease::{ExpiredLease, ExpiredLeases, RevokeStep};
 use page_cache::PageCountCache;
@@ -26,6 +27,8 @@ use crate::layout::{Layout, Meta, decode_i64};
 use crate::metrics::TxOp;
 
 const BG_SCAN_CONCURRENCY: usize = 8;
+pub(super) const SCAN_TX_DURATION: Duration = Duration::from_secs(2);
+pub(super) const SCAN_TX_ROUNDS: usize = 16;
 
 pub(crate) struct Mvcc {
     fence: Arc<LeaderFence>,

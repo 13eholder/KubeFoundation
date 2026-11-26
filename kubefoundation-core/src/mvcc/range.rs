@@ -1,23 +1,18 @@
-use std::time::Duration;
-
 use bytes::Bytes;
 use futures::{StreamExt, TryStreamExt, stream};
 use tokio::time::{Instant as TokioInstant, timeout_at};
 
-use super::Mvcc;
 use super::counter::{CounterTarget, counter_target, read_counter};
 use super::page_cache::PageCountKey;
 use super::value::read_kv;
+use super::{Mvcc, SCAN_TX_DURATION, SCAN_TX_ROUNDS};
 use crate::Error;
-use crate::command::{KeyValue, RangeQuery, RangeResult};
+use crate::command::{KeySpan, KeyValue, RangeQuery, RangeResult};
 use crate::fdb::{KeySelector, RangeOption, StreamingMode, Tx, TxBudget};
 use crate::layout::{KeyValueMeta, LatestRecord, Layout, ValueHeader};
 use crate::metrics::TxOp;
 use crate::rev::RevisionCodec;
 use crate::util::continue_key;
-
-const MAX_RANGE_TX_DURATION: Duration = Duration::from_millis(2000);
-const MAX_RANGE_TX_BATCHES: usize = 16;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct ReadSnapshot {
@@ -214,8 +209,8 @@ impl<'a> RangeScan<'a> {
                                 known_total_on_entry,
                                 counter_target,
                                 outer_kvs_len,
-                                deadline: TokioInstant::now() + MAX_RANGE_TX_DURATION,
-                                max_batches: MAX_RANGE_TX_BATCHES,
+                                deadline: TokioInstant::now() + SCAN_TX_DURATION,
+                                max_batches: SCAN_TX_ROUNDS,
                             },
                         ))
                     },
@@ -268,7 +263,87 @@ impl Mvcc {
         {
             return self.range_fast_count(target).await;
         }
+        if let KeySpan::Point(key) = &query.span {
+            return self.range_point(key, &query).await;
+        }
         RangeScan::new(self, &query).run().await
+    }
+
+    async fn range_point(&self, key: &Bytes, query: &RangeQuery) -> Result<RangeResult, Error> {
+        if query.revision > 0 && query.revision < self.cached_compact_revision() {
+            return Err(Error::Compacted);
+        }
+        self.cluster
+            .db
+            .read(
+                TxOp::Range,
+                TxBudget::SinglePoint,
+                &(self, key, query),
+                |tx, &(mvcc, key, query)| Box::pin(mvcc.read_point(tx, key, query)),
+            )
+            .await
+    }
+
+    async fn read_point(
+        &self,
+        tx: &Tx,
+        key: &Bytes,
+        query: &RangeQuery,
+    ) -> Result<RangeResult, Error> {
+        let need_compact = query.revision > 0;
+        let latest_key = self.cluster.layout.pack_latest_key(key);
+        let (rv, latest_raw, compact) = futures::try_join!(
+            async { tx.get_read_version().await.map_err(Error::from) },
+            async { tx.get(&latest_key, true).await.map_err(Error::from) },
+            async {
+                if need_compact {
+                    self.refresh_compact_revision(tx, true).await.map(Some)
+                } else {
+                    Ok(None)
+                }
+            },
+        )?;
+        let current = self.cluster.codec.max_revision(rv);
+        let read_revision = if need_compact {
+            if query.revision > current {
+                return Err(Error::FutureRevision);
+            }
+            if query.revision < compact.expect("compact fetched for historical read") {
+                return Err(Error::Compacted);
+            }
+            query.revision
+        } else {
+            current
+        };
+        let visible = match latest_raw {
+            Some(raw) => {
+                let latest = LatestRecord::decode(&raw, key)?;
+                visible_at(
+                    tx,
+                    &self.cluster.layout,
+                    self.cluster.codec,
+                    key,
+                    &latest,
+                    read_revision,
+                )
+                .await?
+            }
+            None => None,
+        };
+        let count = i64::from(visible.is_some());
+        let kvs = if !query.count_only
+            && let Some(meta) = visible
+        {
+            vec![read_kv(tx, &self.cluster.layout, key, &meta, !query.keys_only).await?]
+        } else {
+            Vec::new()
+        };
+        Ok(RangeResult {
+            kvs,
+            more: false,
+            count,
+            revision: current,
+        })
     }
 
     async fn range_fast_count(&self, target: CounterTarget<'_>) -> Result<RangeResult, Error> {
@@ -527,28 +602,6 @@ impl Mvcc {
             remaining,
             stop_at_limit,
         } = input;
-        if bounds.0 >= bounds.1 {
-            if check_compact {
-                self.check_compact_revision(tx, read_revision).await?;
-            }
-            return Ok(BatchPage {
-                values: Vec::new(),
-                live_count: 0,
-                next_cursor: None,
-                truncated: false,
-            });
-        }
-        if stop_at_limit && remaining <= 0 {
-            if check_compact {
-                self.check_compact_revision(tx, read_revision).await?;
-            }
-            return Ok(BatchPage {
-                values: Vec::new(),
-                live_count: 0,
-                next_cursor: None,
-                truncated: true,
-            });
-        }
 
         let (batch, compact) = futures::try_join!(
             async {

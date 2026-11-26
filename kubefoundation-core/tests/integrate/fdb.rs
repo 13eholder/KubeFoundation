@@ -1255,6 +1255,106 @@ impl metrics::Recorder for TxOutcomeRecorder {
     }
 }
 
+type TxReadSamples = Arc<Mutex<Vec<(String, &'static str, u64)>>>;
+
+struct TxBytesReadRecorder(TxReadSamples);
+
+struct TxBytesHistogram {
+    op: String,
+    kind: &'static str,
+    samples: TxReadSamples,
+}
+
+impl metrics::HistogramFn for TxBytesHistogram {
+    fn record(&self, value: f64) {
+        self.samples
+            .lock()
+            .unwrap()
+            .push((self.op.clone(), self.kind, value as u64));
+    }
+}
+
+impl metrics::Recorder for TxBytesReadRecorder {
+    fn describe_counter(
+        &self,
+        _key: metrics::KeyName,
+        _unit: Option<metrics::Unit>,
+        _description: metrics::SharedString,
+    ) {
+    }
+
+    fn describe_gauge(
+        &self,
+        _key: metrics::KeyName,
+        _unit: Option<metrics::Unit>,
+        _description: metrics::SharedString,
+    ) {
+    }
+
+    fn describe_histogram(
+        &self,
+        _key: metrics::KeyName,
+        _unit: Option<metrics::Unit>,
+        _description: metrics::SharedString,
+    ) {
+    }
+
+    fn register_counter(
+        &self,
+        _key: &metrics::Key,
+        _metadata: &metrics::Metadata<'_>,
+    ) -> metrics::Counter {
+        metrics::Counter::noop()
+    }
+
+    fn register_gauge(
+        &self,
+        _key: &metrics::Key,
+        _metadata: &metrics::Metadata<'_>,
+    ) -> metrics::Gauge {
+        metrics::Gauge::noop()
+    }
+
+    fn register_histogram(
+        &self,
+        key: &metrics::Key,
+        _metadata: &metrics::Metadata<'_>,
+    ) -> metrics::Histogram {
+        let kind = match key.name() {
+            "kubefoundation_tx_bytes_read" => "bytes",
+            "kubefoundation_tx_attempts" => "attempts",
+            _ => return metrics::Histogram::noop(),
+        };
+        let op = key
+            .labels()
+            .find(|l| l.key() == "op")
+            .map_or("", |l| l.value())
+            .to_string();
+        metrics::Histogram::from_arc(Arc::new(TxBytesHistogram {
+            op,
+            kind,
+            samples: Arc::clone(&self.0),
+        }))
+    }
+}
+
+fn watch_recover_single_attempt_bytes(samples: &TxReadSamples) -> Option<u64> {
+    let guard = samples.lock().unwrap();
+    let mut bytes = None;
+    let mut attempts = None;
+    for (op, kind, val) in guard.iter() {
+        if op != "watch_recover" {
+            continue;
+        }
+        match *kind {
+            "bytes" => bytes = Some(bytes.unwrap_or(0) + *val),
+            "attempts" => attempts = Some(attempts.unwrap_or(0) + *val),
+            _ => {}
+        }
+    }
+    (attempts == Some(1)).then_some(bytes?)
+}
+
 #[tokio::test]
 async fn test_at_most_once_retry_and_timeout() {
     let store = new_store().await;
@@ -5028,6 +5128,709 @@ async fn test_range_budget_timeout() {
         assert_eq!(kv.key.as_ref(), k.as_bytes());
         assert_eq!(kv.value.as_ref(), v.as_slice());
         assert_eq!(kv.mod_revision, read_rev);
+    }
+}
+
+#[tokio::test]
+async fn test_range_point_matrix() {
+    let cluster_id = random_cluster();
+    let store = shared_store(cluster_id).await;
+    let missing = b"/registry/pods/point-missing";
+    let key = b"/registry/pods/point-live";
+    let other = b"/registry/pods/point-other";
+
+    let empty = store.range(point_query(missing)).await.unwrap();
+    assert_eq!(empty.count, 0);
+    assert!(empty.kvs.is_empty());
+    assert!(!empty.more);
+
+    let future_missing = store
+        .range(RangeQuery {
+            revision: empty.revision + 10_000_000_000,
+            ..point_query(missing)
+        })
+        .await
+        .expect_err("future missing point query must fail");
+    assert!(matches!(future_missing, Error::FutureRevision));
+
+    let r1 = store
+        .cas_txn(put_txn(key, b"v1", 0))
+        .await
+        .unwrap()
+        .revision;
+    let multi_val = vec![0xAB; CHUNK_SIZE * 2 + 13];
+    let r2 = store
+        .cas_txn(put_txn(key, &multi_val, r1))
+        .await
+        .unwrap()
+        .revision;
+    let r3 = store.cas_txn(delete_txn(key, r2)).await.unwrap().revision;
+    let r4 = store
+        .cas_txn(put_txn(other, b"other-v", 0))
+        .await
+        .unwrap()
+        .revision;
+
+    let hist = store
+        .range(RangeQuery {
+            revision: r2,
+            ..point_query(key)
+        })
+        .await
+        .unwrap();
+    assert_eq!(hist.count, 1);
+    assert!(!hist.more);
+    assert!(hist.revision >= r4 && hist.revision > r2);
+    assert_eq!(hist.kvs.len(), 1);
+    assert_eq!(hist.kvs[0].key.as_ref(), key);
+    assert_eq!(hist.kvs[0].value.as_ref(), multi_val.as_slice());
+    assert_eq!(hist.kvs[0].create_revision, r1);
+    assert_eq!(hist.kvs[0].mod_revision, r2);
+    assert_eq!(hist.kvs[0].version, 2);
+
+    let hist_keys_only = store
+        .range(RangeQuery {
+            revision: r2,
+            keys_only: true,
+            ..point_query(key)
+        })
+        .await
+        .unwrap();
+    assert_eq!(hist_keys_only.count, 1);
+    assert!(!hist_keys_only.more);
+    assert!(hist_keys_only.revision >= r4);
+    assert_eq!(hist_keys_only.kvs.len(), 1);
+    assert!(hist_keys_only.kvs[0].value.is_empty());
+    assert_eq!(hist_keys_only.kvs[0].mod_revision, r2);
+
+    let hist_count_only = store
+        .range(RangeQuery {
+            revision: r2,
+            count_only: true,
+            ..point_query(key)
+        })
+        .await
+        .unwrap();
+    assert_eq!(hist_count_only.count, 1);
+    assert!(!hist_count_only.more);
+    assert!(hist_count_only.kvs.is_empty());
+    assert!(hist_count_only.revision >= r4);
+
+    let deleted_at = store
+        .range(RangeQuery {
+            revision: r3,
+            ..point_query(key)
+        })
+        .await
+        .unwrap();
+    assert_eq!(deleted_at.count, 0);
+    assert!(deleted_at.kvs.is_empty());
+    assert!(!deleted_at.more);
+    assert!(deleted_at.revision >= r4);
+
+    let future_live = store
+        .range(RangeQuery {
+            revision: deleted_at.revision + 10_000_000_000,
+            ..point_query(other)
+        })
+        .await
+        .expect_err("future live point query must fail");
+    assert!(matches!(future_live, Error::FutureRevision));
+
+    let live_count = store
+        .range(RangeQuery {
+            count_only: true,
+            ..point_query(other)
+        })
+        .await
+        .unwrap();
+    assert_eq!(live_count.count, 1);
+    assert!(live_count.kvs.is_empty());
+
+    let live_keys = store
+        .range(RangeQuery {
+            keys_only: true,
+            ..point_query(other)
+        })
+        .await
+        .unwrap();
+    assert_eq!(live_keys.count, 1);
+    assert_eq!(live_keys.kvs.len(), 1);
+    assert!(live_keys.kvs[0].value.is_empty());
+
+    let compacted_reader = open_mvcc_leader(
+        ClusterDb::open(fdb(), cluster_id).await.unwrap(),
+        Arc::clone(&store.fence),
+        MvccConfig::default(),
+    )
+    .await
+    .unwrap();
+    store.compact(r2).await.unwrap();
+    assert_eq!(compacted_reader.cached_compact_revision(), 0);
+
+    let compacted_missing = compacted_reader
+        .range(RangeQuery {
+            revision: r1,
+            ..point_query(missing)
+        })
+        .await
+        .expect_err("compacted missing point query must fail");
+    assert!(matches!(compacted_missing, Error::Compacted));
+    assert_eq!(compacted_reader.cached_compact_revision(), r2);
+
+    let compacted_existing = compacted_reader
+        .range(RangeQuery {
+            revision: r1,
+            ..point_query(key)
+        })
+        .await
+        .expect_err("compacted existing point query must fail");
+    assert!(matches!(compacted_existing, Error::Compacted));
+
+    let future_after_compact = compacted_reader
+        .range(RangeQuery {
+            revision: deleted_at.revision + 10_000_000_000,
+            ..point_query(missing)
+        })
+        .await
+        .expect_err("future missing point query after compact must fail");
+    assert!(matches!(future_after_compact, Error::FutureRevision));
+}
+
+#[tokio::test]
+async fn test_change_page_soft_budget_first_group_exempt() {
+    let store = new_store().await;
+
+    let large_keys: Vec<Vec<u8>> = (0..40)
+        .map(|i| format!("/registry/pods/soft-large-{i:03}").into_bytes())
+        .collect();
+    let large_entries: Vec<(&[u8], &[u8])> = large_keys
+        .iter()
+        .map(|k| (k.as_slice(), b"large-group-val".as_slice()))
+        .collect();
+    let r_large = write_multi_put(&store, &large_entries).await;
+    let r_after = store
+        .cas_txn(put_txn(b"/registry/pods/soft-after", b"after", 0))
+        .await
+        .unwrap()
+        .revision;
+    let head1 = store.current_revision().await.unwrap();
+
+    let page1 = store
+        .change_page_with_budget_for_test(
+            r_large,
+            head1,
+            None,
+            true,
+            ChangePageLimit {
+                page_bytes: usize::MAX,
+                bucket_page: 64,
+            },
+            1,
+            Duration::ZERO,
+        )
+        .await
+        .unwrap();
+    assert_eq!(page1.revision, r_large);
+    assert_eq!(page1.events.len(), 40);
+    assert!(page1.events.iter().all(|e| e.kv.mod_revision == r_large));
+    let got_large_keys: Vec<&[u8]> = page1.events.iter().map(|e| e.kv.key.as_ref()).collect();
+    let expected_large_keys: Vec<&[u8]> = large_keys.iter().map(Vec::as_slice).collect();
+    assert_eq!(got_large_keys, expected_large_keys);
+
+    let page2 = store
+        .change_page_with_budget_for_test(
+            page1.revision + 1,
+            head1,
+            None,
+            true,
+            ChangePageLimit {
+                page_bytes: usize::MAX,
+                bucket_page: 64,
+            },
+            1,
+            Duration::ZERO,
+        )
+        .await
+        .unwrap();
+    assert_eq!(page2.revision, head1);
+    assert_eq!(page2.events.len(), 1);
+    assert_eq!(page2.events[0].kv.mod_revision, r_after);
+    assert_eq!(
+        page2.events[0].kv.key.as_ref(),
+        b"/registry/pods/soft-after"
+    );
+
+    let b0_keys = keys_in_bucket("/registry/pods/tail-b0-", 0, 10);
+    let b1_keys = keys_in_bucket("/registry/pods/tail-b1-", 1, 1);
+    let mut tail_entries: Vec<(&[u8], &[u8])> = b0_keys[..9]
+        .iter()
+        .map(|k| (k.as_slice(), b"tail-b0".as_slice()))
+        .collect();
+    tail_entries.push((b1_keys[0].as_slice(), b"tail-b1"));
+    let r_tail = write_multi_put(&store, &tail_entries).await;
+    let r_tail_next = store
+        .cas_txn(put_txn(&b0_keys[9], b"tail-next", 0))
+        .await
+        .unwrap()
+        .revision;
+    let head2 = store.current_revision().await.unwrap();
+
+    let mut seen = Vec::new();
+    let mut next = r_tail;
+    let mut first_page_checked = false;
+    while next <= head2 {
+        let page = store
+            .change_page_with_budget_for_test(
+                next,
+                head2,
+                None,
+                true,
+                ChangePageLimit {
+                    page_bytes: usize::MAX,
+                    bucket_page: 2,
+                },
+                16,
+                Duration::ZERO,
+            )
+            .await
+            .unwrap();
+        if !first_page_checked {
+            assert_eq!(page.revision, r_tail);
+            assert_eq!(page.events.len(), 10);
+            assert!(page.events.iter().all(|e| e.kv.mod_revision == r_tail));
+            first_page_checked = true;
+        }
+        assert!(page.revision >= next);
+        seen.extend(page.events);
+        next = page.revision + 1;
+    }
+    assert_eq!(seen.len(), 11);
+    let expected_tail_keys: Vec<&[u8]> = tail_entries
+        .iter()
+        .map(|(k, _)| *k)
+        .chain(std::iter::once(b0_keys[9].as_slice()))
+        .collect();
+    let got_tail_keys: Vec<&[u8]> = seen.iter().map(|e| e.kv.key.as_ref()).collect();
+    assert_eq!(got_tail_keys, expected_tail_keys);
+    assert_eq!(seen[10].kv.mod_revision, r_tail_next);
+
+    let bytes_samples = Arc::new(Mutex::new(Vec::new()));
+    let recorder = TxBytesReadRecorder(Arc::clone(&bytes_samples));
+    let _rec_guard = metrics::set_default_local_recorder(&recorder);
+
+    let miss_keys = keys_in_bucket(&format!("/registry/pods/miss-{}/", "x".repeat(180)), 0, 65);
+    let r_miss_start = store
+        .cas_txn(put_txn(&miss_keys[0], b"miss", 0))
+        .await
+        .unwrap()
+        .revision;
+    let r_miss_tail_entries: Vec<(&[u8], &[u8])> = miss_keys[1..]
+        .iter()
+        .map(|k| (k.as_slice(), b"m".as_slice()))
+        .collect();
+    let r_miss_tail = write_multi_put(&store, &r_miss_tail_entries).await;
+    let r_match = store
+        .cas_txn(put_txn(b"/registry/pods/match-target", b"hit", 0))
+        .await
+        .unwrap()
+        .revision;
+    let filter = KeySpan::Range {
+        start: Bytes::from_static(b"/registry/pods/match-"),
+        end: Bytes::from_static(b"/registry/pods/match."),
+    };
+    let round0_only = store
+        .change_page_with_budget_for_test(
+            r_miss_start,
+            r_match,
+            Some(&filter),
+            false,
+            ChangePageLimit {
+                page_bytes: usize::MAX,
+                bucket_page: 1,
+            },
+            16,
+            Duration::ZERO,
+        )
+        .await
+        .unwrap();
+    assert!(round0_only.events.is_empty());
+    assert_eq!(round0_only.revision, r_miss_start);
+
+    let mut r0_page = None;
+    let mut r0_read_bytes = None;
+    for _ in 0..4 {
+        bytes_samples.lock().unwrap().clear();
+        let page = store
+            .change_page_with_budget_for_test(
+                r_miss_start,
+                r_match,
+                Some(&filter),
+                false,
+                ChangePageLimit {
+                    page_bytes: usize::MAX,
+                    bucket_page: 1,
+                },
+                1,
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap();
+        if let Some(bytes) = watch_recover_single_attempt_bytes(&bytes_samples) {
+            r0_page = Some(page);
+            r0_read_bytes = Some(bytes);
+            break;
+        }
+    }
+    let r0_page = r0_page.expect("single-attempt round0 baseline");
+    let r0_read_bytes = r0_read_bytes.expect("single-attempt round0 bytes");
+    assert_eq!(r0_page.revision, r_miss_start);
+
+    let mut hit_mid_scan = false;
+    for _ in 0..4 {
+        let t_full = tokio::time::Instant::now();
+        let full_scan = store
+            .change_page_with_budget_for_test(
+                r_miss_start,
+                r_match,
+                Some(&filter),
+                false,
+                ChangePageLimit {
+                    page_bytes: usize::MAX,
+                    bucket_page: 1,
+                },
+                16,
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap();
+        let scan_full_dur = t_full.elapsed();
+        assert!(full_scan.revision >= r_miss_tail);
+
+        let mut scan_lo = Duration::ZERO;
+        let mut scan_hi = scan_full_dur
+            .saturating_mul(2)
+            .max(Duration::from_millis(1));
+        for _ in 0..14 {
+            let mid = scan_lo + (scan_hi.saturating_sub(scan_lo)) / 2;
+            bytes_samples.lock().unwrap().clear();
+            let page = store
+                .change_page_with_budget_for_test(
+                    r_miss_start,
+                    r_match,
+                    Some(&filter),
+                    false,
+                    ChangePageLimit {
+                        page_bytes: usize::MAX,
+                        bucket_page: 1,
+                    },
+                    16,
+                    mid,
+                )
+                .await
+                .unwrap();
+            let read_bytes = watch_recover_single_attempt_bytes(&bytes_samples);
+            assert!(page.revision >= r0_page.revision);
+            if page.revision == r0_page.revision {
+                assert!(page.events.is_empty());
+                if read_bytes.is_some_and(|b| b > r0_read_bytes + 4096) {
+                    hit_mid_scan = true;
+                    break;
+                }
+                scan_lo = mid;
+            } else {
+                scan_hi = mid;
+            }
+        }
+        if hit_mid_scan {
+            break;
+        }
+    }
+    assert!(hit_mid_scan);
+
+    let mut matched = Vec::new();
+    let mut cursor = r0_page.revision + 1;
+    while cursor <= r_match {
+        let page = store
+            .change_page_with_budget_for_test(
+                cursor,
+                r_match,
+                Some(&filter),
+                false,
+                ChangePageLimit {
+                    page_bytes: usize::MAX,
+                    bucket_page: 2,
+                },
+                16,
+                Duration::ZERO,
+            )
+            .await
+            .unwrap();
+        assert!(page.revision >= cursor);
+        matched.extend(page.events);
+        cursor = page.revision + 1;
+    }
+    assert_eq!(matched.len(), 1);
+    assert_eq!(matched[0].kv.mod_revision, r_match);
+    assert_eq!(matched[0].kv.key.as_ref(), b"/registry/pods/match-target");
+
+    let r_mf_0 = store
+        .cas_txn(put_txn(b"/registry/pods/mf-0", b"tiny", 0))
+        .await
+        .unwrap()
+        .revision;
+    let mf_val = vec![0x5Au8; CHUNK_SIZE * 4];
+    let mf_keys: Vec<Vec<u8>> = (0..160)
+        .map(|i| format!("/registry/pods/mf-big-{i:03}").into_bytes())
+        .collect();
+    let mf_entries: Vec<(&[u8], &[u8])> = mf_keys
+        .iter()
+        .map(|k| (k.as_slice(), mf_val.as_slice()))
+        .collect();
+    let r_mf_big = write_multi_put(&store, &mf_entries).await;
+    let r_mf_tail = store
+        .cas_txn(put_txn(b"/registry/pods/mf-tail", b"end", 0))
+        .await
+        .unwrap()
+        .revision;
+
+    let mut hit_mid_hydrate = false;
+    for _ in 0..4 {
+        let th1 = tokio::time::Instant::now();
+        let _ = store
+            .change_page_with_budget_for_test(
+                r_mf_0,
+                r_mf_tail,
+                None,
+                false,
+                ChangePageLimit {
+                    page_bytes: usize::MAX,
+                    bucket_page: 256,
+                },
+                1,
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap();
+        let t_hyd_all = th1.elapsed();
+
+        let mut hyd_lo = Duration::ZERO;
+        let mut hyd_hi = t_hyd_all.saturating_mul(2).max(Duration::from_millis(1));
+        for _ in 0..14 {
+            let mid = hyd_lo + (hyd_hi.saturating_sub(hyd_lo)) / 2;
+            bytes_samples.lock().unwrap().clear();
+            let page = store
+                .change_page_with_budget_for_test(
+                    r_mf_0,
+                    r_mf_tail,
+                    None,
+                    false,
+                    ChangePageLimit {
+                        page_bytes: usize::MAX,
+                        bucket_page: 256,
+                    },
+                    1,
+                    mid,
+                )
+                .await
+                .unwrap();
+            let read_bytes = watch_recover_single_attempt_bytes(&bytes_samples);
+            if page.revision == r_mf_0 {
+                assert_eq!(page.events.len(), 1);
+                assert_eq!(page.events[0].kv.mod_revision, r_mf_0);
+                if read_bytes.is_some_and(|b| b > (20 * mf_val.len()) as u64) {
+                    hit_mid_hydrate = true;
+                    break;
+                }
+                hyd_lo = mid;
+            } else {
+                hyd_hi = mid;
+            }
+        }
+        if hit_mid_hydrate {
+            break;
+        }
+    }
+    assert!(hit_mid_hydrate);
+
+    let big_page = store
+        .change_page_with_budget_for_test(
+            r_mf_0 + 1,
+            r_mf_tail,
+            None,
+            false,
+            ChangePageLimit {
+                page_bytes: usize::MAX,
+                bucket_page: 256,
+            },
+            1,
+            Duration::ZERO,
+        )
+        .await
+        .unwrap();
+    assert_eq!(big_page.revision, r_mf_big);
+    assert_eq!(big_page.events.len(), 160);
+    assert!(
+        big_page
+            .events
+            .iter()
+            .all(|e| e.kv.mod_revision == r_mf_big)
+    );
+    let got_mf_keys: Vec<&[u8]> = big_page.events.iter().map(|e| e.kv.key.as_ref()).collect();
+    let expected_mf_keys: Vec<&[u8]> = mf_keys.iter().map(Vec::as_slice).collect();
+    assert_eq!(got_mf_keys, expected_mf_keys);
+
+    let tail_page = store
+        .change_page_with_budget_for_test(
+            big_page.revision + 1,
+            r_mf_tail,
+            None,
+            false,
+            ChangePageLimit {
+                page_bytes: usize::MAX,
+                bucket_page: 256,
+            },
+            1,
+            Duration::ZERO,
+        )
+        .await
+        .unwrap();
+    assert_eq!(tail_page.revision, r_mf_tail);
+    assert_eq!(tail_page.events.len(), 1);
+    assert_eq!(tail_page.events[0].kv.mod_revision, r_mf_tail);
+}
+
+#[tokio::test]
+async fn test_change_page_multi_window_small_groups() {
+    let store = new_store().await;
+
+    let mut single_expected = Vec::with_capacity(45);
+    for i in 0..45 {
+        let key = format!("/registry/pods/mw-single-{i:03}").into_bytes();
+        let rev = store
+            .cas_txn(put_txn(&key, b"s", 0))
+            .await
+            .unwrap()
+            .revision;
+        single_expected.push((rev, key));
+    }
+    let r_single_start = single_expected[0].0;
+    let head1 = store.current_revision().await.unwrap();
+
+    let single_page = store
+        .change_page(
+            r_single_start,
+            head1,
+            None,
+            false,
+            ChangePageLimit {
+                page_bytes: 1024 * 1024,
+                bucket_page: 256,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(single_page.revision, head1);
+    assert_eq!(single_page.events.len(), 45);
+    for (ev, (rev, key)) in single_page.events.iter().zip(&single_expected) {
+        assert_eq!(ev.kv.mod_revision, *rev);
+        assert_eq!(ev.kv.key.as_ref(), key.as_slice());
+    }
+
+    let payload = vec![b'p'; CHUNK_SIZE];
+    let mut pair_expected = Vec::with_capacity(120);
+    let mut r_pair_start = 0;
+    for i in 0..60 {
+        let k1 = format!("/registry/pods/mw-pair-{i:03}-a").into_bytes();
+        let k2 = format!("/registry/pods/mw-pair-{i:03}-b").into_bytes();
+        let rev = write_multi_put(&store, &[(&k1, &payload), (&k2, &payload)]).await;
+        if i == 0 {
+            r_pair_start = rev;
+        }
+        pair_expected.push((rev, k1));
+        pair_expected.push((rev, k2));
+    }
+    let head2 = store.current_revision().await.unwrap();
+    let exact_event_bytes = crate::command::event_bytes(&crate::command::Event {
+        kind: crate::command::EventType::Put,
+        kv: crate::command::KeyValue {
+            key: Bytes::copy_from_slice(&pair_expected[0].1),
+            value: Bytes::from(payload),
+            create_revision: 0,
+            mod_revision: 0,
+            version: 1,
+            lease: 0,
+        },
+        prev_kv: None,
+    });
+    let cap_bytes = exact_event_bytes * 35;
+
+    let bytes_samples = Arc::new(Mutex::new(Vec::new()));
+    let recorder = TxBytesReadRecorder(Arc::clone(&bytes_samples));
+    let _rec_guard = metrics::set_default_local_recorder(&recorder);
+
+    let mut first_pair_page = None;
+    let mut first_read_bytes = None;
+    for _ in 0..4 {
+        bytes_samples.lock().unwrap().clear();
+        let page = store
+            .change_page(
+                r_pair_start,
+                head2,
+                None,
+                false,
+                ChangePageLimit {
+                    page_bytes: cap_bytes,
+                    bucket_page: 256,
+                },
+            )
+            .await
+            .unwrap();
+        if let Some(bytes) = watch_recover_single_attempt_bytes(&bytes_samples) {
+            first_pair_page = Some(page);
+            first_read_bytes = Some(bytes);
+            break;
+        }
+    }
+    let first_pair_page = first_pair_page.expect("single-attempt page budget read");
+    let first_read_bytes = first_read_bytes.expect("single-attempt page budget bytes");
+    assert_eq!(first_pair_page.events.len(), 36);
+    assert!(first_read_bytes >= (64 * CHUNK_SIZE) as u64);
+    assert!(first_read_bytes < (76 * CHUNK_SIZE) as u64);
+    assert_eq!(first_pair_page.events.len() % 2, 0);
+    assert_eq!(
+        first_pair_page.revision,
+        first_pair_page.events.last().unwrap().kv.mod_revision
+    );
+    assert!(first_pair_page.revision < head2);
+
+    let mut all_pair_events = first_pair_page.events;
+    let mut cursor = first_pair_page.revision + 1;
+    while cursor <= head2 {
+        let page = store
+            .change_page(
+                cursor,
+                head2,
+                None,
+                false,
+                ChangePageLimit {
+                    page_bytes: cap_bytes,
+                    bucket_page: 256,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(page.events.len() % 2, 0);
+        for chunk in page.events.chunks_exact(2) {
+            assert_eq!(chunk[0].kv.mod_revision, chunk[1].kv.mod_revision);
+        }
+        all_pair_events.extend(page.events);
+        cursor = page.revision + 1;
+    }
+    assert_eq!(all_pair_events.len(), 120);
+    for (ev, (rev, key)) in all_pair_events.iter().zip(&pair_expected) {
+        assert_eq!(ev.kv.mod_revision, *rev);
+        assert_eq!(ev.kv.key.as_ref(), key.as_slice());
     }
 }
 

@@ -45,9 +45,12 @@ impl Mvcc {
     pub(crate) async fn compact_revision(&self) -> Result<i64, Error> {
         self.cluster
             .db
-            .read(TxOp::Compact, TxBudget::SinglePoint, self, |tx, mvcc| {
-                Box::pin(mvcc.refresh_compact_revision(tx, true))
-            })
+            .read(
+                TxOp::CompactRevision,
+                TxBudget::SinglePoint,
+                self,
+                |tx, mvcc| Box::pin(mvcc.refresh_compact_revision(tx, true)),
+            )
             .await
     }
 

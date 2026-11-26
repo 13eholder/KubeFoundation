@@ -53,7 +53,7 @@ pub(super) async fn read_version_value(
     let header = header.expect("header scan produces ValueHeader");
     let meta = header
         .view(commit, codec.to_revision(commit))
-        .ok_or_else(|| Error::data_loss("unexpected tombstone in value", key))?;
+        .expect("header scan rejects tombstones");
     Ok(KeyValue {
         key: key.clone(),
         value,

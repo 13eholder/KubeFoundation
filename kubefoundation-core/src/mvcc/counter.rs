@@ -98,15 +98,15 @@ pub(super) async fn read_counter(
     }
 }
 
-pub(super) fn counter_add(tx: &Tx, layout: &Layout, key: &[u8], delta: i64) -> Result<(), Error> {
+pub(super) fn counter_add(tx: &Tx, layout: &Layout, key: &[u8], delta: i64) {
     let Some(rest) = key
         .strip_prefix(REGISTRY_PREFIX)
         .and_then(|rest| std::str::from_utf8(rest).ok())
     else {
-        return Ok(());
+        return;
     };
     if rest.is_empty() {
-        return Ok(());
+        return;
     }
     let value = encode_i64(delta);
     match rest.rsplit_once('/') {
@@ -116,7 +116,7 @@ pub(super) fn counter_add(tx: &Tx, layout: &Layout, key: &[u8], delta: i64) -> R
         }
         Some((parent, name)) => {
             if name.is_empty() || !valid_counter_prefix(parent) {
-                return Ok(());
+                return;
             }
             for (idx, _) in parent.match_indices('/') {
                 let key = layout.pack_counter_key(&parent[..idx]);
@@ -126,5 +126,4 @@ pub(super) fn counter_add(tx: &Tx, layout: &Layout, key: &[u8], delta: i64) -> R
             tx.atomic_op(&key, &value, MutationType::Add);
         }
     }
-    Ok(())
 }

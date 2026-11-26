@@ -169,7 +169,7 @@ impl<'a> MvccTxn<'a> {
             }
         }
         if create {
-            counter_add(self.tx, self.layout, key, 1)?;
+            counter_add(self.tx, self.layout, key, 1);
         }
         let prev_live = old.filter(|prev| !prev.is_tombstone());
         let prev_rev = prev_live.map(|prev| self.codec.to_revision(prev.mod_commit));
@@ -216,7 +216,7 @@ impl<'a> MvccTxn<'a> {
         if old.header.lease != 0 {
             self.detach(old.header.lease, key);
         }
-        counter_add(self.tx, self.layout, key, -1)?;
+        counter_add(self.tx, self.layout, key, -1);
         self.prev_bytes = self.prev_bytes.saturating_add(
             key.len()
                 .saturating_add(old.header.raw_len as usize)
