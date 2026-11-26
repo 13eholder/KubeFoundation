@@ -59,9 +59,9 @@ pub(crate) async fn step_down(
             Ok(WriteStep::Commit(true))
         })
         .await;
-        match w.step(WritePolicy::Idempotent, false, res, |_| {}).await? {
+        match w.step(WritePolicy::ReplaySafe, false, res, |_| {}).await? {
             StepOutcome::Retry => {}
-            StepOutcome::Committed { value: done, .. } => break done,
+            StepOutcome::Done(done) | StepOutcome::Committed { value: done, .. } => break done,
             StepOutcome::CommitUnknown => {
                 w.timeout();
                 return Err(Error::Timeout);

@@ -159,10 +159,6 @@ impl Deref for Tx {
 }
 
 impl Tx {
-    pub(crate) fn set_timeout(&self, deadline: Option<TokioInstant>) -> Result<(), Error> {
-        apply_tx_timeout(&self.inner, deadline)
-    }
-
     pub(crate) fn add_write_conflict(&self, key: &[u8]) -> Result<(), Error> {
         self.inner
             .add_conflict_range(key, &continue_key(key), ConflictRangeType::Write)

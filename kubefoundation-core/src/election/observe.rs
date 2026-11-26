@@ -95,9 +95,11 @@ pub(super) async fn observe_and_watch(
             }))
         })
         .await;
-        match w.step(WritePolicy::Idempotent, false, res, |_| {}).await? {
+        match w.step(WritePolicy::ReplaySafe, false, res, |_| {}).await? {
             StepOutcome::Retry => {}
-            StepOutcome::Committed { value: outcome, .. } => return Ok(outcome),
+            StepOutcome::Done(outcome) | StepOutcome::Committed { value: outcome, .. } => {
+                return Ok(outcome);
+            }
             StepOutcome::CommitUnknown => {
                 w.timeout();
                 return Err(Error::Timeout);

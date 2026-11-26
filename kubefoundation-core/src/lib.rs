@@ -4,6 +4,7 @@ mod apply;
 mod backend;
 mod cluster_meta;
 mod command;
+mod commit;
 mod compactor;
 mod config;
 mod election;

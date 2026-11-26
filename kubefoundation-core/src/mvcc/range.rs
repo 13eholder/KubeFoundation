@@ -10,7 +10,7 @@ use super::counter::{CounterTarget, counter_target, read_counter};
 use super::value::read_kv;
 use crate::Error;
 use crate::command::{KeyValue, RangeQuery, RangeResult};
-use crate::fdb::{KeySelector, RangeOption, StreamingMode, Tx, TxBudget};
+use crate::fdb::{KeySelector, RangeOption, ReadOutcome, StreamingMode, Tx, TxBudget, run_at};
 use crate::layout::{KeyValueMeta, LatestRecord, Layout, ValueHeader};
 use crate::metrics::TxOp;
 use crate::rev::RevisionCodec;
@@ -233,27 +233,29 @@ impl<'a> RangeScan<'a> {
                 let cursor_ref = cursor.as_slice();
                 let stop_ref = self.stop.as_slice();
                 let outer_kvs_len = kvs.len() as i64;
-                self.mvcc
-                    .cluster
-                    .db
-                    .read(TxOp::Range, self.budget, |tx| async move {
-                        self.mvcc
-                            .read_tx_attempt(
-                                &tx,
-                                AttemptInput {
-                                    query: self.query,
-                                    bounds: (cursor_ref, stop_ref),
-                                    revisions_on_entry: revisions,
-                                    known_total_on_entry: known_total,
-                                    counter_target: self.counter_target,
-                                    outer_kvs_len,
-                                    deadline: TokioInstant::now() + MAX_RANGE_TX_DURATION,
-                                    max_batches: MAX_RANGE_TX_BATCHES,
-                                },
-                            )
-                            .await
-                    })
-                    .await?
+                let mut reader = self.mvcc.cluster.db.read_tx(TxOp::Range, self.budget)?;
+                loop {
+                    let res = run_at(
+                        reader.deadline(),
+                        self.mvcc.read_tx_attempt(
+                            reader.tx(),
+                            AttemptInput {
+                                query: self.query,
+                                bounds: (cursor_ref, stop_ref),
+                                revisions_on_entry: revisions,
+                                known_total_on_entry: known_total,
+                                counter_target: self.counter_target,
+                                outer_kvs_len,
+                                deadline: TokioInstant::now() + MAX_RANGE_TX_DURATION,
+                                max_batches: MAX_RANGE_TX_BATCHES,
+                            },
+                        ),
+                    )
+                    .await;
+                    if let ReadOutcome::Done(attempt) = reader.step(res).await? {
+                        break attempt;
+                    }
+                }
             };
 
             revisions = Some(attempt.revisions);
@@ -310,16 +312,23 @@ impl Mvcc {
     }
 
     async fn range_fast_count(&self, target: CounterTarget<'_>) -> Result<RangeResult, Error> {
-        let (rv, count) = self
+        let mut reader = self
             .cluster
             .db
-            .read(TxOp::RangeCounter, TxBudget::SinglePoint, |tx| async move {
+            .read_tx(TxOp::RangeCounter, TxBudget::SinglePoint)?;
+        let (rv, count) = loop {
+            let res = run_at(reader.deadline(), async {
+                let tx = reader.tx();
                 futures::try_join!(
                     async { tx.get_read_version().await.map_err(Error::from) },
-                    read_counter(&tx, &self.cluster.layout, target),
+                    read_counter(tx, &self.cluster.layout, target),
                 )
             })
-            .await?;
+            .await;
+            if let ReadOutcome::Done(result) = reader.step(res).await? {
+                break result;
+            }
+        };
 
         Ok(RangeResult {
             kvs: vec![],

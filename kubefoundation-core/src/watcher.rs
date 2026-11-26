@@ -6,12 +6,9 @@ mod registry;
 mod session;
 mod sync;
 
-use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use bytes::Bytes;
-use cache::ValueCache;
 use gate::PublishGate;
 pub(crate) use publisher::run as run_publisher;
 use registry::SessionRegistry;
@@ -22,12 +19,11 @@ pub(crate) use session::{SessionReceiver, SyncMsg};
 pub(crate) use sync::sync_task;
 use tokio::sync::{broadcast, watch};
 
-use crate::Error;
-use crate::command::{ChangePage, ChangePageLimit, Event, EventType, KeyValue, WatchFilter};
+use crate::command::{ChangePage, ChangePageLimit, Event, WatchFilter};
+use crate::commit::CommitStatus;
 use crate::config::WatchConfig;
-use crate::metrics::{WatchSnapshot, record_watch_cache_lookup, record_watch_snapshot};
-use crate::mvcc::{CommitBatch, CommitStatus, Mvcc};
-use crate::rev::CommitVersion;
+use crate::metrics::{WatchSnapshot, record_watch_snapshot};
+use crate::mvcc::Mvcc;
 
 pub(crate) enum StreamMsg {
     Created {
@@ -53,7 +49,6 @@ pub(crate) enum StreamMsg {
 pub(crate) struct Watcher {
     mvcc: Arc<Mvcc>,
     commit_status: Arc<CommitStatus>,
-    value_cache: ValueCache,
     stop: watch::Receiver<bool>,
     config: WatchConfig,
     gate: PublishGate,
@@ -76,7 +71,6 @@ impl Watcher {
         Self {
             mvcc,
             commit_status,
-            value_cache: ValueCache::new(config.prev_kv_cache_bytes),
             stop,
             config,
             gate: PublishGate::new(initial_head, config.broadcast_capacity),
@@ -180,78 +174,6 @@ impl Watcher {
             return Some(Err(compact));
         }
         self.gate.replay_recent(start, end, filter)
-    }
-
-    pub(crate) async fn hydrate_commit_batches(
-        &self,
-        batches: &mut [CommitBatch],
-        need_prev_kv: bool,
-    ) -> Result<i64, Error> {
-        let mut slice_latest: HashMap<Bytes, (i64, Option<KeyValue>)> = HashMap::new();
-        let mut missing_locs: Vec<(usize, usize)> = Vec::new();
-        let mut missing_keys: Vec<(Bytes, CommitVersion, i64)> = Vec::new();
-
-        for (batch_idx, batch) in batches.iter_mut().enumerate() {
-            let rev = batch.revision;
-            for (ev_idx, pending) in batch.events.iter_mut().enumerate() {
-                let event = &mut pending.event;
-                event.kv.mod_revision = rev;
-                if event.kind == EventType::Put && event.kv.create_revision == 0 {
-                    event.kv.create_revision = rev;
-                }
-                if need_prev_kv && pending.prev_commit != CommitVersion::ZERO {
-                    if let Some((cached_rev, cached_val)) = slice_latest.get(&event.kv.key)
-                        && *cached_rev == pending.prev_rev
-                    {
-                        record_watch_cache_lookup(true);
-                        event.prev_kv = cached_val.clone();
-                    } else if let Some(kv) = self.value_cache.get(&event.kv.key, pending.prev_rev) {
-                        record_watch_cache_lookup(true);
-                        event.prev_kv = Some(kv);
-                    } else {
-                        record_watch_cache_lookup(false);
-                        missing_locs.push((batch_idx, ev_idx));
-                        missing_keys.push((event.kv.key.clone(), pending.prev_commit, rev));
-                    }
-                }
-                let next_val = (event.kind == EventType::Put).then(|| event.kv.clone());
-                slice_latest.insert(event.kv.key.clone(), (rev, next_val));
-            }
-        }
-
-        let compact = if !missing_keys.is_empty() {
-            let (compact, resolved) = self.mvcc.resolve_watch_values(&missing_keys).await?;
-            for ((batch_idx, ev_idx), prev_kv) in missing_locs.into_iter().zip(resolved) {
-                batches[batch_idx].events[ev_idx].event.prev_kv = prev_kv;
-            }
-            compact
-        } else {
-            self.mvcc.cached_compact_revision()
-        };
-
-        for batch in batches.iter() {
-            self.cache_apply(batch.events.iter().map(|pending| &pending.event));
-        }
-        Ok(compact)
-    }
-
-    fn cache_apply<'a>(&self, events: impl Iterator<Item = &'a Event>) {
-        for event in events {
-            match event.kind {
-                EventType::Put => {
-                    self.value_cache.insert(
-                        event.kv.key.clone(),
-                        event.kv.mod_revision,
-                        event.kv.clone(),
-                    );
-                }
-                EventType::Delete => self.value_cache.remove(&event.kv.key),
-            }
-        }
-    }
-
-    pub(crate) fn update_cache_from_page(&self, page: &ChangePage) {
-        self.cache_apply(page.events.iter());
     }
 
     pub(crate) fn publish(&self, page: ChangePage) {

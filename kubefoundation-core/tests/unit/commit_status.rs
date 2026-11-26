@@ -28,8 +28,7 @@ fn make_batch_at(
                 },
                 prev_kv: None,
             },
-            prev_commit: CommitVersion::ZERO,
-            prev_rev: 0,
+            prev: None,
         }],
     )
 }
@@ -43,10 +42,8 @@ fn test_commit_status_dirty_merge() {
 
     let mut inner = status.inner.lock().unwrap();
     let first_gen = inner.dirty_gen;
-    inner.mark_dirty(12, DirtyKind::SweepOnly, DirtyReason::BufferOffload);
-    let dirty = inner.dirty.unwrap();
-    assert_eq!(dirty.kind, DirtyKind::NeedBarrier);
-    assert_eq!(dirty.from, 12);
+    inner.mark_dirty(DirtyReason::BufferOffload);
+    assert_eq!(inner.dirty, Some(DirtyReason::UnknownCommit));
     assert!(inner.dirty_gen > first_gen);
 }
 
@@ -60,7 +57,7 @@ fn test_commit_status_failed_attempt() {
 
     failed.set_in_commit(false);
     match status.poll_action(1024, 0, Duration::from_millis(50), true) {
-        PublisherAction::Publish { batches, bytes } => {
+        CommitAction::Publish { batches, bytes } => {
             assert_eq!(batches.len(), 1);
             assert_eq!(batches[0].revision, 10);
             status.finish_drain(10, bytes);
@@ -71,7 +68,7 @@ fn test_commit_status_failed_attempt() {
     drop(failed);
     assert!(matches!(
         status.poll_action(1024, 10, Duration::from_millis(50), true),
-        PublisherAction::Wait
+        CommitAction::Wait
     ));
 }
 
@@ -88,10 +85,17 @@ fn test_commit_status_buffer_offload() {
     let inner = status.inner.lock().unwrap();
     assert_eq!(inner.buffered.keys().copied().collect::<Vec<_>>(), vec![10]);
     assert_eq!(inner.buffered_bytes, b1_bytes);
-    let dirty = inner.dirty.unwrap();
-    assert_eq!(dirty.kind, DirtyKind::SweepOnly);
-    assert_eq!(dirty.from, 20);
-    assert_eq!(dirty.reason, DirtyReason::BufferOffload);
+    assert_eq!(inner.dirty, Some(DirtyReason::BufferOffload));
+    drop(inner);
+
+    assert!(matches!(
+        status.poll_action(1024, 0, Duration::from_millis(50), true),
+        CommitAction::Recover {
+            reason: DirtyReason::BufferOffload,
+            from_head: 0,
+            ..
+        }
+    ));
 }
 
 #[test]
@@ -116,14 +120,13 @@ fn test_commit_status_stall_and_gen() {
         )
     };
     let snap_gen = match action {
-        PublisherAction::Recover {
+        CommitAction::Recover {
             snapshot_gen,
-            kind,
             reason,
-            ..
+            from_head,
         } => {
-            assert_eq!(kind, DirtyKind::SweepOnly);
             assert_eq!(reason, DirtyReason::Stall);
+            assert_eq!(from_head, 5);
             snapshot_gen
         }
         _ => panic!("expected stall recovery"),
@@ -134,10 +137,29 @@ fn test_commit_status_stall_and_gen() {
 
     let mut inner = status.inner.lock().unwrap();
     let mut dropped = Discard::None;
-    inner.finish_recovery(snap_gen, 8, false, later, &mut dropped);
-    let dirty = inner.dirty.expect("concurrent NeedBarrier must remain");
-    assert_eq!(dirty.kind, DirtyKind::NeedBarrier);
+    inner.finish_recovery(snap_gen, 8, 8, later, &mut dropped);
+    assert_eq!(inner.dirty, Some(DirtyReason::UnknownCommit));
+    assert_eq!(inner.ordered_head, 8);
+    assert_eq!(inner.barrier_floor, 9);
     assert!(inner.buffered.contains_key(&10));
+}
+
+#[test]
+fn test_commit_status_partial_recovery_keeps_dirty() {
+    let status = Arc::new(CommitStatus::new(5, 1024 * 1024));
+    let mut g = status.register_inflight(6);
+    g.set_in_commit(true);
+    drop(g);
+
+    let snap_gen = match status.poll_action(1024, 0, Duration::from_millis(50), true) {
+        CommitAction::Recover { snapshot_gen, .. } => snapshot_gen,
+        _ => panic!("expected Recover"),
+    };
+    status.finish_recovery(snap_gen, 7, 10);
+    let inner = status.inner.lock().unwrap();
+    assert_eq!(inner.ordered_head, 7);
+    assert_eq!(inner.barrier_floor, 6);
+    assert_eq!(inner.dirty, Some(DirtyReason::UnknownCommit));
 }
 
 #[test]
@@ -149,7 +171,7 @@ fn test_commit_status_drain_includes_prev_bytes() {
     }
 
     match status.poll_action(1024 * 1024, 0, Duration::from_millis(50), true) {
-        PublisherAction::Publish { batches, bytes } => {
+        CommitAction::Publish { batches, bytes } => {
             assert_eq!(batches.len(), 1);
             assert_eq!(batches[0].revision, 1);
             assert!(bytes >= 1024 * 1024);
@@ -164,7 +186,7 @@ fn test_commit_status_drain_includes_prev_bytes() {
     drop(clean_guard);
     assert!(matches!(
         status.poll_action(1024 * 1024, 0, Duration::from_millis(50), true),
-        PublisherAction::Publish { .. }
+        CommitAction::Publish { .. }
     ));
 
     let tight = Arc::new(CommitStatus::new(0, 600));
@@ -173,7 +195,7 @@ fn test_commit_status_drain_includes_prev_bytes() {
         g.complete(rev, make_batch(rev, 40, 204));
     }
     match tight.poll_action(600, 0, Duration::from_millis(50), true) {
-        PublisherAction::Publish { batches, bytes } => {
+        CommitAction::Publish { batches, bytes } => {
             assert_eq!(batches.len(), 1);
             assert_eq!(batches[0].revision, 1);
             let (total_bytes, _) = tight.metrics_snapshot();
@@ -182,10 +204,10 @@ fn test_commit_status_drain_includes_prev_bytes() {
         }
         _ => panic!("expected tight budget publish"),
     }
-    let tight_inner = tight.inner.lock().unwrap();
-    let dirty = tight_inner.dirty.expect("tail must offload into SweepOnly");
-    assert_eq!(dirty.kind, DirtyKind::SweepOnly);
-    assert_eq!(dirty.from, 2);
+    assert_eq!(
+        tight.inner.lock().unwrap().dirty,
+        Some(DirtyReason::BufferOffload)
+    );
 
     let wide = Arc::new(CommitStatus::new(0, 600));
     for rev in 1..=3i64 {
@@ -193,7 +215,7 @@ fn test_commit_status_drain_includes_prev_bytes() {
         g.complete(rev, make_batch(rev, 40, 204));
     }
     match wide.poll_action(1500, 0, Duration::from_millis(50), true) {
-        PublisherAction::Publish { batches, bytes } => {
+        CommitAction::Publish { batches, bytes } => {
             assert_eq!(batches.len(), 1);
             let (total_bytes, _) = wide.metrics_snapshot();
             assert!(total_bytes <= 600);
@@ -201,21 +223,16 @@ fn test_commit_status_drain_includes_prev_bytes() {
         }
         _ => panic!("expected cap-bounded wide page drain"),
     }
-    let wide_dirty = wide
-        .inner
-        .lock()
-        .unwrap()
-        .dirty
-        .expect("wide page tail offload");
-    assert_eq!(wide_dirty.kind, DirtyKind::SweepOnly);
-    assert_eq!(wide_dirty.from, 2);
+    assert_eq!(
+        wide.inner.lock().unwrap().dirty,
+        Some(DirtyReason::BufferOffload)
+    );
 
     let huge_prev = Arc::new(CommitStatus::new(0, 600));
     let g = huge_prev.register_inflight(1);
     g.complete(1, make_batch(1, 40, 804));
     match huge_prev.poll_action(600, 0, Duration::from_millis(50), true) {
-        PublisherAction::Recover { kind, reason, .. } => {
-            assert_eq!(kind, DirtyKind::SweepOnly);
+        CommitAction::Recover { reason, .. } => {
             assert_eq!(reason, DirtyReason::BufferOffload);
             let (total_bytes, _) = huge_prev.metrics_snapshot();
             assert_eq!(total_bytes, 0);
@@ -229,7 +246,7 @@ fn test_commit_status_late_dedup_and_progress() {
     let status = Arc::new(CommitStatus::new(10, 1024 * 1024));
     assert!(matches!(
         status.poll_action(1024, 15, Duration::from_millis(50), true),
-        PublisherAction::AdvanceProgress { target: 15 }
+        CommitAction::AdvanceProgress { target: 15 }
     ));
 
     let g_late = status.register_inflight(12);
@@ -237,18 +254,18 @@ fn test_commit_status_late_dedup_and_progress() {
     assert_eq!(status.metrics_snapshot().0, 0);
     assert!(matches!(
         status.poll_action(1024, 15, Duration::from_millis(50), true),
-        PublisherAction::Wait
+        CommitAction::Wait
     ));
 
     let g_live = status.register_inflight(16);
     g_live.complete(18, make_batch(18, 32, 0));
     assert!(matches!(
         status.poll_action(4096, 15, Duration::from_millis(50), false),
-        PublisherAction::WaitBatch { .. }
+        CommitAction::WaitBatch { .. }
     ));
     assert!(matches!(
         status.poll_action(4096, 20, Duration::from_millis(50), false),
-        PublisherAction::Publish { .. }
+        CommitAction::Publish { .. }
     ));
 }
 
@@ -264,7 +281,7 @@ fn test_commit_status_draining_lag_and_recovery_bytes() {
     assert_eq!(lag, Duration::from_millis(12));
 
     let drained_bytes = match status.poll_action(4096, 0, Duration::from_millis(50), true) {
-        PublisherAction::Publish { batches, bytes } => {
+        CommitAction::Publish { batches, bytes } => {
             assert_eq!(batches.len(), 1);
             bytes
         }
@@ -290,14 +307,14 @@ fn test_commit_status_draining_lag_and_recovery_bytes() {
     drop(g_bad);
 
     let snap_gen = match status.poll_action(4096, 0, Duration::from_millis(50), true) {
-        PublisherAction::Recover { snapshot_gen, .. } => snapshot_gen,
+        CommitAction::Recover { snapshot_gen, .. } => snapshot_gen,
         _ => panic!("expected Recover"),
     };
-    status.finish_recovery(snap_gen, 8, true);
+    status.finish_recovery(snap_gen, 8, 8);
     let inner = status.inner.lock().unwrap();
     assert_eq!(inner.buffered.keys().copied().collect::<Vec<_>>(), vec![10]);
     assert_eq!(inner.buffered_bytes, make_batch(10, 32, 0).buf_bytes);
     assert!(inner.dirty.is_none());
-    assert_eq!(inner.published_head, 8);
+    assert_eq!(inner.ordered_head, 8);
     assert_eq!(inner.barrier_floor, 9);
 }

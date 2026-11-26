@@ -7,12 +7,13 @@ use tokio::task::{JoinError, JoinSet};
 
 use crate::apply::Applier;
 use crate::cluster_meta::ClusterDb;
+use crate::commit::CommitStatus;
 use crate::config::{CompactorConfig, ElectionConfig, LeaseConfig, MvccConfig, WatchConfig};
 use crate::election::{self, Leadership};
 use crate::fdb::{self, Fdb};
 use crate::lessor::{self, Lessor};
 use crate::metrics::record_main_thread_busyness;
-use crate::mvcc::{CommitStatus, Mvcc, StorageStatus};
+use crate::mvcc::{Mvcc, StorageStatus};
 use crate::service::{HeaderCtx, KvService, LeaseService, MaintenanceService, WatchService};
 use crate::watcher::Watcher;
 use crate::{Config, Error, compactor, util};
@@ -218,7 +219,6 @@ impl Backend {
                 Arc::clone(&leadership.fence),
                 config.mvcc,
                 Arc::clone(&commit_status),
-                head,
                 compact,
             ));
             let lessor = Lessor::recover(Arc::clone(&mvcc), config.lease).await?;

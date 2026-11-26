@@ -1,12 +1,8 @@
 use std::collections::{HashMap, VecDeque};
-use std::sync::Mutex;
 
 use bytes::Bytes;
 
 use crate::command::{ENTRY_OVERHEAD_BYTES, KeyValue};
-use crate::util::fnv1a64;
-
-const SHARDS: usize = 16;
 
 struct CacheEntry {
     mod_revision: i64,
@@ -15,20 +11,86 @@ struct CacheEntry {
     seq: u64,
 }
 
-struct Shard {
+pub(super) struct ValueCache {
     entries: HashMap<Bytes, CacheEntry>,
     fifo: VecDeque<(Bytes, u64)>,
     used_bytes: usize,
+    capacity_bytes: usize,
     next_seq: u64,
 }
 
-impl Shard {
-    fn new() -> Self {
+impl ValueCache {
+    pub(super) fn new(capacity_bytes: usize) -> Self {
         Self {
             entries: HashMap::new(),
             fifo: VecDeque::new(),
             used_bytes: 0,
+            capacity_bytes,
             next_seq: 1,
+        }
+    }
+
+    pub(super) fn get(&self, key: &[u8], mod_revision: i64) -> Option<KeyValue> {
+        if self.capacity_bytes == 0 {
+            return None;
+        }
+        self.entries
+            .get(key)
+            .filter(|entry| entry.mod_revision == mod_revision)
+            .map(|entry| entry.kv.clone())
+    }
+
+    pub(super) fn insert(&mut self, key: Bytes, mod_revision: i64, kv: KeyValue) {
+        if self.capacity_bytes == 0 {
+            return;
+        }
+        let bytes = key
+            .len()
+            .saturating_add(kv.value.len())
+            .saturating_add(ENTRY_OVERHEAD_BYTES);
+        if let Some(old) = self.entries.remove(&key) {
+            self.used_bytes -= old.bytes;
+        }
+        if bytes > self.capacity_bytes {
+            self.compact_if_bloated();
+            return;
+        }
+        while self.used_bytes + bytes > self.capacity_bytes {
+            let Some((old_key, old_seq)) = self.fifo.pop_front() else {
+                break;
+            };
+            if self
+                .entries
+                .get(&old_key)
+                .is_some_and(|entry| entry.seq == old_seq)
+                && let Some(removed) = self.entries.remove(&old_key)
+            {
+                self.used_bytes -= removed.bytes;
+            }
+        }
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.wrapping_add(1);
+        self.used_bytes += bytes;
+        self.fifo.push_back((key.clone(), seq));
+        self.entries.insert(
+            key,
+            CacheEntry {
+                mod_revision,
+                kv,
+                bytes,
+                seq,
+            },
+        );
+        self.compact_if_bloated();
+    }
+
+    pub(super) fn remove(&mut self, key: &[u8]) {
+        if self.capacity_bytes == 0 {
+            return;
+        }
+        if let Some(old) = self.entries.remove(key) {
+            self.used_bytes -= old.bytes;
+            self.compact_if_bloated();
         }
     }
 
@@ -41,98 +103,6 @@ impl Shard {
         self.fifo
             .retain(|(key, seq)| entries.get(key).is_some_and(|entry| entry.seq == *seq));
     }
-}
-
-pub(crate) struct ValueCache {
-    shards: [Mutex<Shard>; SHARDS],
-    shard_cap: usize,
-}
-
-impl ValueCache {
-    pub(crate) fn new(capacity_bytes: usize) -> Self {
-        Self {
-            shards: std::array::from_fn(|_| Mutex::new(Shard::new())),
-            shard_cap: capacity_bytes / SHARDS,
-        }
-    }
-
-    pub(crate) fn get(&self, key: &[u8], mod_revision: i64) -> Option<KeyValue> {
-        if self.shard_cap == 0 {
-            return None;
-        }
-        let shard = self.shards[shard_index(key)]
-            .lock()
-            .expect("value cache shard lock poisoned");
-        shard
-            .entries
-            .get(key)
-            .filter(|entry| entry.mod_revision == mod_revision)
-            .map(|entry| entry.kv.clone())
-    }
-
-    pub(crate) fn insert(&self, key: Bytes, mod_revision: i64, kv: KeyValue) {
-        if self.shard_cap == 0 {
-            return;
-        }
-        let bytes = key
-            .len()
-            .saturating_add(kv.value.len())
-            .saturating_add(ENTRY_OVERHEAD_BYTES);
-        let mut shard = self.shards[shard_index(&key)]
-            .lock()
-            .expect("value cache shard lock poisoned");
-        if let Some(old) = shard.entries.remove(&key) {
-            shard.used_bytes -= old.bytes;
-        }
-        if bytes > self.shard_cap {
-            shard.compact_if_bloated();
-            return;
-        }
-        while shard.used_bytes + bytes > self.shard_cap {
-            let Some((old_key, old_seq)) = shard.fifo.pop_front() else {
-                break;
-            };
-            if shard
-                .entries
-                .get(&old_key)
-                .is_some_and(|entry| entry.seq == old_seq)
-                && let Some(removed) = shard.entries.remove(&old_key)
-            {
-                shard.used_bytes -= removed.bytes;
-            }
-        }
-        let seq = shard.next_seq;
-        shard.next_seq = shard.next_seq.wrapping_add(1);
-        shard.used_bytes += bytes;
-        shard.fifo.push_back((key.clone(), seq));
-        shard.entries.insert(
-            key,
-            CacheEntry {
-                mod_revision,
-                kv,
-                bytes,
-                seq,
-            },
-        );
-        shard.compact_if_bloated();
-    }
-
-    pub(crate) fn remove(&self, key: &[u8]) {
-        if self.shard_cap == 0 {
-            return;
-        }
-        let mut shard = self.shards[shard_index(key)]
-            .lock()
-            .expect("value cache shard lock poisoned");
-        if let Some(old) = shard.entries.remove(key) {
-            shard.used_bytes -= old.bytes;
-            shard.compact_if_bloated();
-        }
-    }
-}
-
-fn shard_index(key: &[u8]) -> usize {
-    (fnv1a64(key) as usize) & (SHARDS - 1)
 }
 
 #[cfg(test)]

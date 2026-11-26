@@ -18,7 +18,6 @@ use tonic::{Code, Request};
 use super::counter::CounterTarget;
 use super::range::{AttemptInput, TxAttemptStatus};
 use super::value::read_value;
-use super::write::WriteSpec;
 use crate::apply::Applier;
 use crate::backend::BackendConfig;
 use crate::cluster_meta::{self, ClusterDb};
@@ -27,7 +26,9 @@ use crate::config::{
     CompactorConfig, ElectionConfig, FdbConfig, LeaseConfig, MvccConfig, WatchConfig,
 };
 use crate::error::NOT_COMMITTED;
-use crate::fdb::{Fdb, RangeOption, StreamingMode, TxBudget, WritePolicy, WriteStep};
+use crate::fdb::{
+    Fdb, RangeOption, ReadOutcome, StreamingMode, TxBudget, WritePolicy, WriteStep, run_at,
+};
 use crate::layout::{
     CHUNK_SIZE, ChangeRecord, LEADER_EPOCH_RECORD_LEN, LEADER_HEARTBEAT_RECORD_LEN,
     LEADER_STATE_ACTIVE, LEADER_STATE_VACANT, LEASE_RECORD_LEN, Layout, LeaderEpochRecord,
@@ -70,13 +71,11 @@ async fn open_mvcc_leader(
     mvcc: MvccConfig,
 ) -> Result<Mvcc, Error> {
     let (head, compact) = Mvcc::read_head(&cluster).await?;
-    let status = Arc::new(crate::mvcc::CommitStatus::new(
+    let status = Arc::new(crate::commit::CommitStatus::new(
         head,
         WatchConfig::default().publish_buffer_bytes,
     ));
-    Ok(Mvcc::open_leader(
-        cluster, fence, mvcc, status, head, compact,
-    ))
+    Ok(Mvcc::open_leader(cluster, fence, mvcc, status, compact))
 }
 
 async fn bootstrap_store_with_mvcc(
@@ -1146,15 +1145,26 @@ async fn test_two_instances() {
 #[tokio::test]
 async fn test_fdb_read_error() {
     let store = new_store().await;
-    let error = store
+    let mut reader = store
         .cluster
         .db
-        .read(TxOp::Range, TxBudget::SinglePoint, |tx| async move {
-            tx.get(b"\xff\x01invalid", false).await.map_err(Error::from)
+        .read_tx(TxOp::Range, TxBudget::SinglePoint)
+        .unwrap();
+    let error = loop {
+        let res = run_at(reader.deadline(), async {
+            reader
+                .tx()
+                .get(b"\xff\x01invalid", false)
+                .await
+                .map_err(Error::from)
         })
-        .await
-        .err()
-        .expect("invalid FDB key must fail");
+        .await;
+        match reader.step(res).await {
+            Ok(ReadOutcome::Retry) => {}
+            Ok(ReadOutcome::Done(_)) => panic!("invalid FDB key must fail"),
+            Err(err) => break err,
+        }
+    };
     assert!(matches!(error, Error::Fdb(e) if e.code() == 2004));
 }
 
@@ -1252,9 +1262,9 @@ async fn test_at_most_once_retry_and_timeout() {
     let retry_deadline = tokio::time::Instant::now() + Duration::from_millis(500);
     let ctx = (key.as_slice(), &attempt);
     let committed = store
-        .write(
+        .write_events(
             TxOp::TxnCas,
-            WriteSpec::CAS,
+            WritePolicy::AtMostOnce,
             TxBudget::Deadline(retry_deadline),
             &ctx,
             |mvcc, &(key_ref, attempt), txn| {
@@ -1304,9 +1314,9 @@ async fn test_at_most_once_retry_and_timeout() {
     let expired_key = b"/registry/pods/at-most-once-expired";
     let near = tokio::time::Instant::now() + Duration::from_millis(50);
     let err = store
-        .write(
+        .write_events(
             TxOp::TxnCas,
-            WriteSpec::CAS,
+            WritePolicy::AtMostOnce,
             TxBudget::Deadline(near),
             expired_key.as_slice(),
             |_, key_ref, txn| {
@@ -1338,9 +1348,9 @@ async fn test_at_most_once_retry_and_timeout() {
     );
 
     let done_expired = store
-        .write(
+        .write_events(
             TxOp::TxnCas,
-            WriteSpec::CAS,
+            WritePolicy::AtMostOnce,
             TxBudget::Deadline(tokio::time::Instant::now() + Duration::from_millis(40)),
             &(),
             |_, (), _| {
@@ -2610,14 +2620,19 @@ async fn test_election_step_down() {
         .unwrap();
     assert_eq!(second.fence.epoch(), 2);
 
-    let raw = db
-        .read(TxOp::ElectionObserve, TxBudget::SinglePoint, |tx| {
-            let key = layout.pack_meta_key(Meta::LeaderEpoch);
-            async move { tx.get(&key, false).await.map_err(Error::from) }
-        })
-        .await
-        .unwrap()
+    let key = layout.pack_meta_key(Meta::LeaderEpoch);
+    let mut reader = db
+        .read_tx(TxOp::ElectionObserve, TxBudget::SinglePoint)
         .unwrap();
+    let raw = loop {
+        let res = run_at(reader.deadline(), async {
+            reader.tx().get(&key, false).await.map_err(Error::from)
+        })
+        .await;
+        if let ReadOutcome::Done(raw) = reader.step(res).await.unwrap() {
+            break raw.unwrap();
+        }
+    };
     let rec = LeaderEpochRecord::decode(&raw).unwrap();
     assert_eq!(rec.epoch, 2);
     assert_eq!(rec.state, LEADER_STATE_ACTIVE);
@@ -2797,15 +2812,20 @@ async fn test_leader_fencing() {
     .await
     .unwrap();
 
+    let hb_key = layout.pack_meta_key(Meta::LeaderHeartbeat);
     let second = loop {
-        let hb_raw = db
-            .read(TxOp::ElectionObserve, TxBudget::SinglePoint, |tx| {
-                let key = layout.pack_meta_key(Meta::LeaderHeartbeat);
-                async move { tx.get(&key, false).await.map_err(Error::from) }
-            })
-            .await
-            .unwrap()
+        let mut reader = db
+            .read_tx(TxOp::ElectionObserve, TxBudget::SinglePoint)
             .unwrap();
+        let hb_raw = loop {
+            let res = run_at(reader.deadline(), async {
+                reader.tx().get(&hb_key, false).await.map_err(Error::from)
+            })
+            .await;
+            if let ReadOutcome::Done(raw) = reader.step(res).await.unwrap() {
+                break raw.unwrap();
+            }
+        };
         let hb = LeaderHeartbeatRecord::decode(&hb_raw).unwrap();
         if let Some(won) = election::try_campaign(&db, &layout, cfg, [9; 16], hb.epoch, hb.seq)
             .await
@@ -3230,9 +3250,9 @@ pub(super) async fn write_multi_put(store: &Mvcc, entries: &[(&[u8], &[u8])]) ->
         .map(|(k, v)| (Bytes::copy_from_slice(k), Bytes::copy_from_slice(v)))
         .collect();
     store
-        .write(
+        .write_events(
             TxOp::TxnCas,
-            WriteSpec::CAS,
+            WritePolicy::AtMostOnce,
             TxBudget::SinglePoint,
             &items,
             |mvcc, items, txn| {
@@ -3965,9 +3985,9 @@ async fn test_counter_root() {
     }
     for chunk in churn.chunks(200) {
         store
-            .write(
+            .write_events(
                 TxOp::TxnCas,
-                WriteSpec::CAS,
+                WritePolicy::AtMostOnce,
                 TxBudget::SinglePoint,
                 chunk,
                 |mvcc, keys, txn| {
@@ -4458,13 +4478,9 @@ async fn test_range_budget_timeout() {
     let count_err = store
         .cluster
         .db
-        .read(
-            TxOp::RangeCounter,
-            TxBudget::Deadline(past),
-            |tx| async move { tx.get_read_version().await.map_err(Error::from) },
-        )
-        .await
-        .unwrap_err();
+        .read_tx(TxOp::RangeCounter, TxBudget::Deadline(past))
+        .err()
+        .expect("expired read_tx must timeout");
     assert!(matches!(count_err, Error::Timeout));
 
     let query = pods_query(false, 0);

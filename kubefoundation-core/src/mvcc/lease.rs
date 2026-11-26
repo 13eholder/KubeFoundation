@@ -3,12 +3,15 @@ use std::collections::HashMap;
 use futures::{StreamExt, TryStreamExt, stream};
 
 use super::Mvcc;
-use super::write::{MvccTxn, WriteSpec};
+use super::write::MvccTxn;
 use crate::Error;
 use crate::command::REVOKE_EVENT_OVERHEAD_BYTES;
-use crate::fdb::{MutationType, RangeOption, StreamingMode, TxBudget, WriteStep};
+use crate::fdb::{
+    MutationType, RangeOption, ReadOutcome, StepOutcome, StreamingMode, TxBudget, WritePolicy,
+    WriteStep, run_at,
+};
 use crate::layout::{LatestRecord, LeaseRecord};
-use crate::metrics::TxOp;
+use crate::metrics::{TxOp, record_revision_current};
 use crate::rev::CommitVersion;
 use crate::util::continue_key;
 
@@ -25,44 +28,51 @@ pub(crate) struct LeasePage {
 
 impl Mvcc {
     pub(crate) async fn put_lease(&self, ttl_secs: i64, expire_at_ms: i64) -> Result<i64, Error> {
-        let committed = self
-            .write(
-                TxOp::LeaseGrant,
-                WriteSpec::LEASE_GRANT,
-                TxBudget::SinglePoint,
-                &(ttl_secs, expire_at_ms),
-                |mvcc, &(ttl_secs, expire_at_ms), txn| {
-                    Box::pin(mvcc.prepare_put_lease(txn, ttl_secs, expire_at_ms))
-                },
-            )
-            .await?;
-        Ok(committed
-            .revision
-            .expect("at-most-once lease grant requires revision"))
-    }
-
-    pub(super) async fn prepare_put_lease(
-        &self,
-        txn: &mut MvccTxn<'_>,
-        ttl_secs: i64,
-        expire_at_ms: i64,
-    ) -> Result<WriteStep<()>, Error> {
-        let tx = txn.tx();
-        futures::try_join!(
-            async { tx.get_read_version().await.map_err(Error::from) },
-            self.fence_leader(tx),
-        )?;
-        let record = LeaseRecord {
-            ttl_secs,
-            expire_at_ms,
-            revoking: false,
-        };
-        tx.atomic_op(
-            &self.cluster.layout.pack_lease_record_versionstamped_key(),
-            &record.encode(),
-            MutationType::SetVersionstampedKey,
-        );
-        Ok(WriteStep::Commit(()))
+        let mut writer = self
+            .cluster
+            .db
+            .write_tx(TxOp::LeaseGrant, TxBudget::SinglePoint)?;
+        loop {
+            let res = run_at(writer.deadline(), async {
+                let tx = writer.tx();
+                futures::try_join!(
+                    async { tx.get_read_version().await.map_err(Error::from) },
+                    self.fence_leader(tx),
+                )?;
+                let record = LeaseRecord {
+                    ttl_secs,
+                    expire_at_ms,
+                    revoking: false,
+                };
+                tx.atomic_op(
+                    &self.cluster.layout.pack_lease_record_versionstamped_key(),
+                    &record.encode(),
+                    MutationType::SetVersionstampedKey,
+                );
+                Ok(WriteStep::Commit(()))
+            })
+            .await;
+            match writer
+                .step(WritePolicy::AtMostOnce, true, res, |_| {})
+                .await?
+            {
+                StepOutcome::Retry => {}
+                StepOutcome::Done(()) => unreachable!("lease grant always commits"),
+                StepOutcome::CommitUnknown => {
+                    writer.timeout();
+                    return Err(Error::Timeout);
+                }
+                StepOutcome::Committed { evidence, .. } => {
+                    let commit = evidence
+                        .stamp()
+                        .expect("at-most-once lease grant requires versionstamp");
+                    let rev = self.cluster.codec.to_revision(commit);
+                    self.commit_status.observe_committed(rev);
+                    record_revision_current(rev);
+                    return Ok(rev);
+                }
+            }
+        }
     }
 
     pub(crate) async fn load_leases(&self, cursor: Option<&[u8]>) -> Result<LeasePage, Error> {
@@ -74,26 +84,31 @@ impl Mvcc {
                 next: None,
             });
         }
-        let rows = self
+        let mut reader = self
             .cluster
             .db
-            .read(TxOp::LeaseLoad, TxBudget::Unbounded, |tx| {
-                let end = end.as_slice();
-                async move {
-                    tx.get_range(
+            .read_tx(TxOp::LeaseLoad, TxBudget::Unbounded)?;
+        let rows = loop {
+            let res = run_at(reader.deadline(), async {
+                reader
+                    .tx()
+                    .get_range(
                         &RangeOption {
                             limit: Some(self.config.scan_batch),
                             mode: StreamingMode::WantAll,
-                            ..RangeOption::from((begin, end))
+                            ..RangeOption::from((begin, end.as_slice()))
                         },
                         1,
                         true,
                     )
                     .await
                     .map_err(Error::from)
-                }
             })
-            .await?;
+            .await;
+            if let ReadOutcome::Done(rows) = reader.step(res).await? {
+                break rows;
+            }
+        };
         let next = if rows.more() {
             Some(continue_key(rows.last().expect("nonempty lease page with more").key()).to_vec())
         } else {
@@ -126,56 +141,75 @@ impl Mvcc {
     }
 
     pub(crate) async fn mark_lease_revoking(&self, id: i64) -> Result<(), Error> {
-        self.write(
-            TxOp::LeaseMarkRevoking,
-            WriteSpec::idempotent(false),
-            TxBudget::SinglePoint,
-            &id,
-            |mvcc, &id, txn| {
-                Box::pin(async move {
-                    let tx = txn.tx();
-                    let key = mvcc
-                        .cluster
-                        .layout
-                        .pack_lease_record_key(mvcc.cluster.codec.versionstamp(id));
-                    let ((), raw) = futures::try_join!(mvcc.fence_leader(tx), async {
-                        tx.get(&key, false).await.map_err(Error::from)
-                    })?;
-                    let Some(raw) = raw else {
-                        return Ok(WriteStep::Done(()));
-                    };
-                    let mut record = LeaseRecord::decode(&raw)?;
-                    if record.revoking {
-                        return Ok(WriteStep::Done(()));
-                    }
-                    record.revoking = true;
-                    tx.set(&key, &record.encode());
-                    Ok(WriteStep::Commit(()))
-                })
-            },
-        )
-        .await?;
-        Ok(())
+        let key = self
+            .cluster
+            .layout
+            .pack_lease_record_key(self.cluster.codec.versionstamp(id));
+        let mut writer = self
+            .cluster
+            .db
+            .write_tx(TxOp::LeaseMarkRevoking, TxBudget::SinglePoint)?;
+        loop {
+            let res = run_at(writer.deadline(), async {
+                let tx = writer.tx();
+                let ((), raw) = futures::try_join!(self.fence_leader(tx), async {
+                    tx.get(&key, false).await.map_err(Error::from)
+                })?;
+                let Some(raw) = raw else {
+                    return Ok(WriteStep::Done(()));
+                };
+                let mut record = LeaseRecord::decode(&raw)?;
+                if record.revoking {
+                    return Ok(WriteStep::Done(()));
+                }
+                record.revoking = true;
+                tx.set(&key, &record.encode());
+                Ok(WriteStep::Commit(()))
+            })
+            .await;
+            match writer
+                .step(WritePolicy::ReplaySafe, false, res, |_| {})
+                .await?
+            {
+                StepOutcome::Retry => {}
+                StepOutcome::Done(()) | StepOutcome::Committed { .. } => return Ok(()),
+                StepOutcome::CommitUnknown => {
+                    writer.timeout();
+                    return Err(Error::Timeout);
+                }
+            }
+        }
     }
 
     pub(crate) async fn delete_lease(&self, id: i64) -> Result<(), Error> {
-        self.write(
-            TxOp::LeaseDelete,
-            WriteSpec::idempotent(false),
-            TxBudget::SinglePoint,
-            &id,
-            |mvcc, &id, txn| {
-                Box::pin(async move {
-                    let tx = txn.tx();
-                    mvcc.fence_leader(tx).await?;
-                    let commit = mvcc.cluster.codec.versionstamp(id);
-                    tx.clear(&mvcc.cluster.layout.pack_lease_record_key(commit));
-                    Ok(WriteStep::Commit(()))
-                })
-            },
-        )
-        .await?;
-        Ok(())
+        let key = self
+            .cluster
+            .layout
+            .pack_lease_record_key(self.cluster.codec.versionstamp(id));
+        let mut writer = self
+            .cluster
+            .db
+            .write_tx(TxOp::LeaseDelete, TxBudget::SinglePoint)?;
+        loop {
+            let res = run_at(writer.deadline(), async {
+                let tx = writer.tx();
+                self.fence_leader(tx).await?;
+                tx.clear(&key);
+                Ok(WriteStep::Commit(()))
+            })
+            .await;
+            match writer
+                .step(WritePolicy::ReplaySafe, false, res, |_| {})
+                .await?
+            {
+                StepOutcome::Retry => {}
+                StepOutcome::Done(()) | StepOutcome::Committed { .. } => return Ok(()),
+                StepOutcome::CommitUnknown => {
+                    writer.timeout();
+                    return Err(Error::Timeout);
+                }
+            }
+        }
     }
 
     pub(crate) async fn revoke_page(
@@ -186,9 +220,9 @@ impl Mvcc {
     ) -> Result<RevokeStep, Error> {
         let commit = self.cluster.codec.versionstamp(id);
         let committed = self
-            .write(
+            .write_events(
                 TxOp::LeaseRevokePage,
-                WriteSpec::idempotent(true),
+                WritePolicy::ReplaySafe,
                 TxBudget::Unbounded,
                 &(id, commit, batch, page_bytes),
                 |mvcc, &(id, commit, batch, page_bytes), txn| {

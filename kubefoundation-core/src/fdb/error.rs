@@ -4,10 +4,6 @@ use crate::Error;
 use crate::error::NOT_COMMITTED;
 use crate::metrics::{RetryReason, TxOutcome};
 
-pub(crate) fn not_committed_error() -> Error {
-    Error::Fdb(FdbError::from_code(NOT_COMMITTED))
-}
-
 pub(super) fn outcome_from_error(error: &Error) -> TxOutcome {
     match error {
         Error::Timeout => TxOutcome::Timeout,

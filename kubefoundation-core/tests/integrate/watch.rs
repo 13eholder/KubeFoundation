@@ -1677,7 +1677,7 @@ async fn test_watch_barrier_recovery_and_stall_sweep() {
     assert_eq!(events.len(), 1);
     assert_eq!(events[0].kv.value.as_ref(), b"v2-unknown");
     assert_eq!(events[0].prev_kv.as_ref().unwrap().value.as_ref(), b"v1");
-    assert!(store.commit_status().dirty_kind().is_none());
+    assert!(store.commit_status().dirty_reason().is_none());
     publisher.abort();
 }
 
@@ -1966,8 +1966,8 @@ async fn test_watch_publisher_compact_split_and_idempotent_done() {
     attempt1_guard.set_in_commit(true);
     drop(attempt1_guard);
     assert_eq!(
-        store.commit_status().dirty_kind(),
-        Some(crate::mvcc::DirtyKind::NeedBarrier)
+        store.commit_status().dirty_reason(),
+        Some(crate::commit::DirtyReason::UnknownCommit)
     );
     let _ = store
         .cas_txn(put_txn(key, b"never", 999_999))
@@ -2048,7 +2048,7 @@ async fn bootstrap_unstarted(
     .unwrap()
     .unwrap();
     let (initial_head, compact) = Mvcc::read_head(&cluster).await.unwrap();
-    let commit_status = Arc::new(crate::mvcc::CommitStatus::new(
+    let commit_status = Arc::new(crate::commit::CommitStatus::new(
         initial_head,
         watch.publish_buffer_bytes,
     ));
@@ -2057,7 +2057,6 @@ async fn bootstrap_unstarted(
         Arc::clone(&leadership.fence),
         crate::config::MvccConfig::default(),
         Arc::clone(&commit_status),
-        initial_head,
         compact,
     ));
     let lessor =
@@ -2661,7 +2660,7 @@ fn test_decoupled_snapshot_loop_draining_lag_and_zero_after_drain() {
                 ..WatchConfig::default()
             };
             let (initial_head, compact) = Mvcc::read_head(&cluster).await.unwrap();
-            let commit_status = Arc::new(crate::mvcc::CommitStatus::new(
+            let commit_status = Arc::new(crate::commit::CommitStatus::new(
                 initial_head,
                 watch_cfg.publish_buffer_bytes,
             ));
@@ -2670,7 +2669,6 @@ fn test_decoupled_snapshot_loop_draining_lag_and_zero_after_drain() {
                 Arc::clone(&leadership.fence),
                 crate::config::MvccConfig::default(),
                 Arc::clone(&commit_status),
-                initial_head,
                 compact,
             ));
             let lessor = crate::lessor::Lessor::recover(
@@ -2809,23 +2807,38 @@ async fn test_decoupled_buffer_offload_and_late_complete() {
     let base = store.current_revision().await.unwrap();
     let late_guard = store.commit_status().register_inflight(base + 1);
     let late_txn = put_txn(late_key, b"late-val", 0);
-    let rev_late = store
-        .write(
-            crate::metrics::TxOp::TxnCas,
-            crate::mvcc::write::WriteSpec::LEASE_GRANT,
-            crate::fdb::TxBudget::SinglePoint,
-            &late_txn,
-            |mvcc, cas, txn| Box::pin(mvcc.prepare_cas(txn, cas)),
-        )
-        .await
-        .unwrap()
-        .revision
-        .unwrap();
-    let late_batch = crate::mvcc::CommitBatch::new(
+    let rev_late = {
+        let mut writer = store
+            .cluster
+            .db
+            .write_tx(
+                crate::metrics::TxOp::TxnCas,
+                crate::fdb::TxBudget::SinglePoint,
+            )
+            .unwrap();
+        loop {
+            let res = {
+                let mut mtxn = store.new_txn(writer.tx());
+                store.prepare_cas(&mut mtxn, &late_txn).await
+            };
+            match writer
+                .step(crate::fdb::WritePolicy::AtMostOnce, true, res, |_| {})
+                .await
+                .unwrap()
+            {
+                crate::fdb::StepOutcome::Retry => {}
+                crate::fdb::StepOutcome::Committed { evidence, .. } => {
+                    break store.cluster.codec.to_revision(evidence.stamp().unwrap());
+                }
+                other => panic!("unexpected late write outcome: {other:?}"),
+            }
+        }
+    };
+    let late_batch = crate::commit::CommitBatch::new(
         rev_late,
         tokio::time::Instant::now(),
         0,
-        vec![crate::mvcc::PendingEvent {
+        vec![crate::commit::PendingEvent {
             event: crate::command::Event {
                 kind: EventType::Put,
                 kv: crate::command::KeyValue {
@@ -2838,8 +2851,7 @@ async fn test_decoupled_buffer_offload_and_late_complete() {
                 },
                 prev_kv: None,
             },
-            prev_commit: crate::rev::CommitVersion::ZERO,
-            prev_rev: 0,
+            prev: None,
         }],
     );
 
@@ -2858,8 +2870,8 @@ async fn test_decoupled_buffer_offload_and_late_complete() {
     }
     assert!(watcher.head() < rev_late);
     assert_eq!(
-        store.commit_status().dirty_kind(),
-        Some(crate::mvcc::DirtyKind::SweepOnly)
+        store.commit_status().dirty_reason(),
+        Some(crate::commit::DirtyReason::BufferOffload)
     );
 
     let publisher = tokio::spawn(crate::watcher::run_publisher(Arc::clone(&watcher)));
@@ -2961,7 +2973,7 @@ fn test_decoupled_compact_and_reclaim_during_hydration() {
                 ..WatchConfig::default()
             };
             let (initial_head, compact) = Mvcc::read_head(&cluster).await.unwrap();
-            let commit_status = Arc::new(crate::mvcc::CommitStatus::new(
+            let commit_status = Arc::new(crate::commit::CommitStatus::new(
                 initial_head,
                 watch_cfg.publish_buffer_bytes,
             ));
@@ -2970,7 +2982,6 @@ fn test_decoupled_compact_and_reclaim_during_hydration() {
                 Arc::clone(&leadership.fence),
                 crate::config::MvccConfig::default(),
                 Arc::clone(&commit_status),
-                initial_head,
                 compact,
             ));
             let lessor = crate::lessor::Lessor::recover(
@@ -3060,11 +3071,11 @@ fn test_decoupled_compact_and_reclaim_during_hydration() {
             let snap_before = store
                 .read_missing_watch_values_for_test(
                     &tx_snap,
-                    &[(
-                        Bytes::from_static(k_interleave),
-                        store.cluster.codec.versionstamp(r_int1),
-                        r_int2,
-                    )],
+                    &[crate::command::PrevValueRef {
+                        key: Bytes::from_static(k_interleave),
+                        value_revision: r_int1,
+                        required_at_revision: r_int2,
+                    }],
                 )
                 .await
                 .unwrap();
@@ -3073,20 +3084,20 @@ fn test_decoupled_compact_and_reclaim_during_hydration() {
             drop(tx_snap);
 
             let snap_resolved = store
-                .resolve_watch_values(&[(
-                    Bytes::from_static(k_interleave),
-                    store.cluster.codec.versionstamp(r_int1),
-                    r_int2,
-                )])
+                .resolve_watch_values(&[crate::command::PrevValueRef {
+                    key: Bytes::from_static(k_interleave),
+                    value_revision: r_int1,
+                    required_at_revision: r_int2,
+                }])
                 .await
                 .unwrap();
             assert_eq!(snap_resolved, (r3, vec![None]));
             let err_after_compact = store
-                .resolve_watch_values(&[(
-                    Bytes::from_static(k_interleave),
-                    store.cluster.codec.versionstamp(r_int1),
-                    r3,
-                )])
+                .resolve_watch_values(&[crate::command::PrevValueRef {
+                    key: Bytes::from_static(k_interleave),
+                    value_revision: r_int1,
+                    required_at_revision: r3,
+                }])
                 .await
                 .unwrap_err();
             assert!(matches!(err_after_compact, crate::Error::DataLoss(_)));
@@ -3184,8 +3195,8 @@ async fn test_conflict_barrier_commit_order_fencing() {
     g_unknown.set_in_commit(true);
     drop(g_unknown);
     assert_eq!(
-        store.commit_status().dirty_kind(),
-        Some(crate::mvcc::DirtyKind::NeedBarrier)
+        store.commit_status().dirty_reason(),
+        Some(crate::commit::DirtyReason::UnknownCommit)
     );
 
     let publisher = tokio::spawn(crate::watcher::run_publisher(Arc::clone(&watcher)));
@@ -3216,7 +3227,7 @@ async fn test_conflict_barrier_commit_order_fencing() {
     assert_eq!(tail.len(), 1);
     assert_eq!(tail[0].kv.key.as_ref(), key_post);
     assert_eq!(tail[0].kv.mod_revision, r_post);
-    assert!(store.commit_status().dirty_kind().is_none());
+    assert!(store.commit_status().dirty_reason().is_none());
     publisher.abort();
 }
 
@@ -3311,7 +3322,7 @@ async fn test_decoupled_failover_resume_after_unpublished_commit() {
     let header_ctx = crate::service::HeaderCtx::new(cluster_id, leadership.fence.epoch());
     let (initial_head, compact) = Mvcc::read_head(&cluster).await.unwrap();
     let watch = WatchConfig::default();
-    let commit_status = Arc::new(crate::mvcc::CommitStatus::new(
+    let commit_status = Arc::new(crate::commit::CommitStatus::new(
         initial_head,
         watch.publish_buffer_bytes,
     ));
@@ -3320,7 +3331,6 @@ async fn test_decoupled_failover_resume_after_unpublished_commit() {
         Arc::clone(&leadership.fence),
         crate::config::MvccConfig::default(),
         Arc::clone(&commit_status),
-        initial_head,
         compact,
     ));
     let lessor =

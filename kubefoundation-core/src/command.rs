@@ -6,5 +6,6 @@ pub(crate) use kv::{
 };
 pub(crate) use watch::{
     BATCH_OVERHEAD_BYTES, ChangePage, ChangePageLimit, ENTRY_OVERHEAD_BYTES, Event, EventType,
-    KV_OVERHEAD_BYTES, REVOKE_EVENT_OVERHEAD_BYTES, WatchCreate, WatchFilter, event_bytes,
+    KV_OVERHEAD_BYTES, PrevValueRef, REVOKE_EVENT_OVERHEAD_BYTES, WatchCreate, WatchFilter,
+    event_bytes,
 };

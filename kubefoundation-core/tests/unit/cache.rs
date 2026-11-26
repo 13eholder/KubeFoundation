@@ -13,7 +13,7 @@ fn make_kv(key: &[u8], val: &[u8], mod_rev: i64) -> KeyValue {
 
 #[test]
 fn test_value_cache() {
-    let cache = ValueCache::new(16 * 512);
+    let mut cache = ValueCache::new(512);
     let key = Bytes::from_static(b"/registry/pods/p1");
 
     cache.insert(key.clone(), 1, make_kv(&key, b"v1", 1));
@@ -36,27 +36,23 @@ fn test_value_cache() {
     assert_eq!(cache.get(&key, 4).unwrap().value.as_ref(), b"v4");
     assert!(cache.get(&key, 3).is_none());
 
-    let big_val = vec![b'x'; 2048];
-    cache.insert(key.clone(), 5, make_kv(&key, &big_val, 5));
-    assert!(cache.get(&key, 4).is_none());
-    assert!(cache.get(&key, 5).is_none());
+    let medium_val = vec![b'm'; 256];
+    cache.insert(key.clone(), 5, make_kv(&key, &medium_val, 5));
+    assert_eq!(
+        cache.get(&key, 5).unwrap().value.as_ref(),
+        medium_val.as_slice()
+    );
 
-    let mut same_shard_keys = Vec::new();
-    let target_shard = shard_index(&key);
-    for i in 0..500usize {
-        let k = Bytes::from(format!("/registry/pods/s-{i}"));
-        if shard_index(&k) == target_shard {
-            same_shard_keys.push(k);
-            if same_shard_keys.len() >= 10 {
-                break;
-            }
-        }
-    }
-    for (idx, k) in same_shard_keys.iter().enumerate() {
+    let big_val = vec![b'x'; 2048];
+    cache.insert(key.clone(), 6, make_kv(&key, &big_val, 6));
+    assert!(cache.get(&key, 5).is_none());
+    assert!(cache.get(&key, 6).is_none());
+
+    for idx in 0..10usize {
+        let k = Bytes::from(format!("/registry/pods/s-{idx}"));
         let rev = 10 + idx as i64;
-        cache.insert(k.clone(), rev, make_kv(k, &[b'a'; 120], rev));
+        cache.insert(k.clone(), rev, make_kv(&k, &[b'a'; 120], rev));
     }
-    let shard = cache.shards[target_shard].lock().unwrap();
-    assert!(shard.used_bytes <= cache.shard_cap);
-    assert!(shard.fifo.len() <= shard.entries.len().saturating_mul(2).max(64));
+    assert!(cache.used_bytes <= cache.capacity_bytes);
+    assert!(cache.fifo.len() <= cache.entries.len().saturating_mul(2).max(64));
 }

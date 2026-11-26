@@ -1,4 +1,3 @@
-use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -9,10 +8,7 @@ use super::observe::{ObserveOutcome, observe_and_watch};
 use super::{LeaderFence, Leadership, is_transient};
 use crate::Error;
 use crate::config::ElectionConfig;
-use crate::fdb::{
-    Fdb, FdbError, StepOutcome, Tx, TxBudget, TxGuard, WritePolicy, WriteStep, check_budget,
-    retry_reason_from_fdb, run_at, timeout_opt,
-};
+use crate::fdb::{Fdb, StepOutcome, Tx, TxBudget, WritePolicy, WriteStep, WriteTx, run_at};
 use crate::layout::{
     LEADER_STATE_ACTIVE, LEADER_STATE_VACANT, Layout, LeaderEpochRecord, LeaderHeartbeatRecord,
     Meta,
@@ -155,6 +151,7 @@ pub(crate) async fn try_campaign(
             .await?
         {
             StepOutcome::Retry => {}
+            StepOutcome::Done(_) => return Ok(None),
             StepOutcome::Committed {
                 value: Some(target_epoch),
                 ..
@@ -168,25 +165,19 @@ pub(crate) async fn try_campaign(
             StepOutcome::CommitUnknown => {
                 record_campaign_unknown();
                 record_tx_retry(TxOp::ElectionCampaign, RetryReason::MaybeCommitted);
-                let mut guard = writer.into_guard();
-                guard.inc_attempt();
                 let resolve_deadline = Instant::now() + CAMPAIGN_RESOLVE_TIMEOUT;
-                let fresh = match db.recreate_tx(&guard) {
-                    Ok(tx) => tx,
-                    Err(e) => {
-                        let err = Error::from(e);
-                        guard.fail(&err);
-                        record_campaign_recovery(RecoveryOutcome::Error);
+                let resolver = match writer.into_deadline_only(resolve_deadline) {
+                    Ok(resolver) => resolver,
+                    Err(err) => {
+                        record_recovery_error(&err);
                         return Err(err);
                     }
                 };
                 return resolve_campaign(
-                    fresh,
-                    &mut guard,
+                    resolver,
                     &epoch_key,
                     LeaderFence::new(prev_epoch + 1, owner),
                     attempt_started,
-                    resolve_deadline,
                 )
                 .await;
             }
@@ -194,36 +185,13 @@ pub(crate) async fn try_campaign(
     }
 }
 
-async fn resolve_campaign_retry<F>(
-    fut: F,
-    deadline: Instant,
-    reason: RetryReason,
-    guard: &mut TxGuard,
-) -> Result<Tx, Error>
-where
-    F: Future<Output = Result<Tx, FdbError>>,
-{
-    record_tx_retry(TxOp::ElectionCampaign, reason);
-    guard.inc_attempt();
-    let Some(res) = timeout_opt(Some(deadline), fut).await else {
-        guard.timeout();
-        record_campaign_recovery(RecoveryOutcome::Timeout);
-        return Err(Error::Timeout);
+fn record_recovery_error(err: &Error) {
+    let outcome = if matches!(err, Error::Timeout) {
+        RecoveryOutcome::Timeout
+    } else {
+        RecoveryOutcome::Error
     };
-    match res {
-        Ok(tx) => Ok(tx),
-        Err(e) => {
-            let err = Error::from(e);
-            guard.fail(&err);
-            let outcome = if matches!(err, Error::Timeout) {
-                RecoveryOutcome::Timeout
-            } else {
-                RecoveryOutcome::Error
-            };
-            record_campaign_recovery(outcome);
-            Err(err)
-        }
-    }
+    record_campaign_recovery(outcome);
 }
 
 async fn prepare_campaign(
@@ -282,100 +250,51 @@ async fn prepare_campaign(
 }
 
 async fn resolve_campaign(
-    mut tx: Tx,
-    guard: &mut TxGuard,
+    mut writer: WriteTx<'_>,
     epoch_key: &[u8],
     fence: LeaderFence,
     attempt_started: Instant,
-    deadline: Instant,
 ) -> Result<Option<Leadership>, Error> {
-    if let Err(err) = tx.set_timeout(Some(deadline)) {
-        guard.fail(&err);
-        let outcome = if matches!(err, Error::Timeout) {
-            RecoveryOutcome::Timeout
-        } else {
-            RecoveryOutcome::Error
-        };
-        record_campaign_recovery(outcome);
-        return Err(err);
-    }
     loop {
-        if let Err(err) = check_budget(Some(deadline), guard) {
-            record_campaign_recovery(RecoveryOutcome::Timeout);
-            return Err(err);
-        }
-        let Some(get_res) = timeout_opt(Some(deadline), tx.get(epoch_key, false)).await else {
-            guard.timeout();
-            record_campaign_recovery(RecoveryOutcome::Timeout);
-            return Err(Error::Timeout);
-        };
-        let epoch_raw = match get_res {
-            Ok(raw) => raw,
-            Err(error) => {
-                tx = resolve_campaign_retry(
-                    tx.on_error(error),
-                    deadline,
-                    RetryReason::Retryable,
-                    guard,
-                )
-                .await?;
-                continue;
+        let res = run_at(writer.deadline(), async {
+            let tx = writer.tx();
+            if let Some(raw) = tx.get(epoch_key, false).await? {
+                let rec = LeaderEpochRecord::decode(&raw)?;
+                if fence.matches(&rec) {
+                    return Ok(WriteStep::Done(true));
+                }
+                if rec.epoch >= fence.epoch() {
+                    return Ok(WriteStep::Done(false));
+                }
             }
-        };
-        if let Some(raw) = epoch_raw {
-            let rec = match LeaderEpochRecord::decode(&raw) {
-                Ok(rec) => rec,
-                Err(err) => {
-                    record_campaign_recovery(RecoveryOutcome::Error);
-                    guard.fail(&err);
-                    return Err(err);
-                }
-            };
-            if fence.matches(&rec) {
-                if let Err(err) = check_budget(Some(deadline), guard) {
-                    record_campaign_recovery(RecoveryOutcome::Timeout);
-                    return Err(err);
-                }
-                guard.ok();
+            tx.add_write_conflict(epoch_key)?;
+            Ok(WriteStep::Commit(false))
+        })
+        .await;
+        match writer
+            .step(WritePolicy::ReplaySafe, false, res, |_| {})
+            .await
+        {
+            Ok(StepOutcome::Retry) => {}
+            Ok(StepOutcome::Done(true)) => {
                 record_campaign_recovery(RecoveryOutcome::Committed);
                 return Ok(Some(Leadership {
                     fence: Arc::new(fence),
                     lease_anchor: attempt_started,
                 }));
             }
-            if rec.epoch >= fence.epoch() {
-                if let Err(err) = check_budget(Some(deadline), guard) {
-                    record_campaign_recovery(RecoveryOutcome::Timeout);
-                    return Err(err);
-                }
-                guard.ok();
+            Ok(StepOutcome::Done(false)) | Ok(StepOutcome::Committed { .. }) => {
                 record_campaign_recovery(RecoveryOutcome::Aborted);
                 return Ok(None);
             }
-        }
-        if let Err(err) = tx.add_write_conflict(epoch_key) {
-            record_campaign_recovery(RecoveryOutcome::Error);
-            guard.fail(&err);
-            return Err(err);
-        }
-        let Some(commit_res) = timeout_opt(Some(deadline), tx.commit()).await else {
-            guard.timeout();
-            record_campaign_recovery(RecoveryOutcome::Timeout);
-            return Err(Error::Timeout);
-        };
-        match commit_res {
-            Ok(_) => {
-                if let Err(err) = check_budget(Some(deadline), guard) {
-                    record_campaign_recovery(RecoveryOutcome::Timeout);
-                    return Err(err);
-                }
-                guard.ok();
-                record_campaign_recovery(RecoveryOutcome::Aborted);
-                return Ok(None);
+            Ok(StepOutcome::CommitUnknown) => {
+                writer.timeout();
+                record_campaign_recovery(RecoveryOutcome::Timeout);
+                return Err(Error::Timeout);
             }
-            Err(error) => {
-                let reason = retry_reason_from_fdb(&error);
-                tx = resolve_campaign_retry(error.on_error(), deadline, reason, guard).await?;
+            Err(err) => {
+                record_recovery_error(&err);
+                return Err(err);
             }
         }
     }
@@ -390,14 +309,18 @@ pub(crate) async fn resolve_campaign_for_test(
     deadline: Instant,
 ) -> Result<Option<Leadership>, Error> {
     let epoch_key = layout.pack_meta_key(Meta::LeaderEpoch);
-    let (tx, mut guard) = db.begin_tx(TxOp::ElectionCampaign)?;
+    let writer = match db.write_tx(TxOp::ElectionCampaign, TxBudget::DeadlineOnly(deadline)) {
+        Ok(writer) => writer,
+        Err(err) => {
+            record_recovery_error(&err);
+            return Err(err);
+        }
+    };
     resolve_campaign(
-        tx,
-        &mut guard,
+        writer,
         &epoch_key,
         LeaderFence::new(target_epoch, owner),
         Instant::now(),
-        deadline,
     )
     .await
 }

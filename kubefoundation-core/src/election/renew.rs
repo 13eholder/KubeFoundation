@@ -113,9 +113,9 @@ pub(crate) async fn renew_once(
         )
         .await
         .map(WriteStep::Commit);
-        match w.step(WritePolicy::Idempotent, false, res, |_| {}).await? {
+        match w.step(WritePolicy::ReplaySafe, false, res, |_| {}).await? {
             StepOutcome::Retry => {}
-            StepOutcome::Committed { value: (), .. } => return Ok(()),
+            StepOutcome::Done(()) | StepOutcome::Committed { value: (), .. } => return Ok(()),
             StepOutcome::CommitUnknown => {
                 w.timeout();
                 return Err(Error::Timeout);

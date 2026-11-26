@@ -1,16 +1,16 @@
-use std::sync::atomic::Ordering;
-
 use bytes::Bytes;
 use futures::future::BoxFuture;
 use tokio::time::Instant;
 
 use super::Mvcc;
-use super::commit_status::{CommitBatch, PendingEvent};
 use super::counter::counter_add;
 use crate::Error;
-use crate::command::{Event, EventType, KV_OVERHEAD_BYTES, KeyValue};
+use crate::command::{
+    BATCH_OVERHEAD_BYTES, Event, EventType, KV_OVERHEAD_BYTES, KeyValue, PrevValueRef, event_bytes,
+};
+use crate::commit::{CommitBatch, PendingEvent};
 use crate::fdb::{
-    MutationType, StepOutcome, Tx, TxBudget, WritePolicy, WriteStep, WriteTx, run_at,
+    CommitEvidence, MutationType, StepOutcome, Tx, TxBudget, WritePolicy, WriteStep, run_at,
 };
 use crate::layout::{
     CHUNK_SIZE, ChangeRecord, LatestRecord, Layout, OP_DELETE, OP_PUT, ValueHeader, change_bucket,
@@ -18,39 +18,32 @@ use crate::layout::{
 use crate::metrics::{TxOp, record_revision_current};
 use crate::rev::{CommitVersion, RevisionCodec};
 
-#[derive(Clone, Copy)]
-pub(super) struct WriteSpec {
-    pub(super) policy: WritePolicy,
-    pub(super) fetch_versionstamp: bool,
-    pub(super) notify_committed: bool,
+struct DraftEvent {
+    event: Event,
+    create_self: bool,
+    prev_rev: Option<i64>,
 }
 
-impl WriteSpec {
-    pub(super) const CAS: Self = Self {
-        policy: WritePolicy::AtMostOnce,
-        fetch_versionstamp: true,
-        notify_committed: true,
-    };
-
-    pub(super) const LEASE_GRANT: Self = Self {
-        policy: WritePolicy::AtMostOnce,
-        fetch_versionstamp: true,
-        notify_committed: false,
-    };
-
-    pub(super) const COMPACT: Self = Self {
-        policy: WritePolicy::AtMostOnce,
-        fetch_versionstamp: false,
-        notify_committed: false,
-    };
-
-    pub(super) const fn idempotent(notify_committed: bool) -> Self {
-        Self {
-            policy: WritePolicy::Idempotent,
-            fetch_versionstamp: false,
-            notify_committed,
+fn finalize_events(rev: i64, drafts: Vec<DraftEvent>) -> (Vec<PendingEvent>, usize) {
+    let mut events = Vec::with_capacity(drafts.len());
+    let mut buf_bytes = BATCH_OVERHEAD_BYTES;
+    for mut draft in drafts {
+        draft.event.kv.mod_revision = rev;
+        if draft.create_self {
+            draft.event.kv.create_revision = rev;
         }
+        buf_bytes = buf_bytes.saturating_add(event_bytes(&draft.event));
+        let prev = draft.prev_rev.map(|value_revision| PrevValueRef {
+            key: draft.event.kv.key.clone(),
+            value_revision,
+            required_at_revision: rev,
+        });
+        events.push(PendingEvent {
+            event: draft.event,
+            prev,
+        });
     }
+    (events, buf_bytes)
 }
 
 pub(super) struct Committed<T> {
@@ -64,7 +57,7 @@ pub(crate) struct MvccTxn<'a> {
     codec: RevisionCodec,
     rv: Option<i64>,
     prev_bytes: usize,
-    events: Vec<PendingEvent>,
+    events: Vec<DraftEvent>,
 }
 
 impl<'a> MvccTxn<'a> {
@@ -153,8 +146,7 @@ impl<'a> MvccTxn<'a> {
             counter_add(self.tx, self.layout, key, 1)?;
         }
         let prev_live = old.filter(|prev| !prev.is_tombstone());
-        let prev_commit = prev_live.map_or(CommitVersion::ZERO, |prev| prev.mod_commit);
-        let prev_rev = prev_live.map_or(0, |prev| self.codec.to_revision(prev.mod_commit));
+        let prev_rev = prev_live.map(|prev| self.codec.to_revision(prev.mod_commit));
         if let Some(prev) = prev_live {
             self.prev_bytes = self.prev_bytes.saturating_add(
                 key.len()
@@ -162,7 +154,7 @@ impl<'a> MvccTxn<'a> {
                     .saturating_add(KV_OVERHEAD_BYTES),
             );
         }
-        self.events.push(PendingEvent {
+        self.events.push(DraftEvent {
             event: Event {
                 kind: EventType::Put,
                 kv: KeyValue {
@@ -175,7 +167,7 @@ impl<'a> MvccTxn<'a> {
                 },
                 prev_kv: None,
             },
-            prev_commit,
+            create_self: create,
             prev_rev,
         });
         Ok(())
@@ -205,7 +197,7 @@ impl<'a> MvccTxn<'a> {
                 .saturating_add(KV_OVERHEAD_BYTES),
         );
         let prev_rev = self.codec.to_revision(old.mod_commit);
-        self.events.push(PendingEvent {
+        self.events.push(DraftEvent {
             event: Event {
                 kind: EventType::Delete,
                 kv: KeyValue {
@@ -218,8 +210,8 @@ impl<'a> MvccTxn<'a> {
                 },
                 prev_kv: None,
             },
-            prev_commit: old.mod_commit,
-            prev_rev,
+            create_self: false,
+            prev_rev: Some(prev_rev),
         });
         Ok(())
     }
@@ -290,30 +282,11 @@ impl Mvcc {
         MvccTxn::new(tx, &self.cluster.layout, self.cluster.codec)
     }
 
-    pub(super) async fn write<C, T, P>(
+    pub(super) async fn write_events<C, T, P>(
         &self,
         op: TxOp,
-        spec: WriteSpec,
+        policy: WritePolicy,
         budget: TxBudget,
-        ctx: &C,
-        prepare: P,
-    ) -> Result<Committed<T>, Error>
-    where
-        C: Sync + ?Sized,
-        P: for<'a, 'b> FnMut(
-            &'a Self,
-            &'a C,
-            &'b mut MvccTxn<'a>,
-        ) -> BoxFuture<'b, Result<WriteStep<T>, Error>>,
-    {
-        let writer = self.cluster.db.write_tx(op, budget)?;
-        self.drive_write(writer, spec, ctx, prepare).await
-    }
-
-    async fn drive_write<C, T, P>(
-        &self,
-        mut writer: WriteTx<'_>,
-        spec: WriteSpec,
         ctx: &C,
         mut prepare: P,
     ) -> Result<Committed<T>, Error>
@@ -325,8 +298,9 @@ impl Mvcc {
             &'b mut MvccTxn<'a>,
         ) -> BoxFuture<'b, Result<WriteStep<T>, Error>>,
     {
+        let mut writer = self.cluster.db.write_tx(op, budget)?;
         loop {
-            let (res, fetch_vs, mut events, prev_bytes, mut guard) = {
+            let (res, fetch_vs, drafts, prev_bytes, mut guard) = {
                 let mut txn = MvccTxn::new(writer.tx(), &self.cluster.layout, self.cluster.codec);
                 let prepared = run_at(writer.deadline(), prepare(self, ctx, &mut txn)).await;
                 match prepared {
@@ -334,23 +308,20 @@ impl Mvcc {
                         (Ok(WriteStep::Done(value)), false, Vec::new(), 0, None)
                     }
                     Ok(WriteStep::Commit(value)) => {
-                        let mut events = txn.events;
+                        let drafts = txn.events;
                         let prev_bytes = txn.prev_bytes;
-                        let guard = if spec.notify_committed && !events.is_empty() {
+                        let guard = if !drafts.is_empty() {
                             let rv = txn.rv.expect("tracked event write must read version");
-                            let max_local = self.local_committed_max.load(Ordering::Acquire);
-                            let raw_min_rev =
-                                self.cluster.codec.max_revision(rv).max(max_local) + 1;
+                            let raw_min_rev = self.cluster.codec.max_revision(rv) + 1;
                             Some(self.commit_status.register_inflight(raw_min_rev))
                         } else {
-                            events.clear();
                             None
                         };
-                        let fetch_vs = spec.fetch_versionstamp || guard.is_some();
+                        let fetch_vs = guard.is_some();
                         (
                             Ok(WriteStep::Commit(value)),
                             fetch_vs,
-                            events,
+                            drafts,
                             prev_bytes,
                             guard,
                         )
@@ -359,7 +330,7 @@ impl Mvcc {
                 }
             };
             match writer
-                .step(spec.policy, fetch_vs, res, |in_commit| {
+                .step(policy, fetch_vs, res, |in_commit| {
                     if let Some(guard) = &mut guard {
                         guard.set_in_commit(in_commit);
                     }
@@ -367,28 +338,41 @@ impl Mvcc {
                 .await?
             {
                 StepOutcome::Retry => {}
+                StepOutcome::Done(value) => {
+                    return Ok(Committed {
+                        value,
+                        revision: None,
+                    });
+                }
                 StepOutcome::CommitUnknown => {
                     writer.timeout();
                     return Err(Error::Timeout);
                 }
-                StepOutcome::Committed { value, commit, .. } => {
-                    let revision = commit.map(|cv| {
-                        let rev = self.cluster.codec.to_revision(cv);
-                        self.local_committed_max.fetch_max(rev, Ordering::Release);
-                        record_revision_current(rev);
-                        if let Some(guard) = guard.take() {
-                            guard.complete(
-                                rev,
-                                CommitBatch::new(
+                StepOutcome::Committed { value, evidence } => {
+                    let revision = match evidence {
+                        CommitEvidence::Stamp { commit, .. } => {
+                            let rev = self.cluster.codec.to_revision(commit);
+                            self.commit_status.observe_committed(rev);
+                            record_revision_current(rev);
+                            if let Some(guard) = guard.take() {
+                                let (events, buf_bytes) = finalize_events(rev, drafts);
+                                guard.complete(
                                     rev,
-                                    Instant::now(),
-                                    prev_bytes,
-                                    std::mem::take(&mut events),
-                                ),
-                            );
+                                    CommitBatch::with_sizes(
+                                        rev,
+                                        Instant::now(),
+                                        buf_bytes,
+                                        prev_bytes,
+                                        events,
+                                    ),
+                                );
+                            }
+                            Some(rev)
                         }
-                        rev
-                    });
+                        CommitEvidence::NoStamp { .. } | CommitEvidence::StampMissing { .. } => {
+                            None
+                        }
+                    };
                     return Ok(Committed { value, revision });
                 }
             }

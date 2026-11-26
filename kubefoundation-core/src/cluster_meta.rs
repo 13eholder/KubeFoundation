@@ -1,5 +1,5 @@
 use crate::Error;
-use crate::fdb::{Fdb, StepOutcome, TxBudget, WritePolicy, WriteStep, not_committed_error, run_at};
+use crate::fdb::{Fdb, StepOutcome, TxBudget, WritePolicy, WriteStep, run_at};
 use crate::layout::{Layout, Meta, SCHEMA_VERSION, decode_i64, decode_u64, encode_i64, encode_u64};
 use crate::metrics::TxOp;
 use crate::rev::RevisionCodec;
@@ -36,7 +36,7 @@ impl ClusterDb {
 
 pub(crate) async fn ensure_cluster_meta(db: &Fdb, layout: &Layout) -> Result<i64, Error> {
     let mut writer = db.write_tx(TxOp::ClusterMeta, TxBudget::SinglePoint)?;
-    let existing = loop {
+    loop {
         let res = run_at(writer.deadline(), async {
             let tx = writer.tx();
             match tx.get(&layout.pack_meta_key(Meta::Base), false).await {
@@ -48,14 +48,14 @@ pub(crate) async fn ensure_cluster_meta(db: &Fdb, layout: &Layout) -> Result<i64
                             &encode_u64(SCHEMA_VERSION),
                         );
                         tx.set(&layout.pack_meta_key(Meta::CompactRevision), &encode_i64(0));
-                        Ok(WriteStep::Commit(None))
+                        Ok(WriteStep::Commit(base))
                     }
                     Err(err) => Err(Error::from(err)),
                 },
                 Ok(Some(base)) => match tx.get(&layout.pack_meta_key(Meta::Schema), false).await {
                     Ok(Some(schema_raw)) => match decode_u64(&schema_raw) {
                         Ok(schema) if schema == SCHEMA_VERSION => {
-                            decode_i64(&base).map(|b| WriteStep::Done(Some(b)))
+                            decode_i64(&base).map(WriteStep::Done)
                         }
                         Ok(schema) => {
                             tracing::error!(
@@ -75,30 +75,17 @@ pub(crate) async fn ensure_cluster_meta(db: &Fdb, layout: &Layout) -> Result<i64
         })
         .await;
         match writer
-            .step(WritePolicy::Idempotent, false, res, |_| {})
+            .step(WritePolicy::ReplaySafe, false, res, |_| {})
             .await?
         {
             StepOutcome::Retry => {}
-            StepOutcome::Committed { value: done, .. } => break done,
+            StepOutcome::Done(base) | StepOutcome::Committed { value: base, .. } => {
+                return Ok(base);
+            }
             StepOutcome::CommitUnknown => {
                 writer.timeout();
                 return Err(Error::Timeout);
             }
-        }
-    };
-    match existing {
-        Some(base) => Ok(base),
-        None => {
-            let base = db
-                .read(TxOp::ClusterMeta, TxBudget::SinglePoint, |tx| async move {
-                    let raw = tx
-                        .get(&layout.pack_meta_key(Meta::Base), false)
-                        .await?
-                        .ok_or_else(not_committed_error)?;
-                    Ok(raw)
-                })
-                .await?;
-            decode_i64(&base)
         }
     }
 }
