@@ -1,6 +1,6 @@
 use crate::Error;
 use crate::cluster_meta::ClusterDb;
-use crate::fdb::{ReadOutcome, TxBudget, run_at};
+use crate::fdb::TxBudget;
 use crate::metrics::{TxOp, record_storage_status};
 
 #[derive(Clone)]
@@ -22,24 +22,24 @@ impl StorageStatus {
     pub(crate) async fn status(&self) -> Result<(i64, i64), Error> {
         let (begin, end) = self.0.layout.cluster_range();
         let codec = self.0.codec;
-        let mut reader = self
+        let (revision, size) = self
             .0
             .db
-            .read_tx(TxOp::StorageStatus, TxBudget::SinglePoint)?;
-        let (revision, size) = loop {
-            let res = run_at(reader.deadline(), async {
-                let tx = reader.tx();
-                let (rv, size) = futures::try_join!(
-                    tx.get_read_version(),
-                    tx.get_estimated_range_size_bytes(&begin, &end),
-                )?;
-                Ok((codec.max_revision(rv), size))
-            })
-            .await;
-            if let ReadOutcome::Done(result) = reader.step(res).await? {
-                break result;
-            }
-        };
+            .read(
+                TxOp::StorageStatus,
+                TxBudget::SinglePoint,
+                &(begin.as_slice(), end.as_slice(), codec),
+                |tx, &(begin, end, codec)| {
+                    Box::pin(async move {
+                        let (rv, size) = futures::try_join!(
+                            tx.get_read_version(),
+                            tx.get_estimated_range_size_bytes(begin, end),
+                        )?;
+                        Ok((codec.max_revision(rv), size))
+                    })
+                },
+            )
+            .await?;
         record_storage_status(revision, size);
         Ok((revision, size))
     }

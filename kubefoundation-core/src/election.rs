@@ -9,15 +9,17 @@ use std::time::Duration;
 
 pub(crate) use campaign::campaign_until_leader;
 #[cfg(all(test, feature = "fdb-tests"))]
-pub(crate) use campaign::{resolve_campaign_for_test, try_campaign};
+pub(crate) use campaign::try_campaign;
 pub(crate) use fence::LeaderFence;
+#[cfg(all(test, feature = "fdb-tests"))]
+pub(crate) use observe::{ObserveOutcome, observe_and_watch};
 pub(crate) use renew::confirm_leader;
 use renew::renew_once;
 pub(crate) use renewer::run as renew_loop;
 use tokio::time::Instant;
 
 use crate::Error;
-use crate::fdb::{Fdb, StepOutcome, TxBudget, WritePolicy, WriteStep, run_at};
+use crate::fdb::{Fdb, TxBudget, WritePolicy, WriteStep};
 use crate::layout::{LEADER_STATE_VACANT, Layout, LeaderEpochRecord, Meta};
 use crate::metrics::{LeaderTransition, TxOp, record_leader_state, record_leader_transition};
 
@@ -40,35 +42,30 @@ pub(crate) async fn step_down(
     timeout: Duration,
 ) -> Result<(), Error> {
     let epoch_key = layout.pack_meta_key(Meta::LeaderEpoch);
-    let mut w = db.write_tx(
-        TxOp::ElectionStepDown,
-        TxBudget::Deadline(Instant::now() + timeout),
-    )?;
-    let stepped_down = loop {
-        let res = run_at(w.deadline(), async {
-            let tx = w.tx();
-            let Some(raw) = tx.get(&epoch_key, false).await? else {
-                return Ok(WriteStep::Done(false));
-            };
-            let mut rec = LeaderEpochRecord::decode(&raw, Meta::LeaderEpoch.name().as_bytes())?;
-            if !fence.matches(&rec) {
-                return Ok(WriteStep::Done(false));
-            }
-            rec.state = LEADER_STATE_VACANT;
-            tx.set(&epoch_key, &rec.encode());
-            Ok(WriteStep::Commit(true))
-        })
-        .await;
-        match w.step(WritePolicy::ReplaySafe, false, res, |_| {}).await? {
-            StepOutcome::Retry => {}
-            StepOutcome::Done(done) | StepOutcome::Committed { value: done, .. } => break done,
-            StepOutcome::CommitUnknown => {
-                w.timeout();
-                return Err(Error::Timeout);
-            }
-        }
-    };
-    if stepped_down {
+    let res = db
+        .write(
+            TxOp::ElectionStepDown,
+            WritePolicy::ReplaySafe,
+            TxBudget::Deadline(Instant::now() + timeout),
+            &(epoch_key.as_slice(), fence),
+            |tx, &(epoch_key, fence)| {
+                Box::pin(async move {
+                    let Some(raw) = tx.get(epoch_key, false).await? else {
+                        return Ok(WriteStep::Done(false));
+                    };
+                    let mut rec =
+                        LeaderEpochRecord::decode(&raw, Meta::LeaderEpoch.name().as_bytes())?;
+                    if !fence.matches(&rec) {
+                        return Ok(WriteStep::Done(false));
+                    }
+                    rec.state = LEADER_STATE_VACANT;
+                    tx.set(epoch_key, &rec.encode());
+                    Ok(WriteStep::Commit(true))
+                })
+            },
+        )
+        .await?;
+    if res.value {
         record_leader_state(false, fence.epoch());
         record_leader_transition(LeaderTransition::StepDown);
     }
@@ -90,9 +87,4 @@ fn remaining_lease_or_lost(
         fence.mark_lost();
         Error::LeadershipLost
     })
-}
-
-fn is_transient(error: &Error) -> bool {
-    matches!(error, Error::Timeout)
-        || matches!(error, Error::Fdb(fdb_err) if fdb_err.is_retryable())
 }

@@ -33,6 +33,11 @@ impl Error {
     pub fn data_loss(context: &str, key: &[u8]) -> Self {
         Error::DataLoss(format!("{context}: key digest {:08x}", fnv1a32(key)))
     }
+
+    pub(crate) fn is_transient(&self) -> bool {
+        matches!(self, Error::Timeout)
+            || matches!(self, Error::Fdb(fdb_err) if fdb_err.is_retryable())
+    }
 }
 
 impl From<foundationdb::FdbError> for Error {

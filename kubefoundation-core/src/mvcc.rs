@@ -18,10 +18,10 @@ pub(crate) use status::StorageStatus;
 
 use crate::Error;
 use crate::cluster_meta::ClusterDb;
-use crate::commit::CommitStatus;
+use crate::commit::CommitTracker;
 use crate::config::MvccConfig;
 use crate::election::LeaderFence;
-use crate::fdb::{ReadOutcome, Tx, TxBudget, run_at};
+use crate::fdb::{Tx, TxBudget};
 use crate::layout::{Layout, Meta, decode_i64};
 use crate::metrics::TxOp;
 
@@ -31,41 +31,44 @@ pub(crate) struct Mvcc {
     fence: Arc<LeaderFence>,
     cluster: ClusterDb,
     config: MvccConfig,
-    commit_status: Arc<CommitStatus>,
+    commit_tracker: Arc<CommitTracker>,
     compact_rev: AtomicI64,
     page_counts: Mutex<PageCountCache>,
 }
 
 impl Mvcc {
     pub(crate) async fn read_head(cluster: &ClusterDb) -> Result<(i64, i64), Error> {
-        let mut reader = cluster.db.read_tx(TxOp::WatchHead, TxBudget::SinglePoint)?;
-        loop {
-            let res = run_at(reader.deadline(), async {
-                let tx = reader.tx();
-                futures::try_join!(
-                    async { tx.get_read_version().await.map_err(Error::from) },
-                    read_meta(tx, &cluster.layout, Meta::CompactRevision, true),
-                )
-            })
-            .await;
-            if let ReadOutcome::Done((rv, compact)) = reader.step(res).await? {
-                return Ok((cluster.codec.max_revision(rv), compact));
-            }
-        }
+        let (rv, compact) = cluster
+            .db
+            .read(
+                TxOp::WatchHead,
+                TxBudget::SinglePoint,
+                &cluster.layout,
+                |tx, layout| {
+                    Box::pin(async move {
+                        futures::try_join!(
+                            async { tx.get_read_version().await.map_err(Error::from) },
+                            read_meta(tx, layout, Meta::CompactRevision, true),
+                        )
+                    })
+                },
+            )
+            .await?;
+        Ok((cluster.codec.max_revision(rv), compact))
     }
 
     pub(crate) fn open_leader(
         cluster: ClusterDb,
         fence: Arc<LeaderFence>,
         config: MvccConfig,
-        commit_status: Arc<CommitStatus>,
+        commit_tracker: Arc<CommitTracker>,
         compact: i64,
     ) -> Self {
         Self {
             fence,
             cluster,
             config,
-            commit_status,
+            commit_tracker,
             compact_rev: AtomicI64::new(compact),
             page_counts: Mutex::new(PageCountCache::new()),
         }
@@ -96,8 +99,8 @@ impl Mvcc {
 
 #[cfg(all(test, feature = "fdb-tests"))]
 impl Mvcc {
-    pub(crate) fn commit_status(&self) -> &Arc<CommitStatus> {
-        &self.commit_status
+    pub(crate) fn commit_tracker(&self) -> &Arc<CommitTracker> {
+        &self.commit_tracker
     }
 }
 

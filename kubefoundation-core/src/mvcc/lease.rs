@@ -5,8 +5,7 @@ use super::write::MvccTxn;
 use crate::Error;
 use crate::command::REVOKE_EVENT_OVERHEAD_BYTES;
 use crate::fdb::{
-    MutationType, RangeOption, ReadOutcome, StepOutcome, StreamingMode, TxBudget, WritePolicy,
-    WriteStep, run_at,
+    MutationType, NoopHook, RangeOption, StampedResult, StreamingMode, TxBudget, WriteStep,
 };
 use crate::layout::{LEASE_REVOKING_EXPIRY_MS, LatestRecord, LeaseRecord};
 use crate::metrics::{TxOp, record_revision_current};
@@ -35,57 +34,51 @@ impl Mvcc {
         if expire_at_ms <= LEASE_REVOKING_EXPIRY_MS {
             return Err(Error::Invalid("lease expiry must be positive"));
         }
-        let mut writer = self
+        let mut hook = NoopHook;
+        let res = self
             .cluster
             .db
-            .write_tx(TxOp::LeaseGrant, TxBudget::SinglePoint)?;
-        loop {
-            let res = run_at(writer.deadline(), async {
-                let tx = writer.tx();
-                futures::try_join!(
-                    async { tx.get_read_version().await.map_err(Error::from) },
-                    self.fence_leader(tx),
-                )?;
-                let record = LeaseRecord {
-                    ttl_secs,
-                    expire_at_ms,
-                    revoking: false,
-                };
-                tx.atomic_op(
-                    &self.cluster.layout.pack_lease_record_versionstamped_key(),
-                    &record.encode(),
-                    MutationType::SetVersionstampedKey,
-                );
-                tx.atomic_op(
-                    &self
-                        .cluster
-                        .layout
-                        .pack_lease_expiry_versionstamped_key(expire_at_ms),
-                    &[],
-                    MutationType::SetVersionstampedKey,
-                );
-                Ok(WriteStep::Commit(()))
-            })
-            .await;
-            match writer
-                .step(WritePolicy::AtMostOnce, true, res, |_| {})
-                .await?
-            {
-                StepOutcome::Retry => {}
-                StepOutcome::Done(()) => unreachable!("lease grant always commits"),
-                StepOutcome::CommitUnknown => {
-                    writer.timeout();
-                    return Err(Error::Timeout);
-                }
-                StepOutcome::Committed { evidence, .. } => {
-                    let commit = evidence
-                        .stamp()
-                        .expect("at-most-once lease grant requires versionstamp");
-                    let rev = self.cluster.codec.to_revision(commit);
-                    self.commit_status.observe_committed(rev);
-                    record_revision_current(rev);
-                    return Ok(rev);
-                }
+            .write_stamped(
+                TxOp::LeaseGrant,
+                TxBudget::SinglePoint,
+                &(self, ttl_secs, expire_at_ms),
+                &mut hook,
+                |tx, &(mvcc, ttl_secs, expire_at_ms)| {
+                    Box::pin(async move {
+                        futures::try_join!(
+                            async { tx.get_read_version().await.map_err(Error::from) },
+                            mvcc.fence_leader(tx),
+                        )?;
+                        let record = LeaseRecord {
+                            ttl_secs,
+                            expire_at_ms,
+                            revoking: false,
+                        };
+                        tx.atomic_op(
+                            &mvcc.cluster.layout.pack_lease_record_versionstamped_key(),
+                            &record.encode(),
+                            MutationType::SetVersionstampedKey,
+                        );
+                        tx.atomic_op(
+                            &mvcc
+                                .cluster
+                                .layout
+                                .pack_lease_expiry_versionstamped_key(expire_at_ms),
+                            &[],
+                            MutationType::SetVersionstampedKey,
+                        );
+                        Ok(WriteStep::Commit(()))
+                    })
+                },
+            )
+            .await?;
+        match res {
+            StampedResult::Done(()) => unreachable!("lease grant always commits"),
+            StampedResult::Committed { commit, .. } => {
+                let rev = self.cluster.codec.to_revision(commit);
+                self.commit_tracker.observe_committed(rev);
+                record_revision_current(rev);
+                Ok(rev)
             }
         }
     }
@@ -97,61 +90,65 @@ impl Mvcc {
     ) -> Result<ExpiredLeases, Error> {
         let (expired_begin, expired_end) = self.cluster.layout.lease_expired_range(now_ms);
         let (unexpired_begin, unexpired_end) = self.cluster.layout.lease_unexpired_range(now_ms);
-        let mut reader = self
-            .cluster
+        self.cluster
             .db
-            .read_tx(TxOp::LeaseFindExpired, TxBudget::SinglePoint)?;
-        loop {
-            let res = run_at(reader.deadline(), async {
-                let tx = reader.tx();
-                let rows = tx
-                    .get_range(
-                        &RangeOption {
-                            limit: Some(limit),
-                            mode: StreamingMode::WantAll,
-                            ..RangeOption::from((expired_begin.as_slice(), expired_end.as_slice()))
-                        },
-                        1,
-                        true,
-                    )
-                    .await?;
-                if !rows.is_empty() {
-                    let mut expired = Vec::with_capacity(rows.len());
-                    for row in rows.iter() {
-                        let (expiry_ms, commit) =
-                            self.cluster.layout.unpack_lease_expiry_key(row.key())?;
-                        let id = self.cluster.codec.to_revision(commit);
-                        expired.push(ExpiredLease { id, expiry_ms });
-                    }
-                    return Ok(ExpiredLeases::Expired(expired));
-                }
-                let next_rows = tx
-                    .get_range(
-                        &RangeOption {
-                            limit: Some(1),
-                            mode: StreamingMode::Exact,
-                            ..RangeOption::from((
-                                unexpired_begin.as_slice(),
-                                unexpired_end.as_slice(),
-                            ))
-                        },
-                        1,
-                        true,
-                    )
-                    .await?;
-                let next_expiry_ms = if let Some(row) = next_rows.iter().next() {
-                    let (expiry_ms, _) = self.cluster.layout.unpack_lease_expiry_key(row.key())?;
-                    Some(expiry_ms)
-                } else {
-                    None
-                };
-                Ok(ExpiredLeases::NextExpiry(next_expiry_ms))
-            })
-            .await;
-            if let ReadOutcome::Done(result) = reader.step(res).await? {
-                return Ok(result);
-            }
-        }
+            .read(
+                TxOp::LeaseFindExpired,
+                TxBudget::SinglePoint,
+                &(
+                    self,
+                    expired_begin.as_slice(),
+                    expired_end.as_slice(),
+                    unexpired_begin.as_slice(),
+                    unexpired_end.as_slice(),
+                    limit,
+                ),
+                |tx, &(mvcc, expired_begin, expired_end, unexpired_begin, unexpired_end, limit)| {
+                    Box::pin(async move {
+                        let rows = tx
+                            .get_range(
+                                &RangeOption {
+                                    limit: Some(limit),
+                                    mode: StreamingMode::WantAll,
+                                    ..RangeOption::from((expired_begin, expired_end))
+                                },
+                                1,
+                                true,
+                            )
+                            .await?;
+                        if !rows.is_empty() {
+                            let mut expired = Vec::with_capacity(rows.len());
+                            for row in rows.iter() {
+                                let (expiry_ms, commit) =
+                                    mvcc.cluster.layout.unpack_lease_expiry_key(row.key())?;
+                                let id = mvcc.cluster.codec.to_revision(commit);
+                                expired.push(ExpiredLease { id, expiry_ms });
+                            }
+                            return Ok(ExpiredLeases::Expired(expired));
+                        }
+                        let next_rows = tx
+                            .get_range(
+                                &RangeOption {
+                                    limit: Some(1),
+                                    mode: StreamingMode::Exact,
+                                    ..RangeOption::from((unexpired_begin, unexpired_end))
+                                },
+                                1,
+                                true,
+                            )
+                            .await?;
+                        let next_expiry_ms = if let Some(row) = next_rows.iter().next() {
+                            let (expiry_ms, _) =
+                                mvcc.cluster.layout.unpack_lease_expiry_key(row.key())?;
+                            Some(expiry_ms)
+                        } else {
+                            None
+                        };
+                        Ok(ExpiredLeases::NextExpiry(next_expiry_ms))
+                    })
+                },
+            )
+            .await
     }
 
     pub(crate) async fn revoke_lease_step(
@@ -165,8 +162,7 @@ impl Mvcc {
         let committed = self
             .write_events(
                 TxOp::LeaseRevoke,
-                WritePolicy::ReplaySafe,
-                TxBudget::Unbounded,
+                TxBudget::batch_op(),
                 &(id, commit, expiry_ms, batch, page_bytes),
                 |mvcc, &(id, commit, expiry_ms, batch, page_bytes), txn| {
                     Box::pin(

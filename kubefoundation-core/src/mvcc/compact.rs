@@ -5,10 +5,7 @@ use futures::{StreamExt, TryStreamExt, stream};
 
 use super::Mvcc;
 use crate::Error;
-use crate::fdb::{
-    RangeOption, ReadOutcome, StepOutcome, StreamingMode, Tx, TxBudget, WritePolicy, WriteStep,
-    run_at,
-};
+use crate::fdb::{RangeOption, StreamingMode, Tx, TxBudget, WritePolicy, WriteStep};
 use crate::layout::{CHANGE_BUCKETS, ChangeRecord, LatestRecord, Meta, OP_DELETE, encode_i64};
 use crate::metrics::{ReclaimOutcome, TxOp, record_compactor_batch};
 use crate::rev::CommitVersion;
@@ -24,50 +21,34 @@ impl Mvcc {
         if revision <= 0 {
             return Err(Error::Invalid("revision must be positive"));
         }
-        let mut writer = self
+        let res = self
             .cluster
             .db
-            .write_tx(TxOp::Compact, TxBudget::SinglePoint)?;
-        let current = loop {
-            let res = run_at(
-                writer.deadline(),
-                self.prepare_compact(writer.tx(), revision),
+            .write(
+                TxOp::Compact,
+                WritePolicy::AtMostOnce,
+                TxBudget::SinglePoint,
+                &(self, revision),
+                |tx, &(mvcc, revision)| {
+                    Box::pin(async move {
+                        mvcc.prepare_compact(tx, revision)
+                            .await
+                            .map(WriteStep::Commit)
+                    })
+                },
             )
-            .await
-            .map(WriteStep::Commit);
-            match writer
-                .step(WritePolicy::AtMostOnce, false, res, |_| {})
-                .await?
-            {
-                StepOutcome::Retry => {}
-                StepOutcome::Done(current) | StepOutcome::Committed { value: current, .. } => {
-                    break current;
-                }
-                StepOutcome::CommitUnknown => {
-                    writer.timeout();
-                    return Err(Error::Timeout);
-                }
-            }
-        };
+            .await?;
         self.advance_compact_revision(revision);
-        Ok(current)
+        Ok(res.value)
     }
 
     pub(crate) async fn compact_revision(&self) -> Result<i64, Error> {
-        let mut reader = self
-            .cluster
+        self.cluster
             .db
-            .read_tx(TxOp::Compact, TxBudget::SinglePoint)?;
-        loop {
-            let res = run_at(
-                reader.deadline(),
-                self.refresh_compact_revision(reader.tx(), true),
-            )
-            .await;
-            if let ReadOutcome::Done(compact) = reader.step(res).await? {
-                return Ok(compact);
-            }
-        }
+            .read(TxOp::Compact, TxBudget::SinglePoint, self, |tx, mvcc| {
+                Box::pin(mvcc.refresh_compact_revision(tx, true))
+            })
+            .await
     }
 
     pub(crate) fn change_buckets(&self) -> usize {
@@ -89,41 +70,32 @@ impl Mvcc {
             .layout
             .change_bucket_compact_range(bucket, end_commit);
         let start = cursor.unwrap_or(&begin);
-        let mut writer = self
+        let res = self
             .cluster
             .db
-            .write_tx(TxOp::CompactReclaim, TxBudget::Unbounded)?;
-        let res = loop {
-            let res = run_at(
-                writer.deadline(),
-                self.prepare_reclaim_bucket(writer.tx(), start, &end),
+            .write(
+                TxOp::CompactReclaim,
+                WritePolicy::ReplaySafe,
+                TxBudget::batch_op(),
+                &(self, start, end.as_slice()),
+                |tx, &(mvcc, start, end)| {
+                    Box::pin(async move {
+                        match mvcc.prepare_reclaim_bucket(tx, start, end).await? {
+                            BucketStep::Done => Ok(WriteStep::Done(None)),
+                            BucketStep::Cleared(next) => Ok(WriteStep::Commit(Some(next))),
+                        }
+                    })
+                },
             )
-            .await
-            .map(|step| match step {
-                BucketStep::Done => WriteStep::Done(None),
-                BucketStep::Cleared(next) => WriteStep::Commit(Some(next)),
-            });
-            match writer
-                .step(WritePolicy::ReplaySafe, false, res, |_| {})
-                .await
-            {
-                Ok(StepOutcome::Retry) => {}
-                Ok(StepOutcome::Done(val)) | Ok(StepOutcome::Committed { value: val, .. }) => {
-                    break Ok(val);
-                }
-                Ok(StepOutcome::CommitUnknown) => {
-                    writer.timeout();
-                    break Err(Error::Timeout);
-                }
-                Err(err) => break Err(err),
-            }
-        };
+            .await;
         match res {
-            Ok(None) => Ok(None),
-            Ok(Some(next)) => {
-                record_compactor_batch(ReclaimOutcome::Ok);
-                Ok(next)
-            }
+            Ok(written) => match written.value {
+                None => Ok(None),
+                Some(next) => {
+                    record_compactor_batch(ReclaimOutcome::Ok);
+                    Ok(next)
+                }
+            },
             Err(err) => {
                 record_compactor_batch(ReclaimOutcome::Error);
                 Err(err)

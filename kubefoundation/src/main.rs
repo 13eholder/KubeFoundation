@@ -98,7 +98,7 @@ async fn serve(config: Config, metrics_handle: PrometheusHandle) -> Result<(), S
         let mut stop_open = shutdown_rx.clone();
         tokio::select! {
             biased;
-            _ = wait_shutdown(&mut stop_open) => {
+            _ = admin::wait_stop(&mut stop_open) => {
                 tracing::info!(cluster_id, "kubefoundation stopped during bootstrap");
                 return Ok(());
             }
@@ -163,7 +163,7 @@ async fn serve(config: Config, metrics_handle: PrometheusHandle) -> Result<(), S
             ready.store(true, Ordering::Release);
             tracing::info!(cluster_id, listen = %listen, "kubefoundation started as leader");
 
-            let shutdown = wait_shutdown(&mut shutdown_rx);
+            let shutdown = admin::wait_stop(&mut shutdown_rx);
 
             let (stop, stopped) = tokio::sync::oneshot::channel();
             let server = tonic::transport::Server::builder()
@@ -222,15 +222,4 @@ async fn serve(config: Config, metrics_handle: PrometheusHandle) -> Result<(), S
     }
     tracing::info!("kubefoundation stopped");
     result.and(stopped)
-}
-
-async fn wait_shutdown(shutdown_rx: &mut tokio::sync::watch::Receiver<bool>) {
-    if *shutdown_rx.borrow() {
-        return;
-    }
-    while shutdown_rx.changed().await.is_ok() {
-        if *shutdown_rx.borrow() {
-            return;
-        }
-    }
 }

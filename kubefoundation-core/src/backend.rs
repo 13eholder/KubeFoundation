@@ -7,7 +7,7 @@ use tokio::task::{JoinError, JoinSet};
 
 use crate::apply::Applier;
 use crate::cluster_meta::ClusterDb;
-use crate::commit::CommitStatus;
+use crate::commit::CommitTracker;
 use crate::config::{CompactorConfig, ElectionConfig, LeaseConfig, MvccConfig, WatchConfig};
 use crate::election::{self, LeaderFence, Leadership};
 use crate::fdb::{self, Fdb};
@@ -213,19 +213,19 @@ impl Backend {
         let (stop, receiver) = watch::channel(false);
         let (mvcc, lessor, watcher) = match tokio::time::timeout(remaining, async {
             let (head, compact) = Mvcc::read_head(&cluster).await?;
-            let commit_status =
-                Arc::new(CommitStatus::new(head, config.watch.publish_buffer_bytes));
+            let commit_tracker =
+                Arc::new(CommitTracker::new(head, config.watch.publish_buffer_bytes));
             let mvcc = Arc::new(Mvcc::open_leader(
                 cluster.clone(),
                 Arc::clone(&leadership.fence),
                 config.mvcc,
-                Arc::clone(&commit_status),
+                Arc::clone(&commit_tracker),
                 compact,
             ));
             let lessor = Lessor::new(Arc::clone(&mvcc), config.lease);
             let watcher = Arc::new(Watcher::new(
                 Arc::clone(&mvcc),
-                commit_status,
+                commit_tracker,
                 head,
                 receiver.clone(),
                 config.watch,

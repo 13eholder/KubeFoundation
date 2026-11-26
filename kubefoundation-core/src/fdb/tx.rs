@@ -72,61 +72,48 @@ impl Drop for TxState {
     }
 }
 
-pub(crate) struct TxGuard(TxState);
+pub(super) struct TxGuard(TxState);
 
 impl TxGuard {
-    pub(crate) fn new(op: TxOp) -> Self {
+    pub(super) fn new(op: TxOp) -> Self {
         Self(TxState::new(op))
     }
 
-    pub(crate) fn op(&self) -> TxOp {
+    pub(super) fn op(&self) -> TxOp {
         self.0.op
     }
 
-    pub(crate) fn metrics(&self) -> TransactionMetrics {
+    pub(super) fn metrics(&self) -> TransactionMetrics {
         self.0.metrics.clone()
     }
 
-    pub(crate) fn inc_attempt(&mut self) {
+    pub(super) fn inc_attempt(&mut self) {
         self.0.attempts += 1;
     }
 
-    pub(crate) fn tracks_approx_size(&self) -> bool {
+    pub(super) fn tracks_approx_size(&self) -> bool {
         self.0.op.tracks_approx_size()
     }
 
-    pub(crate) fn record_approx_size(&mut self, size: i64) {
+    pub(super) fn record_approx_size(&mut self, size: i64) {
         self.0.approx_size_bytes =
             Some(self.0.approx_size_bytes.map_or(size, |prev| prev.max(size)));
     }
 
-    pub(crate) fn ok(&mut self) {
+    pub(super) fn ok(&mut self) {
         self.0.outcome = Some(TxOutcome::Ok);
     }
 
-    pub(crate) fn fail(&mut self, error: &Error) {
+    pub(super) fn fail(&mut self, error: &Error) {
         self.0.outcome = Some(outcome_from_error(error));
     }
 
-    pub(crate) fn timeout(&mut self) {
+    pub(super) fn timeout(&mut self) {
         self.0.outcome = Some(TxOutcome::Timeout);
     }
 }
 
-#[cfg(all(test, feature = "fdb-tests"))]
-impl TxGuard {
-    pub(crate) fn outcome(&self) -> Option<TxOutcome> {
-        self.0.outcome
-    }
-}
-
-pub(super) fn apply_tx_timeout(
-    tx: &Transaction,
-    deadline: Option<TokioInstant>,
-) -> Result<(), Error> {
-    let Some(deadline) = deadline else {
-        return Ok(());
-    };
+pub(super) fn apply_tx_timeout(tx: &Transaction, deadline: TokioInstant) -> Result<(), Error> {
     let remaining = deadline.saturating_duration_since(TokioInstant::now());
     if remaining.is_zero() {
         return Err(Error::Timeout);

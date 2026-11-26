@@ -1,5 +1,5 @@
 use crate::Error;
-use crate::fdb::{Fdb, StepOutcome, TxBudget, WritePolicy, WriteStep, run_at};
+use crate::fdb::{Fdb, TxBudget, WritePolicy, WriteStep};
 use crate::layout::{Layout, Meta, SCHEMA_VERSION, decode_i64, decode_u64, encode_i64, encode_u64};
 use crate::metrics::TxOp;
 use crate::rev::RevisionCodec;
@@ -35,62 +35,61 @@ impl ClusterDb {
 }
 
 pub(crate) async fn ensure_cluster_meta(db: &Fdb, layout: &Layout) -> Result<i64, Error> {
-    let mut writer = db.write_tx(TxOp::ClusterMeta, TxBudget::SinglePoint)?;
-    loop {
-        let res = run_at(writer.deadline(), async {
-            let tx = writer.tx();
-            match tx.get(&layout.pack_meta_key(Meta::Base), false).await {
-                Ok(None) => match tx.get_read_version().await {
-                    Ok(base) => {
-                        tx.set(&layout.pack_meta_key(Meta::Base), &encode_i64(base));
-                        tx.set(
-                            &layout.pack_meta_key(Meta::Schema),
-                            &encode_u64(SCHEMA_VERSION),
-                        );
-                        tx.set(&layout.pack_meta_key(Meta::CompactRevision), &encode_i64(0));
-                        Ok(WriteStep::Commit(base))
-                    }
-                    Err(err) => Err(Error::from(err)),
-                },
-                Ok(Some(base)) => match tx.get(&layout.pack_meta_key(Meta::Schema), false).await {
-                    Ok(Some(schema_raw)) => {
-                        match decode_u64(&schema_raw, Meta::Schema.name().as_bytes()) {
-                            Ok(schema) if schema == SCHEMA_VERSION => {
-                                decode_i64(&base, Meta::Base.name().as_bytes()).map(WriteStep::Done)
-                            }
-                            Ok(schema) => {
-                                tracing::error!(
-                                    "schema mismatch, expect {}, actual {}",
-                                    SCHEMA_VERSION,
-                                    schema
+    let res = db
+        .write(
+            TxOp::ClusterMeta,
+            WritePolicy::ReplaySafe,
+            TxBudget::SinglePoint,
+            layout,
+            |tx, layout| {
+                Box::pin(async move {
+                    match tx.get(&layout.pack_meta_key(Meta::Base), false).await {
+                        Ok(None) => match tx.get_read_version().await {
+                            Ok(base) => {
+                                tx.set(&layout.pack_meta_key(Meta::Base), &encode_i64(base));
+                                tx.set(
+                                    &layout.pack_meta_key(Meta::Schema),
+                                    &encode_u64(SCHEMA_VERSION),
                                 );
-                                Err(Error::Internal("schema mismatch".into()))
+                                tx.set(
+                                    &layout.pack_meta_key(Meta::CompactRevision),
+                                    &encode_i64(0),
+                                );
+                                Ok(WriteStep::Commit(base))
                             }
-                            Err(err) => Err(err),
+                            Err(err) => Err(Error::from(err)),
+                        },
+                        Ok(Some(base)) => {
+                            match tx.get(&layout.pack_meta_key(Meta::Schema), false).await {
+                                Ok(Some(schema_raw)) => {
+                                    match decode_u64(&schema_raw, Meta::Schema.name().as_bytes()) {
+                                        Ok(schema) if schema == SCHEMA_VERSION => {
+                                            decode_i64(&base, Meta::Base.name().as_bytes())
+                                                .map(WriteStep::Done)
+                                        }
+                                        Ok(schema) => {
+                                            tracing::error!(
+                                                "schema mismatch, expect {}, actual {}",
+                                                SCHEMA_VERSION,
+                                                schema
+                                            );
+                                            Err(Error::Internal("schema mismatch".into()))
+                                        }
+                                        Err(err) => Err(err),
+                                    }
+                                }
+                                Ok(None) => Err(Error::data_loss(
+                                    "missing schema",
+                                    Meta::Schema.name().as_bytes(),
+                                )),
+                                Err(err) => Err(Error::from(err)),
+                            }
                         }
+                        Err(err) => Err(Error::from(err)),
                     }
-                    Ok(None) => Err(Error::data_loss(
-                        "missing schema",
-                        Meta::Schema.name().as_bytes(),
-                    )),
-                    Err(err) => Err(Error::from(err)),
-                },
-                Err(err) => Err(Error::from(err)),
-            }
-        })
-        .await;
-        match writer
-            .step(WritePolicy::ReplaySafe, false, res, |_| {})
-            .await?
-        {
-            StepOutcome::Retry => {}
-            StepOutcome::Done(base) | StepOutcome::Committed { value: base, .. } => {
-                return Ok(base);
-            }
-            StepOutcome::CommitUnknown => {
-                writer.timeout();
-                return Err(Error::Timeout);
-            }
-        }
-    }
+                })
+            },
+        )
+        .await?;
+    Ok(res.value)
 }

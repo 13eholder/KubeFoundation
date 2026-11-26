@@ -26,16 +26,14 @@ use crate::config::{
     CompactorConfig, ElectionConfig, FdbConfig, LeaseConfig, MvccConfig, WatchConfig,
 };
 use crate::error::NOT_COMMITTED;
-use crate::fdb::{
-    Fdb, RangeOption, ReadOutcome, StreamingMode, TxBudget, WritePolicy, WriteStep, run_at,
-};
+use crate::fdb::{Fdb, NoopHook, RangeOption, StreamingMode, TxBudget, WritePolicy, WriteStep};
 use crate::layout::{
     CHUNK_SIZE, ChangeRecord, LEADER_STATE_ACTIVE, Layout, LeaderEpochRecord,
     LeaderHeartbeatRecord, LeaseRecord, Meta, OP_DELETE, OP_PUT, VALUE_HEADER_LEN, decode_i64,
     encode_i64, encode_u64,
 };
 use crate::lessor::{Lessor, run_reaper};
-use crate::metrics::{TxOp, TxOutcome};
+use crate::metrics::TxOp;
 use crate::mvcc::{Mvcc, RevokeStep};
 use crate::rev::CommitVersion;
 use crate::service::HeaderCtx;
@@ -70,11 +68,11 @@ async fn open_mvcc_leader(
     mvcc: MvccConfig,
 ) -> Result<Mvcc, Error> {
     let (head, compact) = Mvcc::read_head(&cluster).await?;
-    let status = Arc::new(crate::commit::CommitStatus::new(
+    let tracker = Arc::new(crate::commit::CommitTracker::new(
         head,
         WatchConfig::default().publish_buffer_bytes,
     ));
-    Ok(Mvcc::open_leader(cluster, fence, mvcc, status, compact))
+    Ok(Mvcc::open_leader(cluster, fence, mvcc, tracker, compact))
 }
 
 async fn bootstrap_store_with_mvcc(
@@ -1161,26 +1159,15 @@ async fn test_two_instances() {
 #[tokio::test]
 async fn test_fdb_read_error() {
     let store = new_store().await;
-    let mut reader = store
+    let error = store
         .cluster
         .db
-        .read_tx(TxOp::Range, TxBudget::SinglePoint)
-        .unwrap();
-    let error = loop {
-        let res = run_at(reader.deadline(), async {
-            reader
-                .tx()
-                .get(b"\xff\x01invalid", false)
-                .await
-                .map_err(Error::from)
+        .read(TxOp::Range, TxBudget::SinglePoint, &(), |tx, ()| {
+            Box::pin(async move { tx.get(b"\xff\x01invalid", false).await.map_err(Error::from) })
         })
-        .await;
-        match reader.step(res).await {
-            Ok(ReadOutcome::Retry) => {}
-            Ok(ReadOutcome::Done(_)) => panic!("invalid FDB key must fail"),
-            Err(err) => break err,
-        }
-    };
+        .await
+        .err()
+        .expect("invalid FDB key must fail");
     assert!(matches!(error, Error::Fdb(e) if e.code() == 2004));
 }
 
@@ -1272,15 +1259,14 @@ impl metrics::Recorder for TxOutcomeRecorder {
 async fn test_at_most_once_retry_and_timeout() {
     let store = new_store().await;
     let key = b"/registry/pods/at-most-once";
-    let base_head = store.commit_status().latest_buffered_rev().unwrap_or(0);
+    let base_head = store.commit_tracker().latest_buffered_rev().unwrap_or(0);
 
     let attempt = std::sync::atomic::AtomicUsize::new(0);
-    let retry_deadline = tokio::time::Instant::now() + Duration::from_millis(500);
+    let retry_deadline = tokio::time::Instant::now() + Duration::from_millis(800);
     let ctx = (key.as_slice(), &attempt);
     let committed = store
         .write_events(
             TxOp::TxnCas,
-            WritePolicy::AtMostOnce,
             TxBudget::Deadline(retry_deadline),
             &ctx,
             |mvcc, &(key_ref, attempt), txn| {
@@ -1292,10 +1278,12 @@ async fn test_at_most_once_retry_and_timeout() {
                         async { txn.tx().get(&latest_key, false).await.map_err(Error::from) },
                     )?;
                     if cur == 1 {
-                        tokio::time::sleep(Duration::from_millis(300)).await;
+                        tokio::time::sleep(Duration::from_millis(500)).await;
                         let blocker = mvcc.cluster.db.tx(TxOp::TxnCas).unwrap();
                         blocker.add_write_conflict(&latest_key).unwrap();
                         blocker.commit().await.unwrap();
+                    } else {
+                        tokio::time::sleep(Duration::from_millis(150)).await;
                     }
                     txn.set_read_version(rv);
                     txn.put(
@@ -1314,7 +1302,7 @@ async fn test_at_most_once_retry_and_timeout() {
     let head_after_commit = committed.revision.unwrap();
     assert!(head_after_commit > base_head);
     assert_eq!(
-        store.commit_status().latest_buffered_rev(),
+        store.commit_tracker().latest_buffered_rev(),
         Some(head_after_commit)
     );
 
@@ -1322,7 +1310,14 @@ async fn test_at_most_once_retry_and_timeout() {
     let err = store
         .cluster
         .db
-        .write_tx(TxOp::TxnCas, TxBudget::Deadline(past))
+        .write(
+            TxOp::TxnCas,
+            WritePolicy::AtMostOnce,
+            TxBudget::Deadline(past),
+            &(),
+            |_, ()| Box::pin(async { Ok(WriteStep::Done(())) }),
+        )
+        .await
         .err()
         .expect("expired deadline must fail");
     assert!(matches!(err, Error::Timeout));
@@ -1332,7 +1327,6 @@ async fn test_at_most_once_retry_and_timeout() {
     let err = store
         .write_events(
             TxOp::TxnCas,
-            WritePolicy::AtMostOnce,
             TxBudget::Deadline(near),
             expired_key.as_slice(),
             |_, key_ref, txn| {
@@ -1359,14 +1353,13 @@ async fn test_at_most_once_retry_and_timeout() {
         0
     );
     assert_eq!(
-        store.commit_status().latest_buffered_rev(),
+        store.commit_tracker().latest_buffered_rev(),
         Some(head_after_commit)
     );
 
     let done_expired = store
         .write_events(
             TxOp::TxnCas,
-            WritePolicy::AtMostOnce,
             TxBudget::Deadline(tokio::time::Instant::now() + Duration::from_millis(40)),
             &(),
             |_, (), _| {
@@ -1383,49 +1376,54 @@ async fn test_at_most_once_retry_and_timeout() {
 
     let events = Arc::new(Mutex::new(Vec::new()));
     let recorder = TxOutcomeRecorder(Arc::clone(&events));
+    let _guard = metrics::set_default_local_recorder(&recorder);
 
     let near = tokio::time::Instant::now() + Duration::from_millis(40);
-    let mut expired_writer = store
+    let mut noop = NoopHook;
+    let err = store
         .cluster
         .db
-        .write_tx(TxOp::TxnCas, TxBudget::Deadline(near))
-        .unwrap();
-    let mut mtxn = store.new_txn(expired_writer.tx());
-    mtxn.put(
-        &Bytes::from_static(expired_key),
-        &Bytes::from_static(b"never"),
-        0,
-        None,
-    )
-    .unwrap();
-    tokio::time::sleep(Duration::from_millis(60)).await;
-    let err = expired_writer
-        .step(
-            WritePolicy::AtMostOnce,
-            true,
-            Ok(WriteStep::Commit(())),
-            |_| {},
+        .write_stamped(
+            TxOp::TxnCas,
+            TxBudget::Deadline(near),
+            &(&store, expired_key.as_slice()),
+            &mut noop,
+            |tx, &(mvcc, key_ref)| {
+                Box::pin(async move {
+                    let mut mtxn = mvcc.new_txn(tx);
+                    mtxn.put(
+                        &Bytes::copy_from_slice(key_ref),
+                        &Bytes::from_static(b"never"),
+                        0,
+                        None,
+                    )?;
+                    tokio::time::sleep(Duration::from_millis(60)).await;
+                    Ok(WriteStep::Commit(()))
+                })
+            },
         )
         .await
-        .unwrap_err();
+        .err()
+        .expect("expired write_stamped must timeout");
     assert!(matches!(err, Error::Timeout));
-    assert_eq!(expired_writer.guard().outcome(), Some(TxOutcome::Timeout));
-    metrics::with_local_recorder(&recorder, || drop(expired_writer));
     assert_eq!(
         store.range(point_query(expired_key)).await.unwrap().count,
         0
     );
 
-    let cancelled_writer = store
-        .cluster
-        .db
-        .write_tx(
-            TxOp::ElectionStepDown,
-            TxBudget::Deadline(tokio::time::Instant::now() + Duration::from_secs(1)),
-        )
-        .unwrap();
-    assert_eq!(cancelled_writer.guard().outcome(), None);
-    metrics::with_local_recorder(&recorder, || drop(cancelled_writer));
+    let cancel_fut = store.cluster.db.write(
+        TxOp::ElectionStepDown,
+        WritePolicy::ReplaySafe,
+        TxBudget::Deadline(tokio::time::Instant::now() + Duration::from_secs(1)),
+        &(),
+        |_, ()| {
+            Box::pin(async move {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                Ok(WriteStep::Done(()))
+            })
+        },
+    );
+    let _ = tokio::time::timeout(Duration::from_millis(20), cancel_fut).await;
 
     let emitted = events.lock().unwrap().clone();
     assert!(emitted.contains(&("txn_cas".to_string(), "timeout".to_string())));
@@ -1434,13 +1432,13 @@ async fn test_at_most_once_retry_and_timeout() {
     let miss_out = store.cas_txn(put_txn(key, b"v2", 999_999)).await.unwrap();
     assert!(!miss_out.succeeded);
     assert_eq!(
-        store.commit_status().latest_buffered_rev(),
+        store.commit_tracker().latest_buffered_rev(),
         Some(head_after_commit)
     );
 }
 
 #[tokio::test]
-async fn test_resolve_campaign_boundaries() {
+async fn test_idempotent_campaign_and_orphan_reclaim() {
     let cluster_id = random_cluster();
     let db = fdb();
     let layout = Layout::new(cluster_id);
@@ -1448,36 +1446,351 @@ async fn test_resolve_campaign_boundaries() {
         .await
         .unwrap();
 
-    let past = tokio::time::Instant::now() - Duration::from_secs(1);
-    let err = election::resolve_campaign_for_test(&db, &layout, 1, [1; 16], past)
-        .await
-        .err()
-        .expect("expired resolve_campaign must timeout");
-    assert!(matches!(err, Error::Timeout));
-
-    let valid = tokio::time::Instant::now() + Duration::from_secs(5);
-    let aborted = election::resolve_campaign_for_test(&db, &layout, 1, [1; 16], valid)
-        .await
-        .unwrap();
-    assert!(aborted.is_none());
-
     let cfg = ElectionConfig::default();
-    let won = election::try_campaign(&db, &layout, cfg, [2; 16], 0, 0)
+    let owner_a = [2u8; 16];
+    let owner_b = [3u8; 16];
+
+    let won = election::try_campaign(&db, &layout, cfg, owner_a, 0, 0)
         .await
         .unwrap()
         .unwrap();
-    let recovered =
-        election::resolve_campaign_for_test(&db, &layout, won.fence.epoch(), [2; 16], valid)
-            .await
-            .unwrap()
-            .unwrap();
-    assert_eq!(recovered.fence.epoch(), 1);
-    assert_eq!(recovered.fence.owner(), [2; 16]);
+    assert_eq!(won.fence.epoch(), 1);
+    assert_eq!(won.fence.owner(), owner_a);
 
-    let preempted = election::resolve_campaign_for_test(&db, &layout, 1, [3; 16], valid)
+    let replayed = election::try_campaign(&db, &layout, cfg, owner_a, 0, 0)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(replayed.fence.epoch(), 1);
+    assert_eq!(replayed.fence.owner(), owner_a);
+
+    let preempted = election::try_campaign(&db, &layout, cfg, owner_b, 0, 0)
         .await
         .unwrap();
     assert!(preempted.is_none());
+
+    let mut observed = None;
+    let mut last_progress = tokio::time::Instant::now();
+    let outcome = election::observe_and_watch(
+        &db,
+        &layout,
+        cfg,
+        owner_a,
+        &mut observed,
+        &mut last_progress,
+    )
+    .await
+    .unwrap();
+    let (prev_epoch, prev_seq) = match outcome {
+        election::ObserveOutcome::Campaign {
+            prev_epoch,
+            prev_seq,
+        } => (prev_epoch, prev_seq),
+        election::ObserveOutcome::Wait { .. } => {
+            panic!("orphaned own active epoch must trigger immediate reclaim")
+        }
+    };
+    assert_eq!(prev_epoch, 1);
+    assert_eq!(prev_seq, 1);
+
+    let reclaimed = election::try_campaign(&db, &layout, cfg, owner_a, prev_epoch, prev_seq)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(reclaimed.fence.epoch(), 2);
+    assert_eq!(reclaimed.fence.owner(), owner_a);
+
+    let mut other_observed = None;
+    let mut other_progress = tokio::time::Instant::now();
+    let other_outcome = election::observe_and_watch(
+        &db,
+        &layout,
+        cfg,
+        owner_b,
+        &mut other_observed,
+        &mut other_progress,
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        other_outcome,
+        election::ObserveOutcome::Wait { .. }
+    ));
+    assert_eq!(other_observed, Some((2, 1)));
+}
+
+#[tokio::test]
+async fn test_cold_cache_delete_hydrate_budget() {
+    let store = new_store().await;
+    let payload = vec![b'p'; 4096];
+    let mut revs = Vec::new();
+    for i in 0..4usize {
+        let key = format!("/registry/pods/cold-del-{i}");
+        let rev = store
+            .cas_txn(put_txn(key.as_bytes(), &payload, 0))
+            .await
+            .unwrap()
+            .revision;
+        revs.push((key, rev));
+    }
+
+    let tracker = store.commit_tracker();
+    while let crate::commit::CommitAction::Publish { batches } =
+        tracker.poll_action(1024 * 1024, 0, Duration::ZERO, Duration::from_millis(50))
+    {
+        tracker.finish_drain(batches.last().unwrap().revision);
+    }
+
+    for (key, rev) in &revs {
+        store
+            .cas_txn(delete_txn(key.as_bytes(), *rev))
+            .await
+            .unwrap();
+    }
+
+    let mut drained_turns = 0usize;
+    while let crate::commit::CommitAction::Publish { batches } =
+        tracker.poll_action(6 * 1024, 0, Duration::ZERO, Duration::from_millis(50))
+    {
+        assert_eq!(batches.len(), 1);
+        assert!(batches[0].hydrate_bytes > batches[0].buf_bytes + 4096);
+        tracker.finish_drain(batches[0].revision);
+        drained_turns += 1;
+    }
+    assert_eq!(drained_turns, 4);
+}
+
+#[tokio::test]
+async fn test_recover_dirty_single_barrier_and_stop() {
+    let cluster_id = random_cluster();
+    let cluster = ClusterDb::open(fdb(), cluster_id).await.unwrap();
+    let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    let leadership = election::campaign_until_leader(
+        &cluster.db,
+        &cluster.layout,
+        ElectionConfig::default(),
+        stop_rx.clone(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let (initial_head, compact) = Mvcc::read_head(&cluster).await.unwrap();
+    let watch_cfg = WatchConfig {
+        page_bytes: 256,
+        bucket_page: 4,
+        publish_batch_ms: 0,
+        ..WatchConfig::default()
+    };
+    let tracker = Arc::new(crate::commit::CommitTracker::new(
+        initial_head,
+        watch_cfg.publish_buffer_bytes,
+    ));
+    let store = Arc::new(Mvcc::open_leader(
+        cluster,
+        Arc::clone(&leadership.fence),
+        MvccConfig::default(),
+        Arc::clone(&tracker),
+        compact,
+    ));
+    let watcher = Arc::new(crate::watcher::Watcher::new(
+        Arc::clone(&store),
+        Arc::clone(&tracker),
+        initial_head,
+        stop_rx,
+        watch_cfg,
+    ));
+
+    let (session, mut receiver) = watcher.session(64).split();
+    session
+        .create(crate::command::WatchCreate {
+            filter: crate::command::WatchFilter {
+                keys: KeySpan::From(Bytes::from_static(b"/registry/pods/recover-barrier-")),
+                prev_kv: false,
+            },
+            start_revision: initial_head + 1,
+            progress_notify: false,
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        receiver.recv().await.unwrap().unwrap(),
+        crate::watcher::StreamMsg::Created { .. }
+    ));
+
+    let payload = vec![b'v'; 300];
+    let mut expected_revs = Vec::new();
+    for i in 0..24usize {
+        let key = format!("/registry/pods/recover-barrier-{i:02}");
+        let rev = store
+            .cas_txn(put_txn(key.as_bytes(), &payload, 0))
+            .await
+            .unwrap()
+            .revision;
+        expected_revs.push(rev);
+    }
+
+    let g_unknown = tracker.register_inflight(initial_head + 1);
+    drop(g_unknown);
+    assert_eq!(
+        tracker.dirty_reason(),
+        Some(crate::commit::DirtyReason::UnknownCommit)
+    );
+
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let recorder = TxOutcomeRecorder(Arc::clone(&events));
+    let _rec_guard = metrics::set_default_local_recorder(&recorder);
+
+    let publisher = tokio::spawn(crate::watcher::run_publisher(Arc::clone(&watcher)));
+
+    let mut received_revs = Vec::new();
+    let crate::watcher::StreamMsg::Event {
+        events: first_events,
+        ..
+    } = tokio::time::timeout(Duration::from_secs(5), receiver.recv())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap()
+    else {
+        panic!("expected first recovered event page");
+    };
+    received_revs.extend(first_events.into_iter().map(|e| e.kv.mod_revision));
+    assert_eq!(
+        tracker.dirty_reason(),
+        Some(crate::commit::DirtyReason::UnknownCommit)
+    );
+    let g_mid = tracker.register_inflight(*expected_revs.last().unwrap() + 1);
+    drop(g_mid);
+
+    let mid_rev = store
+        .cas_txn(put_txn(b"/registry/pods/recover-barrier-mid", &payload, 0))
+        .await
+        .unwrap()
+        .revision;
+    expected_revs.push(mid_rev);
+
+    while received_revs.len() < expected_revs.len() {
+        if let crate::watcher::StreamMsg::Event {
+            events: page_events,
+            ..
+        } = tokio::time::timeout(Duration::from_secs(5), receiver.recv())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+        {
+            received_revs.extend(page_events.into_iter().map(|e| e.kv.mod_revision));
+        }
+    }
+    assert_eq!(received_revs, expected_revs);
+    while tracker.dirty_reason().is_some() {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    let (barrier_count, recover_count) = {
+        let emitted = events.lock().unwrap();
+        let barriers = emitted
+            .iter()
+            .filter(|(op, outcome)| op == "watch_barrier" && outcome == "ok")
+            .count();
+        let recovers = emitted
+            .iter()
+            .filter(|(op, outcome)| op == "watch_recover" && outcome == "ok")
+            .count();
+        (barriers, recovers)
+    };
+    assert_eq!(barrier_count, 2);
+    assert!(recover_count >= 10);
+
+    stop_tx.send_replace(true);
+    tokio::time::timeout(Duration::from_secs(2), publisher)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+
+    let stop_cluster_id = random_cluster();
+    let stop_cluster = ClusterDb::open(fdb(), stop_cluster_id).await.unwrap();
+    let (stop_tx2, stop_rx2) = tokio::sync::watch::channel(false);
+    let stop_leadership = election::campaign_until_leader(
+        &stop_cluster.db,
+        &stop_cluster.layout,
+        ElectionConfig::default(),
+        stop_rx2.clone(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let (stop_head, stop_compact) = Mvcc::read_head(&stop_cluster).await.unwrap();
+    let tracker2 = Arc::new(crate::commit::CommitTracker::new(
+        stop_head,
+        watch_cfg.publish_buffer_bytes,
+    ));
+    let store2 = Arc::new(Mvcc::open_leader(
+        stop_cluster,
+        Arc::clone(&stop_leadership.fence),
+        MvccConfig::default(),
+        Arc::clone(&tracker2),
+        stop_compact,
+    ));
+    let watcher2 = Arc::new(crate::watcher::Watcher::new(
+        Arc::clone(&store2),
+        Arc::clone(&tracker2),
+        stop_head,
+        stop_rx2,
+        watch_cfg,
+    ));
+
+    let (session2, mut receiver2) = watcher2.session(64).split();
+    session2
+        .create(crate::command::WatchCreate {
+            filter: crate::command::WatchFilter {
+                keys: KeySpan::From(Bytes::from_static(b"/registry/pods/recover-stop-")),
+                prev_kv: false,
+            },
+            start_revision: stop_head + 1,
+            progress_notify: false,
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        receiver2.recv().await.unwrap().unwrap(),
+        crate::watcher::StreamMsg::Created { .. }
+    ));
+
+    for i in 0..24usize {
+        let key = format!("/registry/pods/recover-stop-{i:02}");
+        store2
+            .cas_txn(put_txn(key.as_bytes(), &payload, 0))
+            .await
+            .unwrap();
+    }
+    let g_stop = tracker2.register_inflight(stop_head + 1);
+    drop(g_stop);
+    assert_eq!(
+        tracker2.dirty_reason(),
+        Some(crate::commit::DirtyReason::UnknownCommit)
+    );
+
+    let publisher2 = tokio::spawn(crate::watcher::run_publisher(Arc::clone(&watcher2)));
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(5), receiver2.recv())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap(),
+        crate::watcher::StreamMsg::Event { .. }
+    ));
+    assert_eq!(
+        tracker2.dirty_reason(),
+        Some(crate::commit::DirtyReason::UnknownCommit)
+    );
+    stop_tx2.send_replace(true);
+    tokio::time::timeout(Duration::from_secs(2), publisher2)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
 }
 
 fn leased_put(key: &[u8], value: &[u8], revision: i64, lease: i64) -> CasTxn {
@@ -2606,18 +2919,16 @@ async fn test_election_step_down() {
     assert_eq!(second.fence.epoch(), 2);
 
     let key = layout.pack_meta_key(Meta::LeaderEpoch);
-    let mut reader = db
-        .read_tx(TxOp::ElectionObserve, TxBudget::SinglePoint)
+    let raw = db
+        .read(
+            TxOp::ElectionObserve,
+            TxBudget::SinglePoint,
+            key.as_slice(),
+            |tx, key| Box::pin(async move { tx.get(key, false).await.map_err(Error::from) }),
+        )
+        .await
+        .unwrap()
         .unwrap();
-    let raw = loop {
-        let res = run_at(reader.deadline(), async {
-            reader.tx().get(&key, false).await.map_err(Error::from)
-        })
-        .await;
-        if let ReadOutcome::Done(raw) = reader.step(res).await.unwrap() {
-            break raw.unwrap();
-        }
-    };
     let rec = LeaderEpochRecord::decode(&raw, Meta::LeaderEpoch.name().as_bytes()).unwrap();
     assert_eq!(rec.epoch, 2);
     assert_eq!(rec.state, LEADER_STATE_ACTIVE);
@@ -2799,18 +3110,16 @@ async fn test_leader_fencing() {
 
     let hb_key = layout.pack_meta_key(Meta::LeaderHeartbeat);
     let second = loop {
-        let mut reader = db
-            .read_tx(TxOp::ElectionObserve, TxBudget::SinglePoint)
+        let hb_raw = db
+            .read(
+                TxOp::ElectionObserve,
+                TxBudget::SinglePoint,
+                hb_key.as_slice(),
+                |tx, key| Box::pin(async move { tx.get(key, false).await.map_err(Error::from) }),
+            )
+            .await
+            .unwrap()
             .unwrap();
-        let hb_raw = loop {
-            let res = run_at(reader.deadline(), async {
-                reader.tx().get(&hb_key, false).await.map_err(Error::from)
-            })
-            .await;
-            if let ReadOutcome::Done(raw) = reader.step(res).await.unwrap() {
-                break raw.unwrap();
-            }
-        };
         let hb = LeaderHeartbeatRecord::decode(&hb_raw, Meta::LeaderHeartbeat.name().as_bytes())
             .unwrap();
         if let Some(won) = election::try_campaign(&db, &layout, cfg, [9; 16], hb.epoch, hb.seq)
@@ -3249,7 +3558,6 @@ pub(super) async fn write_multi_put(store: &Mvcc, entries: &[(&[u8], &[u8])]) ->
     store
         .write_events(
             TxOp::TxnCas,
-            WritePolicy::AtMostOnce,
             TxBudget::SinglePoint,
             &items,
             |mvcc, items, txn| {
@@ -4113,7 +4421,6 @@ async fn test_counter_root() {
         store
             .write_events(
                 TxOp::TxnCas,
-                WritePolicy::AtMostOnce,
                 TxBudget::SinglePoint,
                 chunk,
                 |mvcc, keys, txn| {
@@ -4607,9 +4914,14 @@ async fn test_range_budget_timeout() {
     let count_err = store
         .cluster
         .db
-        .read_tx(TxOp::RangeCounter, TxBudget::Deadline(past))
-        .err()
-        .expect("expired read_tx must timeout");
+        .read(
+            TxOp::RangeCounter,
+            TxBudget::Deadline(past),
+            &(),
+            |_, ()| Box::pin(async { Ok(()) }),
+        )
+        .await
+        .expect_err("expired read must timeout");
     assert!(matches!(count_err, Error::Timeout));
 
     let query = pods_query(false, 0);

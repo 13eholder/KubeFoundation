@@ -186,7 +186,7 @@ fn text_response(status: StatusCode, content_type: &str, body: Bytes) -> Respons
         .expect("valid static response")
 }
 
-async fn wait_stop(stop: &mut watch::Receiver<bool>) {
+pub(crate) async fn wait_stop(stop: &mut watch::Receiver<bool>) {
     if *stop.borrow() {
         return;
     }

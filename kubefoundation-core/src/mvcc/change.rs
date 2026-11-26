@@ -11,10 +11,7 @@ use crate::command::{
     ChangePage, ChangePageLimit, Event, EventType, KV_OVERHEAD_BYTES, KeySpan, KeyValue,
     PrevValueRef, event_bytes,
 };
-use crate::fdb::{
-    RangeOption, ReadOutcome, StepOutcome, StreamingMode, Tx, TxBudget, WritePolicy, WriteStep,
-    run_at, timeout_opt,
-};
+use crate::fdb::{RangeOption, StreamingMode, Tx, TxBudget, WritePolicy, WriteStep, timeout_opt};
 use crate::layout::{CHANGE_BUCKETS, ChangeRecord, Meta, OP_PUT, change_bucket};
 use crate::metrics::TxOp;
 use crate::rev::CommitVersion;
@@ -52,80 +49,57 @@ fn timeout_partial(
 
 impl Mvcc {
     pub(crate) async fn current_revision(&self) -> Result<i64, Error> {
-        let mut reader = self
+        let rv = self
             .cluster
             .db
-            .read_tx(TxOp::WatchHead, TxBudget::SinglePoint)?;
-        loop {
-            let res = run_at(reader.deadline(), async {
-                Ok(self
-                    .cluster
-                    .codec
-                    .max_revision(reader.tx().get_read_version().await?))
+            .read(TxOp::WatchHead, TxBudget::SinglePoint, &(), |tx, ()| {
+                Box::pin(async move { tx.get_read_version().await.map_err(Error::from) })
             })
-            .await;
-            if let ReadOutcome::Done(rev) = reader.step(res).await? {
-                return Ok(rev);
-            }
-        }
+            .await?;
+        Ok(self.cluster.codec.max_revision(rv))
     }
 
     pub(crate) async fn watch_create_snapshot(&self) -> Result<(i64, i64), Error> {
-        let mut reader = self
-            .cluster
+        self.cluster
             .db
-            .read_tx(TxOp::WatchHead, TxBudget::SinglePoint)?;
-        loop {
-            let res = run_at(reader.deadline(), async {
-                let tx = reader.tx();
-                let (rv, compact) = futures::try_join!(
-                    async { tx.get_read_version().await.map_err(Error::from) },
-                    self.refresh_compact_revision(tx, true),
-                )?;
-                Ok((self.cluster.codec.max_revision(rv), compact))
+            .read(TxOp::WatchHead, TxBudget::SinglePoint, self, |tx, mvcc| {
+                Box::pin(async move {
+                    let (rv, compact) = futures::try_join!(
+                        async { tx.get_read_version().await.map_err(Error::from) },
+                        mvcc.refresh_compact_revision(tx, true),
+                    )?;
+                    Ok((mvcc.cluster.codec.max_revision(rv), compact))
+                })
             })
-            .await;
-            if let ReadOutcome::Done(snapshot) = reader.step(res).await? {
-                return Ok(snapshot);
-            }
-        }
+            .await
     }
 
     pub(crate) async fn conflict_barrier_revision(&self) -> Result<i64, Error> {
-        let mut writer = self
+        let res = self
             .cluster
             .db
-            .write_tx(TxOp::WatchBarrier, TxBudget::SinglePoint)?;
-        loop {
-            let res = {
-                let tx = writer.tx();
-                run_at(writer.deadline(), async {
-                    self.fence_leader(tx).await?;
-                    let epoch_key = self.cluster.layout.pack_meta_key(Meta::LeaderEpoch);
-                    tx.add_write_conflict(&epoch_key)?;
-                    Ok(WriteStep::Commit(()))
-                })
-                .await
-            };
-            match writer
-                .step(WritePolicy::ReplaySafe, false, res, |_| {})
-                .await?
-            {
-                StepOutcome::Retry => {}
-                StepOutcome::Done(()) => unreachable!("conflict barrier always commits"),
-                StepOutcome::Committed { evidence, .. } => {
-                    let cv = evidence.committed_version();
-                    if cv > 0 {
-                        return Ok(self.cluster.codec.max_revision(cv));
-                    }
-                    return self.current_revision().await;
-                }
-                StepOutcome::CommitUnknown => {
-                    writer.timeout();
-                    return Err(Error::Timeout);
-                }
-            }
+            .write(
+                TxOp::WatchBarrier,
+                WritePolicy::ReplaySafe,
+                TxBudget::SinglePoint,
+                self,
+                |tx, mvcc| {
+                    Box::pin(async move {
+                        mvcc.fence_leader(tx).await?;
+                        let epoch_key = mvcc.cluster.layout.pack_meta_key(Meta::LeaderEpoch);
+                        tx.add_write_conflict(&epoch_key)?;
+                        Ok(WriteStep::Commit(()))
+                    })
+                },
+            )
+            .await?;
+        let cv = res
+            .committed_version
+            .expect("conflict barrier always commits");
+        if cv > 0 {
+            return Ok(self.cluster.codec.max_revision(cv));
         }
+        self.current_revision().await
     }
 
     pub(crate) async fn resolve_watch_values(
@@ -136,20 +110,15 @@ impl Mvcc {
             let compact = self.compact_revision().await?;
             return Ok((compact, Vec::new()));
         }
-        let mut reader = self
-            .cluster
+        self.cluster
             .db
-            .read_tx(TxOp::WatchHydrate, TxBudget::Unbounded)?;
-        loop {
-            let res = run_at(
-                reader.deadline(),
-                self.read_missing_watch_values(reader.tx(), missing),
+            .read(
+                TxOp::WatchHydrate,
+                TxBudget::batch_op(),
+                &(self, missing),
+                |tx, &(mvcc, missing)| Box::pin(mvcc.read_missing_watch_values(tx, missing)),
             )
-            .await;
-            if let ReadOutcome::Done(resolved) = reader.step(res).await? {
-                return Ok(resolved);
-            }
-        }
+            .await
     }
 
     async fn read_missing_watch_values(
@@ -195,31 +164,28 @@ impl Mvcc {
         need_prev_kv: bool,
         limit: ChangePageLimit,
     ) -> Result<ChangePage, Error> {
-        let mut reader = self
-            .cluster
+        self.cluster
             .db
-            .read_tx(TxOp::WatchRecover, TxBudget::Unbounded)?;
-        loop {
-            let res = run_at(
-                reader.deadline(),
-                self.read_watch_page_budgeted(
-                    reader.tx(),
-                    start,
-                    target,
-                    filter,
-                    need_prev_kv,
-                    limit,
-                    PageReadBudget {
-                        max_rounds: 1,
-                        duration: None,
-                    },
-                ),
+            .read(
+                TxOp::WatchRecover,
+                TxBudget::batch_op(),
+                &(self, start, target, filter, need_prev_kv, limit),
+                |tx, &(mvcc, start, target, filter, need_prev_kv, limit)| {
+                    Box::pin(mvcc.read_watch_page_budgeted(
+                        tx,
+                        start,
+                        target,
+                        filter,
+                        need_prev_kv,
+                        limit,
+                        PageReadBudget {
+                            max_rounds: 1,
+                            duration: None,
+                        },
+                    ))
+                },
             )
-            .await;
-            if let ReadOutcome::Done(page) = reader.step(res).await? {
-                return Ok(page);
-            }
-        }
+            .await
     }
 
     pub(crate) async fn sync_change_page(
@@ -230,31 +196,28 @@ impl Mvcc {
         need_prev_kv: bool,
         limit: ChangePageLimit,
     ) -> Result<ChangePage, Error> {
-        let mut reader = self
-            .cluster
+        self.cluster
             .db
-            .read_tx(TxOp::WatchSync, TxBudget::Unbounded)?;
-        loop {
-            let res = run_at(
-                reader.deadline(),
-                self.read_watch_page_budgeted(
-                    reader.tx(),
-                    start,
-                    target,
-                    Some(filter),
-                    need_prev_kv,
-                    limit,
-                    PageReadBudget {
-                        max_rounds: MAX_SYNC_TX_ROUNDS,
-                        duration: Some(MAX_SYNC_TX_DURATION),
-                    },
-                ),
+            .read(
+                TxOp::WatchSync,
+                TxBudget::batch_op(),
+                &(self, start, target, filter, need_prev_kv, limit),
+                |tx, &(mvcc, start, target, filter, need_prev_kv, limit)| {
+                    Box::pin(mvcc.read_watch_page_budgeted(
+                        tx,
+                        start,
+                        target,
+                        Some(filter),
+                        need_prev_kv,
+                        limit,
+                        PageReadBudget {
+                            max_rounds: MAX_SYNC_TX_ROUNDS,
+                            duration: Some(MAX_SYNC_TX_DURATION),
+                        },
+                    ))
+                },
             )
-            .await;
-            if let ReadOutcome::Done(page) = reader.step(res).await? {
-                return Ok(page);
-            }
-        }
+            .await
     }
 
     #[allow(clippy::too_many_arguments)]

@@ -18,7 +18,7 @@ pub(crate) use sync::sync_task;
 use tokio::sync::{broadcast, watch};
 
 use crate::command::{ChangePage, ChangePageLimit, Event, WatchFilter};
-use crate::commit::CommitStatus;
+use crate::commit::CommitTracker;
 use crate::config::WatchConfig;
 use crate::metrics::{WatchSnapshot, record_watch_snapshot};
 use crate::mvcc::Mvcc;
@@ -46,7 +46,7 @@ pub(crate) enum StreamMsg {
 
 pub(crate) struct Watcher {
     mvcc: Arc<Mvcc>,
-    commit_status: Arc<CommitStatus>,
+    commit_tracker: Arc<CommitTracker>,
     stop: watch::Receiver<bool>,
     config: WatchConfig,
     gate: PublishGate,
@@ -60,7 +60,7 @@ pub(crate) struct Watcher {
 impl Watcher {
     pub(crate) fn new(
         mvcc: Arc<Mvcc>,
-        commit_status: Arc<CommitStatus>,
+        commit_tracker: Arc<CommitTracker>,
         initial_head: i64,
         stop: watch::Receiver<bool>,
         config: WatchConfig,
@@ -68,7 +68,7 @@ impl Watcher {
         let (progress_target, _) = watch::channel(initial_head);
         Self {
             mvcc,
-            commit_status,
+            commit_tracker,
             stop,
             config,
             gate: PublishGate::new(initial_head, config.broadcast_capacity),
@@ -80,8 +80,8 @@ impl Watcher {
         }
     }
 
-    pub(crate) fn commit_status(&self) -> &Arc<CommitStatus> {
-        &self.commit_status
+    pub(crate) fn commit_tracker(&self) -> &Arc<CommitTracker> {
+        &self.commit_tracker
     }
 
     pub(crate) fn request_progress(&self, target: i64) {
@@ -156,7 +156,7 @@ impl Watcher {
     }
 
     pub(crate) fn record_snapshot(&self) {
-        let (buffer_bytes, buffer_lag) = self.commit_status.metrics_snapshot();
+        let (buffer_bytes, buffer_lag) = self.commit_tracker.metrics_snapshot();
         record_watch_snapshot(WatchSnapshot {
             sessions: self.active_sessions.load(Ordering::Relaxed),
             syncing: self.syncing_watchers.load(Ordering::Relaxed),

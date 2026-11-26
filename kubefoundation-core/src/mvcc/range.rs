@@ -10,7 +10,7 @@ use super::page_cache::PageCountKey;
 use super::value::read_kv;
 use crate::Error;
 use crate::command::{KeyValue, RangeQuery, RangeResult};
-use crate::fdb::{KeySelector, RangeOption, ReadOutcome, StreamingMode, Tx, TxBudget, run_at};
+use crate::fdb::{KeySelector, RangeOption, StreamingMode, Tx, TxBudget};
 use crate::layout::{KeyValueMeta, LatestRecord, Layout, ValueHeader};
 use crate::metrics::TxOp;
 use crate::rev::RevisionCodec;
@@ -136,7 +136,6 @@ impl ScanState {
 struct RangeScan<'a> {
     mvcc: &'a Mvcc,
     query: &'a RangeQuery,
-    budget: TxBudget,
     counter_target: Option<CounterTarget<'a>>,
     initial_cursor: Vec<u8>,
     stop: Vec<u8>,
@@ -144,11 +143,6 @@ struct RangeScan<'a> {
 
 impl<'a> RangeScan<'a> {
     fn new(mvcc: &'a Mvcc, query: &'a RangeQuery) -> Self {
-        let budget = if query.span.is_point() {
-            TxBudget::SinglePoint
-        } else {
-            TxBudget::Unbounded
-        };
         let counter_target = (!query.count_only).then(|| counter_target(query)).flatten();
         let end = query.span.end();
         let (initial_cursor, stop) = mvcc
@@ -158,7 +152,6 @@ impl<'a> RangeScan<'a> {
         Self {
             mvcc,
             query,
-            budget,
             counter_target,
             initial_cursor,
             stop,
@@ -184,34 +177,50 @@ impl<'a> RangeScan<'a> {
         let mut state = ScanState::new(self.initial_cursor.clone(), cached_count);
 
         loop {
-            let delta = {
-                let cursor_ref = state.cursor.as_slice();
-                let stop_ref = self.stop.as_slice();
-                let outer_kvs_len = state.kvs.len() as i64;
-                let mut reader = self.mvcc.cluster.db.read_tx(TxOp::Range, self.budget)?;
-                loop {
-                    let res = run_at(
-                        reader.deadline(),
-                        self.mvcc.read_tx_attempt(
-                            reader.tx(),
+            let delta = self
+                .mvcc
+                .cluster
+                .db
+                .read(
+                    TxOp::Range,
+                    TxBudget::SinglePoint,
+                    &(
+                        self.mvcc,
+                        self.query,
+                        state.cursor.as_slice(),
+                        self.stop.as_slice(),
+                        state.snapshot,
+                        state.known_total,
+                        self.counter_target,
+                        state.kvs.len() as i64,
+                    ),
+                    |tx,
+                     &(
+                        mvcc,
+                        query,
+                        cursor,
+                        stop,
+                        snapshot_on_entry,
+                        known_total_on_entry,
+                        counter_target,
+                        outer_kvs_len,
+                    )| {
+                        Box::pin(mvcc.read_tx_attempt(
+                            tx,
                             AttemptInput {
-                                query: self.query,
-                                bounds: (cursor_ref, stop_ref),
-                                snapshot_on_entry: state.snapshot,
-                                known_total_on_entry: state.known_total,
-                                counter_target: self.counter_target,
+                                query,
+                                bounds: (cursor, stop),
+                                snapshot_on_entry,
+                                known_total_on_entry,
+                                counter_target,
                                 outer_kvs_len,
                                 deadline: TokioInstant::now() + MAX_RANGE_TX_DURATION,
                                 max_batches: MAX_RANGE_TX_BATCHES,
                             },
-                        ),
-                    )
-                    .await;
-                    if let ReadOutcome::Done(delta) = reader.step(res).await? {
-                        break delta;
-                    }
-                }
-            };
+                        ))
+                    },
+                )
+                .await?;
 
             match state.absorb(delta) {
                 TxAttemptStatus::Continue(next) => state.cursor = next,
@@ -263,23 +272,23 @@ impl Mvcc {
     }
 
     async fn range_fast_count(&self, target: CounterTarget<'_>) -> Result<RangeResult, Error> {
-        let mut reader = self
+        let (rv, count) = self
             .cluster
             .db
-            .read_tx(TxOp::RangeCounter, TxBudget::SinglePoint)?;
-        let (rv, count) = loop {
-            let res = run_at(reader.deadline(), async {
-                let tx = reader.tx();
-                futures::try_join!(
-                    async { tx.get_read_version().await.map_err(Error::from) },
-                    read_counter(tx, &self.cluster.layout, target),
-                )
-            })
-            .await;
-            if let ReadOutcome::Done(result) = reader.step(res).await? {
-                break result;
-            }
-        };
+            .read(
+                TxOp::RangeCounter,
+                TxBudget::SinglePoint,
+                &(&self.cluster.layout, target),
+                |tx, &(layout, target)| {
+                    Box::pin(async move {
+                        futures::try_join!(
+                            async { tx.get_read_version().await.map_err(Error::from) },
+                            read_counter(tx, layout, target),
+                        )
+                    })
+                },
+            )
+            .await?;
 
         Ok(RangeResult {
             kvs: vec![],

@@ -5,21 +5,16 @@ use tokio::sync::watch;
 use tokio::time::Instant;
 
 use super::observe::{ObserveOutcome, observe_and_watch};
-use super::{LeaderFence, Leadership, is_transient};
+use super::{LeaderFence, Leadership};
 use crate::Error;
 use crate::config::ElectionConfig;
-use crate::fdb::{Fdb, StepOutcome, Tx, TxBudget, WritePolicy, WriteStep, WriteTx, run_at};
+use crate::fdb::{Fdb, Tx, TxBudget, WritePolicy, WriteStep};
 use crate::layout::{
     LEADER_STATE_ACTIVE, LEADER_STATE_VACANT, Layout, LeaderEpochRecord, LeaderHeartbeatRecord,
     Meta,
 };
-use crate::metrics::{
-    LeaderTransition, RecoveryOutcome, RetryReason, TxOp, record_campaign_recovery,
-    record_campaign_unknown, record_leader_state, record_leader_transition, record_tx_retry,
-};
+use crate::metrics::{LeaderTransition, TxOp, record_leader_state, record_leader_transition};
 use crate::util::{sleep_or_stop, wait_stop};
-
-const CAMPAIGN_RESOLVE_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub(crate) async fn campaign_until_leader(
     db: &Fdb,
@@ -44,13 +39,13 @@ pub(crate) async fn campaign_until_leader(
             tokio::select! {
                 biased;
                 _ = wait_stop(&mut stop_obs) => return Ok(None),
-                res = observe_and_watch(db, layout, cfg, &mut observed, &mut last_progress) => res,
+                res = observe_and_watch(db, layout, cfg, owner, &mut observed, &mut last_progress) => res,
             }
         };
 
         let outcome = match observe_result {
             Ok(outcome) => outcome,
-            Err(error) if is_transient(&error) => {
+            Err(error) if error.is_transient() => {
                 tracing::warn!("election observe failed, retrying: {error}");
                 if sleep_or_stop(Duration::from_millis(250), &mut stop).await {
                     return Ok(None);
@@ -102,7 +97,7 @@ pub(crate) async fn campaign_until_leader(
                             return Ok(None);
                         }
                     }
-                    Err(error) if is_transient(&error) => {
+                    Err(error) if error.is_transient() => {
                         tracing::warn!("election campaign failed, retrying: {error}");
                         observed = None;
                         if sleep_or_stop(Duration::from_millis(250), &mut stop).await {
@@ -126,72 +121,31 @@ pub(crate) async fn try_campaign(
 ) -> Result<Option<Leadership>, Error> {
     let epoch_key = layout.pack_meta_key(Meta::LeaderEpoch);
     let hb_key = layout.pack_meta_key(Meta::LeaderHeartbeat);
-    let mut writer = db.write_tx(TxOp::ElectionCampaign, TxBudget::SinglePoint)?;
-    loop {
-        let attempt_started = Instant::now();
-        let res = run_at(
-            writer.deadline(),
-            prepare_campaign(
-                writer.tx(),
-                &epoch_key,
-                &hb_key,
+    let first_attempt = Instant::now();
+    let res = db
+        .write(
+            TxOp::ElectionCampaign,
+            WritePolicy::ReplaySafe,
+            TxBudget::SinglePoint,
+            &(
+                epoch_key.as_slice(),
+                hb_key.as_slice(),
                 cfg,
                 owner,
                 prev_epoch,
                 prev_seq,
             ),
+            |tx, &(epoch_key, hb_key, cfg, owner, prev_epoch, prev_seq)| {
+                Box::pin(prepare_campaign(
+                    tx, epoch_key, hb_key, cfg, owner, prev_epoch, prev_seq,
+                ))
+            },
         )
-        .await
-        .map(|target| match target {
-            Some(target_epoch) => WriteStep::Commit(Some(target_epoch)),
-            None => WriteStep::Done(None),
-        });
-        match writer
-            .step(WritePolicy::AtMostOnce, false, res, |_| {})
-            .await?
-        {
-            StepOutcome::Retry => {}
-            StepOutcome::Done(_) => return Ok(None),
-            StepOutcome::Committed {
-                value: Some(target_epoch),
-                ..
-            } => {
-                return Ok(Some(Leadership {
-                    fence: Arc::new(LeaderFence::new(target_epoch, owner)),
-                    lease_anchor: attempt_started,
-                }));
-            }
-            StepOutcome::Committed { value: None, .. } => return Ok(None),
-            StepOutcome::CommitUnknown => {
-                record_campaign_unknown();
-                record_tx_retry(TxOp::ElectionCampaign, RetryReason::MaybeCommitted);
-                let resolve_deadline = Instant::now() + CAMPAIGN_RESOLVE_TIMEOUT;
-                let resolver = match writer.into_deadline_only(resolve_deadline) {
-                    Ok(resolver) => resolver,
-                    Err(err) => {
-                        record_recovery_error(&err);
-                        return Err(err);
-                    }
-                };
-                return resolve_campaign(
-                    resolver,
-                    &epoch_key,
-                    LeaderFence::new(prev_epoch + 1, owner),
-                    attempt_started,
-                )
-                .await;
-            }
-        }
-    }
-}
-
-fn record_recovery_error(err: &Error) {
-    let outcome = if matches!(err, Error::Timeout) {
-        RecoveryOutcome::Timeout
-    } else {
-        RecoveryOutcome::Error
-    };
-    record_campaign_recovery(outcome);
+        .await?;
+    Ok(res.value.map(|target_epoch| Leadership {
+        fence: Arc::new(LeaderFence::new(target_epoch, owner)),
+        lease_anchor: first_attempt,
+    }))
 }
 
 async fn prepare_campaign(
@@ -202,7 +156,7 @@ async fn prepare_campaign(
     owner: [u8; 16],
     prev_epoch: u64,
     prev_seq: u64,
-) -> Result<Option<u64>, Error> {
+) -> Result<WriteStep<Option<u64>>, Error> {
     let (epoch_raw, hb_raw) = futures::try_join!(tx.get(epoch_key, false), tx.get(hb_key, false))?;
 
     let epoch_rec = epoch_raw
@@ -213,6 +167,15 @@ async fn prepare_campaign(
         .as_deref()
         .map(|raw| LeaderHeartbeatRecord::decode(raw, Meta::LeaderHeartbeat.name().as_bytes()))
         .transpose()?;
+
+    let target_epoch = prev_epoch + 1;
+    if let Some(rec) = &epoch_rec
+        && rec.epoch == target_epoch
+        && rec.owner == owner
+        && rec.state == LEADER_STATE_ACTIVE
+    {
+        return Ok(WriteStep::Done(Some(target_epoch)));
+    }
 
     let matched = match (prev_epoch, epoch_rec) {
         (0, None) => true,
@@ -227,10 +190,8 @@ async fn prepare_campaign(
         _ => false,
     };
     if !matched {
-        return Ok(None);
+        return Ok(WriteStep::Done(None));
     }
-
-    let target_epoch = prev_epoch + 1;
 
     let new_epoch = LeaderEpochRecord {
         epoch: target_epoch,
@@ -246,81 +207,5 @@ async fn prepare_campaign(
     tx.set(epoch_key, &new_epoch.encode());
     tx.set(hb_key, &new_hb.encode());
 
-    Ok(Some(target_epoch))
-}
-
-async fn resolve_campaign(
-    mut writer: WriteTx<'_>,
-    epoch_key: &[u8],
-    fence: LeaderFence,
-    attempt_started: Instant,
-) -> Result<Option<Leadership>, Error> {
-    loop {
-        let res = run_at(writer.deadline(), async {
-            let tx = writer.tx();
-            if let Some(raw) = tx.get(epoch_key, false).await? {
-                let rec = LeaderEpochRecord::decode(&raw, Meta::LeaderEpoch.name().as_bytes())?;
-                if fence.matches(&rec) {
-                    return Ok(WriteStep::Done(true));
-                }
-                if rec.epoch >= fence.epoch() {
-                    return Ok(WriteStep::Done(false));
-                }
-            }
-            tx.add_write_conflict(epoch_key)?;
-            Ok(WriteStep::Commit(false))
-        })
-        .await;
-        match writer
-            .step(WritePolicy::ReplaySafe, false, res, |_| {})
-            .await
-        {
-            Ok(StepOutcome::Retry) => {}
-            Ok(StepOutcome::Done(true)) => {
-                record_campaign_recovery(RecoveryOutcome::Committed);
-                return Ok(Some(Leadership {
-                    fence: Arc::new(fence),
-                    lease_anchor: attempt_started,
-                }));
-            }
-            Ok(StepOutcome::Done(false)) | Ok(StepOutcome::Committed { .. }) => {
-                record_campaign_recovery(RecoveryOutcome::Aborted);
-                return Ok(None);
-            }
-            Ok(StepOutcome::CommitUnknown) => {
-                writer.timeout();
-                record_campaign_recovery(RecoveryOutcome::Timeout);
-                return Err(Error::Timeout);
-            }
-            Err(err) => {
-                record_recovery_error(&err);
-                return Err(err);
-            }
-        }
-    }
-}
-
-#[cfg(all(test, feature = "fdb-tests"))]
-pub(crate) async fn resolve_campaign_for_test(
-    db: &Fdb,
-    layout: &Layout,
-    target_epoch: u64,
-    owner: [u8; 16],
-    deadline: Instant,
-) -> Result<Option<Leadership>, Error> {
-    let epoch_key = layout.pack_meta_key(Meta::LeaderEpoch);
-    let writer = match db.write_tx(TxOp::ElectionCampaign, TxBudget::DeadlineOnly(deadline)) {
-        Ok(writer) => writer,
-        Err(err) => {
-            record_recovery_error(&err);
-            return Err(err);
-        }
-    };
-    resolve_campaign(
-        writer,
-        &epoch_key,
-        LeaderFence::new(target_epoch, owner),
-        Instant::now(),
-    )
-    .await
+    Ok(WriteStep::Commit(Some(target_epoch)))
 }

@@ -29,12 +29,13 @@ pub(crate) async fn run(
     stop: watch::Receiver<bool>,
 ) -> Result<(), Error> {
     util::run_until_stop(
-        stop,
+        stop.clone(),
         compact_loop(
             &mvcc,
             &wake,
             Duration::from_millis(config.interval_ms),
             config.concurrency,
+            stop,
         ),
     )
     .await
@@ -45,16 +46,38 @@ async fn compact_loop(
     wake: &CompactorWake,
     interval: Duration,
     concurrency: usize,
+    mut stop: watch::Receiver<bool>,
 ) -> Result<(), Error> {
     let mut last_reclaimed = 0;
     loop {
-        let compact = mvcc.compact_revision().await?;
+        let compact = match mvcc.compact_revision().await {
+            Ok(compact) => compact,
+            Err(err) if err.is_transient() => {
+                tracing::warn!("compactor read compact revision failed, retrying: {err}");
+                if util::sleep_or_stop(util::BG_RETRY_BACKOFF, &mut stop).await {
+                    return Ok(());
+                }
+                continue;
+            }
+            Err(err) => return Err(err),
+        };
         record_compact_revisions(compact, last_reclaimed);
         if compact > last_reclaimed {
-            reclaim_compacted(mvcc, compact, concurrency).await?;
-            last_reclaimed = compact;
-            record_compact_revisions(compact, last_reclaimed);
-            continue;
+            match reclaim_compacted(mvcc, compact, concurrency).await {
+                Ok(()) => {
+                    last_reclaimed = compact;
+                    record_compact_revisions(compact, last_reclaimed);
+                    continue;
+                }
+                Err(err) if err.is_transient() => {
+                    tracing::warn!("compactor reclaim failed, retrying: {err}");
+                    if util::sleep_or_stop(util::BG_RETRY_BACKOFF, &mut stop).await {
+                        return Ok(());
+                    }
+                    continue;
+                }
+                Err(err) => return Err(err),
+            }
         }
         tokio::select! {
             _ = wake.0.notified() => {}

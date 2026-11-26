@@ -3,7 +3,7 @@ use super::value::read_kv;
 use super::write::MvccTxn;
 use crate::Error;
 use crate::command::{CasTxn, Compare, Mutation, TxnOutcome};
-use crate::fdb::{TxBudget, WritePolicy, WriteStep};
+use crate::fdb::{TxBudget, WriteStep};
 use crate::layout::{LatestRecord, LeaseRecord};
 use crate::metrics::TxOp;
 
@@ -12,7 +12,6 @@ impl Mvcc {
         let committed = self
             .write_events(
                 TxOp::TxnCas,
-                WritePolicy::AtMostOnce,
                 TxBudget::SinglePoint,
                 &cas,
                 |mvcc, cas, txn| Box::pin(mvcc.prepare_cas(txn, cas)),

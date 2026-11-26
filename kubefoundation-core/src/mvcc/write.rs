@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use bytes::Bytes;
 use futures::future::BoxFuture;
 use tokio::time::Instant;
@@ -8,10 +10,8 @@ use crate::Error;
 use crate::command::{
     BATCH_OVERHEAD_BYTES, Event, EventType, KV_OVERHEAD_BYTES, KeyValue, PrevValueRef, event_bytes,
 };
-use crate::commit::{CommitBatch, PendingEvent};
-use crate::fdb::{
-    CommitEvidence, MutationType, StepOutcome, Tx, TxBudget, WritePolicy, WriteStep, run_at,
-};
+use crate::commit::{CommitBatch, CommitGuard, CommitTracker, PendingEvent};
+use crate::fdb::{CommitHook, MutationType, StampedResult, Tx, TxBudget, WriteStep};
 use crate::layout::{
     CHUNK_SIZE, ChangeRecord, LatestRecord, Layout, OP_DELETE, OP_PUT, ValueHeader, change_bucket,
 };
@@ -22,6 +22,32 @@ struct DraftEvent {
     event: Event,
     create_self: bool,
     prev_rev: Option<i64>,
+}
+
+struct PreparedWrite<T> {
+    value: T,
+    drafts: Vec<DraftEvent>,
+    prev_bytes: usize,
+    raw_min_rev: Option<i64>,
+}
+
+struct EventCommitHook<'a> {
+    tracker: &'a Arc<CommitTracker>,
+    guard: Option<CommitGuard>,
+}
+
+impl<T> CommitHook<PreparedWrite<T>> for EventCommitHook<'_> {
+    fn on_before_commit(&mut self, prepared: &PreparedWrite<T>) {
+        if let Some(raw_min_rev) = prepared.raw_min_rev {
+            self.guard = Some(self.tracker.register_inflight(raw_min_rev));
+        }
+    }
+
+    fn on_not_committed(&mut self) {
+        if let Some(guard) = self.guard.take() {
+            guard.release();
+        }
+    }
 }
 
 fn finalize_events(rev: i64, drafts: Vec<DraftEvent>) -> (Vec<PendingEvent>, usize) {
@@ -285,96 +311,93 @@ impl Mvcc {
     pub(super) async fn write_events<C, T, P>(
         &self,
         op: TxOp,
-        policy: WritePolicy,
         budget: TxBudget,
         ctx: &C,
-        mut prepare: P,
+        prepare: P,
     ) -> Result<Committed<T>, Error>
     where
         C: Sync + ?Sized,
-        P: for<'a, 'b> FnMut(
-            &'a Self,
-            &'a C,
-            &'b mut MvccTxn<'a>,
-        ) -> BoxFuture<'b, Result<WriteStep<T>, Error>>,
+        P: for<'a, 'b> Fn(
+                &'a Self,
+                &'a C,
+                &'b mut MvccTxn<'a>,
+            ) -> BoxFuture<'b, Result<WriteStep<T>, Error>>
+            + Sync,
     {
-        let mut writer = self.cluster.db.write_tx(op, budget)?;
-        loop {
-            let (res, fetch_vs, drafts, prev_bytes, mut guard) = {
-                let mut txn = MvccTxn::new(writer.tx(), &self.cluster.layout, self.cluster.codec);
-                let prepared = run_at(writer.deadline(), prepare(self, ctx, &mut txn)).await;
-                match prepared {
-                    Ok(WriteStep::Done(value)) => {
-                        (Ok(WriteStep::Done(value)), false, Vec::new(), 0, None)
-                    }
-                    Ok(WriteStep::Commit(value)) => {
-                        let drafts = txn.events;
-                        let prev_bytes = txn.prev_bytes;
-                        let guard = if !drafts.is_empty() {
-                            let rv = txn.rv.expect("tracked event write must read version");
-                            let raw_min_rev = self.cluster.codec.max_revision(rv) + 1;
-                            Some(self.commit_status.register_inflight(raw_min_rev))
-                        } else {
-                            None
-                        };
-                        let fetch_vs = guard.is_some();
-                        (
-                            Ok(WriteStep::Commit(value)),
-                            fetch_vs,
-                            drafts,
-                            prev_bytes,
-                            guard,
-                        )
-                    }
-                    Err(err) => (Err(err), false, Vec::new(), 0, None),
-                }
-            };
-            match writer
-                .step(policy, fetch_vs, res, |in_commit| {
-                    if let Some(guard) = &mut guard {
-                        guard.set_in_commit(in_commit);
-                    }
-                })
-                .await?
-            {
-                StepOutcome::Retry => {}
-                StepOutcome::Done(value) => {
-                    return Ok(Committed {
-                        value,
-                        revision: None,
-                    });
-                }
-                StepOutcome::CommitUnknown => {
-                    writer.timeout();
-                    return Err(Error::Timeout);
-                }
-                StepOutcome::Committed { value, evidence } => {
-                    let revision = match evidence {
-                        CommitEvidence::Stamp { commit, .. } => {
-                            let rev = self.cluster.codec.to_revision(commit);
-                            self.commit_status.observe_committed(rev);
-                            record_revision_current(rev);
-                            if let Some(guard) = guard.take() {
-                                let (events, buf_bytes) = finalize_events(rev, drafts);
-                                guard.complete(
-                                    rev,
-                                    CommitBatch::with_sizes(
-                                        rev,
-                                        Instant::now(),
-                                        buf_bytes,
-                                        prev_bytes,
-                                        events,
-                                    ),
-                                );
+        let mut hook = EventCommitHook {
+            tracker: &self.commit_tracker,
+            guard: None,
+        };
+        let res = self
+            .cluster
+            .db
+            .write_stamped(
+                op,
+                budget,
+                &(self, ctx, &prepare),
+                &mut hook,
+                |tx, &(mvcc, user_ctx, prepare)| {
+                    Box::pin(async move {
+                        let mut txn = MvccTxn::new(tx, &mvcc.cluster.layout, mvcc.cluster.codec);
+                        match prepare(mvcc, user_ctx, &mut txn).await? {
+                            WriteStep::Done(value) => Ok(WriteStep::Done(PreparedWrite {
+                                value,
+                                drafts: Vec::new(),
+                                prev_bytes: 0,
+                                raw_min_rev: None,
+                            })),
+                            WriteStep::Commit(value) => {
+                                let raw_min_rev = if !txn.events.is_empty() {
+                                    let rv = txn.rv.expect("tracked event write must read version");
+                                    Some(mvcc.cluster.codec.max_revision(rv) + 1)
+                                } else {
+                                    None
+                                };
+                                Ok(WriteStep::Commit(PreparedWrite {
+                                    value,
+                                    drafts: txn.events,
+                                    prev_bytes: txn.prev_bytes,
+                                    raw_min_rev,
+                                }))
                             }
-                            Some(rev)
                         }
-                        CommitEvidence::NoStamp { .. } | CommitEvidence::StampMissing { .. } => {
-                            None
-                        }
-                    };
-                    return Ok(Committed { value, revision });
-                }
+                    })
+                },
+            )
+            .await?;
+
+        match res {
+            StampedResult::Done(prepared) => Ok(Committed {
+                value: prepared.value,
+                revision: None,
+            }),
+            StampedResult::Committed {
+                value: prepared,
+                commit,
+                ..
+            } => {
+                let revision = if let Some(guard) = hook.guard.take() {
+                    let rev = self.cluster.codec.to_revision(commit);
+                    record_revision_current(rev);
+                    let (events, buf_bytes) = finalize_events(rev, prepared.drafts);
+                    guard.complete(
+                        rev,
+                        CommitBatch::with_sizes(
+                            rev,
+                            Instant::now(),
+                            buf_bytes,
+                            prepared.prev_bytes,
+                            events,
+                        ),
+                    );
+                    Some(rev)
+                } else {
+                    None
+                };
+                Ok(Committed {
+                    value: prepared.value,
+                    revision,
+                })
             }
         }
     }

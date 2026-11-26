@@ -38,7 +38,7 @@ pub(crate) struct CommitBatch {
     pub(crate) revision: i64,
     pub(crate) committed_at: Instant,
     pub(crate) buf_bytes: usize,
-    pub(crate) page_bytes: usize,
+    pub(crate) hydrate_bytes: usize,
     pub(crate) events: Vec<PendingEvent>,
 }
 
@@ -54,7 +54,7 @@ impl CommitBatch {
             revision,
             committed_at,
             buf_bytes,
-            page_bytes: buf_bytes.saturating_add(prev_bytes),
+            hydrate_bytes: buf_bytes.saturating_add(prev_bytes),
             events,
         }
     }
@@ -87,8 +87,7 @@ struct Inner {
     inflight: BTreeMap<u64, InflightSlot>,
     buffered: BTreeMap<i64, CommitBatch>,
     buffered_bytes: usize,
-    draining_bytes: usize,
-    draining_oldest_committed_at: Option<Instant>,
+    in_publish: Option<(usize, Instant)>,
     max_buffered_bytes: usize,
     dirty: Option<DirtyReason>,
     dirty_gen: u64,
@@ -103,8 +102,7 @@ impl Inner {
             inflight: BTreeMap::new(),
             buffered: BTreeMap::new(),
             buffered_bytes: 0,
-            draining_bytes: 0,
-            draining_oldest_committed_at: None,
+            in_publish: None,
             max_buffered_bytes,
             dirty: None,
             dirty_gen: 0,
@@ -113,6 +111,14 @@ impl Inner {
 
     fn inflight_min(&self) -> Option<i64> {
         self.inflight.values().map(|slot| slot.min_rev).min()
+    }
+
+    fn in_publish_bytes(&self) -> usize {
+        self.in_publish.map_or(0, |(bytes, _)| bytes)
+    }
+
+    fn total_bytes(&self) -> usize {
+        self.buffered_bytes + self.in_publish_bytes()
     }
 
     fn mark_dirty(&mut self, reason: DirtyReason) {
@@ -127,18 +133,24 @@ impl Inner {
         self.inflight_min().map_or(i64::MAX, |rev| rev - 1)
     }
 
-    fn evict_excess(&mut self, dropped: &mut Discard) {
-        let mut evicted = false;
-        while self.buffered_bytes + self.draining_bytes > self.max_buffered_bytes {
-            let Some((_, removed)) = self.buffered.pop_last() else {
+    fn offload_if_over_budget(&mut self) -> BTreeMap<i64, CommitBatch> {
+        if !self.buffered.is_empty() && self.total_bytes() > self.max_buffered_bytes {
+            self.buffered_bytes = 0;
+            self.mark_dirty(DirtyReason::BufferOffload);
+            std::mem::take(&mut self.buffered)
+        } else {
+            BTreeMap::new()
+        }
+    }
+
+    fn drain_buffered_through(&mut self, rev_inclusive: i64, dropped: &mut Vec<CommitBatch>) {
+        while let Some((&rev, _)) = self.buffered.first_key_value() {
+            if rev > rev_inclusive {
                 break;
-            };
+            }
+            let (_, removed) = self.buffered.pop_first().expect("buffered entry missing");
             self.buffered_bytes -= removed.buf_bytes;
             dropped.push(removed);
-            evicted = true;
-        }
-        if evicted {
-            self.mark_dirty(DirtyReason::BufferOffload);
         }
     }
 
@@ -147,120 +159,119 @@ impl Inner {
         id: u64,
         revision: i64,
         batch: CommitBatch,
-        dropped: &mut Discard,
-    ) {
+    ) -> (Option<CommitBatch>, BTreeMap<i64, CommitBatch>) {
         self.inflight.remove(&id);
         if revision <= self.ordered_head {
-            dropped.push(batch);
-            return;
+            return (Some(batch), BTreeMap::new());
         }
         self.buffered_bytes += batch.buf_bytes;
-        self.buffered.insert(revision, batch);
-        self.evict_excess(dropped);
-    }
-
-    fn abort_inflight(&mut self, id: u64, in_commit: bool) {
-        self.inflight.remove(&id);
-        if in_commit {
-            self.mark_dirty(DirtyReason::UnknownCommit);
+        let replaced = self.buffered.insert(revision, batch);
+        if let Some(prev) = &replaced {
+            self.buffered_bytes -= prev.buf_bytes;
         }
+        (replaced, self.offload_if_over_budget())
     }
 
-    fn drain_ready(
-        &mut self,
-        page_bytes: usize,
-        dropped: &mut Discard,
-    ) -> (Vec<CommitBatch>, usize) {
+    fn drain_ready(&mut self, page_bytes: usize) -> (Vec<CommitBatch>, BTreeMap<i64, CommitBatch>) {
         let safe = self.safe_rev();
         let drain_limit = page_bytes.min(self.max_buffered_bytes);
         let mut drained = Vec::new();
-        let mut drained_page_bytes = 0usize;
+        let mut drained_hydrate_bytes = 0usize;
         while let Some((&rev, batch)) = self.buffered.first_key_value() {
             if rev > safe {
                 break;
             }
-            let next_page_bytes = batch.page_bytes;
-            if drained.is_empty() && next_page_bytes > self.max_buffered_bytes {
-                let (_, batch) = self.buffered.pop_first().expect("buffered entry missing");
-                self.buffered_bytes -= batch.buf_bytes;
-                dropped.push(batch);
+            let next_hydrate_bytes = batch.hydrate_bytes;
+            if drained.is_empty() && next_hydrate_bytes > self.max_buffered_bytes {
+                self.buffered_bytes = 0;
                 self.mark_dirty(DirtyReason::BufferOffload);
-                break;
+                return (Vec::new(), std::mem::take(&mut self.buffered));
             }
-            if !drained.is_empty() && drained_page_bytes + next_page_bytes > drain_limit {
+            if !drained.is_empty() && drained_hydrate_bytes + next_hydrate_bytes > drain_limit {
                 break;
             }
             let (_, batch) = self.buffered.pop_first().expect("buffered entry missing");
             self.buffered_bytes -= batch.buf_bytes;
-            self.draining_bytes += next_page_bytes;
-            drained_page_bytes += next_page_bytes;
+            drained_hydrate_bytes += next_hydrate_bytes;
             drained.push(batch);
-            if drained_page_bytes >= drain_limit {
+            if drained_hydrate_bytes >= drain_limit {
                 break;
             }
         }
-        if !drained.is_empty() {
-            let drained_oldest = drained.iter().map(|batch| batch.committed_at).min();
-            self.draining_oldest_committed_at =
-                match (self.draining_oldest_committed_at, drained_oldest) {
-                    (Some(a), Some(b)) => Some(a.min(b)),
-                    (a, b) => a.or(b),
-                };
-            self.evict_excess(dropped);
-        }
-        (drained, drained_page_bytes)
+        let offloaded = if !drained.is_empty() {
+            let drained_oldest = drained
+                .iter()
+                .map(|batch| batch.committed_at)
+                .min()
+                .expect("non-empty drained batches");
+            debug_assert!(self.in_publish.is_none());
+            self.in_publish = Some((drained_hydrate_bytes, drained_oldest));
+            self.offload_if_over_budget()
+        } else {
+            BTreeMap::new()
+        };
+        (drained, offloaded)
     }
 
     fn poll_action(
         &mut self,
         page_bytes: usize,
         progress_target: i64,
+        batch_window: Duration,
         stall_delay: Duration,
-        allow_partial_batch: bool,
         now: Instant,
-        dropped: &mut Discard,
-    ) -> CommitAction {
+    ) -> (CommitAction, BTreeMap<i64, CommitBatch>) {
         if let Some(reason) = self.dirty {
-            return CommitAction::Recover {
-                snapshot_gen: self.dirty_gen,
-                reason,
-                from_head: self.ordered_head,
-            };
+            return (
+                CommitAction::Recover {
+                    snapshot_gen: self.dirty_gen,
+                    reason,
+                    from_head: self.ordered_head,
+                },
+                BTreeMap::new(),
+            );
         }
 
         let safe = self.safe_rev();
         let first_buffered = self.buffered.keys().next().copied();
         let has_ready = first_buffered.is_some_and(|rev| rev <= safe);
 
-        if has_ready && !allow_partial_batch {
-            let ready_bytes = self
-                .buffered
-                .iter()
-                .take_while(|(rev, _)| **rev <= safe)
-                .map(|(_, batch)| batch.page_bytes)
-                .sum::<usize>();
-            if ready_bytes < page_bytes && progress_target <= self.ordered_head {
+        if has_ready {
+            if !batch_window.is_zero() && progress_target <= self.ordered_head {
                 let first_at = self
                     .buffered
                     .values()
                     .next()
                     .expect("ready batch exists")
                     .committed_at;
-                return CommitAction::WaitBatch { first_at };
+                let deadline = first_at + batch_window;
+                if now < deadline {
+                    let drain_limit = page_bytes.min(self.max_buffered_bytes);
+                    let ready_bytes = self
+                        .buffered
+                        .iter()
+                        .take_while(|(rev, _)| **rev <= safe)
+                        .map(|(_, batch)| batch.hydrate_bytes)
+                        .sum::<usize>();
+                    if ready_bytes < drain_limit {
+                        return (CommitAction::WaitUntil(deadline), BTreeMap::new());
+                    }
+                }
             }
-        }
 
-        if has_ready {
-            let (batches, bytes) = self.drain_ready(page_bytes, dropped);
+            let (batches, offloaded) = self.drain_ready(page_bytes);
             if !batches.is_empty() {
-                return CommitAction::Publish { batches, bytes };
+                return (CommitAction::Publish { batches }, offloaded);
             }
             if let Some(reason) = self.dirty {
-                return CommitAction::Recover {
-                    snapshot_gen: self.dirty_gen,
-                    reason,
-                    from_head: self.ordered_head,
-                };
+                return (
+                    CommitAction::Recover {
+                        snapshot_gen: self.dirty_gen,
+                        reason,
+                        from_head: self.ordered_head,
+                    },
+                    offloaded,
+                );
             }
         }
 
@@ -269,10 +280,12 @@ impl Inner {
             && inflight_min.is_none_or(|rev| rev > progress_target)
             && first_buffered.is_none_or(|rev| rev > progress_target)
         {
-            self.ordered_head = progress_target;
-            return CommitAction::AdvanceProgress {
-                target: progress_target,
-            };
+            return (
+                CommitAction::AdvanceProgress {
+                    target: progress_target,
+                },
+                BTreeMap::new(),
+            );
         }
 
         let blocked_rev = match (first_buffered, progress_target > self.ordered_head) {
@@ -291,16 +304,22 @@ impl Inner {
         {
             if now.saturating_duration_since(earliest_stall) >= stall_delay {
                 self.mark_dirty(DirtyReason::Stall);
-                return CommitAction::Recover {
-                    snapshot_gen: self.dirty_gen,
-                    reason: self.dirty.expect("stall dirty missing"),
-                    from_head: self.ordered_head,
-                };
+                return (
+                    CommitAction::Recover {
+                        snapshot_gen: self.dirty_gen,
+                        reason: self.dirty.expect("stall dirty missing"),
+                        from_head: self.ordered_head,
+                    },
+                    BTreeMap::new(),
+                );
             }
-            return CommitAction::WaitUntil(earliest_stall + stall_delay);
+            return (
+                CommitAction::WaitUntil(earliest_stall + stall_delay),
+                BTreeMap::new(),
+            );
         }
 
-        CommitAction::Wait
+        (CommitAction::Wait, BTreeMap::new())
     }
 
     fn finish_recovery(
@@ -309,17 +328,10 @@ impl Inner {
         swept_to: i64,
         barrier_target: i64,
         now: Instant,
-        dropped: &mut Discard,
+        dropped: &mut Vec<CommitBatch>,
     ) {
         self.ordered_head = self.ordered_head.max(swept_to);
-        while let Some((&rev, _)) = self.buffered.first_key_value() {
-            if rev > swept_to {
-                break;
-            }
-            let (_, removed) = self.buffered.pop_first().expect("buffered entry missing");
-            self.buffered_bytes -= removed.buf_bytes;
-            dropped.push(removed);
-        }
+        self.drain_buffered_through(swept_to, dropped);
         if swept_to >= barrier_target {
             let next_floor = barrier_target + 1;
             self.barrier_floor = self.barrier_floor.max(next_floor);
@@ -336,29 +348,9 @@ impl Inner {
     }
 }
 
-enum Discard {
-    None,
-    One(CommitBatch),
-    Many(Vec<CommitBatch>),
-}
-
-impl Discard {
-    fn push(&mut self, batch: CommitBatch) {
-        match std::mem::replace(self, Self::None) {
-            Self::None => *self = Self::One(batch),
-            Self::One(first) => *self = Self::Many(vec![first, batch]),
-            Self::Many(mut list) => {
-                list.push(batch);
-                *self = Self::Many(list);
-            }
-        }
-    }
-}
-
 pub(crate) enum CommitAction {
     Publish {
         batches: Vec<CommitBatch>,
-        bytes: usize,
     },
     Recover {
         snapshot_gen: u64,
@@ -368,20 +360,17 @@ pub(crate) enum CommitAction {
     AdvanceProgress {
         target: i64,
     },
-    WaitBatch {
-        first_at: Instant,
-    },
     WaitUntil(Instant),
     Wait,
 }
 
-pub(crate) struct CommitStatus {
+pub(crate) struct CommitTracker {
     inner: Mutex<Inner>,
     local_committed_max: AtomicI64,
     notify: Notify,
 }
 
-impl CommitStatus {
+impl CommitTracker {
     pub(crate) fn new(initial_head: i64, max_buffered_bytes: usize) -> Self {
         Self {
             inner: Mutex::new(Inner::new(initial_head, max_buffered_bytes)),
@@ -400,7 +389,7 @@ impl CommitStatus {
 
     pub(crate) fn register_inflight(self: &Arc<Self>, raw_min_rev: i64) -> CommitGuard {
         let local_min = self.local_committed_max.load(Ordering::Acquire) + 1;
-        let mut inner = self.inner.lock().expect("commit status lock poisoned");
+        let mut inner = self.inner.lock().expect("commit tracker lock poisoned");
         let id = inner.next_id;
         inner.next_id += 1;
         let min_rev = raw_min_rev.max(local_min).max(inner.barrier_floor);
@@ -412,27 +401,34 @@ impl CommitStatus {
             },
         );
         CommitGuard {
-            status: Arc::clone(self),
+            tracker: Arc::clone(self),
             id,
-            in_commit: false,
             active: true,
         }
     }
 
     fn complete_batch(&self, id: u64, revision: i64, batch: CommitBatch) {
         self.observe_committed(revision);
-        let mut dropped = Discard::None;
-        {
-            let mut inner = self.inner.lock().expect("commit status lock poisoned");
-            inner.complete_batch(id, revision, batch, &mut dropped);
-        }
-        drop(dropped);
+        let (stale, offloaded) = {
+            let mut inner = self.inner.lock().expect("commit tracker lock poisoned");
+            inner.complete_batch(id, revision, batch)
+        };
+        drop(stale);
+        drop(offloaded);
         self.notify.notify_one();
     }
 
-    fn abort_inflight(&self, id: u64, in_commit: bool) {
-        let mut inner = self.inner.lock().expect("commit status lock poisoned");
-        inner.abort_inflight(id, in_commit);
+    fn release_inflight(&self, id: u64) {
+        let mut inner = self.inner.lock().expect("commit tracker lock poisoned");
+        inner.inflight.remove(&id);
+        drop(inner);
+        self.notify.notify_one();
+    }
+
+    fn mark_unknown_inflight(&self, id: u64) {
+        let mut inner = self.inner.lock().expect("commit tracker lock poisoned");
+        inner.inflight.remove(&id);
+        inner.mark_dirty(DirtyReason::UnknownCommit);
         drop(inner);
         self.notify.notify_one();
     }
@@ -441,40 +437,84 @@ impl CommitStatus {
         &self,
         page_bytes: usize,
         progress_target: i64,
+        batch_window: Duration,
         stall_delay: Duration,
-        allow_partial_batch: bool,
     ) -> CommitAction {
-        let mut dropped = Discard::None;
-        let action = {
-            let mut inner = self.inner.lock().expect("commit status lock poisoned");
+        let (action, offloaded) = {
+            let mut inner = self.inner.lock().expect("commit tracker lock poisoned");
             inner.poll_action(
                 page_bytes,
                 progress_target,
+                batch_window,
                 stall_delay,
-                allow_partial_batch,
                 Instant::now(),
-                &mut dropped,
             )
         };
-        drop(dropped);
+        drop(offloaded);
         action
     }
 
-    pub(crate) fn finish_drain(&self, head_rev: i64, bytes: usize) {
-        let mut inner = self.inner.lock().expect("commit status lock poisoned");
-        inner.draining_bytes -= bytes;
-        if inner.draining_bytes == 0 {
-            inner.draining_oldest_committed_at = None;
-        }
+    pub(crate) fn finish_drain(&self, head_rev: i64) {
+        let mut inner = self.inner.lock().expect("commit tracker lock poisoned");
+        inner.in_publish = None;
         inner.ordered_head = inner.ordered_head.max(head_rev);
         drop(inner);
         self.notify.notify_one();
     }
 
-    pub(crate) fn finish_recovery(&self, snapshot_gen: u64, swept_to: i64, barrier_target: i64) {
-        let mut dropped = Discard::None;
+    pub(crate) fn requeue_drain(&self, mut batches: Vec<CommitBatch>) {
+        for batch in &mut batches {
+            for pending in &mut batch.events {
+                pending.event.prev_kv = None;
+            }
+        }
+        let mut stale = Vec::new();
+        let offloaded = {
+            let mut inner = self.inner.lock().expect("commit tracker lock poisoned");
+            inner.in_publish = None;
+            for batch in batches {
+                if batch.revision <= inner.ordered_head {
+                    stale.push(batch);
+                } else {
+                    inner.buffered_bytes += batch.buf_bytes;
+                    if let Some(prev) = inner.buffered.insert(batch.revision, batch) {
+                        inner.buffered_bytes -= prev.buf_bytes;
+                        stale.push(prev);
+                    }
+                }
+            }
+            inner.offload_if_over_budget()
+        };
+        drop(stale);
+        drop(offloaded);
+        self.notify.notify_one();
+    }
+
+    pub(crate) fn finish_progress(&self, target: i64) {
+        let mut dropped = Vec::new();
         {
-            let mut inner = self.inner.lock().expect("commit status lock poisoned");
+            let mut inner = self.inner.lock().expect("commit tracker lock poisoned");
+            inner.ordered_head = inner.ordered_head.max(target);
+            inner.drain_buffered_through(target, &mut dropped);
+        }
+        drop(dropped);
+        self.notify.notify_one();
+    }
+
+    pub(crate) fn advance_recovered_head(&self, swept_to: i64) {
+        let mut dropped = Vec::new();
+        {
+            let mut inner = self.inner.lock().expect("commit tracker lock poisoned");
+            inner.ordered_head = inner.ordered_head.max(swept_to);
+            inner.drain_buffered_through(swept_to, &mut dropped);
+        }
+        drop(dropped);
+    }
+
+    pub(crate) fn finish_recovery(&self, snapshot_gen: u64, swept_to: i64, barrier_target: i64) {
+        let mut dropped = Vec::new();
+        {
+            let mut inner = self.inner.lock().expect("commit tracker lock poisoned");
             inner.finish_recovery(
                 snapshot_gen,
                 swept_to,
@@ -492,14 +532,15 @@ impl CommitStatus {
     }
 
     fn metrics_snapshot_at(&self, now: Instant) -> (usize, Duration) {
-        let inner = self.inner.lock().expect("commit status lock poisoned");
-        let bytes = inner.buffered_bytes + inner.draining_bytes;
+        let inner = self.inner.lock().expect("commit tracker lock poisoned");
+        let bytes = inner.total_bytes();
+        let in_publish_oldest = inner.in_publish.map(|(_, at)| at);
         let buffered_oldest = inner
             .buffered
             .values()
             .next()
             .map(|batch| batch.committed_at);
-        let oldest = match (inner.draining_oldest_committed_at, buffered_oldest) {
+        let oldest = match (in_publish_oldest, buffered_oldest) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
         };
@@ -510,11 +551,11 @@ impl CommitStatus {
 }
 
 #[cfg(all(test, feature = "fdb-tests"))]
-impl CommitStatus {
+impl CommitTracker {
     pub(crate) fn latest_buffered_rev(&self) -> Option<i64> {
         self.inner
             .lock()
-            .expect("commit status lock poisoned")
+            .expect("commit tracker lock poisoned")
             .buffered
             .keys()
             .next_back()
@@ -524,30 +565,30 @@ impl CommitStatus {
     pub(crate) fn dirty_reason(&self) -> Option<DirtyReason> {
         self.inner
             .lock()
-            .expect("commit status lock poisoned")
+            .expect("commit tracker lock poisoned")
             .dirty
     }
 }
 
 pub(crate) struct CommitGuard {
-    status: Arc<CommitStatus>,
+    tracker: Arc<CommitTracker>,
     id: u64,
-    in_commit: bool,
     active: bool,
 }
 
 impl CommitGuard {
-    pub(crate) fn set_in_commit(&mut self, in_commit: bool) {
-        self.in_commit = in_commit;
-        if !in_commit && self.active {
+    pub(crate) fn release(mut self) {
+        if self.active {
             self.active = false;
-            self.status.abort_inflight(self.id, false);
+            self.tracker.release_inflight(self.id);
         }
     }
 
     pub(crate) fn complete(mut self, revision: i64, batch: CommitBatch) {
-        self.active = false;
-        self.status.complete_batch(self.id, revision, batch);
+        if self.active {
+            self.active = false;
+            self.tracker.complete_batch(self.id, revision, batch);
+        }
     }
 }
 
@@ -555,7 +596,7 @@ impl Drop for CommitGuard {
     fn drop(&mut self) {
         if self.active {
             self.active = false;
-            self.status.abort_inflight(self.id, self.in_commit);
+            self.tracker.mark_unknown_inflight(self.id);
         }
     }
 }

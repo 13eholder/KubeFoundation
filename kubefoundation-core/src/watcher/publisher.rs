@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
-use tokio::time::Instant as TokioInstant;
+use tokio::sync::watch;
 
 use super::Watcher;
 use super::cache::ValueCache;
@@ -39,13 +39,12 @@ async fn snapshot_loop(watcher: &Watcher) {
 async fn publish_loop(watcher: &Watcher) -> Result<(), Error> {
     let mut stop = watcher.subscribe_stop();
     let mut progress_rx = watcher.subscribe_progress_target();
-    let status = watcher.commit_status();
-    let notify = status.notify();
+    let tracker = watcher.commit_tracker();
+    let notify = tracker.notify();
     let page_bytes = watcher.config.page_bytes;
     let batch_window = Duration::from_millis(watcher.config.publish_batch_ms);
     let stall_delay = Duration::from_millis(watcher.config.publish_stall_ms);
     let mut cache = ValueCache::new(watcher.config.prev_kv_cache_bytes);
-    let mut batch_deadline: Option<TokioInstant> = None;
     let mut turn_pages = 0usize;
 
     loop {
@@ -53,17 +52,25 @@ async fn publish_loop(watcher: &Watcher) -> Result<(), Error> {
             return Ok(());
         }
         let progress_target = *progress_rx.borrow_and_update();
-        let allow_partial =
-            batch_window.is_zero() || batch_deadline.is_some_and(|d| TokioInstant::now() >= d);
 
-        match status.poll_action(page_bytes, progress_target, stall_delay, allow_partial) {
-            CommitAction::Publish { batches, bytes } => {
-                batch_deadline = None;
-                publish_batches(watcher, &mut cache, batches, bytes).await?;
-                turn_pages += 1;
-                if turn_pages >= PUBLISH_TURN_BUDGET {
-                    turn_pages = 0;
-                    tokio::task::yield_now().await;
+        match tracker.poll_action(page_bytes, progress_target, batch_window, stall_delay) {
+            CommitAction::Publish { batches } => {
+                match publish_batches(watcher, &mut cache, batches).await {
+                    Ok(()) => {
+                        turn_pages += 1;
+                        if turn_pages >= PUBLISH_TURN_BUDGET {
+                            turn_pages = 0;
+                            tokio::task::yield_now().await;
+                        }
+                    }
+                    Err(err) if err.is_transient() => {
+                        turn_pages = 0;
+                        tracing::warn!("publisher hydrate failed, retrying: {err}");
+                        if util::sleep_or_stop(util::BG_RETRY_BACKOFF, &mut stop).await {
+                            return Ok(());
+                        }
+                    }
+                    Err(err) => return Err(err),
                 }
             }
             CommitAction::Recover {
@@ -71,13 +78,11 @@ async fn publish_loop(watcher: &Watcher) -> Result<(), Error> {
                 reason,
                 from_head,
             } => {
-                batch_deadline = None;
                 turn_pages = 0;
                 record_watch_barrier(reason.as_str());
-                recover_dirty(watcher, &mut cache, snapshot_gen, from_head).await?;
+                recover_dirty(watcher, &mut cache, snapshot_gen, from_head, &mut stop).await?;
             }
             CommitAction::AdvanceProgress { target } => {
-                batch_deadline = None;
                 turn_pages = 0;
                 watcher.publish(ChangePage {
                     events: Vec::new(),
@@ -85,21 +90,10 @@ async fn publish_loop(watcher: &Watcher) -> Result<(), Error> {
                     compact_revision: watcher.mvcc.cached_compact_revision(),
                     has_prev_kv: true,
                 });
-            }
-            CommitAction::WaitBatch { first_at } => {
-                turn_pages = 0;
-                let deadline = *batch_deadline.get_or_insert_with(|| first_at + batch_window);
-                tokio::select! {
-                    biased;
-                    _ = util::wait_stop(&mut stop) => return Ok(()),
-                    _ = progress_rx.changed() => {}
-                    _ = notify.notified() => {}
-                    _ = tokio::time::sleep_until(deadline) => {}
-                }
+                tracker.finish_progress(target);
             }
             CommitAction::WaitUntil(deadline) => {
                 turn_pages = 0;
-                batch_deadline = None;
                 tokio::select! {
                     biased;
                     _ = util::wait_stop(&mut stop) => return Ok(()),
@@ -110,7 +104,6 @@ async fn publish_loop(watcher: &Watcher) -> Result<(), Error> {
             }
             CommitAction::Wait => {
                 turn_pages = 0;
-                batch_deadline = None;
                 tokio::select! {
                     biased;
                     _ = util::wait_stop(&mut stop) => return Ok(()),
@@ -191,10 +184,17 @@ async fn publish_batches(
     watcher: &Watcher,
     cache: &mut ValueCache,
     mut batches: Vec<CommitBatch>,
-    drained_bytes: usize,
 ) -> Result<(), Error> {
     let need_prev_kv = watcher.needs_prev_kv();
-    let compact = hydrate_commit_batches(watcher, cache, &mut batches, need_prev_kv).await?;
+    let compact = match hydrate_commit_batches(watcher, cache, &mut batches, need_prev_kv).await {
+        Ok(compact) => compact,
+        Err(err) => {
+            if err.is_transient() {
+                watcher.commit_tracker().requeue_drain(batches);
+            }
+            return Err(err);
+        }
+    };
 
     let min_rev = batches.first().map_or(0, |b| b.revision);
     let max_rev = batches.last().map_or(0, |b| b.revision);
@@ -247,9 +247,7 @@ async fn publish_batches(
     }
 
     let published_rev = max_rev.max(compact - 1);
-    watcher
-        .commit_status()
-        .finish_drain(published_rev, drained_bytes);
+    watcher.commit_tracker().finish_drain(published_rev);
     Ok(())
 }
 
@@ -258,16 +256,42 @@ async fn recover_dirty(
     cache: &mut ValueCache,
     snapshot_gen: u64,
     from_head: i64,
+    stop: &mut watch::Receiver<bool>,
 ) -> Result<(), Error> {
-    let target_v = watcher.mvcc.conflict_barrier_revision().await?;
+    let target_v = loop {
+        match watcher.mvcc.conflict_barrier_revision().await {
+            Ok(target_v) => break target_v,
+            Err(err) if err.is_transient() => {
+                tracing::warn!("publisher barrier failed, retrying: {err}");
+                if util::sleep_or_stop(util::BG_RETRY_BACKOFF, stop).await {
+                    return Ok(());
+                }
+            }
+            Err(err) => return Err(err),
+        }
+    };
     let mut cursor = from_head + 1;
     let mut swept_to = from_head;
     while cursor <= target_v {
         let need_prev_kv = watcher.needs_prev_kv();
-        let page = watcher
+        let page = match watcher
             .mvcc
             .change_page(cursor, target_v, None, need_prev_kv, watcher.page_limit())
-            .await?;
+            .await
+        {
+            Ok(page) => page,
+            Err(err) if err.is_transient() => {
+                if swept_to > from_head {
+                    watcher.commit_tracker().advance_recovered_head(swept_to);
+                }
+                tracing::warn!("publisher recovery page failed, retrying: {err}");
+                if util::sleep_or_stop(util::BG_RETRY_BACKOFF, stop).await {
+                    return Ok(());
+                }
+                continue;
+            }
+            Err(err) => return Err(err),
+        };
         cache_apply(cache, page.events.iter());
         let swept = page.revision;
         watcher.publish(page);
@@ -278,7 +302,7 @@ async fn recover_dirty(
         cursor = swept + 1;
     }
     watcher
-        .commit_status()
+        .commit_tracker()
         .finish_recovery(snapshot_gen, swept_to, target_v);
     Ok(())
 }
