@@ -1,6 +1,6 @@
 # 错误处理、重试与崩溃边界
 
-> 来源核验状态：基于 `error.rs`、`fdb.rs`、`store/*.rs`、`election.rs`、`backend.rs`、`main.rs` 及单测/集成测试核验（核验日期：2026-11-17）；基础 FDB 事务错误语义见 [foundationdb.md](../domain/foundationdb.md)。
+> 来源核验状态：基于 `error.rs`、`fdb.rs`、`mvcc/*.rs`、`election/`、`util.rs`、`backend.rs`、`main.rs` 及单测/集成测试核验；基础 FDB 事务错误语义见 [foundationdb.md](../domain/foundationdb.md)。
 
 ## 1. 错误类型与 gRPC 状态映射（已确立实现）
 
@@ -32,15 +32,15 @@
 | 路径                   | 入口                                                                                                     | 预处理 / 读取错误                                                                                                   | 提交错误                                                                                                                                                                                                |
 | ---------------------- | -------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | 只读事务               | `Fdb::read`（[fdb.rs](../../../kubefoundation-core/src/fdb.rs)）                                         | `e.is_retryable()` 且未达 `max_attempts` 与预算上限时重建事务重试                                                   | 无提交                                                                                                                                                                                                  |
-| 幂等可重放写           | `cluster_meta::ensure_cluster_meta` / `election::{observe_and_watch, renew_once, step_down}`、`Mvcc::{mark_lease_revoking, delete_lease, revoke_page, reclaim_step}` | `retry_prepare`：仅对 `Error::Fdb(e)` 且 `e.is_retryable()` 调用 `tx.on_error(e)`，超次或超时返回 `Error::Timeout` | `is_retryable()` 调用 `on_error()` 重试；`revoke_page` 若已提交但 `get_versionstamp()` 失败则不重放业务写，只丢弃 `revision = None` 并按 `in_commit` 标 `NeedBarrier` |
-| 写一次非幂等写（`AtMostOnce`） | `Mvcc::{cas_txn, put_lease, compact}`                                                                    | `retry_prepare` 同上                                                                                                | 仅 `is_retryable_not_committed()` 重试；`is_maybe_committed()` 或已提交但 `get_versionstamp()` 失败/超时**禁止重放也不等待 `on_error()`**，仅携带 Watch 事件且已登记 `CommitGuard` 的写入（`cas_txn`）按 `in_commit` 标 `NeedBarrier`（`put_lease`、`compact` 使用 `notify_committed = false` 不登记），立即返回 `Error::Timeout` |
-| 内部选主竞选           | `election::try_campaign`                                                                                 | 初始竞选阶段受 `SINGLE_OP_TIMEOUT`（5s）限制                                                                        | `is_retryable_not_committed()` 重试；`is_maybe_committed()` 转入固定 5s `CAMPAIGN_RESOLVE_TIMEOUT` 的 `resolve_campaign` 收敛（复用 `Meta::LeaderEpoch` 作屏障键） |
+| 幂等可重放写           | `cluster_meta::ensure_cluster_meta` / `election::{observe_and_watch, renew_once, step_down}`、`Mvcc::{mark_lease_revoking, delete_lease, revoke_page, reclaim_step}` | `WriteTx::step`：仅对 `Error::Fdb(e)` 且 `e.is_retryable()` 调用 `tx.on_error(e)`，超次或超时返回 `Error::Timeout` | `is_retryable()` 调用 `on_error()` 重试；`revoke_page` 若遇 `StepOutcome::CommitUnknown`（如已提交但 `get_versionstamp()` 失败）则不重放业务写，仅释放并标 `NeedBarrier` |
+| 写一次非幂等写（`AtMostOnce`） | `Mvcc::{cas_txn, put_lease, compact}`                                                                    | `WriteTx::step` 同上                                                                                                | 仅 `is_retryable_not_committed()` 重试；`StepOutcome::CommitUnknown`（`is_maybe_committed()` 或已提交但 `get_versionstamp()` 失败/超时）**禁止重放也不等待 `on_error()`**，仅已登记 `CommitGuard` 的写入（`cas_txn`）按 `in_commit` 标 `NeedBarrier`（`put_lease`、`compact` 不登记 guard），立即返回 `Error::Timeout` |
+| 内部选主竞选           | `election::try_campaign`                                                                                 | 经 `WriteTx::step` 驱动，初始竞选阶段受 `SinglePoint`（5s）预算限制                                                 | `is_retryable_not_committed()` 重试；`StepOutcome::CommitUnknown`（`is_maybe_committed()`）转入固定 5s `CAMPAIGN_RESOLVE_TIMEOUT` 的 `resolve_campaign` 收敛（复用 `Meta::LeaderEpoch` 作屏障键） |
 
 明确未提交的错误回调必须在 `on_error()` 退避前释放旧尝试的 `CommitStatus` inflight 水位；不能把原生退避时间继续计作可能提交的在途区间。下一次尝试重新登记，未知提交、版本戳失败及提交中的取消仍保留 `NeedBarrier` 保护。
 
 ### 2.3 选主未知提交收敛（[election/campaign.rs](../../../kubefoundation-core/src/election/campaign.rs)）
 
-- 当 `try_campaign` 遇到 `is_maybe_committed()` 时，转入 `resolve_campaign` 对 `Meta::LeaderEpoch` 执行非快照读探查与写冲突空屏障提交，并在固定 5s 墙钟上限内收敛（赢主、已被抢占或超时返回 `Error::Timeout` 回到外层 `observe_and_watch`）。
+- 当 `try_campaign` 遇到 `StepOutcome::CommitUnknown` 时，转入 `resolve_campaign` 对 `Meta::LeaderEpoch` 执行非快照读探查与写冲突空屏障提交，并在固定 5s 墙钟上限内收敛（赢主、已被抢占或超时返回 `Error::Timeout` 回到外层 `observe_and_watch`）。
 
 ### 2.4 选主与自围栏错误传播
 
@@ -55,10 +55,10 @@
 ## 4. Panic 与 Abort 边界
 
 - **进程级 Abort**：`NetworkAutoStop::drop` 停止 FDB 网络线程失败时由底层绑定 `abort()`（[foundationdb-rust.md](../domain/foundationdb-rust.md) §1.2）。
-- **Panic 传播**：`Backend::wait` / `shutdown` 遇到后台 Tokio 任务 panic 时通过 `std::panic::resume_unwind` 显式向上传播（[backend.rs](../../../kubefoundation-core/src/backend.rs)）；所有互斥锁（`Watcher::publish_gate`、`Watcher::sessions`、`Mvcc::page_counts`、`Lessor::table`）在 poisoned 时直接 `.expect(...)`。
+- **Panic 传播**：`Backend::wait` / `shutdown` 遇到后台 Tokio 任务 panic 时通过 `std::panic::resume_unwind` 显式向上传播（[backend.rs](../../../kubefoundation-core/src/backend.rs)）；所有互斥锁（`PublishGate`、`SessionRegistry`、`Mvcc::page_counts`、`Lessor::table`）在 poisoned 时直接 `.expect(...)`。
 - **Fail-fast 不变量检查**：
   - `put_lease` 在 `AtMostOnce` 提交路径缺失 `versionstamp` 时触发 `expect` fail-fast。
-  - 系统时钟早于 Unix epoch 或超过 `i64` 毫秒上限时在 `now_ms()` 中 `expect` 崩溃（[mvcc/lease.rs](../../../kubefoundation-core/src/mvcc/lease.rs)）。
+  - 系统时钟早于 Unix epoch 或超过 `i64` 毫秒上限时在 `now_ms()` 中 `expect` 崩溃（[util.rs](../../../kubefoundation-core/src/util.rs)）。
 
 ## 5. 持久化损坏规范
 

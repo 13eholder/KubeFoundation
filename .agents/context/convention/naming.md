@@ -10,7 +10,7 @@
 | -------------------- | ----------------------------------------------------------------------- | ------------------------------------------------------------------------------------------- |
 | Crate 目录与包名     | `kebab-case`，以 `kubefoundation` 为前缀                                | `kubefoundation-proto`、`kubefoundation-core`、`kubefoundation`                             |
 | 库目标名             | `snake_case`                                                            | `kubefoundation_proto`、`kubefoundation_core`                                               |
-| 模块与文件           | 小写 `snake_case`，子模块置于同名目录下（不使用 `mod.rs`）              | `store.rs` + `store/compact.rs`、`layout.rs` + `layout/lease.rs`                            |
+| 模块与文件           | 小写 `snake_case`，子模块置于同名目录下（不使用 `mod.rs`）              | `mvcc.rs` + `mvcc/compact.rs`、`layout.rs` + `layout/lease.rs`                            |
 | 公共领域/服务类型    | `PascalCase` 简洁名词                                                   | `ClusterSession`、`Backend`、`RangeQuery`、`CasTxn`、`KvService`、`WatchService`            |
 | 持久化记录结构体     | `PascalCase` + `Record` / `Header` 后缀                                 | `LatestRecord`、`ChangeRecord`、`LeaseRecord`、`LeaderEpochRecord`、`ValueHeader`           |
 | Layout 键打包 / 解包 | `pack_<目标>_key` / `unpack_<目标>_key` / `<目标>_range`                | `pack_latest_key`、`pack_value_versionstamped_key`、`change_bucket_range`                   |
