@@ -54,7 +54,6 @@ impl LeaderFence {
                 return;
             }
         }
-        std::future::pending::<()>().await
     }
 
     pub(crate) async fn check(&self, tx: &Tx, layout: &Layout) -> Result<(), Error> {

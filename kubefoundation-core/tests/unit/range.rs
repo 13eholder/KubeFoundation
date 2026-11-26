@@ -1,14 +1,14 @@
 use bytes::Bytes;
 
-use super::counter::{CounterTarget, counter_target};
+use super::counter::counter_target;
 use crate::command::{KeySpan, RangeQuery};
 
-fn query(start: &str, end: Option<&str>) -> RangeQuery {
-    let start = Bytes::copy_from_slice(start.as_bytes());
+fn query(start: &[u8], end: Option<&[u8]>) -> RangeQuery {
+    let start = Bytes::copy_from_slice(start);
     let span = match end {
         Some(end) => KeySpan::Range {
             start,
-            end: Bytes::copy_from_slice(end.as_bytes()),
+            end: Bytes::copy_from_slice(end),
         },
         None => KeySpan::From(start),
     };
@@ -21,80 +21,86 @@ fn query(start: &str, end: Option<&str>) -> RangeQuery {
     }
 }
 
+type FastPathCase<'a> = (&'a [u8], Option<&'a [u8]>, Option<&'a [u8]>);
+
 #[test]
 fn test_fast_path() {
-    let cases = [
+    let cases: &[FastPathCase<'_>] = &[
+        (b"/registry/", Some(b"/registry0"), Some(b"/")),
         (
-            "/registry/pods/",
-            Some("/registry/pods0"),
-            Some(CounterTarget::Prefix("pods")),
+            b"/registry/pods/",
+            Some(b"/registry/pods0"),
+            Some(b"/pods/"),
         ),
         (
-            "/registry/pods/default/",
-            Some("/registry/pods/default0"),
-            Some(CounterTarget::Prefix("pods/default")),
+            b"/registry/pods/default/",
+            Some(b"/registry/pods/default0"),
+            Some(b"/pods/default/"),
         ),
         (
-            "/registry/apiextensions.k8s.io/customresourcedefinitions/",
-            Some("/registry/apiextensions.k8s.io/customresourcedefinitions0"),
-            Some(CounterTarget::Prefix(
-                "apiextensions.k8s.io/customresourcedefinitions",
-            )),
+            b"/registry/apiextensions.k8s.io/customresourcedefinitions/",
+            Some(b"/registry/apiextensions.k8s.io/customresourcedefinitions0"),
+            Some(b"/apiextensions.k8s.io/customresourcedefinitions/"),
         ),
         (
-            "/registry/apps.example.com/widgets/default/",
-            Some("/registry/apps.example.com/widgets/default0"),
-            Some(CounterTarget::Prefix("apps.example.com/widgets/default")),
+            b"/registry/apps.example.com/widgets/default/",
+            Some(b"/registry/apps.example.com/widgets/default0"),
+            Some(b"/apps.example.com/widgets/default/"),
         ),
         (
-            "/registry/services/specs/",
-            Some("/registry/services/specs0"),
-            Some(CounterTarget::Prefix("services/specs")),
+            b"/registry/services/specs/",
+            Some(b"/registry/services/specs0"),
+            Some(b"/services/specs/"),
         ),
         (
-            "/registry/services/specs/default/",
-            Some("/registry/services/specs/default0"),
-            Some(CounterTarget::Prefix("services/specs/default")),
+            b"/registry/services/specs/default/",
+            Some(b"/registry/services/specs/default0"),
+            Some(b"/services/specs/default/"),
         ),
         (
-            "/registry/services/endpoints/kube-system/",
-            Some("/registry/services/endpoints/kube-system0"),
-            Some(CounterTarget::Prefix("services/endpoints/kube-system")),
+            b"/registry/services/endpoints/kube-system/",
+            Some(b"/registry/services/endpoints/kube-system0"),
+            Some(b"/services/endpoints/kube-system/"),
         ),
         (
-            "/registry/services/",
-            Some("/registry/services0"),
-            Some(CounterTarget::Prefix("services")),
+            b"/registry/services/",
+            Some(b"/registry/services0"),
+            Some(b"/services/"),
         ),
-        ("/registry/", Some("/registry0"), Some(CounterTarget::Root)),
-        ("/registry/", Some("/registry1"), None),
+        (b"/registry//", Some(b"/registry/0"), Some(b"//")),
         (
-            "/registry/pods//default/",
-            Some("/registry/pods//default0"),
+            b"/registry/pods//default/",
+            Some(b"/registry/pods//default0"),
+            Some(b"/pods//default/"),
+        ),
+        (
+            b"/registry/bin/\x00\xff/",
+            Some(b"/registry/bin/\x00\xff0"),
+            Some(b"/bin/\x00\xff/"),
+        ),
+        (
+            b"/registry/1/2/3/4/5/6/7/8/",
+            Some(b"/registry/1/2/3/4/5/6/7/80"),
+            Some(b"/1/2/3/4/5/6/7/8/"),
+        ),
+        (
+            b"/registry/1/2/3/4/5/6/7/8/9/",
+            Some(b"/registry/1/2/3/4/5/6/7/8/90"),
             None,
         ),
-        ("/registry/pods/", Some("/registry/podt"), None),
-        ("/registry/pods", Some("/registry/podt"), None),
-        ("/registry/pods/", None, None),
-        ("/registry/pods/a", Some("/registry/pods0"), None),
+        (b"/registry/", Some(b"/registry1"), None),
+        (b"/registry/pods/", Some(b"/registry/podt"), None),
+        (b"/registry/pods", Some(b"/registry/podt"), None),
+        (b"/registry/pods/", None, None),
+        (b"/registry/pods/a", Some(b"/registry/pods0"), None),
         (
-            "/registry/pods/default",
-            Some("/registry/pods/default0"),
+            b"/registry/pods/default",
+            Some(b"/registry/pods/default0"),
             None,
         ),
-        ("/other/pods/", Some("/other/pods0"), None),
-        (
-            "/registry/group.io/\u{00e4}/",
-            Some("/registry/group.io/\u{00e4}0"),
-            None,
-        ),
-        (
-            "/registry/pods/\u{00e4}/",
-            Some("/registry/pods/\u{00e4}0"),
-            None,
-        ),
+        (b"/other/pods/", Some(b"/other/pods0"), None),
     ];
-    for (start, end, expected) in cases {
+    for &(start, end, expected) in cases {
         let q = query(start, end);
         assert_eq!(counter_target(&q), expected);
     }
@@ -113,13 +119,13 @@ fn test_fast_path() {
 
     base.revision = 0;
     base.count_only = false;
-    assert_eq!(counter_target(&base), Some(CounterTarget::Prefix("pods")));
+    assert_eq!(counter_target(&base), Some(b"/pods/".as_slice()));
 
     base.span = KeySpan::Range {
         start: Bytes::from_static(b"/registry/"),
         end: Bytes::from_static(b"/registry0"),
     };
-    assert_eq!(counter_target(&base), Some(CounterTarget::Root));
+    assert_eq!(counter_target(&base), Some(b"/".as_slice()));
 
     base.span = KeySpan::Range {
         start: Bytes::from_static(b"/registry/pods/"),
@@ -127,5 +133,5 @@ fn test_fast_path() {
     };
     base.count_only = true;
     base.limit = 10;
-    assert_eq!(counter_target(&base), Some(CounterTarget::Prefix("pods")));
+    assert_eq!(counter_target(&base), Some(b"/pods/".as_slice()));
 }

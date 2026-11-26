@@ -11,7 +11,9 @@ use crate::command::{
     ChangePage, ChangePageLimit, Event, EventType, KV_OVERHEAD_BYTES, KeySpan, KeyValue,
     PrevValueRef, event_bytes,
 };
-use crate::fdb::{RangeOption, StreamingMode, Tx, TxBudget, WritePolicy, WriteStep, timeout_opt};
+use crate::fdb::{
+    RangeOption, StampedWrite, StreamingMode, Tx, TxBudget, WritePolicy, WriteStep, timeout_opt,
+};
 use crate::layout::{CHANGE_BUCKETS, ChangeRecord, Meta, OP_PUT, change_bucket};
 use crate::metrics::TxOp;
 use crate::rev::CommitVersion;
@@ -25,6 +27,16 @@ struct PageReadBudget {
     soft_duration: Duration,
 }
 
+struct ChangePageRequest<'a> {
+    op: TxOp,
+    start: i64,
+    target: i64,
+    filter: Option<&'a KeySpan>,
+    need_prev_kv: bool,
+    limit: ChangePageLimit,
+    budget: PageReadBudget,
+}
+
 struct RevisionGroup {
     revision: i64,
     changes: Vec<(CommitVersion, ChangeRecord)>,
@@ -35,45 +47,64 @@ impl Mvcc {
         let rv = self
             .cluster
             .db
-            .read(TxOp::WatchHead, TxBudget::Op, &(), |tx, ()| {
-                Box::pin(async move { tx.get_read_version().await.map_err(Error::from) })
+            .read(TxOp::WatchHead, TxBudget::Op, self, |tx, mvcc| {
+                Box::pin(async move {
+                    let (rv, ()) = futures::try_join!(
+                        async { tx.get_read_version().await.map_err(Error::from) },
+                        mvcc.fence_leader(tx),
+                    )?;
+                    Ok(rv)
+                })
             })
             .await?;
         Ok(self.cluster.codec.max_revision(rv))
     }
 
     pub(crate) async fn watch_create_snapshot(&self) -> Result<(i64, i64), Error> {
-        let (head, compact) = Self::read_head(&self.cluster).await?;
-        self.advance_compact_revision(compact);
-        Ok((head, compact))
+        let (rv, compact) = self
+            .cluster
+            .db
+            .read(TxOp::WatchHead, TxBudget::Op, self, |tx, mvcc| {
+                Box::pin(async move {
+                    let (rv, compact, ()) = futures::try_join!(
+                        async { tx.get_read_version().await.map_err(Error::from) },
+                        mvcc.refresh_compact_revision(tx, true),
+                        mvcc.fence_leader(tx),
+                    )?;
+                    Ok((rv, compact))
+                })
+            })
+            .await?;
+        Ok((self.cluster.codec.max_revision(rv), compact))
     }
 
     pub(crate) async fn conflict_barrier_revision(&self) -> Result<i64, Error> {
+        let epoch_key = self.cluster.layout.pack_meta_key(Meta::LeaderEpoch);
         let res = self
             .cluster
             .db
-            .write(
+            .write_stamped(
                 TxOp::WatchBarrier,
                 WritePolicy::ReplaySafe,
                 TxBudget::Op,
-                self,
-                |tx, mvcc| {
+                &(self, epoch_key.as_slice()),
+                |tx, &(mvcc, epoch_key)| {
                     Box::pin(async move {
                         mvcc.fence_leader(tx).await?;
-                        let epoch_key = mvcc.cluster.layout.pack_meta_key(Meta::LeaderEpoch);
-                        tx.add_write_conflict(&epoch_key)?;
+                        tx.add_write_conflict(epoch_key)?;
                         Ok(WriteStep::Commit(()))
                     })
                 },
             )
             .await?;
-        let cv = res
-            .committed_version
-            .expect("conflict barrier always commits");
-        if cv > 0 {
-            return Ok(self.cluster.codec.max_revision(cv));
+        match res {
+            StampedWrite::Committed { commit, .. } => {
+                Ok(self.cluster.codec.max_revision(commit.commit_version()))
+            }
+            StampedWrite::Done(()) => {
+                Err(Error::Internal("conflict barrier did not commit".into()))
+            }
         }
-        self.current_revision().await
     }
 
     pub(crate) async fn resolve_watch_values(
@@ -137,18 +168,18 @@ impl Mvcc {
         need_prev_kv: bool,
         limit: ChangePageLimit,
     ) -> Result<ChangePage, Error> {
-        self.read_change_page(
-            TxOp::WatchRecover,
+        self.read_change_page(ChangePageRequest {
+            op: TxOp::WatchRecover,
             start,
             target,
             filter,
             need_prev_kv,
             limit,
-            PageReadBudget {
+            budget: PageReadBudget {
                 max_rounds: 1,
                 soft_duration: SCAN_TX_DURATION,
             },
-        )
+        })
         .await
     }
 
@@ -160,156 +191,103 @@ impl Mvcc {
         need_prev_kv: bool,
         limit: ChangePageLimit,
     ) -> Result<ChangePage, Error> {
-        self.read_change_page(
-            TxOp::WatchSync,
+        self.read_change_page(ChangePageRequest {
+            op: TxOp::WatchSync,
             start,
             target,
-            Some(filter),
+            filter: Some(filter),
             need_prev_kv,
             limit,
-            PageReadBudget {
+            budget: PageReadBudget {
                 max_rounds: SCAN_TX_ROUNDS,
                 soft_duration: SCAN_TX_DURATION,
             },
-        )
+        })
         .await
     }
 
-    #[allow(clippy::too_many_arguments)]
-    async fn read_change_page(
-        &self,
-        op: TxOp,
-        start: i64,
-        target: i64,
-        filter: Option<&KeySpan>,
-        need_prev_kv: bool,
-        limit: ChangePageLimit,
-        scan_budget: PageReadBudget,
-    ) -> Result<ChangePage, Error> {
+    async fn read_change_page(&self, req: ChangePageRequest<'_>) -> Result<ChangePage, Error> {
         self.cluster
             .db
             .read(
-                op,
+                req.op,
                 TxBudget::batch_op(),
-                &(
-                    self,
-                    start,
-                    target,
-                    filter,
-                    need_prev_kv,
-                    limit,
-                    scan_budget,
-                ),
-                |tx, &(mvcc, start, target, filter, need_prev_kv, limit, scan_budget)| {
-                    Box::pin(mvcc.read_watch_page_budgeted(
-                        tx,
-                        start,
-                        target,
-                        filter,
-                        need_prev_kv,
-                        limit,
-                        scan_budget,
-                    ))
-                },
+                &(self, &req),
+                |tx, &(mvcc, req)| Box::pin(mvcc.read_watch_page_budgeted(tx, req)),
             )
             .await
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn read_watch_page_budgeted(
         &self,
         tx: &Tx,
-        start: i64,
-        target: i64,
-        filter: Option<&KeySpan>,
-        need_prev_kv: bool,
-        limit: ChangePageLimit,
-        scan_budget: PageReadBudget,
+        req: &ChangePageRequest<'_>,
     ) -> Result<ChangePage, Error> {
         let cached_compact = self.cached_compact_revision();
-        if start < cached_compact {
+        if req.start < cached_compact {
             return Ok(ChangePage {
                 events: Vec::new(),
                 revision: cached_compact - 1,
                 compact_revision: cached_compact,
-                has_prev_kv: need_prev_kv,
+                has_prev_kv: req.need_prev_kv,
             });
         }
-        let soft_deadline = TokioInstant::now() + scan_budget.soft_duration;
+        let soft_deadline = TokioInstant::now() + req.budget.soft_duration;
         let (rv, compact) = futures::try_join!(
             async { tx.get_read_version().await.map_err(Error::from) },
             self.refresh_compact_revision(tx, true),
         )?;
-        if start < compact {
+        if req.start < compact {
             return Ok(ChangePage {
                 events: Vec::new(),
                 revision: compact - 1,
                 compact_revision: compact,
-                has_prev_kv: need_prev_kv,
+                has_prev_kv: req.need_prev_kv,
             });
         }
 
         let current = self.cluster.codec.max_revision(rv);
-        let target = target.min(current);
-        if start > target {
+        let target = req.target.min(current);
+        if req.start > target {
             return Ok(ChangePage {
                 events: Vec::new(),
                 revision: target,
                 compact_revision: compact,
-                has_prev_kv: need_prev_kv,
+                has_prev_kv: req.need_prev_kv,
             });
         }
 
         let (covered_rev, groups) = self
-            .scan_complete_change_groups(
-                tx,
-                start,
-                target,
-                filter,
-                limit,
-                scan_budget.max_rounds,
-                soft_deadline,
-            )
+            .scan_complete_change_groups(tx, req, target, soft_deadline)
             .await?;
         let (revision, events) = self
-            .hydrate_revision_groups(
-                tx,
-                covered_rev,
-                &groups,
-                need_prev_kv,
-                limit.page_bytes,
-                soft_deadline,
-            )
+            .hydrate_revision_groups(tx, req, covered_rev, &groups, soft_deadline)
             .await?;
         Ok(ChangePage {
             events,
             revision,
             compact_revision: compact,
-            has_prev_kv: need_prev_kv,
+            has_prev_kv: req.need_prev_kv,
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn scan_complete_change_groups(
         &self,
         tx: &Tx,
-        start: i64,
+        req: &ChangePageRequest<'_>,
         target: i64,
-        filter: Option<&KeySpan>,
-        limit: ChangePageLimit,
-        max_rounds: usize,
         soft_deadline: TokioInstant,
     ) -> Result<(i64, Vec<RevisionGroup>), Error> {
-        let point = filter.and_then(KeySpan::point_key).map(change_bucket);
+        let point = req.filter.and_then(KeySpan::point_key).map(change_bucket);
         let buckets: Vec<i64> = point
             .map_or(0..CHANGE_BUCKETS as i64, |bucket| bucket..bucket + 1)
             .collect();
-        let mut bucket_frontiers = vec![start - 1; buckets.len()];
+        let mut bucket_frontiers = vec![req.start - 1; buckets.len()];
         let mut changes = Vec::new();
         let mut change_bytes = 0usize;
-        let max_change_bytes = limit.page_bytes.saturating_mul(4).max(4 * 1024 * 1024);
+        let max_change_bytes = req.limit.page_bytes.saturating_mul(4).max(4 * 1024 * 1024);
 
-        for round in 0..max_rounds.max(1) {
+        for round in 0..req.budget.max_rounds.max(1) {
             if round > 0 && TokioInstant::now() >= soft_deadline {
                 break;
             }
@@ -329,7 +307,13 @@ impl Mvcc {
                 stream::iter(active)
                     .map(|(idx, bucket, bucket_start)| async move {
                         let res = self
-                            .read_bucket_page(tx, bucket, bucket_start, target, limit.bucket_page)
+                            .read_bucket_page(
+                                tx,
+                                bucket,
+                                bucket_start,
+                                target,
+                                req.limit.bucket_page,
+                            )
                             .await?;
                         Ok::<_, Error>((idx, res))
                     })
@@ -347,7 +331,7 @@ impl Mvcc {
                     if self.cluster.codec.to_revision(commit) > frontier {
                         continue;
                     }
-                    if filter.is_none_or(|f| f.matches(&change.key)) {
+                    if req.filter.is_none_or(|f| f.matches(&change.key)) {
                         change_bytes += change.key.len() + KV_OVERHEAD_BYTES;
                         changes.push((commit, seq, change));
                     }
@@ -415,12 +399,13 @@ impl Mvcc {
     async fn hydrate_revision_groups(
         &self,
         tx: &Tx,
+        req: &ChangePageRequest<'_>,
         covered_rev: i64,
         groups: &[RevisionGroup],
-        need_prev_kv: bool,
-        page_bytes: usize,
         soft_deadline: TokioInstant,
     ) -> Result<(i64, Vec<Event>), Error> {
+        let need_prev_kv = req.need_prev_kv;
+        let page_bytes = req.limit.page_bytes;
         let mut events = Vec::new();
         let mut bytes = 0usize;
         let mut last_completed_rev = None;
@@ -618,29 +603,26 @@ impl Mvcc {
         self.read_missing_watch_values(tx, missing).await
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) async fn change_page_with_budget_for_test(
         &self,
-        start: i64,
-        target: i64,
+        range: (i64, i64),
         filter: Option<&KeySpan>,
         need_prev_kv: bool,
         limit: ChangePageLimit,
-        max_rounds: usize,
-        soft_duration: Duration,
+        budget: (usize, Duration),
     ) -> Result<ChangePage, Error> {
-        self.read_change_page(
-            TxOp::WatchRecover,
-            start,
-            target,
+        self.read_change_page(ChangePageRequest {
+            op: TxOp::WatchRecover,
+            start: range.0,
+            target: range.1,
             filter,
             need_prev_kv,
             limit,
-            PageReadBudget {
-                max_rounds,
-                soft_duration,
+            budget: PageReadBudget {
+                max_rounds: budget.0,
+                soft_duration: budget.1,
             },
-        )
+        })
         .await
     }
 }

@@ -111,10 +111,6 @@ impl TxGuard {
     pub(super) fn fail(&mut self, error: &Error) {
         self.0.outcome = Some(outcome_from_error(error));
     }
-
-    pub(super) fn timeout(&mut self) {
-        self.0.outcome = Some(TxOutcome::Timeout);
-    }
 }
 
 pub(super) fn apply_tx_timeout(tx: &Transaction, deadline: TokioInstant) -> Result<(), Error> {
@@ -150,7 +146,7 @@ impl Tx {
         self.inner
             .commit()
             .await
-            .map(|inner| TxCommitted { inner })
+            .map(|inner| TxCommitted { _inner: inner })
             .map_err(|inner| TxCommitError { inner })
     }
 
@@ -160,13 +156,7 @@ impl Tx {
 }
 
 pub(crate) struct TxCommitted {
-    inner: TransactionCommitted,
-}
-
-impl TxCommitted {
-    pub(crate) fn committed_version(&self) -> Result<i64, Error> {
-        self.inner.committed_version().map_err(Error::from)
-    }
+    _inner: TransactionCommitted,
 }
 
 impl fmt::Debug for TxCommitted {

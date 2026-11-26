@@ -2,7 +2,7 @@ use bytes::Bytes;
 use futures::{StreamExt, TryStreamExt, stream};
 use tokio::time::{Instant as TokioInstant, timeout_at};
 
-use super::counter::{CounterTarget, counter_target, read_counter};
+use super::counter::{counter_target, read_counter};
 use super::page_cache::PageCountKey;
 use super::value::read_kv;
 use super::{Mvcc, SCAN_TX_DURATION, SCAN_TX_ROUNDS};
@@ -18,6 +18,21 @@ use crate::util::continue_key;
 pub(super) struct ReadSnapshot {
     pub(super) read_revision: i64,
     pub(super) header_revision: i64,
+}
+
+fn resolve_read_revision(requested: i64, current: i64, compact: Option<i64>) -> Result<i64, Error> {
+    if requested == 0 {
+        return Ok(current);
+    }
+    if requested > current {
+        return Err(Error::FutureRevision);
+    }
+    if let Some(compact) = compact
+        && requested < compact
+    {
+        return Err(Error::Compacted);
+    }
+    Ok(requested)
 }
 
 async fn historical_visible_at(
@@ -81,17 +96,6 @@ pub(super) struct AttemptDelta {
     pub(super) status: TxAttemptStatus,
 }
 
-pub(super) struct AttemptInput<'a> {
-    pub(super) query: &'a RangeQuery,
-    pub(super) bounds: (&'a [u8], &'a [u8]),
-    pub(super) snapshot_on_entry: Option<ReadSnapshot>,
-    pub(super) known_total_on_entry: Option<i64>,
-    pub(super) counter_target: Option<CounterTarget<'a>>,
-    pub(super) outer_kvs_len: i64,
-    pub(super) deadline: TokioInstant,
-    pub(super) max_batches: usize,
-}
-
 struct BatchInput<'a> {
     bounds: (&'a [u8], &'a [u8]),
     read_revision: i64,
@@ -131,7 +135,7 @@ impl ScanState {
 struct RangeScan<'a> {
     mvcc: &'a Mvcc,
     query: &'a RangeQuery,
-    counter_target: Option<CounterTarget<'a>>,
+    counter_target: Option<&'a [u8]>,
     initial_cursor: Vec<u8>,
     stop: Vec<u8>,
 }
@@ -179,39 +183,13 @@ impl<'a> RangeScan<'a> {
                 .read(
                     TxOp::Range,
                     TxBudget::Op,
-                    &(
-                        self.mvcc,
-                        self.query,
-                        state.cursor.as_slice(),
-                        self.stop.as_slice(),
-                        state.snapshot,
-                        state.known_total,
-                        self.counter_target,
-                        state.kvs.len() as i64,
-                    ),
-                    |tx,
-                     &(
-                        mvcc,
-                        query,
-                        cursor,
-                        stop,
-                        snapshot_on_entry,
-                        known_total_on_entry,
-                        counter_target,
-                        outer_kvs_len,
-                    )| {
-                        Box::pin(mvcc.read_tx_attempt(
+                    &(self, &state),
+                    |tx, &(scan, state)| {
+                        Box::pin(scan.read_tx_attempt(
                             tx,
-                            AttemptInput {
-                                query,
-                                bounds: (cursor, stop),
-                                snapshot_on_entry,
-                                known_total_on_entry,
-                                counter_target,
-                                outer_kvs_len,
-                                deadline: TokioInstant::now() + SCAN_TX_DURATION,
-                                max_batches: SCAN_TX_ROUNDS,
-                            },
+                            state,
+                            TokioInstant::now() + SCAN_TX_DURATION,
+                            SCAN_TX_ROUNDS,
                         ))
                     },
                 )
@@ -254,175 +232,30 @@ impl<'a> RangeScan<'a> {
             revision: snapshot.header_revision,
         })
     }
-}
-
-impl Mvcc {
-    pub(crate) async fn range(&self, query: RangeQuery) -> Result<RangeResult, Error> {
-        if query.count_only
-            && let Some(target) = counter_target(&query)
-        {
-            return self.range_fast_count(target).await;
-        }
-        if let KeySpan::Point(key) = &query.span {
-            return self.range_point(key, &query).await;
-        }
-        RangeScan::new(self, &query).run().await
-    }
-
-    async fn range_point(&self, key: &Bytes, query: &RangeQuery) -> Result<RangeResult, Error> {
-        if query.revision > 0 && query.revision < self.cached_compact_revision() {
-            return Err(Error::Compacted);
-        }
-        self.cluster
-            .db
-            .read(
-                TxOp::Range,
-                TxBudget::Op,
-                &(self, key, query),
-                |tx, &(mvcc, key, query)| Box::pin(mvcc.read_point(tx, key, query)),
-            )
-            .await
-    }
-
-    async fn read_point(
-        &self,
-        tx: &Tx,
-        key: &Bytes,
-        query: &RangeQuery,
-    ) -> Result<RangeResult, Error> {
-        let need_compact = query.revision > 0;
-        let latest_key = self.cluster.layout.pack_latest_key(key);
-        let (rv, latest_raw, compact) = futures::try_join!(
-            async { tx.get_read_version().await.map_err(Error::from) },
-            async { tx.get(&latest_key, true).await.map_err(Error::from) },
-            async {
-                if need_compact {
-                    self.refresh_compact_revision(tx, true).await.map(Some)
-                } else {
-                    Ok(None)
-                }
-            },
-        )?;
-        let current = self.cluster.codec.max_revision(rv);
-        let read_revision = if need_compact {
-            if query.revision > current {
-                return Err(Error::FutureRevision);
-            }
-            if query.revision < compact.expect("compact fetched for historical read") {
-                return Err(Error::Compacted);
-            }
-            query.revision
-        } else {
-            current
-        };
-        let visible = match latest_raw {
-            Some(raw) => {
-                let latest = LatestRecord::decode(&raw, key)?;
-                visible_at(
-                    tx,
-                    &self.cluster.layout,
-                    self.cluster.codec,
-                    key,
-                    &latest,
-                    read_revision,
-                )
-                .await?
-            }
-            None => None,
-        };
-        let count = i64::from(visible.is_some());
-        let kvs = if !query.count_only
-            && let Some(meta) = visible
-        {
-            vec![read_kv(tx, &self.cluster.layout, key, &meta, !query.keys_only).await?]
-        } else {
-            Vec::new()
-        };
-        Ok(RangeResult {
-            kvs,
-            more: false,
-            count,
-            revision: current,
-        })
-    }
-
-    async fn range_fast_count(&self, target: CounterTarget<'_>) -> Result<RangeResult, Error> {
-        let (rv, count) = self
-            .cluster
-            .db
-            .read(
-                TxOp::RangeCounter,
-                TxBudget::Op,
-                &(&self.cluster.layout, target),
-                |tx, &(layout, target)| {
-                    Box::pin(async move {
-                        futures::try_join!(
-                            async { tx.get_read_version().await.map_err(Error::from) },
-                            read_counter(tx, layout, target),
-                        )
-                    })
-                },
-            )
-            .await?;
-
-        Ok(RangeResult {
-            kvs: vec![],
-            more: false,
-            count,
-            revision: self.cluster.codec.max_revision(rv),
-        })
-    }
-
-    async fn resolve_snapshot(&self, tx: &Tx, revision: i64) -> Result<ReadSnapshot, Error> {
-        let rv = tx.get_read_version().await?;
-        let current = self.cluster.codec.max_revision(rv);
-        let read_revision = if revision > 0 {
-            if revision > current {
-                return Err(Error::FutureRevision);
-            }
-            revision
-        } else {
-            current
-        };
-        Ok(ReadSnapshot {
-            read_revision,
-            header_revision: current,
-        })
-    }
-
-    async fn check_compact_revision(&self, tx: &Tx, read_revision: i64) -> Result<(), Error> {
-        let compact = self.refresh_compact_revision(tx, true).await?;
-        if read_revision < compact {
-            return Err(Error::Compacted);
-        }
-        Ok(())
-    }
 
     async fn read_tx_attempt(
         &self,
         tx: &Tx,
-        input: AttemptInput<'_>,
+        state: &ScanState,
+        deadline: TokioInstant,
+        max_batches: usize,
     ) -> Result<AttemptDelta, Error> {
-        let AttemptInput {
-            query,
-            bounds,
-            snapshot_on_entry,
-            known_total_on_entry,
-            counter_target,
-            outer_kvs_len,
-            deadline,
-            max_batches,
-        } = input;
+        let query = self.query;
+        let bounds = (state.cursor.as_slice(), self.stop.as_slice());
+        let snapshot_on_entry = state.snapshot;
+        let known_total_on_entry = state.known_total;
+        let outer_kvs_len = state.kvs.len() as i64;
+
         let (snapshot, known_total) = timeout_at(deadline, async {
             match snapshot_on_entry {
                 Some(fixed) => Ok::<_, Error>((fixed, known_total_on_entry)),
-                None => match counter_target {
+                None => match self.counter_target {
                     Some(target) => {
                         let (rv, count) = futures::try_join!(
                             async { tx.get_read_version().await.map_err(Error::from) },
-                            read_counter(tx, &self.cluster.layout, target),
+                            read_counter(tx, &self.mvcc.cluster.layout, target),
                         )?;
-                        let current = self.cluster.codec.max_revision(rv);
+                        let current = self.mvcc.cluster.codec.max_revision(rv);
                         Ok((
                             ReadSnapshot {
                                 read_revision: current,
@@ -432,7 +265,7 @@ impl Mvcc {
                         ))
                     }
                     None => {
-                        let resolved = self.resolve_snapshot(tx, query.revision).await?;
+                        let resolved = self.mvcc.resolve_snapshot(tx, query.revision).await?;
                         Ok((resolved, known_total_on_entry))
                     }
                 },
@@ -443,7 +276,7 @@ impl Mvcc {
 
         let read_revision = snapshot.read_revision;
         let need_compact = query.revision > 0 || snapshot_on_entry.is_some();
-        if need_compact && read_revision < self.cached_compact_revision() {
+        if need_compact && read_revision < self.mvcc.cached_compact_revision() {
             return Err(Error::Compacted);
         }
 
@@ -471,9 +304,12 @@ impl Mvcc {
 
         if bounds.0 >= bounds.1 {
             if need_compact {
-                timeout_at(deadline, self.check_compact_revision(tx, read_revision))
-                    .await
-                    .map_err(|_| Error::Timeout)??;
+                timeout_at(
+                    deadline,
+                    self.mvcc.check_compact_revision(tx, read_revision),
+                )
+                .await
+                .map_err(|_| Error::Timeout)??;
             }
             return Ok(AttemptDelta {
                 snapshot,
@@ -513,7 +349,7 @@ impl Mvcc {
 
             let page = match timeout_at(
                 deadline,
-                self.read_batch(
+                self.mvcc.read_batch(
                     tx,
                     BatchInput {
                         bounds: (&local_cursor, bounds.1),
@@ -573,6 +409,132 @@ impl Mvcc {
                 }
             }
         }
+    }
+}
+
+impl Mvcc {
+    pub(crate) async fn range(&self, query: RangeQuery) -> Result<RangeResult, Error> {
+        if query.count_only
+            && let Some(target) = counter_target(&query)
+        {
+            return self.range_fast_count(target).await;
+        }
+        if let KeySpan::Point(key) = &query.span {
+            return self.range_point(key, &query).await;
+        }
+        RangeScan::new(self, &query).run().await
+    }
+
+    async fn range_point(&self, key: &Bytes, query: &RangeQuery) -> Result<RangeResult, Error> {
+        if query.revision > 0 && query.revision < self.cached_compact_revision() {
+            return Err(Error::Compacted);
+        }
+        self.cluster
+            .db
+            .read(
+                TxOp::Range,
+                TxBudget::Op,
+                &(self, key, query),
+                |tx, &(mvcc, key, query)| Box::pin(mvcc.read_point(tx, key, query)),
+            )
+            .await
+    }
+
+    async fn read_point(
+        &self,
+        tx: &Tx,
+        key: &Bytes,
+        query: &RangeQuery,
+    ) -> Result<RangeResult, Error> {
+        let need_compact = query.revision > 0;
+        let latest_key = self.cluster.layout.pack_latest_key(key);
+        let (rv, latest_raw, compact) = futures::try_join!(
+            async { tx.get_read_version().await.map_err(Error::from) },
+            async { tx.get(&latest_key, true).await.map_err(Error::from) },
+            async {
+                if need_compact {
+                    self.refresh_compact_revision(tx, true).await.map(Some)
+                } else {
+                    Ok(None)
+                }
+            },
+        )?;
+        let current = self.cluster.codec.max_revision(rv);
+        let read_revision = resolve_read_revision(query.revision, current, compact)?;
+        let visible = match latest_raw {
+            Some(raw) => {
+                let latest = LatestRecord::decode(&raw, key)?;
+                visible_at(
+                    tx,
+                    &self.cluster.layout,
+                    self.cluster.codec,
+                    key,
+                    &latest,
+                    read_revision,
+                )
+                .await?
+            }
+            None => None,
+        };
+        let count = i64::from(visible.is_some());
+        let kvs = if !query.count_only
+            && let Some(meta) = visible
+        {
+            vec![read_kv(tx, &self.cluster.layout, key, &meta, !query.keys_only).await?]
+        } else {
+            Vec::new()
+        };
+        Ok(RangeResult {
+            kvs,
+            more: false,
+            count,
+            revision: current,
+        })
+    }
+
+    async fn range_fast_count(&self, target: &[u8]) -> Result<RangeResult, Error> {
+        let (rv, count) = self
+            .cluster
+            .db
+            .read(
+                TxOp::RangeCounter,
+                TxBudget::Op,
+                &(&self.cluster.layout, target),
+                |tx, &(layout, target)| {
+                    Box::pin(async move {
+                        futures::try_join!(
+                            async { tx.get_read_version().await.map_err(Error::from) },
+                            read_counter(tx, layout, target),
+                        )
+                    })
+                },
+            )
+            .await?;
+
+        Ok(RangeResult {
+            kvs: vec![],
+            more: false,
+            count,
+            revision: self.cluster.codec.max_revision(rv),
+        })
+    }
+
+    async fn resolve_snapshot(&self, tx: &Tx, revision: i64) -> Result<ReadSnapshot, Error> {
+        let rv = tx.get_read_version().await?;
+        let current = self.cluster.codec.max_revision(rv);
+        let read_revision = resolve_read_revision(revision, current, None)?;
+        Ok(ReadSnapshot {
+            read_revision,
+            header_revision: current,
+        })
+    }
+
+    async fn check_compact_revision(&self, tx: &Tx, read_revision: i64) -> Result<(), Error> {
+        let compact = self.refresh_compact_revision(tx, true).await?;
+        if read_revision < compact {
+            return Err(Error::Compacted);
+        }
+        Ok(())
     }
 
     fn record_page_count(&self, start: Bytes, end: Option<Bytes>, revision: i64, remaining: i64) {
@@ -650,28 +612,37 @@ impl Mvcc {
             })
             .buffered(self.config.scan_concurrency)
             .try_filter_map(|visible| std::future::ready(Ok(visible)));
-        let rows = visible
-            .enumerate()
-            .map(|(index, result)| async move {
-                let (key, visible) = result?;
-                if index as i64 >= remaining {
-                    return Ok::<_, Error>(None);
-                }
-                let kv = read_kv(tx, &self.cluster.layout, &key, &visible, fetch_value).await?;
-                Ok(Some(kv))
-            })
-            .buffered(self.config.scan_concurrency);
-        let mut rows = std::pin::pin!(rows);
+
         let mut values = Vec::new();
         let mut live_count = 0;
         let mut truncated = false;
-        while let Some(value) = rows.try_next().await? {
-            live_count += 1;
-            if let Some(value) = value {
-                values.push(value);
-                if stop_at_limit && values.len() as i64 >= remaining {
-                    truncated = true;
-                    break;
+
+        if remaining == 0 {
+            let mut visible = std::pin::pin!(visible);
+            while visible.try_next().await?.is_some() {
+                live_count += 1;
+            }
+        } else {
+            let rows = visible
+                .enumerate()
+                .map(|(index, result)| async move {
+                    let (key, visible) = result?;
+                    if index as i64 >= remaining {
+                        return Ok::<_, Error>(None);
+                    }
+                    let kv = read_kv(tx, &self.cluster.layout, &key, &visible, fetch_value).await?;
+                    Ok(Some(kv))
+                })
+                .buffered(self.config.scan_concurrency);
+            let mut rows = std::pin::pin!(rows);
+            while let Some(value) = rows.try_next().await? {
+                live_count += 1;
+                if let Some(value) = value {
+                    values.push(value);
+                    if stop_at_limit && values.len() as i64 >= remaining {
+                        truncated = true;
+                        break;
+                    }
                 }
             }
         }
@@ -697,12 +668,49 @@ impl Mvcc {
 }
 
 #[cfg(all(test, feature = "fdb-tests"))]
+pub(super) struct AttemptInput<'a> {
+    pub(super) query: &'a RangeQuery,
+    pub(super) bounds: (&'a [u8], &'a [u8]),
+    pub(super) snapshot_on_entry: Option<ReadSnapshot>,
+    pub(super) known_total_on_entry: Option<i64>,
+    pub(super) counter_target: Option<&'a [u8]>,
+    pub(super) outer_kvs_len: i64,
+    pub(super) deadline: TokioInstant,
+    pub(super) max_batches: usize,
+}
+
+#[cfg(all(test, feature = "fdb-tests"))]
 impl Mvcc {
     pub(super) async fn read_tx_for_test(
         &self,
         tx: &Tx,
         input: AttemptInput<'_>,
     ) -> Result<AttemptDelta, Error> {
-        self.read_tx_attempt(tx, input).await
+        let scan = RangeScan {
+            mvcc: self,
+            query: input.query,
+            counter_target: input.counter_target,
+            initial_cursor: input.bounds.0.to_vec(),
+            stop: input.bounds.1.to_vec(),
+        };
+        let state = ScanState {
+            cursor: input.bounds.0.to_vec(),
+            snapshot: input.snapshot_on_entry,
+            known_total: input.known_total_on_entry,
+            kvs: vec![
+                KeyValue {
+                    key: Bytes::new(),
+                    create_revision: 0,
+                    mod_revision: 0,
+                    version: 0,
+                    value: Bytes::new(),
+                    lease: 0,
+                };
+                input.outer_kvs_len as usize
+            ],
+            live_count: 0,
+        };
+        scan.read_tx_attempt(tx, &state, input.deadline, input.max_batches)
+            .await
     }
 }

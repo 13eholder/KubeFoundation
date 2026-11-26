@@ -21,7 +21,7 @@ impl Mvcc {
         if revision <= 0 {
             return Err(Error::Invalid("revision must be positive"));
         }
-        let res = self
+        let current = self
             .cluster
             .db
             .write(
@@ -39,7 +39,7 @@ impl Mvcc {
             )
             .await?;
         self.advance_compact_revision(revision);
-        Ok(res.value)
+        Ok(current)
     }
 
     pub(crate) async fn compact_revision(&self) -> Result<i64, Error> {
@@ -89,13 +89,11 @@ impl Mvcc {
             )
             .await;
         match res {
-            Ok(written) => match written.value {
-                None => Ok(None),
-                Some(next) => {
-                    record_compactor_batch(ReclaimOutcome::Ok);
-                    Ok(next)
-                }
-            },
+            Ok(None) => Ok(None),
+            Ok(Some(next)) => {
+                record_compactor_batch(ReclaimOutcome::Ok);
+                Ok(next)
+            }
             Err(err) => {
                 record_compactor_batch(ReclaimOutcome::Error);
                 Err(err)

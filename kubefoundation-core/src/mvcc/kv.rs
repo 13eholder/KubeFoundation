@@ -9,13 +9,12 @@ use crate::metrics::TxOp;
 
 impl Mvcc {
     pub(crate) async fn cas_txn(&self, cas: CasTxn) -> Result<TxnOutcome, Error> {
-        let committed = self
+        let (mut outcome, revision) = self
             .write_events(TxOp::TxnCas, TxBudget::Op, &cas, |mvcc, cas, txn| {
                 Box::pin(mvcc.prepare_cas(txn, cas))
             })
             .await?;
-        let mut outcome = committed.value;
-        if let Some(revision) = committed.revision {
+        if let Some(revision) = revision {
             outcome.revision = revision;
         }
         Ok(outcome)

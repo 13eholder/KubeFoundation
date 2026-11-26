@@ -5,7 +5,7 @@ use tokio::sync::watch;
 use tokio::time::Instant;
 
 use super::observe::{ObserveOutcome, observe_and_watch};
-use super::{LeaderFence, Leadership};
+use super::{LeaderFence, Leadership, heartbeat_seq, read_election_state};
 use crate::Error;
 use crate::config::ElectionConfig;
 use crate::fdb::{Fdb, Tx, TxBudget, WritePolicy, WriteStep};
@@ -14,7 +14,18 @@ use crate::layout::{
     Meta,
 };
 use crate::metrics::{LeaderTransition, TxOp, record_leader_state, record_leader_transition};
-use crate::util::{sleep_or_stop, wait_stop};
+use crate::util::{BG_RETRY_BACKOFF, sleep_or_stop, wait_stop};
+
+const WATCH_ERROR_BACKOFF: Duration = Duration::from_millis(50);
+
+struct CampaignArgs<'a> {
+    epoch_key: &'a [u8],
+    hb_key: &'a [u8],
+    cfg: ElectionConfig,
+    owner: [u8; 16],
+    prev_epoch: u64,
+    prev_seq: u64,
+}
 
 pub(crate) async fn campaign_until_leader(
     db: &Fdb,
@@ -47,7 +58,7 @@ pub(crate) async fn campaign_until_leader(
             Ok(outcome) => outcome,
             Err(error) if error.is_transient() => {
                 tracing::warn!("election observe failed, retrying: {error}");
-                if sleep_or_stop(Duration::from_millis(250), &mut stop).await {
+                if sleep_or_stop(BG_RETRY_BACKOFF, &mut stop).await {
                     return Ok(None);
                 }
                 continue;
@@ -68,7 +79,7 @@ pub(crate) async fn campaign_until_leader(
                     res = w_hb => res.is_err(),
                     _ = tokio::time::sleep_until(deadline) => false,
                 };
-                if watch_err && sleep_or_stop(Duration::from_millis(50), &mut stop).await {
+                if watch_err && sleep_or_stop(WATCH_ERROR_BACKOFF, &mut stop).await {
                     return Ok(None);
                 }
             }
@@ -100,7 +111,7 @@ pub(crate) async fn campaign_until_leader(
                     Err(error) if error.is_transient() => {
                         tracing::warn!("election campaign failed, retrying: {error}");
                         observed = None;
-                        if sleep_or_stop(Duration::from_millis(250), &mut stop).await {
+                        if sleep_or_stop(BG_RETRY_BACKOFF, &mut stop).await {
                             return Ok(None);
                         }
                     }
@@ -122,27 +133,24 @@ pub(crate) async fn try_campaign(
     let epoch_key = layout.pack_meta_key(Meta::LeaderEpoch);
     let hb_key = layout.pack_meta_key(Meta::LeaderHeartbeat);
     let first_attempt = Instant::now();
-    let res = db
+    let args = CampaignArgs {
+        epoch_key: epoch_key.as_slice(),
+        hb_key: hb_key.as_slice(),
+        cfg,
+        owner,
+        prev_epoch,
+        prev_seq,
+    };
+    let target_epoch = db
         .write(
             TxOp::ElectionCampaign,
             WritePolicy::ReplaySafe,
             TxBudget::Op,
-            &(
-                epoch_key.as_slice(),
-                hb_key.as_slice(),
-                cfg,
-                owner,
-                prev_epoch,
-                prev_seq,
-            ),
-            |tx, &(epoch_key, hb_key, cfg, owner, prev_epoch, prev_seq)| {
-                Box::pin(prepare_campaign(
-                    tx, epoch_key, hb_key, cfg, owner, prev_epoch, prev_seq,
-                ))
-            },
+            &args,
+            |tx, args| Box::pin(prepare_campaign(tx, args)),
         )
         .await?;
-    Ok(res.value.map(|target_epoch| Leadership {
+    Ok(target_epoch.map(|target_epoch| Leadership {
         fence: Arc::new(LeaderFence::new(target_epoch, owner)),
         lease_anchor: first_attempt,
     }))
@@ -150,42 +158,25 @@ pub(crate) async fn try_campaign(
 
 async fn prepare_campaign(
     tx: &Tx,
-    epoch_key: &[u8],
-    hb_key: &[u8],
-    cfg: ElectionConfig,
-    owner: [u8; 16],
-    prev_epoch: u64,
-    prev_seq: u64,
+    args: &CampaignArgs<'_>,
 ) -> Result<WriteStep<Option<u64>>, Error> {
-    let (epoch_raw, hb_raw) = futures::try_join!(tx.get(epoch_key, false), tx.get(hb_key, false))?;
+    let (epoch_rec, hb_rec) = read_election_state(tx, args.epoch_key, args.hb_key).await?;
 
-    let epoch_rec = epoch_raw
-        .as_deref()
-        .map(|raw| LeaderEpochRecord::decode(raw, Meta::LeaderEpoch.name().as_bytes()))
-        .transpose()?;
-    let hb_rec = hb_raw
-        .as_deref()
-        .map(|raw| LeaderHeartbeatRecord::decode(raw, Meta::LeaderHeartbeat.name().as_bytes()))
-        .transpose()?;
-
-    let target_epoch = prev_epoch + 1;
+    let target_epoch = args.prev_epoch + 1;
     if let Some(rec) = &epoch_rec
         && rec.epoch == target_epoch
-        && rec.owner == owner
+        && rec.owner == args.owner
         && rec.state == LEADER_STATE_ACTIVE
     {
         return Ok(WriteStep::Done(Some(target_epoch)));
     }
 
-    let matched = match (prev_epoch, epoch_rec) {
+    let matched = match (args.prev_epoch, epoch_rec) {
         (0, None) => true,
         (expected, Some(rec)) if rec.epoch == expected => {
             rec.state == LEADER_STATE_VACANT
                 || (rec.state == LEADER_STATE_ACTIVE
-                    && hb_rec
-                        .filter(|hb| hb.epoch == expected)
-                        .map_or(0, |hb| hb.seq)
-                        == prev_seq)
+                    && heartbeat_seq(hb_rec.as_ref(), expected) == args.prev_seq)
         }
         _ => false,
     };
@@ -195,8 +186,8 @@ async fn prepare_campaign(
 
     let new_epoch = LeaderEpochRecord {
         epoch: target_epoch,
-        owner,
-        lease_ms: cfg.lease_ms,
+        owner: args.owner,
+        lease_ms: args.cfg.lease_ms,
         state: LEADER_STATE_ACTIVE,
     };
     let new_hb = LeaderHeartbeatRecord {
@@ -204,8 +195,8 @@ async fn prepare_campaign(
         seq: 1,
     };
 
-    tx.set(epoch_key, &new_epoch.encode());
-    tx.set(hb_key, &new_hb.encode());
+    tx.set(args.epoch_key, &new_epoch.encode());
+    tx.set(args.hb_key, &new_hb.encode());
 
     Ok(WriteStep::Commit(Some(target_epoch)))
 }

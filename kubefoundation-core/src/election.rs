@@ -2,7 +2,6 @@ mod campaign;
 mod fence;
 mod observe;
 mod renew;
-mod renewer;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -13,14 +12,12 @@ pub(crate) use campaign::try_campaign;
 pub(crate) use fence::LeaderFence;
 #[cfg(all(test, feature = "fdb-tests"))]
 pub(crate) use observe::{ObserveOutcome, observe_and_watch};
-pub(crate) use renew::confirm_leader;
-use renew::renew_once;
-pub(crate) use renewer::run as run_renewer;
+pub(crate) use renew::{confirm_leader, run as run_renewer};
 use tokio::time::Instant;
 
 use crate::Error;
-use crate::fdb::{Fdb, TxBudget, WritePolicy, WriteStep};
-use crate::layout::{LEADER_STATE_VACANT, Layout, LeaderEpochRecord, Meta};
+use crate::fdb::{Fdb, Tx, TxBudget, WritePolicy, WriteStep};
+use crate::layout::{LEADER_STATE_VACANT, Layout, LeaderEpochRecord, LeaderHeartbeatRecord, Meta};
 use crate::metrics::{LeaderTransition, TxOp, record_leader_state, record_leader_transition};
 
 #[derive(Clone)]
@@ -42,7 +39,7 @@ pub(crate) async fn step_down(
     timeout: Duration,
 ) -> Result<(), Error> {
     let epoch_key = layout.pack_meta_key(Meta::LeaderEpoch);
-    let res = db
+    let stepped_down = db
         .write(
             TxOp::ElectionStepDown,
             WritePolicy::ReplaySafe,
@@ -65,11 +62,32 @@ pub(crate) async fn step_down(
             },
         )
         .await?;
-    if res.value {
+    if stepped_down {
         record_leader_state(false, fence.epoch());
         record_leader_transition(LeaderTransition::StepDown);
     }
     Ok(())
+}
+
+async fn read_election_state(
+    tx: &Tx,
+    epoch_key: &[u8],
+    hb_key: &[u8],
+) -> Result<(Option<LeaderEpochRecord>, Option<LeaderHeartbeatRecord>), Error> {
+    let (epoch_raw, hb_raw) = futures::try_join!(tx.get(epoch_key, false), tx.get(hb_key, false))?;
+    let epoch_rec = epoch_raw
+        .as_deref()
+        .map(|raw| LeaderEpochRecord::decode(raw, Meta::LeaderEpoch.name().as_bytes()))
+        .transpose()?;
+    let hb_rec = hb_raw
+        .as_deref()
+        .map(|raw| LeaderHeartbeatRecord::decode(raw, Meta::LeaderHeartbeat.name().as_bytes()))
+        .transpose()?;
+    Ok((epoch_rec, hb_rec))
+}
+
+fn heartbeat_seq(hb: Option<&LeaderHeartbeatRecord>, epoch: u64) -> u64 {
+    hb.filter(|hb| hb.epoch == epoch).map_or(0, |hb| hb.seq)
 }
 
 fn remaining_lease(anchor: Instant, self_fence: Duration) -> Option<Duration> {

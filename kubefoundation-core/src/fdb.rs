@@ -52,12 +52,7 @@ pub(crate) enum WriteStep<T> {
     Done(T),
 }
 
-pub(crate) struct WriteResult<T> {
-    pub(crate) value: T,
-    pub(crate) committed_version: Option<i64>,
-}
-
-pub(crate) enum StampedResult<T> {
+pub(crate) enum StampedWrite<T> {
     Done(T),
     Committed { value: T, commit: CommitVersion },
 }
@@ -67,7 +62,7 @@ pub(crate) trait CommitHook<T> {
     fn on_not_committed(&mut self);
 }
 
-pub(crate) struct NoopHook;
+struct NoopHook;
 
 impl<T> CommitHook<T> for NoopHook {
     fn on_before_commit(&mut self, _value: &T) {}
@@ -87,15 +82,9 @@ struct WriteSpec {
     budget: TxBudget,
 }
 
-enum CommitOutput<T> {
-    Done(T),
-    Plain { value: T, committed_version: i64 },
-    Stamped { value: T, commit: CommitVersion },
-}
-
 fn check_budget(deadline: TokioInstant, guard: &mut TxGuard) -> Result<(), Error> {
     if TokioInstant::now() >= deadline {
-        guard.timeout();
+        guard.fail(&Error::Timeout);
         return Err(Error::Timeout);
     }
     Ok(())
@@ -129,13 +118,13 @@ async fn drive_retry(
     on_error: impl Future<Output = Result<Tx, FdbError>>,
 ) -> Result<Tx, Error> {
     if guard.attempts() as usize >= db.max_attempts || TokioInstant::now() >= deadline {
-        guard.timeout();
+        guard.fail(&Error::Timeout);
         return Err(Error::Timeout);
     }
     record_tx_retry(guard.op(), reason);
     guard.inc_attempt();
     let Ok(on_err_res) = timeout_at(deadline, on_error).await else {
-        guard.timeout();
+        guard.fail(&Error::Timeout);
         return Err(Error::Timeout);
     };
     let next = match on_err_res {
@@ -215,7 +204,6 @@ impl Fdb {
         loop {
             match run_at(deadline, f(&tx, ctx)).await {
                 Ok(value) => {
-                    check_budget(deadline, &mut guard)?;
                     guard.ok();
                     return Ok(value);
                 }
@@ -239,7 +227,7 @@ impl Fdb {
         budget: TxBudget,
         ctx: &C,
         f: F,
-    ) -> Result<WriteResult<T>, Error>
+    ) -> Result<T, Error>
     where
         C: Sync + ?Sized,
         F: for<'a> FnMut(&'a Tx, &'a C) -> BoxFuture<'a, Result<WriteStep<T>, Error>>,
@@ -259,54 +247,53 @@ impl Fdb {
             )
             .await?
         {
-            CommitOutput::Done(value) => Ok(WriteResult {
-                value,
-                committed_version: None,
-            }),
-            CommitOutput::Plain {
-                value,
-                committed_version,
-            } => Ok(WriteResult {
-                value,
-                committed_version: Some(committed_version),
-            }),
-            CommitOutput::Stamped { .. } => unreachable!("plain write cannot return stamp"),
+            StampedWrite::Done(value) | StampedWrite::Committed { value, .. } => Ok(value),
         }
     }
 
-    pub(crate) async fn write_stamped<C, T, H, F>(
+    pub(crate) async fn write_stamped<C, T, F>(
         &self,
         op: TxOp,
+        policy: WritePolicy,
+        budget: TxBudget,
+        ctx: &C,
+        f: F,
+    ) -> Result<StampedWrite<T>, Error>
+    where
+        C: Sync + ?Sized,
+        F: for<'a> FnMut(&'a Tx, &'a C) -> BoxFuture<'a, Result<WriteStep<T>, Error>>,
+    {
+        let mut hook = NoopHook;
+        self.write_stamped_with_hook(op, policy, budget, ctx, &mut hook, f)
+            .await
+    }
+
+    pub(crate) async fn write_stamped_with_hook<C, T, H, F>(
+        &self,
+        op: TxOp,
+        policy: WritePolicy,
         budget: TxBudget,
         ctx: &C,
         hook: &mut H,
         f: F,
-    ) -> Result<StampedResult<T>, Error>
+    ) -> Result<StampedWrite<T>, Error>
     where
         C: Sync + ?Sized,
         H: CommitHook<T>,
         F: for<'a> FnMut(&'a Tx, &'a C) -> BoxFuture<'a, Result<WriteStep<T>, Error>>,
     {
-        match self
-            .write_inner(
-                WriteSpec {
-                    op,
-                    policy: WritePolicy::AtMostOnce,
-                    mode: CommitMode::Stamped,
-                    budget,
-                },
-                ctx,
-                hook,
-                f,
-            )
-            .await?
-        {
-            CommitOutput::Done(value) => Ok(StampedResult::Done(value)),
-            CommitOutput::Stamped { value, commit } => {
-                Ok(StampedResult::Committed { value, commit })
-            }
-            CommitOutput::Plain { .. } => unreachable!("stamped write must return stamp"),
-        }
+        self.write_inner(
+            WriteSpec {
+                op,
+                policy,
+                mode: CommitMode::Stamped,
+                budget,
+            },
+            ctx,
+            hook,
+            f,
+        )
+        .await
     }
 
     async fn write_inner<C, T, H, F>(
@@ -315,7 +302,7 @@ impl Fdb {
         ctx: &C,
         hook: &mut H,
         mut f: F,
-    ) -> Result<CommitOutput<T>, Error>
+    ) -> Result<StampedWrite<T>, Error>
     where
         C: Sync + ?Sized,
         H: CommitHook<T>,
@@ -325,14 +312,10 @@ impl Fdb {
         loop {
             let value = match run_at(deadline, f(&tx, ctx)).await {
                 Ok(WriteStep::Done(value)) => {
-                    check_budget(deadline, &mut guard)?;
                     guard.ok();
-                    return Ok(CommitOutput::Done(value));
+                    return Ok(StampedWrite::Done(value));
                 }
-                Ok(WriteStep::Commit(value)) => {
-                    check_budget(deadline, &mut guard)?;
-                    value
-                }
+                Ok(WriteStep::Commit(value)) => value,
                 Err(Error::Fdb(fdb_err)) if fdb_err.is_retryable() => {
                     let reason = retry_reason_from_fdb(&fdb_err);
                     tx = drive_retry(self, &mut guard, deadline, reason, tx.on_error(fdb_err))
@@ -359,44 +342,32 @@ impl Fdb {
             })
             .await
             else {
-                guard.timeout();
+                guard.fail(&Error::Timeout);
                 return Err(Error::Timeout);
             };
 
             match commit_res {
-                Ok(committed) => match versionstamp {
+                Ok(_committed) => match versionstamp {
                     Some(vs) => match timeout_at(deadline, vs).await {
                         Ok(Ok(stamp)) => {
                             let vs10: [u8; 10] = stamp
                                 .as_ref()
                                 .try_into()
                                 .expect("committed versionstamp must contain 10 bytes");
-                            check_budget(deadline, &mut guard)?;
                             guard.ok();
-                            return Ok(CommitOutput::Stamped {
+                            return Ok(StampedWrite::Committed {
                                 value,
                                 commit: CommitVersion::from_vs10(&vs10),
                             });
                         }
                         Ok(Err(_)) | Err(_) => {
-                            guard.timeout();
+                            guard.fail(&Error::Timeout);
                             return Err(Error::Timeout);
                         }
                     },
                     None => {
-                        let committed_version = match committed.committed_version() {
-                            Ok(cv) => cv,
-                            Err(err) => {
-                                guard.fail(&err);
-                                return Err(err);
-                            }
-                        };
-                        check_budget(deadline, &mut guard)?;
                         guard.ok();
-                        return Ok(CommitOutput::Plain {
-                            value,
-                            committed_version,
-                        });
+                        return Ok(StampedWrite::Done(value));
                     }
                 },
                 Err(error) => {
@@ -409,7 +380,7 @@ impl Fdb {
                     };
                     if !can_retry {
                         if spec.policy == WritePolicy::AtMostOnce && error.is_maybe_committed() {
-                            guard.timeout();
+                            guard.fail(&Error::Timeout);
                             return Err(Error::Timeout);
                         }
                         let err = error.into_error();

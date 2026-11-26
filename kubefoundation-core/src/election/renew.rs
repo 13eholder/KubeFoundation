@@ -1,12 +1,15 @@
 use std::time::Duration;
 
+use tokio::sync::watch;
 use tokio::time::Instant;
 
-use super::{Leadership, remaining_lease, remaining_lease_or_lost};
+use super::{LeaderFence, Leadership, heartbeat_seq, remaining_lease, remaining_lease_or_lost};
 use crate::Error;
+use crate::config::ElectionConfig;
 use crate::fdb::{Fdb, SINGLE_OP_TIMEOUT, Tx, TxBudget, WritePolicy, WriteStep};
 use crate::layout::{Layout, LeaderHeartbeatRecord, Meta};
 use crate::metrics::{RenewOutcome, TxOp, record_leader_renew};
+use crate::util::{BG_RETRY_BACKOFF, run_until_stop};
 
 pub(crate) async fn confirm_leader(
     db: &Fdb,
@@ -29,13 +32,73 @@ pub(crate) async fn confirm_leader(
             None => return Ok(attempt_started),
             Some((rem, error)) => {
                 tracing::warn!("leader startup renew failed, retrying: {error}");
-                tokio::time::sleep(Duration::from_millis(50).min(rem)).await;
+                tokio::time::sleep(BG_RETRY_BACKOFF.min(rem)).await;
             }
         }
     }
 }
 
-pub(super) fn classify_renew(
+pub(crate) async fn run(
+    db: Fdb,
+    layout: Layout,
+    leadership: Leadership,
+    cfg: ElectionConfig,
+    stop: watch::Receiver<bool>,
+) -> Result<(), Error> {
+    run_until_stop(stop, renew_loop(db, layout, leadership, cfg)).await
+}
+
+async fn renew_loop(
+    db: Fdb,
+    layout: Layout,
+    leadership: Leadership,
+    cfg: ElectionConfig,
+) -> Result<(), Error> {
+    let mut last_ok = leadership.lease_anchor;
+    let renew_interval = Duration::from_millis(cfg.renew_interval_ms);
+    let self_fence = Duration::from_millis(cfg.self_fence_ms);
+    let retry_backoff = BG_RETRY_BACKOFF.min(renew_interval);
+    let mut next_renew = last_ok + renew_interval;
+    let mut lost_rx = leadership.fence.subscribe();
+
+    loop {
+        if *lost_rx.borrow() {
+            return Err(Error::LeadershipLost);
+        }
+        remaining_lease_or_lost(last_ok, self_fence, &leadership.fence)?;
+
+        let deadline = next_renew.min(last_ok + self_fence);
+        if Instant::now() < deadline {
+            tokio::select! {
+                biased;
+                _ = LeaderFence::wait_lost(&mut lost_rx) => return Err(Error::LeadershipLost),
+                _ = tokio::time::sleep_until(deadline) => {}
+            }
+        }
+
+        remaining_lease_or_lost(last_ok, self_fence, &leadership.fence)?;
+        let lease_deadline = last_ok + self_fence;
+        let attempt_started = Instant::now();
+        let renew_res = tokio::select! {
+            biased;
+            _ = LeaderFence::wait_lost(&mut lost_rx) => return Err(Error::LeadershipLost),
+            res = renew_once(&db, &layout, &leadership, lease_deadline) => res,
+        };
+
+        match classify_renew(renew_res, attempt_started, last_ok, self_fence, &leadership)? {
+            None => {
+                last_ok = attempt_started;
+                next_renew = last_ok + renew_interval;
+            }
+            Some((_, error)) => {
+                tracing::warn!("leader heartbeat renew failed: {error}");
+                next_renew = Instant::now() + retry_backoff;
+            }
+        }
+    }
+}
+
+fn classify_renew(
     result: Result<(), Error>,
     attempt_started: Instant,
     anchor: Instant,
@@ -94,7 +157,7 @@ pub(super) fn classify_renew(
     }
 }
 
-pub(crate) async fn renew_once(
+async fn renew_once(
     db: &Fdb,
     layout: &Layout,
     leadership: &Leadership,
@@ -124,12 +187,11 @@ async fn prepare_renew(
     })?;
 
     let epoch = leadership.fence.epoch();
-    let cur_seq = hb_raw
+    let hb_rec = hb_raw
         .as_deref()
         .map(|raw| LeaderHeartbeatRecord::decode(raw, Meta::LeaderHeartbeat.name().as_bytes()))
-        .transpose()?
-        .filter(|hb| hb.epoch == epoch)
-        .map_or(0, |hb| hb.seq);
+        .transpose()?;
+    let cur_seq = heartbeat_seq(hb_rec.as_ref(), epoch);
 
     tx.set(
         hb_key,

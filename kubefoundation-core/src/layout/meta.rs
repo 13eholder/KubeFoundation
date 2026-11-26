@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use super::{Layout, decode_fixed, encode_fixed};
 use crate::Error;
 
-pub(crate) const SCHEMA_VERSION: u64 = 14;
+pub(crate) const SCHEMA_VERSION: u64 = 15;
 
 pub(crate) const LEADER_EPOCH_RECORD_LEN: usize = 33;
 pub(crate) const LEADER_HEARTBEAT_RECORD_LEN: usize = 16;

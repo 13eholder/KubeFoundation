@@ -11,7 +11,7 @@ use crate::command::{
     BATCH_OVERHEAD_BYTES, Event, EventType, KV_OVERHEAD_BYTES, KeyValue, PrevValueRef, event_bytes,
 };
 use crate::commit::{CommitBatch, CommitGuard, CommitTracker, PendingEvent};
-use crate::fdb::{CommitHook, MutationType, StampedResult, Tx, TxBudget, WriteStep};
+use crate::fdb::{CommitHook, MutationType, StampedWrite, Tx, TxBudget, WritePolicy, WriteStep};
 use crate::layout::{
     CHUNK_SIZE, ChangeRecord, LatestRecord, Layout, OP_DELETE, OP_PUT, ValueHeader, change_bucket,
 };
@@ -72,11 +72,6 @@ fn finalize_events(rev: i64, drafts: Vec<DraftEvent>) -> (Vec<PendingEvent>, usi
     (events, buf_bytes)
 }
 
-pub(super) struct Committed<T> {
-    pub(super) value: T,
-    pub(super) revision: Option<i64>,
-}
-
 pub(crate) struct MvccTxn<'a> {
     tx: &'a Tx,
     layout: &'a Layout,
@@ -133,9 +128,13 @@ impl<'a> MvccTxn<'a> {
             }
             _ => 0,
         };
+        let chunks = u16::try_from(value.len().div_ceil(CHUNK_SIZE))
+            .map_err(|_| Error::Invalid("value exceeds maximum chunk count"))?;
+        let raw_len = u32::try_from(value.len())
+            .map_err(|_| Error::Invalid("value exceeds maximum length"))?;
         let header = ValueHeader {
-            chunks: value.len().div_ceil(CHUNK_SIZE) as u16,
-            raw_len: value.len() as u32,
+            chunks,
+            raw_len,
             create_self: create,
             create_rev,
             version,
@@ -314,7 +313,7 @@ impl Mvcc {
         budget: TxBudget,
         ctx: &C,
         prepare: P,
-    ) -> Result<Committed<T>, Error>
+    ) -> Result<(T, Option<i64>), Error>
     where
         C: Sync + ?Sized,
         P: for<'a, 'b> Fn(
@@ -331,8 +330,9 @@ impl Mvcc {
         let res = self
             .cluster
             .db
-            .write_stamped(
+            .write_stamped_with_hook(
                 op,
+                WritePolicy::AtMostOnce,
                 budget,
                 &(self, ctx, &prepare),
                 &mut hook,
@@ -367,14 +367,10 @@ impl Mvcc {
             .await?;
 
         match res {
-            StampedResult::Done(prepared) => Ok(Committed {
-                value: prepared.value,
-                revision: None,
-            }),
-            StampedResult::Committed {
+            StampedWrite::Done(prepared) => Ok((prepared.value, None)),
+            StampedWrite::Committed {
                 value: prepared,
                 commit,
-                ..
             } => {
                 let revision = if let Some(guard) = hook.guard.take() {
                     let rev = self.cluster.codec.to_revision(commit);
@@ -382,11 +378,10 @@ impl Mvcc {
                     let (events, buf_bytes) = finalize_events(rev, prepared.drafts);
                     guard.complete(
                         rev,
-                        CommitBatch::with_sizes(
+                        CommitBatch::new(
                             rev,
                             Instant::now(),
-                            buf_bytes,
-                            prepared.prev_bytes,
+                            buf_bytes.saturating_add(prepared.prev_bytes),
                             events,
                         ),
                     );
@@ -394,10 +389,7 @@ impl Mvcc {
                 } else {
                     None
                 };
-                Ok(Committed {
-                    value: prepared.value,
-                    revision,
-                })
+                Ok((prepared.value, revision))
             }
         }
     }

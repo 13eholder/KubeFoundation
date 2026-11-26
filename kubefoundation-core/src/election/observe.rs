@@ -2,13 +2,11 @@ use std::time::Duration;
 
 use tokio::time::Instant;
 
+use super::{heartbeat_seq, read_election_state};
 use crate::Error;
 use crate::config::ElectionConfig;
 use crate::fdb::{Fdb, FdbError, TxBudget, WritePolicy, WriteStep};
-use crate::layout::{
-    LEADER_STATE_ACTIVE, LEADER_STATE_VACANT, Layout, LeaderEpochRecord, LeaderHeartbeatRecord,
-    Meta,
-};
+use crate::layout::{LEADER_STATE_ACTIVE, LEADER_STATE_VACANT, Layout, Meta};
 use crate::metrics::{TxOp, record_leader_state};
 
 pub(crate) enum ObserveOutcome<W1, W2> {
@@ -21,6 +19,15 @@ pub(crate) enum ObserveOutcome<W1, W2> {
         w_hb: W2,
         deadline: Instant,
     },
+}
+
+struct ObserveArgs<'a> {
+    epoch_key: &'a [u8],
+    hb_key: &'a [u8],
+    cfg: ElectionConfig,
+    owner: [u8; 16],
+    observed: Option<(u64, u64)>,
+    last_progress: Instant,
 }
 
 pub(crate) async fn observe_and_watch(
@@ -39,39 +46,24 @@ pub(crate) async fn observe_and_watch(
 > {
     let epoch_key = layout.pack_meta_key(Meta::LeaderEpoch);
     let hb_key = layout.pack_meta_key(Meta::LeaderHeartbeat);
-    let res = db
+    let args = ObserveArgs {
+        epoch_key: epoch_key.as_slice(),
+        hb_key: hb_key.as_slice(),
+        cfg,
+        owner,
+        observed: *observed,
+        last_progress: *last_progress,
+    };
+    let (outcome, next_observed, next_last_progress, observed_epoch) = db
         .write(
             TxOp::ElectionObserve,
             WritePolicy::ReplaySafe,
             TxBudget::Op,
-            &(
-                epoch_key.as_slice(),
-                hb_key.as_slice(),
-                cfg,
-                owner,
-                *observed,
-                *last_progress,
-            ),
-            |tx, &(epoch_key, hb_key, cfg, owner, cur_observed, cur_last_progress)| {
+            &args,
+            |tx, args| {
                 Box::pin(async move {
-                    let (epoch_raw, hb_raw) =
-                        futures::try_join!(tx.get(epoch_key, false), tx.get(hb_key, false))?;
-
-                    let epoch_rec = epoch_raw
-                        .as_deref()
-                        .map(|raw| {
-                            LeaderEpochRecord::decode(raw, Meta::LeaderEpoch.name().as_bytes())
-                        })
-                        .transpose()?;
-                    let hb_rec = hb_raw
-                        .as_deref()
-                        .map(|raw| {
-                            LeaderHeartbeatRecord::decode(
-                                raw,
-                                Meta::LeaderHeartbeat.name().as_bytes(),
-                            )
-                        })
-                        .transpose()?;
+                    let (epoch_rec, hb_rec) =
+                        read_election_state(tx, args.epoch_key, args.hb_key).await?;
 
                     let Some(epoch_rec) = epoch_rec else {
                         return Ok(WriteStep::Done((
@@ -79,39 +71,37 @@ pub(crate) async fn observe_and_watch(
                                 prev_epoch: 0,
                                 prev_seq: 0,
                             },
-                            cur_observed,
-                            cur_last_progress,
+                            args.observed,
+                            args.last_progress,
                             0,
                         )));
                     };
 
                     let observed_epoch = epoch_rec.epoch;
-                    let hb_seq = hb_rec
-                        .filter(|hb| hb.epoch == observed_epoch)
-                        .map_or(0, |hb| hb.seq);
+                    let hb_seq = heartbeat_seq(hb_rec.as_ref(), observed_epoch);
 
                     if epoch_rec.state == LEADER_STATE_VACANT
-                        || (epoch_rec.state == LEADER_STATE_ACTIVE && epoch_rec.owner == owner)
+                        || (epoch_rec.state == LEADER_STATE_ACTIVE && epoch_rec.owner == args.owner)
                     {
                         return Ok(WriteStep::Done((
                             ObserveOutcome::Campaign {
                                 prev_epoch: observed_epoch,
                                 prev_seq: hb_seq,
                             },
-                            cur_observed,
-                            cur_last_progress,
+                            args.observed,
+                            args.last_progress,
                             observed_epoch,
                         )));
                     }
 
                     let cur = (observed_epoch, hb_seq);
-                    let (next_observed, next_last_progress) = if cur_observed != Some(cur) {
+                    let (next_observed, next_last_progress) = if args.observed != Some(cur) {
                         (Some(cur), Instant::now())
                     } else {
-                        (cur_observed, cur_last_progress)
+                        (args.observed, args.last_progress)
                     };
 
-                    let lease = Duration::from_millis(cfg.lease_ms.max(epoch_rec.lease_ms));
+                    let lease = Duration::from_millis(args.cfg.lease_ms.max(epoch_rec.lease_ms));
                     if next_last_progress.elapsed() >= lease {
                         return Ok(WriteStep::Done((
                             ObserveOutcome::Campaign {
@@ -124,8 +114,8 @@ pub(crate) async fn observe_and_watch(
                         )));
                     }
 
-                    let w_epoch = tx.watch(epoch_key);
-                    let w_hb = tx.watch(hb_key);
+                    let w_epoch = tx.watch(args.epoch_key);
+                    let w_hb = tx.watch(args.hb_key);
                     Ok(WriteStep::Commit((
                         ObserveOutcome::Wait {
                             w_epoch,
@@ -140,7 +130,6 @@ pub(crate) async fn observe_and_watch(
             },
         )
         .await?;
-    let (outcome, next_observed, next_last_progress, observed_epoch) = res.value;
     record_leader_state(false, observed_epoch);
     *observed = next_observed;
     *last_progress = next_last_progress;
