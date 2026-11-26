@@ -2091,7 +2091,10 @@ async fn bootstrap_unstarted(
         Arc::clone(&commit_tracker),
         compact,
     ));
-    let lessor = Lessor::new(Arc::clone(&mvcc), crate::config::LeaseConfig::default());
+    let lessor = Arc::new(Lessor::new(
+        Arc::clone(&mvcc),
+        crate::config::LeaseConfig::default(),
+    ));
     let watcher = Arc::new(Watcher::new(
         Arc::clone(&mvcc),
         commit_tracker,
@@ -2853,7 +2856,7 @@ async fn test_decoupled_buffer_offload_and_late_complete() {
             .db
             .write_stamped(
                 crate::metrics::TxOp::TxnCas,
-                crate::fdb::TxBudget::SinglePoint,
+                crate::fdb::TxBudget::Op,
                 &(&store, &late_txn),
                 &mut noop,
                 |tx, &(mvcc, txn)| {

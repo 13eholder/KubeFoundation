@@ -22,12 +22,12 @@ pub(crate) struct Lessor {
 }
 
 impl Lessor {
-    pub(crate) fn new(mvcc: Arc<Mvcc>, config: LeaseConfig) -> Arc<Self> {
-        Arc::new(Self {
+    pub(crate) fn new(mvcc: Arc<Mvcc>, config: LeaseConfig) -> Self {
+        Self {
             mvcc,
             wake: Notify::new(),
             config,
-        })
+        }
     }
 
     pub(crate) async fn grant(&self, ttl: i64) -> Result<(i64, i64), Error> {

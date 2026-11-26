@@ -47,7 +47,7 @@ impl Mvcc {
             .db
             .write_stamped(
                 TxOp::LeaseGrant,
-                TxBudget::SinglePoint,
+                TxBudget::Op,
                 &(self, ttl_secs, expire_at_ms),
                 &mut hook,
                 |tx, &(mvcc, ttl_secs, expire_at_ms)| {
@@ -101,7 +101,7 @@ impl Mvcc {
             .db
             .read(
                 TxOp::LeaseFindExpired,
-                TxBudget::SinglePoint,
+                TxBudget::Op,
                 &(
                     self,
                     expired_begin.as_slice(),

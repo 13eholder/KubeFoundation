@@ -132,7 +132,7 @@ pub(super) async fn bootstrap_backend_with_watch(
 }
 
 fn new_lessor(store: Arc<Mvcc>) -> Arc<Lessor> {
-    Lessor::new(store, LeaseConfig::default())
+    Arc::new(Lessor::new(store, LeaseConfig::default()))
 }
 
 async fn new_store() -> Mvcc {
@@ -1149,7 +1149,7 @@ async fn test_fdb_read_error() {
     let error = store
         .cluster
         .db
-        .read(TxOp::Range, TxBudget::SinglePoint, &(), |tx, ()| {
+        .read(TxOp::Range, TxBudget::Op, &(), |tx, ()| {
             Box::pin(async move { tx.get(b"\xff\x01invalid", false).await.map_err(Error::from) })
         })
         .await
@@ -3011,7 +3011,7 @@ async fn test_election_step_down() {
     let raw = db
         .read(
             TxOp::ElectionObserve,
-            TxBudget::SinglePoint,
+            TxBudget::Op,
             key.as_slice(),
             |tx, key| Box::pin(async move { tx.get(key, false).await.map_err(Error::from) }),
         )
@@ -3044,7 +3044,7 @@ async fn test_election_lease_expiry() {
         .await
         .unwrap()
         .unwrap();
-    let renew_task = tokio::spawn(election::renew_loop(
+    let renew_task = tokio::spawn(election::run_renewer(
         db.clone(),
         layout.clone(),
         first.clone(),
@@ -3202,7 +3202,7 @@ async fn test_leader_fencing() {
         let hb_raw = db
             .read(
                 TxOp::ElectionObserve,
-                TxBudget::SinglePoint,
+                TxBudget::Op,
                 hb_key.as_slice(),
                 |tx, key| Box::pin(async move { tx.get(key, false).await.map_err(Error::from) }),
             )
@@ -3652,40 +3652,35 @@ pub(super) async fn write_multi_put(store: &Mvcc, entries: &[(&[u8], &[u8])]) ->
         .map(|(k, v)| (Bytes::copy_from_slice(k), Bytes::copy_from_slice(v)))
         .collect();
     store
-        .write_events(
-            TxOp::TxnCas,
-            TxBudget::SinglePoint,
-            &items,
-            |mvcc, items, txn| {
-                Box::pin(async move {
-                    let (rv, olds) = {
-                        let tx = txn.tx();
-                        let (rv, ()) = futures::try_join!(
-                            async { tx.get_read_version().await.map_err(Error::from) },
-                            mvcc.fence_leader(tx),
-                        )?;
-                        let mut olds = Vec::with_capacity(items.len());
-                        for (key, _) in items {
-                            let latest_raw = tx
-                                .get(&mvcc.cluster.layout.pack_latest_key(key), false)
-                                .await?;
-                            olds.push(
-                                latest_raw
-                                    .as_deref()
-                                    .map(|raw| crate::layout::LatestRecord::decode(raw, key))
-                                    .transpose()?,
-                            );
-                        }
-                        (rv, olds)
-                    };
-                    txn.set_read_version(rv);
-                    for ((key, value), old) in items.iter().zip(olds) {
-                        txn.put(key, value, 0, old.as_ref())?;
+        .write_events(TxOp::TxnCas, TxBudget::Op, &items, |mvcc, items, txn| {
+            Box::pin(async move {
+                let (rv, olds) = {
+                    let tx = txn.tx();
+                    let (rv, ()) = futures::try_join!(
+                        async { tx.get_read_version().await.map_err(Error::from) },
+                        mvcc.fence_leader(tx),
+                    )?;
+                    let mut olds = Vec::with_capacity(items.len());
+                    for (key, _) in items {
+                        let latest_raw = tx
+                            .get(&mvcc.cluster.layout.pack_latest_key(key), false)
+                            .await?;
+                        olds.push(
+                            latest_raw
+                                .as_deref()
+                                .map(|raw| crate::layout::LatestRecord::decode(raw, key))
+                                .transpose()?,
+                        );
                     }
-                    Ok(WriteStep::Commit(()))
-                })
-            },
-        )
+                    (rv, olds)
+                };
+                txn.set_read_version(rv);
+                for ((key, value), old) in items.iter().zip(olds) {
+                    txn.put(key, value, 0, old.as_ref())?;
+                }
+                Ok(WriteStep::Commit(()))
+            })
+        })
         .await
         .unwrap()
         .revision
@@ -4073,7 +4068,7 @@ async fn test_lease_recover_revoking_future_expiry() {
         RevokeStep::Continue
     );
 
-    let lessor = Lessor::new(Arc::clone(&store), LeaseConfig::default());
+    let lessor = Arc::new(Lessor::new(Arc::clone(&store), LeaseConfig::default()));
     let (_stop_tx, stop_rx) = tokio::sync::watch::channel(false);
     let reaper = tokio::spawn(run_reaper(Arc::clone(&lessor), stop_rx));
     tokio::time::timeout(Duration::from_secs(5), async {
@@ -4094,13 +4089,13 @@ async fn test_lessor_expiry_index_and_dangling_data_loss() {
     use futures::{StreamExt, TryStreamExt, stream};
 
     let store = Arc::new(new_store().await);
-    let lessor = Lessor::new(
+    let lessor = Arc::new(Lessor::new(
         Arc::clone(&store),
         LeaseConfig {
             scan_interval_ms: 50,
             ..LeaseConfig::default()
         },
-    );
+    ));
     let (active_id, _) = lessor.grant(60).await.unwrap();
     let active_expiry = lease_record(&store, active_id).await.unwrap().expire_at_ms;
     let (promoted_id, _) = lessor.grant(60).await.unwrap();
@@ -4511,42 +4506,32 @@ async fn test_counter_root() {
     }
     for chunk in churn.chunks(200) {
         store
-            .write_events(
-                TxOp::TxnCas,
-                TxBudget::SinglePoint,
-                chunk,
-                |mvcc, keys, txn| {
-                    Box::pin(async move {
-                        let (rv, latests) = {
-                            let tx = txn.tx();
-                            let (rv, ()) = futures::try_join!(
-                                async { tx.get_read_version().await.map_err(Error::from) },
-                                mvcc.fence_leader(tx),
-                            )?;
-                            let mut latests = Vec::with_capacity(keys.len());
-                            for key in keys {
-                                let raw = tx
-                                    .get(
-                                        &mvcc.cluster.layout.pack_latest_key(key.as_bytes()),
-                                        false,
-                                    )
-                                    .await?
-                                    .unwrap();
-                                latests.push(crate::layout::LatestRecord::decode(
-                                    &raw,
-                                    key.as_bytes(),
-                                )?);
-                            }
-                            (rv, latests)
-                        };
-                        txn.set_read_version(rv);
-                        for (key, latest) in keys.iter().zip(latests) {
-                            txn.delete(&Bytes::copy_from_slice(key.as_bytes()), &latest)?;
+            .write_events(TxOp::TxnCas, TxBudget::Op, chunk, |mvcc, keys, txn| {
+                Box::pin(async move {
+                    let (rv, latests) = {
+                        let tx = txn.tx();
+                        let (rv, ()) = futures::try_join!(
+                            async { tx.get_read_version().await.map_err(Error::from) },
+                            mvcc.fence_leader(tx),
+                        )?;
+                        let mut latests = Vec::with_capacity(keys.len());
+                        for key in keys {
+                            let raw = tx
+                                .get(&mvcc.cluster.layout.pack_latest_key(key.as_bytes()), false)
+                                .await?
+                                .unwrap();
+                            latests
+                                .push(crate::layout::LatestRecord::decode(&raw, key.as_bytes())?);
                         }
-                        Ok(WriteStep::Commit(()))
-                    })
-                },
-            )
+                        (rv, latests)
+                    };
+                    txn.set_read_version(rv);
+                    for (key, latest) in keys.iter().zip(latests) {
+                        txn.delete(&Bytes::copy_from_slice(key.as_bytes()), &latest)?;
+                    }
+                    Ok(WriteStep::Commit(()))
+                })
+            })
             .await
             .unwrap();
     }

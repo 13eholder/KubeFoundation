@@ -45,7 +45,7 @@ impl Mvcc {
             .db
             .read(
                 TxOp::WatchHead,
-                TxBudget::SinglePoint,
+                TxBudget::Op,
                 &cluster.layout,
                 |tx, layout| {
                     Box::pin(async move {

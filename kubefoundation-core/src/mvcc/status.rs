@@ -27,7 +27,7 @@ impl StorageStatus {
             .db
             .read(
                 TxOp::StorageStatus,
-                TxBudget::SinglePoint,
+                TxBudget::Op,
                 &(begin.as_slice(), end.as_slice(), codec),
                 |tx, &(begin, end, codec)| {
                     Box::pin(async move {

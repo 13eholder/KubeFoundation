@@ -39,7 +39,7 @@ pub(crate) async fn ensure_cluster_meta(db: &Fdb, layout: &Layout) -> Result<i64
         .write(
             TxOp::ClusterMeta,
             WritePolicy::ReplaySafe,
-            TxBudget::SinglePoint,
+            TxBudget::Op,
             layout,
             |tx, layout| {
                 Box::pin(async move {

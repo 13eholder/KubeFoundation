@@ -17,7 +17,6 @@ struct RecentPage {
 }
 
 struct GateInner {
-    head: i64,
     recent_start: i64,
     recent_bytes: usize,
     recent: VecDeque<RecentPage>,
@@ -34,7 +33,6 @@ impl PublishGate {
         let (page_tx, _) = broadcast::channel(broadcast_capacity);
         Self {
             inner: Mutex::new(GateInner {
-                head: initial_head,
                 recent_start: initial_head + 1,
                 recent_bytes: 0,
                 recent: VecDeque::new(),
@@ -50,7 +48,7 @@ impl PublishGate {
 
     pub(super) fn subscribe(&self) -> (broadcast::Receiver<Arc<ChangePage>>, i64) {
         let gate = self.inner.lock().expect("watcher publish gate poisoned");
-        (gate.page_tx.subscribe(), gate.head)
+        (gate.page_tx.subscribe(), self.head())
     }
 
     pub(super) fn recent_window(&self) -> Duration {
@@ -69,7 +67,7 @@ impl PublishGate {
         filter: &WatchFilter,
     ) -> Option<Result<Vec<Arc<ChangePage>>, i64>> {
         let gate = self.inner.lock().expect("watcher publish gate poisoned");
-        if end > gate.head || start < gate.recent_start {
+        if end > self.head() || start < gate.recent_start {
             return None;
         }
         let mut pages = Vec::new();
@@ -106,9 +104,9 @@ impl PublishGate {
         let page = Arc::new(page);
         let mut gate = self.inner.lock().expect("watcher publish gate poisoned");
         let _ = gate.page_tx.send(Arc::clone(&page));
-        if rev > gate.head {
-            let start_rev = gate.head + 1;
-            gate.head = rev;
+        let cur_head = self.head.load(Ordering::Relaxed);
+        if rev > cur_head {
+            let start_rev = cur_head + 1;
             if recent_max_pages > 0 && recent_bytes > 0 {
                 gate.recent.push_back(RecentPage {
                     start_rev,
@@ -123,11 +121,11 @@ impl PublishGate {
                     };
                     gate.recent_bytes -= old.bytes;
                 }
-                gate.recent_start = gate.recent.front().map_or(gate.head + 1, |p| p.start_rev);
+                gate.recent_start = gate.recent.front().map_or(rev + 1, |p| p.start_rev);
             } else {
                 gate.recent.clear();
                 gate.recent_bytes = 0;
-                gate.recent_start = gate.head + 1;
+                gate.recent_start = rev + 1;
             }
             self.head.store(rev, Ordering::Release);
         }

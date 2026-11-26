@@ -178,7 +178,7 @@ impl<'a> RangeScan<'a> {
                 .db
                 .read(
                     TxOp::Range,
-                    TxBudget::SinglePoint,
+                    TxBudget::Op,
                     &(
                         self.mvcc,
                         self.query,
@@ -277,7 +277,7 @@ impl Mvcc {
             .db
             .read(
                 TxOp::Range,
-                TxBudget::SinglePoint,
+                TxBudget::Op,
                 &(self, key, query),
                 |tx, &(mvcc, key, query)| Box::pin(mvcc.read_point(tx, key, query)),
             )
@@ -352,7 +352,7 @@ impl Mvcc {
             .db
             .read(
                 TxOp::RangeCounter,
-                TxBudget::SinglePoint,
+                TxBudget::Op,
                 &(&self.cluster.layout, target),
                 |tx, &(layout, target)| {
                     Box::pin(async move {

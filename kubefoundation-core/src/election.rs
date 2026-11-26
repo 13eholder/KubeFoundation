@@ -15,7 +15,7 @@ pub(crate) use fence::LeaderFence;
 pub(crate) use observe::{ObserveOutcome, observe_and_watch};
 pub(crate) use renew::confirm_leader;
 use renew::renew_once;
-pub(crate) use renewer::run as renew_loop;
+pub(crate) use renewer::run as run_renewer;
 use tokio::time::Instant;
 
 use crate::Error;

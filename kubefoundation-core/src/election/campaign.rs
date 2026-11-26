@@ -126,7 +126,7 @@ pub(crate) async fn try_campaign(
         .write(
             TxOp::ElectionCampaign,
             WritePolicy::ReplaySafe,
-            TxBudget::SinglePoint,
+            TxBudget::Op,
             &(
                 epoch_key.as_slice(),
                 hb_key.as_slice(),

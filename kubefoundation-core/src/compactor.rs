@@ -16,12 +16,12 @@ pub(crate) struct Compactor {
 }
 
 impl Compactor {
-    pub(crate) fn new(mvcc: Arc<Mvcc>, config: CompactorConfig) -> Arc<Self> {
-        Arc::new(Self {
+    pub(crate) fn new(mvcc: Arc<Mvcc>, config: CompactorConfig) -> Self {
+        Self {
             mvcc,
             wake: Notify::new(),
             config,
-        })
+        }
     }
 
     pub(crate) async fn compact(&self, revision: i64, physical: bool) -> Result<i64, Error> {
@@ -33,7 +33,7 @@ impl Compactor {
     }
 }
 
-pub(crate) async fn run(
+pub(crate) async fn run_compactor(
     compactor: Arc<Compactor>,
     stop: watch::Receiver<bool>,
 ) -> Result<(), Error> {

@@ -222,7 +222,7 @@ impl Backend {
                 Arc::clone(&commit_tracker),
                 compact,
             ));
-            let lessor = Lessor::new(Arc::clone(&mvcc), config.lease);
+            let lessor = Arc::new(Lessor::new(Arc::clone(&mvcc), config.lease));
             let watcher = Arc::new(Watcher::new(
                 Arc::clone(&mvcc),
                 commit_tracker,
@@ -246,7 +246,7 @@ impl Backend {
             election::confirm_leader(&cluster.db, &cluster.layout, &leadership, self_fence).await?;
         leadership.lease_anchor = anchor;
 
-        let compactor = Compactor::new(Arc::clone(&mvcc), config.compactor);
+        let compactor = Arc::new(Compactor::new(Arc::clone(&mvcc), config.compactor));
 
         let mut tasks = TaskGroup::new(stop);
         tasks.spawn(
@@ -259,11 +259,11 @@ impl Backend {
         );
         tasks.spawn(
             "compactor",
-            compactor::run(Arc::clone(&compactor), receiver.clone()),
+            compactor::run_compactor(Arc::clone(&compactor), receiver.clone()),
         );
         tasks.spawn(
             "renewer",
-            election::renew_loop(
+            election::run_renewer(
                 cluster.db.clone(),
                 cluster.layout.clone(),
                 leadership.clone(),

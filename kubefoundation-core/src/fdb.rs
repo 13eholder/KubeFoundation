@@ -24,7 +24,7 @@ pub(crate) const BATCH_OP_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TxBudget {
-    SinglePoint,
+    Op,
     Deadline(TokioInstant),
 }
 
@@ -35,7 +35,7 @@ impl TxBudget {
 
     fn deadline(self) -> TokioInstant {
         match self {
-            TxBudget::SinglePoint => TokioInstant::now() + SINGLE_OP_TIMEOUT,
+            TxBudget::Op => TokioInstant::now() + SINGLE_OP_TIMEOUT,
             TxBudget::Deadline(deadline) => deadline,
         }
     }
@@ -124,12 +124,11 @@ async fn run_at<T>(
 async fn drive_retry(
     db: &Fdb,
     guard: &mut TxGuard,
-    attempt: &mut usize,
     deadline: TokioInstant,
     reason: RetryReason,
     on_error: impl Future<Output = Result<Tx, FdbError>>,
 ) -> Result<Tx, Error> {
-    if *attempt >= db.max_attempts || TokioInstant::now() >= deadline {
+    if guard.attempts() as usize >= db.max_attempts || TokioInstant::now() >= deadline {
         guard.timeout();
         return Err(Error::Timeout);
     }
@@ -148,7 +147,6 @@ async fn drive_retry(
         }
     };
     check_budget(deadline, guard)?;
-    *attempt += 1;
     Ok(next)
 }
 
@@ -214,7 +212,6 @@ impl Fdb {
         F: for<'a> FnMut(&'a Tx, &'a C) -> BoxFuture<'a, Result<T, Error>>,
     {
         let (mut tx, mut guard, deadline) = self.init_tx(op, budget)?;
-        let mut attempt = 1usize;
         loop {
             match run_at(deadline, f(&tx, ctx)).await {
                 Ok(value) => {
@@ -224,15 +221,8 @@ impl Fdb {
                 }
                 Err(Error::Fdb(fdb_err)) if fdb_err.is_retryable() => {
                     let reason = retry_reason_from_fdb(&fdb_err);
-                    tx = drive_retry(
-                        self,
-                        &mut guard,
-                        &mut attempt,
-                        deadline,
-                        reason,
-                        tx.on_error(fdb_err),
-                    )
-                    .await?;
+                    tx = drive_retry(self, &mut guard, deadline, reason, tx.on_error(fdb_err))
+                        .await?;
                 }
                 Err(error) => {
                     guard.fail(&error);
@@ -332,7 +322,6 @@ impl Fdb {
         F: for<'a> FnMut(&'a Tx, &'a C) -> BoxFuture<'a, Result<WriteStep<T>, Error>>,
     {
         let (mut tx, mut guard, deadline) = self.init_tx(spec.op, spec.budget)?;
-        let mut attempt = 1usize;
         loop {
             let value = match run_at(deadline, f(&tx, ctx)).await {
                 Ok(WriteStep::Done(value)) => {
@@ -346,15 +335,8 @@ impl Fdb {
                 }
                 Err(Error::Fdb(fdb_err)) if fdb_err.is_retryable() => {
                     let reason = retry_reason_from_fdb(&fdb_err);
-                    tx = drive_retry(
-                        self,
-                        &mut guard,
-                        &mut attempt,
-                        deadline,
-                        reason,
-                        tx.on_error(fdb_err),
-                    )
-                    .await?;
+                    tx = drive_retry(self, &mut guard, deadline, reason, tx.on_error(fdb_err))
+                        .await?;
                     continue;
                 }
                 Err(error) => {
@@ -435,15 +417,7 @@ impl Fdb {
                         return Err(err);
                     }
                     let reason = retry_reason_from_fdb(&error);
-                    tx = drive_retry(
-                        self,
-                        &mut guard,
-                        &mut attempt,
-                        deadline,
-                        reason,
-                        error.on_error(),
-                    )
-                    .await?;
+                    tx = drive_retry(self, &mut guard, deadline, reason, error.on_error()).await?;
                 }
             }
         }

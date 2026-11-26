@@ -35,7 +35,7 @@ impl Mvcc {
         let rv = self
             .cluster
             .db
-            .read(TxOp::WatchHead, TxBudget::SinglePoint, &(), |tx, ()| {
+            .read(TxOp::WatchHead, TxBudget::Op, &(), |tx, ()| {
                 Box::pin(async move { tx.get_read_version().await.map_err(Error::from) })
             })
             .await?;
@@ -55,7 +55,7 @@ impl Mvcc {
             .write(
                 TxOp::WatchBarrier,
                 WritePolicy::ReplaySafe,
-                TxBudget::SinglePoint,
+                TxBudget::Op,
                 self,
                 |tx, mvcc| {
                     Box::pin(async move {
@@ -137,28 +137,19 @@ impl Mvcc {
         need_prev_kv: bool,
         limit: ChangePageLimit,
     ) -> Result<ChangePage, Error> {
-        self.cluster
-            .db
-            .read(
-                TxOp::WatchRecover,
-                TxBudget::batch_op(),
-                &(self, start, target, filter, need_prev_kv, limit),
-                |tx, &(mvcc, start, target, filter, need_prev_kv, limit)| {
-                    Box::pin(mvcc.read_watch_page_budgeted(
-                        tx,
-                        start,
-                        target,
-                        filter,
-                        need_prev_kv,
-                        limit,
-                        PageReadBudget {
-                            max_rounds: 1,
-                            soft_duration: SCAN_TX_DURATION,
-                        },
-                    ))
-                },
-            )
-            .await
+        self.read_change_page(
+            TxOp::WatchRecover,
+            start,
+            target,
+            filter,
+            need_prev_kv,
+            limit,
+            PageReadBudget {
+                max_rounds: 1,
+                soft_duration: SCAN_TX_DURATION,
+            },
+        )
+        .await
     }
 
     pub(crate) async fn sync_change_page(
@@ -169,24 +160,55 @@ impl Mvcc {
         need_prev_kv: bool,
         limit: ChangePageLimit,
     ) -> Result<ChangePage, Error> {
+        self.read_change_page(
+            TxOp::WatchSync,
+            start,
+            target,
+            Some(filter),
+            need_prev_kv,
+            limit,
+            PageReadBudget {
+                max_rounds: SCAN_TX_ROUNDS,
+                soft_duration: SCAN_TX_DURATION,
+            },
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn read_change_page(
+        &self,
+        op: TxOp,
+        start: i64,
+        target: i64,
+        filter: Option<&KeySpan>,
+        need_prev_kv: bool,
+        limit: ChangePageLimit,
+        scan_budget: PageReadBudget,
+    ) -> Result<ChangePage, Error> {
         self.cluster
             .db
             .read(
-                TxOp::WatchSync,
+                op,
                 TxBudget::batch_op(),
-                &(self, start, target, filter, need_prev_kv, limit),
-                |tx, &(mvcc, start, target, filter, need_prev_kv, limit)| {
+                &(
+                    self,
+                    start,
+                    target,
+                    filter,
+                    need_prev_kv,
+                    limit,
+                    scan_budget,
+                ),
+                |tx, &(mvcc, start, target, filter, need_prev_kv, limit, scan_budget)| {
                     Box::pin(mvcc.read_watch_page_budgeted(
                         tx,
                         start,
                         target,
-                        Some(filter),
+                        filter,
                         need_prev_kv,
                         limit,
-                        PageReadBudget {
-                            max_rounds: SCAN_TX_ROUNDS,
-                            soft_duration: SCAN_TX_DURATION,
-                        },
+                        scan_budget,
                     ))
                 },
             )
@@ -366,6 +388,30 @@ impl Mvcc {
         Ok((covered_rev, groups))
     }
 
+    async fn hydrate_event_window(
+        &self,
+        tx: &Tx,
+        refs: &[(CommitVersion, &ChangeRecord)],
+        need_prev_kv: bool,
+        window_deadline: Option<TokioInstant>,
+    ) -> Result<Option<Vec<Event>>, Error> {
+        let Some(res) = timeout_opt(window_deadline, async {
+            stream::iter(0..refs.len())
+                .map(|i| {
+                    let (commit, change) = refs[i];
+                    self.read_watch_event(tx, commit, change, need_prev_kv)
+                })
+                .buffered(WATCH_EVENT_CONCURRENCY)
+                .try_collect::<Vec<_>>()
+                .await
+        })
+        .await
+        else {
+            return Ok(None);
+        };
+        res.map(Some)
+    }
+
     async fn hydrate_revision_groups(
         &self,
         tx: &Tx,
@@ -387,44 +433,9 @@ impl Mvcc {
                 return Ok((rev, events));
             }
             let window_deadline = last_completed_rev.map(|_| soft_deadline);
-            if groups[group_idx].changes.len() > WATCH_EVENT_CONCURRENCY {
-                let group = &groups[group_idx];
-                let mut group_events = Vec::with_capacity(group.changes.len());
-                for chunk in group.changes.chunks(WATCH_EVENT_CONCURRENCY) {
-                    let Some(chunk_res) = timeout_opt(window_deadline, async {
-                        stream::iter(0..chunk.len())
-                            .map(|i| {
-                                let (commit, change) = &chunk[i];
-                                self.read_watch_event(tx, *commit, change, need_prev_kv)
-                            })
-                            .buffered(WATCH_EVENT_CONCURRENCY)
-                            .try_collect::<Vec<_>>()
-                            .await
-                    })
-                    .await
-                    else {
-                        return Ok((
-                            last_completed_rev.expect("soft deadline requires completed group"),
-                            events,
-                        ));
-                    };
-                    group_events.extend(chunk_res?);
-                }
-                for event in group_events {
-                    bytes += event_bytes(&event);
-                    events.push(event);
-                }
-                last_completed_rev = Some(group.revision);
-                group_idx += 1;
-                if bytes >= page_bytes {
-                    return Ok((group.revision, events));
-                }
-                continue;
-            }
-
-            let batch_start = group_idx;
             let single_group_only =
                 last_completed_rev.is_none() && TokioInstant::now() >= soft_deadline;
+            let batch_start = group_idx;
             let mut flat_refs: Vec<(CommitVersion, &ChangeRecord)> = Vec::new();
             while group_idx < groups.len() {
                 let len = groups[group_idx].changes.len();
@@ -439,24 +450,21 @@ impl Mvcc {
                 group_idx += 1;
             }
 
-            let Some(batch_res) = timeout_opt(window_deadline, async {
-                stream::iter(0..flat_refs.len())
-                    .map(|i| {
-                        let (commit, change) = flat_refs[i];
-                        self.read_watch_event(tx, commit, change, need_prev_kv)
-                    })
-                    .buffered(WATCH_EVENT_CONCURRENCY)
-                    .try_collect::<Vec<_>>()
-                    .await
-            })
-            .await
-            else {
-                return Ok((
-                    last_completed_rev.expect("soft deadline requires completed group"),
-                    events,
-                ));
-            };
-            let mut hydrated = batch_res?.into_iter();
+            let mut hydrated = Vec::with_capacity(flat_refs.len());
+            for chunk in flat_refs.chunks(WATCH_EVENT_CONCURRENCY) {
+                let Some(chunk_events) = self
+                    .hydrate_event_window(tx, chunk, need_prev_kv, window_deadline)
+                    .await?
+                else {
+                    return Ok((
+                        last_completed_rev.expect("soft deadline requires completed group"),
+                        events,
+                    ));
+                };
+                hydrated.extend(chunk_events);
+            }
+
+            let mut hydrated = hydrated.into_iter();
             for group in &groups[batch_start..group_idx] {
                 for _ in 0..group.changes.len() {
                     let event = hydrated
@@ -621,37 +629,18 @@ impl Mvcc {
         max_rounds: usize,
         soft_duration: Duration,
     ) -> Result<ChangePage, Error> {
-        self.cluster
-            .db
-            .read(
-                TxOp::WatchRecover,
-                TxBudget::batch_op(),
-                &(
-                    self,
-                    start,
-                    target,
-                    filter,
-                    need_prev_kv,
-                    limit,
-                    max_rounds,
-                    soft_duration,
-                ),
-                |tx,
-                 &(mvcc, start, target, filter, need_prev_kv, limit, max_rounds, soft_duration)| {
-                    Box::pin(mvcc.read_watch_page_budgeted(
-                        tx,
-                        start,
-                        target,
-                        filter,
-                        need_prev_kv,
-                        limit,
-                        PageReadBudget {
-                            max_rounds,
-                            soft_duration,
-                        },
-                    ))
-                },
-            )
-            .await
+        self.read_change_page(
+            TxOp::WatchRecover,
+            start,
+            target,
+            filter,
+            need_prev_kv,
+            limit,
+            PageReadBudget {
+                max_rounds,
+                soft_duration,
+            },
+        )
+        .await
     }
 }

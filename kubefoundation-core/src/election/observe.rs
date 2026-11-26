@@ -43,7 +43,7 @@ pub(crate) async fn observe_and_watch(
         .write(
             TxOp::ElectionObserve,
             WritePolicy::ReplaySafe,
-            TxBudget::SinglePoint,
+            TxBudget::Op,
             &(
                 epoch_key.as_slice(),
                 hb_key.as_slice(),
@@ -74,7 +74,6 @@ pub(crate) async fn observe_and_watch(
                         .transpose()?;
 
                     let Some(epoch_rec) = epoch_rec else {
-                        record_leader_state(false, 0);
                         return Ok(WriteStep::Done((
                             ObserveOutcome::Campaign {
                                 prev_epoch: 0,
@@ -82,12 +81,13 @@ pub(crate) async fn observe_and_watch(
                             },
                             cur_observed,
                             cur_last_progress,
+                            0,
                         )));
                     };
 
-                    record_leader_state(false, epoch_rec.epoch);
+                    let observed_epoch = epoch_rec.epoch;
                     let hb_seq = hb_rec
-                        .filter(|hb| hb.epoch == epoch_rec.epoch)
+                        .filter(|hb| hb.epoch == observed_epoch)
                         .map_or(0, |hb| hb.seq);
 
                     if epoch_rec.state == LEADER_STATE_VACANT
@@ -95,15 +95,16 @@ pub(crate) async fn observe_and_watch(
                     {
                         return Ok(WriteStep::Done((
                             ObserveOutcome::Campaign {
-                                prev_epoch: epoch_rec.epoch,
+                                prev_epoch: observed_epoch,
                                 prev_seq: hb_seq,
                             },
                             cur_observed,
                             cur_last_progress,
+                            observed_epoch,
                         )));
                     }
 
-                    let cur = (epoch_rec.epoch, hb_seq);
+                    let cur = (observed_epoch, hb_seq);
                     let (next_observed, next_last_progress) = if cur_observed != Some(cur) {
                         (Some(cur), Instant::now())
                     } else {
@@ -114,11 +115,12 @@ pub(crate) async fn observe_and_watch(
                     if next_last_progress.elapsed() >= lease {
                         return Ok(WriteStep::Done((
                             ObserveOutcome::Campaign {
-                                prev_epoch: epoch_rec.epoch,
+                                prev_epoch: observed_epoch,
                                 prev_seq: hb_seq,
                             },
                             next_observed,
                             next_last_progress,
+                            observed_epoch,
                         )));
                     }
 
@@ -132,12 +134,14 @@ pub(crate) async fn observe_and_watch(
                         },
                         next_observed,
                         next_last_progress,
+                        observed_epoch,
                     )))
                 })
             },
         )
         .await?;
-    let (outcome, next_observed, next_last_progress) = res.value;
+    let (outcome, next_observed, next_last_progress, observed_epoch) = res.value;
+    record_leader_state(false, observed_epoch);
     *observed = next_observed;
     *last_progress = next_last_progress;
     Ok(outcome)

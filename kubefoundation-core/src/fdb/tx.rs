@@ -87,6 +87,10 @@ impl TxGuard {
         self.0.metrics.clone()
     }
 
+    pub(super) fn attempts(&self) -> u32 {
+        self.0.attempts
+    }
+
     pub(super) fn inc_attempt(&mut self) {
         self.0.attempts += 1;
     }

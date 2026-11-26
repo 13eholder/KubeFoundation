@@ -1,11 +1,13 @@
 mod admin;
 
+use std::fmt::Display;
+use std::future::Future;
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use kubefoundation_core::{ClusterSession, Config};
+use kubefoundation_core::{Backend, ClusterSession, Config};
 use kubefoundation_proto::etcdserverpb::kv_server::KvServer;
 use kubefoundation_proto::etcdserverpb::lease_server::LeaseServer;
 use kubefoundation_proto::etcdserverpb::maintenance_server::MaintenanceServer;
@@ -182,31 +184,29 @@ async fn serve(config: Config, metrics_handle: PrometheusHandle) -> Result<(), S
                     result.map_err(|e| format!("server error: {e}"))
                 },
                 result = backend.wait() => {
-                    ready.store(false, Ordering::Release);
-                    backend.request_shutdown();
-                    let _ = stop.send(());
-                    let server_result = match tokio::time::timeout(loss_drain_timeout, &mut server).await {
-                        Ok(res) => res.map_err(|e| format!("server error: {e}")),
-                        Err(_) => {
-                            tracing::warn!("timed out draining gRPC server after backend stop");
-                            Ok(())
-                        }
-                    };
+                    let server_result = drain_server(
+                        &ready,
+                        &backend,
+                        stop,
+                        &mut server,
+                        loss_drain_timeout,
+                        "timed out draining gRPC server after backend stop",
+                    )
+                    .await;
                     result
                         .map_err(|e| format!("background error: {e}"))
                         .and(server_result)
                 },
                 _ = shutdown => {
-                    ready.store(false, Ordering::Release);
-                    backend.request_shutdown();
-                    let _ = stop.send(());
-                    match tokio::time::timeout(graceful_drain_timeout, &mut server).await {
-                        Ok(res) => res.map_err(|e| format!("server error: {e}")),
-                        Err(_) => {
-                            tracing::warn!("timed out draining gRPC server on shutdown");
-                            Ok(())
-                        }
-                    }
+                    drain_server(
+                        &ready,
+                        &backend,
+                        stop,
+                        &mut server,
+                        graceful_drain_timeout,
+                        "timed out draining gRPC server on shutdown",
+                    )
+                    .await
                 },
             }
         }
@@ -222,4 +222,28 @@ async fn serve(config: Config, metrics_handle: PrometheusHandle) -> Result<(), S
     }
     tracing::info!("kubefoundation stopped");
     result.and(stopped)
+}
+
+async fn drain_server<F, E>(
+    ready: &AtomicBool,
+    backend: &Backend,
+    stop: tokio::sync::oneshot::Sender<()>,
+    server: &mut F,
+    timeout: Duration,
+    timeout_msg: &str,
+) -> Result<(), String>
+where
+    F: Future<Output = Result<(), E>> + Unpin,
+    E: Display,
+{
+    ready.store(false, Ordering::Release);
+    backend.request_shutdown();
+    let _ = stop.send(());
+    match tokio::time::timeout(timeout, server).await {
+        Ok(res) => res.map_err(|e| format!("server error: {e}")),
+        Err(_) => {
+            tracing::warn!("{timeout_msg}");
+            Ok(())
+        }
+    }
 }
