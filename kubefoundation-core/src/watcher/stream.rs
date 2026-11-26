@@ -8,47 +8,30 @@ use super::{StreamMsg, Watcher};
 use crate::Error;
 use crate::command::{Event, WatchCreate, WatchFilter};
 
-pub(super) struct SyncingWatcher {
-    pub(super) task: AbortHandle,
-    pub(super) min_rev: i64,
-    pub(super) cur_rev: i64,
-    pub(super) prev_kv: bool,
-    pub(super) progress_notify: bool,
+pub(super) enum WatcherMode {
+    Synced,
+    Syncing(AbortHandle),
 }
 
-pub(super) struct SyncedWatcher {
+pub(super) struct WatcherEntry {
     pub(super) min_rev: i64,
-    pub(super) handoff_rev: i64,
     pub(super) cur_rev: i64,
     pub(super) filter: WatchFilter,
     pub(super) progress_notify: bool,
+    pub(super) mode: WatcherMode,
 }
 
-pub(super) enum WatcherState {
-    Syncing(SyncingWatcher),
-    Synced(SyncedWatcher),
-}
-
-impl WatcherState {
-    pub(super) fn cur_rev(&self) -> i64 {
-        match self {
-            WatcherState::Syncing(syncing) => syncing.cur_rev,
-            WatcherState::Synced(synced) => synced.cur_rev,
-        }
+impl WatcherEntry {
+    pub(super) fn next_rev(&self) -> i64 {
+        self.cur_rev.saturating_add(1).max(self.min_rev)
     }
 
-    pub(super) fn min_rev(&self) -> i64 {
-        match self {
-            WatcherState::Syncing(syncing) => syncing.min_rev,
-            WatcherState::Synced(synced) => synced.min_rev,
-        }
+    pub(super) fn is_synced(&self) -> bool {
+        matches!(self.mode, WatcherMode::Synced)
     }
 
-    pub(super) fn progress_notify(&self) -> bool {
-        match self {
-            WatcherState::Syncing(syncing) => syncing.progress_notify,
-            WatcherState::Synced(synced) => synced.progress_notify,
-        }
+    pub(super) fn is_syncing(&self) -> bool {
+        matches!(self.mode, WatcherMode::Syncing(_))
     }
 }
 
@@ -80,14 +63,16 @@ pub(crate) enum SyncMsg {
     TryHandoff {
         watch_id: i64,
         next_rev: i64,
-        filter: WatchFilter,
-        progress_notify: bool,
         reply: oneshot::Sender<Option<i64>>,
     },
 }
 
 impl Watcher {
-    pub(crate) fn stream(self: &Arc<Self>, capacity: usize) -> WatchStream {
+    pub(crate) fn stream(self: &Arc<Self>) -> WatchStream {
+        self.open_stream(self.config.event_queue)
+    }
+
+    fn open_stream(self: &Arc<Self>, capacity: usize) -> WatchStream {
         let (out_tx, out_rx) = mpsc::channel(capacity);
         let (cmd_tx, cmd_rx) = mpsc::channel(capacity);
         let (close_tx, close_rx) = oneshot::channel();
@@ -104,6 +89,13 @@ impl Watcher {
                 forwarder: task.abort_handle(),
             },
         }
+    }
+}
+
+#[cfg(all(test, feature = "fdb-tests"))]
+impl Watcher {
+    pub(crate) fn stream_with_capacity(self: &Arc<Self>, capacity: usize) -> WatchStream {
+        self.open_stream(capacity)
     }
 }
 

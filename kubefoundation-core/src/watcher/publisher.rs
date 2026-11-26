@@ -3,12 +3,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
-use tokio::sync::watch;
 
 use super::Watcher;
 use super::cache::ValueCache;
 use crate::command::{ChangePage, Event, EventType, KeyValue, PrevValueRef, event_bytes};
-use crate::commit::{CommitAction, CommitBatch};
+use crate::commit::{CommitAction, CommitBatch, DirtyReason};
 use crate::metrics::{
     record_watch_barrier, record_watch_cache_lookup, record_watch_commit_to_publish,
 };
@@ -20,10 +19,35 @@ pub(crate) async fn run(watcher: Arc<Watcher>) -> Result<(), Error> {
     util::run_until_stop(watcher.subscribe_stop(), async {
         tokio::select! {
             result = publish_loop(&watcher) => result,
+            result = periodic_progress_loop(&watcher) => result,
             _ = snapshot_loop(&watcher) => Ok(()),
         }
     })
     .await
+}
+
+async fn periodic_progress_loop(watcher: &Watcher) -> Result<(), Error> {
+    let interval = Duration::from_millis(watcher.config.progress_interval_ms);
+    let mut ticks = tokio::time::interval_at(tokio::time::Instant::now() + interval, interval);
+    ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        ticks.tick().await;
+        if !watcher.has_progress_notify_watchers() {
+            continue;
+        }
+        match watcher.mvcc.current_revision().await {
+            Ok(target) => {
+                if target > watcher.head() {
+                    watcher.request_progress(target);
+                }
+            }
+            Err(err) if err.is_transient() => {
+                tracing::warn!("publisher periodic progress read failed, retrying: {err}");
+                tokio::time::sleep(util::BG_RETRY_BACKOFF).await;
+            }
+            Err(err) => return Err(err),
+        }
+    }
 }
 
 async fn snapshot_loop(watcher: &Watcher) {
@@ -37,7 +61,6 @@ async fn snapshot_loop(watcher: &Watcher) {
 }
 
 async fn publish_loop(watcher: &Watcher) -> Result<(), Error> {
-    let mut stop = watcher.subscribe_stop();
     let mut progress_rx = watcher.subscribe_progress_target();
     let tracker = watcher.commit_tracker();
     let notify = tracker.notify();
@@ -48,9 +71,6 @@ async fn publish_loop(watcher: &Watcher) -> Result<(), Error> {
     let mut turn_pages = 0usize;
 
     loop {
-        if *stop.borrow() {
-            return Ok(());
-        }
         let progress_target = *progress_rx.borrow_and_update();
 
         match tracker.poll_action(page_bytes, progress_target, batch_window, stall_delay) {
@@ -66,21 +86,15 @@ async fn publish_loop(watcher: &Watcher) -> Result<(), Error> {
                     Err(err) if err.is_transient() => {
                         turn_pages = 0;
                         tracing::warn!("publisher hydrate failed, retrying: {err}");
-                        if util::sleep_or_stop(util::BG_RETRY_BACKOFF, &mut stop).await {
-                            return Ok(());
-                        }
+                        tokio::time::sleep(util::BG_RETRY_BACKOFF).await;
                     }
                     Err(err) => return Err(err),
                 }
             }
-            CommitAction::Recover {
-                snapshot_gen,
-                reason,
-                from_head,
-            } => {
+            CommitAction::Recover { reason, from_head } => {
                 turn_pages = 0;
-                record_watch_barrier(reason.as_str());
-                recover_dirty(watcher, &mut cache, snapshot_gen, from_head, &mut stop).await?;
+                record_watch_barrier(reason);
+                recover_dirty(watcher, &mut cache, from_head).await?;
             }
             CommitAction::AdvanceProgress { target } => {
                 turn_pages = 0;
@@ -90,13 +104,12 @@ async fn publish_loop(watcher: &Watcher) -> Result<(), Error> {
                     compact_revision: watcher.mvcc.cached_compact_revision(),
                     has_prev_kv: true,
                 });
-                tracker.finish_progress(target);
+                tracker.advance_head(target, true);
             }
             CommitAction::WaitUntil(deadline) => {
                 turn_pages = 0;
                 tokio::select! {
                     biased;
-                    _ = util::wait_stop(&mut stop) => return Ok(()),
                     _ = progress_rx.changed() => {}
                     _ = notify.notified() => {}
                     _ = tokio::time::sleep_until(deadline) => {}
@@ -106,7 +119,6 @@ async fn publish_loop(watcher: &Watcher) -> Result<(), Error> {
                 turn_pages = 0;
                 tokio::select! {
                     biased;
-                    _ = util::wait_stop(&mut stop) => return Ok(()),
                     _ = progress_rx.changed() => {}
                     _ = notify.notified() => {}
                 }
@@ -190,7 +202,9 @@ async fn publish_batches(
         Ok(compact) => compact,
         Err(err) => {
             if err.is_transient() {
-                watcher.commit_tracker().requeue_drain(batches);
+                watcher
+                    .commit_tracker()
+                    .abort_drain(DirtyReason::HydrateFailed);
             }
             return Err(err);
         }
@@ -254,18 +268,14 @@ async fn publish_batches(
 async fn recover_dirty(
     watcher: &Watcher,
     cache: &mut ValueCache,
-    snapshot_gen: u64,
     from_head: i64,
-    stop: &mut watch::Receiver<bool>,
 ) -> Result<(), Error> {
     let target_v = loop {
         match watcher.mvcc.conflict_barrier_revision().await {
             Ok(target_v) => break target_v,
             Err(err) if err.is_transient() => {
                 tracing::warn!("publisher barrier failed, retrying: {err}");
-                if util::sleep_or_stop(util::BG_RETRY_BACKOFF, stop).await {
-                    return Ok(());
-                }
+                tokio::time::sleep(util::BG_RETRY_BACKOFF).await;
             }
             Err(err) => return Err(err),
         }
@@ -281,28 +291,22 @@ async fn recover_dirty(
         {
             Ok(page) => page,
             Err(err) if err.is_transient() => {
-                if swept_to > from_head {
-                    watcher.commit_tracker().advance_recovered_head(swept_to);
-                }
                 tracing::warn!("publisher recovery page failed, retrying: {err}");
-                if util::sleep_or_stop(util::BG_RETRY_BACKOFF, stop).await {
-                    return Ok(());
-                }
+                tokio::time::sleep(util::BG_RETRY_BACKOFF).await;
                 continue;
             }
             Err(err) => return Err(err),
         };
-        cache_apply(cache, page.events.iter());
         let swept = page.revision;
-        watcher.publish(page);
         if swept < cursor {
-            break;
+            return Err(Error::Internal("change page made no progress".into()));
         }
+        cache_apply(cache, page.events.iter());
+        watcher.publish(page);
+        watcher.commit_tracker().advance_head(swept, false);
         swept_to = swept;
         cursor = swept + 1;
     }
-    watcher
-        .commit_tracker()
-        .finish_recovery(snapshot_gen, swept_to, target_v);
+    watcher.commit_tracker().finish_recovery(swept_to, target_v);
     Ok(())
 }

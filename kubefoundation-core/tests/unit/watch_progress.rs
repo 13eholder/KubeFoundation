@@ -57,3 +57,56 @@ fn test_take_ready_progress_future_boundary() {
         take_ready_progress_from(target, [(1, 10, 100), (2, target + 2, 100)].into_iter()).unwrap();
     assert_eq!(progress_pairs(ready_at_t_plus_2), vec![(1, 100)]);
 }
+
+#[test]
+fn test_progress_tracker_periodic_and_manual() {
+    use std::collections::HashMap;
+    use std::time::Duration;
+
+    use bytes::Bytes;
+
+    use crate::command::{KeySpan, WatchFilter};
+    use crate::watcher::stream::{WatcherEntry, WatcherMode};
+
+    let interval = Duration::from_millis(100);
+    let mut tracker = ProgressTracker::new(interval);
+    let t0 = tracker.last_periodic;
+
+    let mut watchers = HashMap::new();
+    watchers.insert(
+        1,
+        WatcherEntry {
+            min_rev: 20,
+            cur_rev: 10,
+            filter: WatchFilter {
+                keys: KeySpan::Point(Bytes::from_static(b"a")),
+                prev_kv: false,
+            },
+            progress_notify: true,
+            mode: WatcherMode::Synced,
+        },
+    );
+
+    let t1 = t0 + interval;
+    assert!(tracker.collect_ready(10, t1, &watchers).is_empty());
+    assert_eq!(tracker.next_periodic_deadline(true), Some(t1 + interval));
+
+    watchers.get_mut(&1).unwrap().cur_rev = 25;
+    let t2 = t1 + Duration::from_millis(5);
+    assert_eq!(
+        progress_pairs(tracker.collect_ready(25, t2, &watchers)),
+        vec![(1, 25)]
+    );
+    assert_eq!(tracker.next_periodic_deadline(true), Some(t2 + interval));
+    assert!(
+        tracker
+            .collect_ready(25, t2 + Duration::from_millis(1), &watchers)
+            .is_empty()
+    );
+
+    tracker.request_manual(25);
+    assert_eq!(
+        progress_pairs(tracker.collect_ready(25, t2 + Duration::from_millis(2), &watchers)),
+        vec![(-1, 25)]
+    );
+}

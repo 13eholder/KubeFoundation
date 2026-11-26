@@ -47,7 +47,7 @@ impl Watch for WatchService {
         let watch_req_stream = request.into_inner();
 
         let output_stream = try_stream! {
-            let (control, mut events) = watcher.stream(watcher.event_queue()).split();
+            let (control, mut events) = watcher.stream().split();
             let mut stop = watcher.subscribe_stop();
             if *stop.borrow() {
                 Err(stopped(require_leader))?;
@@ -192,7 +192,7 @@ async fn read_requests(
                 }
             }
             None => {
-                return Err(Status::invalid_argument("watch request is empty"));
+                return Err(into_status(Error::Invalid("watch request is empty")));
             }
         }
     }

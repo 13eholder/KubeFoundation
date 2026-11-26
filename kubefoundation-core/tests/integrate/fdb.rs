@@ -15,7 +15,6 @@ use kubefoundation_proto::etcdserverpb::{
 use tokio::join;
 use tonic::{Code, Request};
 
-use super::counter::CounterTarget;
 use super::range::{AttemptInput, ReadSnapshot, TxAttemptStatus};
 use super::value::read_value;
 use crate::backend::BackendConfig;
@@ -25,7 +24,7 @@ use crate::config::{
     CompactorConfig, ElectionConfig, FdbConfig, LeaseConfig, MvccConfig, WatchConfig,
 };
 use crate::error::NOT_COMMITTED;
-use crate::fdb::{Fdb, NoopHook, RangeOption, StreamingMode, TxBudget, WritePolicy, WriteStep};
+use crate::fdb::{Fdb, RangeOption, StreamingMode, TxBudget, WritePolicy, WriteStep};
 use crate::layout::{
     CHUNK_SIZE, ChangeRecord, LEADER_STATE_ACTIVE, Layout, LeaderEpochRecord,
     LeaderHeartbeatRecord, LeaseRecord, Meta, OP_DELETE, OP_PUT, VALUE_HEADER_LEN, decode_i64,
@@ -427,42 +426,54 @@ async fn test_counter() {
     }
 
     let tx = store.cluster.db.tx(TxOp::TxnCas).expect("transaction");
-    let pods = tx
-        .get(&store.cluster.layout.pack_counter_key("pods"), false)
+    let root = tx
+        .get(&store.cluster.layout.pack_counter_key(b"/"), false)
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(decode_i64(&pods, b"pods").unwrap(), 3);
+    assert_eq!(decode_i64(&root, b"/").unwrap(), 7);
+    let pods = tx
+        .get(&store.cluster.layout.pack_counter_key(b"/pods/"), false)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(decode_i64(&pods, b"/pods/").unwrap(), 3);
     let pods_default = tx
         .get(
-            &store.cluster.layout.pack_counter_key("pods/default"),
+            &store.cluster.layout.pack_counter_key(b"/pods/default/"),
             false,
         )
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(decode_i64(&pods_default, b"pods/default").unwrap(), 2);
+    assert_eq!(decode_i64(&pods_default, b"/pods/default/").unwrap(), 2);
     let pods_kube_system = tx
         .get(
-            &store.cluster.layout.pack_counter_key("pods/kube-system"),
+            &store.cluster.layout.pack_counter_key(b"/pods/kube-system/"),
             false,
         )
         .await
         .unwrap()
         .unwrap();
     assert_eq!(
-        decode_i64(&pods_kube_system, b"pods/kube-system").unwrap(),
+        decode_i64(&pods_kube_system, b"/pods/kube-system/").unwrap(),
         1
     );
     let namespaces = tx
-        .get(&store.cluster.layout.pack_counter_key("namespaces"), false)
+        .get(
+            &store.cluster.layout.pack_counter_key(b"/namespaces/"),
+            false,
+        )
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(decode_i64(&namespaces, b"namespaces").unwrap(), 1);
+    assert_eq!(decode_i64(&namespaces, b"/namespaces/").unwrap(), 1);
     assert!(
         tx.get(
-            &store.cluster.layout.pack_counter_key("namespaces/default"),
+            &store
+                .cluster
+                .layout
+                .pack_counter_key(b"/namespaces/default/"),
             false
         )
         .await
@@ -474,14 +485,14 @@ async fn test_counter() {
             &store
                 .cluster
                 .layout
-                .pack_counter_key("services/specs/default"),
+                .pack_counter_key(b"/services/specs/default/"),
             false,
         )
         .await
         .unwrap()
         .unwrap();
     assert_eq!(
-        decode_i64(&services_default, b"services/specs/default").unwrap(),
+        decode_i64(&services_default, b"/services/specs/default/").unwrap(),
         1
     );
     let widgets = tx
@@ -489,14 +500,14 @@ async fn test_counter() {
             &store
                 .cluster
                 .layout
-                .pack_counter_key("apps.example.com/widgets"),
+                .pack_counter_key(b"/apps.example.com/widgets/"),
             false,
         )
         .await
         .unwrap()
         .unwrap();
     assert_eq!(
-        decode_i64(&widgets, b"apps.example.com/widgets").unwrap(),
+        decode_i64(&widgets, b"/apps.example.com/widgets/").unwrap(),
         2
     );
     let widgets_default = tx
@@ -504,18 +515,18 @@ async fn test_counter() {
             &store
                 .cluster
                 .layout
-                .pack_counter_key("apps.example.com/widgets/default"),
+                .pack_counter_key(b"/apps.example.com/widgets/default/"),
             false,
         )
         .await
         .unwrap()
         .unwrap();
     assert_eq!(
-        decode_i64(&widgets_default, b"apps.example.com/widgets/default").unwrap(),
+        decode_i64(&widgets_default, b"/apps.example.com/widgets/default/").unwrap(),
         1
     );
     assert!(
-        tx.get(&store.cluster.layout.pack_counter_key("empty"), false)
+        tx.get(&store.cluster.layout.pack_counter_key(b"/empty/"), false)
             .await
             .unwrap()
             .is_none()
@@ -1351,7 +1362,7 @@ async fn test_at_most_once_retry_and_timeout() {
     let attempt = std::sync::atomic::AtomicUsize::new(0);
     let retry_deadline = tokio::time::Instant::now() + Duration::from_millis(800);
     let ctx = (key.as_slice(), &attempt);
-    let committed = store
+    let (committed_val, committed_rev) = store
         .write_events(
             TxOp::TxnCas,
             TxBudget::Deadline(retry_deadline),
@@ -1385,8 +1396,8 @@ async fn test_at_most_once_retry_and_timeout() {
         )
         .await
         .unwrap();
-    assert_eq!(committed.value, 2);
-    let head_after_commit = committed.revision.unwrap();
+    assert_eq!(committed_val, 2);
+    let head_after_commit = committed_rev.unwrap();
     assert!(head_after_commit > base_head);
     assert_eq!(
         store.commit_tracker().latest_buffered_rev(),
@@ -1405,8 +1416,7 @@ async fn test_at_most_once_retry_and_timeout() {
             |_, ()| Box::pin(async { Ok(WriteStep::Done(())) }),
         )
         .await
-        .err()
-        .expect("expired deadline must fail");
+        .expect_err("expired deadline must fail");
     assert!(matches!(err, Error::Timeout));
 
     let expired_key = b"/registry/pods/at-most-once-expired";
@@ -1432,8 +1442,7 @@ async fn test_at_most_once_retry_and_timeout() {
             },
         )
         .await
-        .err()
-        .expect("expired AtMostOnce write must timeout");
+        .expect_err("expired AtMostOnce write must timeout");
     assert!(matches!(err, Error::Timeout));
     assert_eq!(
         store.range(point_query(expired_key)).await.unwrap().count,
@@ -1457,8 +1466,7 @@ async fn test_at_most_once_retry_and_timeout() {
             },
         )
         .await
-        .err()
-        .expect("expired WriteStep::Done must timeout");
+        .expect_err("expired WriteStep::Done must timeout");
     assert!(matches!(done_expired, Error::Timeout));
 
     let events = Arc::new(Mutex::new(Vec::new()));
@@ -1466,15 +1474,14 @@ async fn test_at_most_once_retry_and_timeout() {
     let _guard = metrics::set_default_local_recorder(&recorder);
 
     let near = tokio::time::Instant::now() + Duration::from_millis(40);
-    let mut noop = NoopHook;
     let err = store
         .cluster
         .db
         .write_stamped(
             TxOp::TxnCas,
+            WritePolicy::AtMostOnce,
             TxBudget::Deadline(near),
             &(&store, expired_key.as_slice()),
-            &mut noop,
             |tx, &(mvcc, key_ref)| {
                 Box::pin(async move {
                     let mut mtxn = mvcc.new_txn(tx);
@@ -1640,7 +1647,7 @@ async fn test_cold_cache_delete_hydrate_budget() {
         tracker.poll_action(6 * 1024, 0, Duration::ZERO, Duration::from_millis(50))
     {
         assert_eq!(batches.len(), 1);
-        assert!(batches[0].hydrate_bytes > batches[0].buf_bytes + 4096);
+        assert!(batches[0].bytes > 4096);
         tracker.finish_drain(batches[0].revision);
         drained_turns += 1;
     }
@@ -1687,7 +1694,7 @@ async fn test_recover_dirty_single_barrier_and_stop() {
         watch_cfg,
     ));
 
-    let (session, mut receiver) = watcher.stream(64).split();
+    let (session, mut receiver) = watcher.stream_with_capacity(64).split();
     session
         .create(crate::command::WatchCreate {
             filter: crate::command::WatchFilter {
@@ -1742,10 +1749,7 @@ async fn test_recover_dirty_single_barrier_and_stop() {
         panic!("expected first recovered event page");
     };
     received_revs.extend(first_events.into_iter().map(|e| e.kv.mod_revision));
-    assert_eq!(
-        tracker.dirty_reason(),
-        Some(crate::commit::DirtyReason::UnknownCommit)
-    );
+    assert_eq!(tracker.dirty_reason(), None);
     let g_mid = tracker.register_inflight(*expected_revs.last().unwrap() + 1);
     drop(g_mid);
 
@@ -1770,7 +1774,18 @@ async fn test_recover_dirty_single_barrier_and_stop() {
         }
     }
     assert_eq!(received_revs, expected_revs);
-    while tracker.dirty_reason().is_some() {
+    let wait_start = tokio::time::Instant::now();
+    loop {
+        let barriers = events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(op, outcome)| op == "watch_barrier" && outcome == "ok")
+            .count();
+        if barriers >= 2 && tracker.dirty_reason().is_none() {
+            break;
+        }
+        assert!(wait_start.elapsed() < Duration::from_secs(5));
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
 
@@ -1828,7 +1843,7 @@ async fn test_recover_dirty_single_barrier_and_stop() {
         watch_cfg,
     ));
 
-    let (session2, mut receiver2) = watcher2.stream(64).split();
+    let (session2, mut receiver2) = watcher2.stream_with_capacity(64).split();
     session2
         .create(crate::command::WatchCreate {
             filter: crate::command::WatchFilter {
@@ -1868,10 +1883,7 @@ async fn test_recover_dirty_single_barrier_and_stop() {
             .unwrap(),
         crate::watcher::StreamMsg::Event { .. }
     ));
-    assert_eq!(
-        tracker2.dirty_reason(),
-        Some(crate::commit::DirtyReason::UnknownCommit)
-    );
+    assert_eq!(tracker2.dirty_reason(), None);
     stop_tx2.send_replace(true);
     tokio::time::timeout(Duration::from_secs(2), publisher2)
         .await
@@ -3310,6 +3322,63 @@ async fn test_leader_fencing() {
 }
 
 #[tokio::test]
+async fn test_watch_head_and_create_fenced() {
+    let cluster_id = random_cluster();
+    let db = fdb();
+    let layout = Layout::new(cluster_id);
+    let base = cluster_meta::ensure_cluster_meta(&db, &layout)
+        .await
+        .unwrap();
+    let cfg = ElectionConfig::default();
+
+    let first = election::try_campaign(&db, &layout, cfg, [21; 16], 0, 0)
+        .await
+        .unwrap()
+        .unwrap();
+    let old_a = open_mvcc_leader(
+        ClusterDb::new(db.clone(), cluster_id, base),
+        Arc::clone(&first.fence),
+        MvccConfig::default(),
+    )
+    .await
+    .unwrap();
+    let old_b = open_mvcc_leader(
+        ClusterDb::new(db.clone(), cluster_id, base),
+        Arc::new(election::LeaderFence::new(first.fence.epoch(), [21; 16])),
+        MvccConfig::default(),
+    )
+    .await
+    .unwrap();
+
+    let second = election::try_campaign(&db, &layout, cfg, [22; 16], 1, 1)
+        .await
+        .unwrap()
+        .unwrap();
+    let new_store = open_mvcc_leader(
+        ClusterDb::new(db.clone(), cluster_id, base),
+        Arc::clone(&second.fence),
+        MvccConfig::default(),
+    )
+    .await
+    .unwrap();
+    let written = new_store
+        .cas_txn(put_txn(b"/registry/pods/new-leader-write", b"v1", 0))
+        .await
+        .unwrap();
+    assert!(written.succeeded);
+
+    assert!(!old_a.fence.is_lost());
+    let err = old_a.current_revision().await.unwrap_err();
+    assert!(matches!(err, Error::LeadershipLost));
+    assert!(old_a.fence.is_lost());
+
+    assert!(!old_b.fence.is_lost());
+    let err = old_b.watch_create_snapshot().await.unwrap_err();
+    assert!(matches!(err, Error::LeadershipLost));
+    assert!(old_b.fence.is_lost());
+}
+
+#[tokio::test]
 async fn test_raft_term_tracks_epoch() {
     use kubefoundation_proto::etcdserverpb::StatusRequest;
     use kubefoundation_proto::etcdserverpb::maintenance_server::Maintenance;
@@ -3683,7 +3752,7 @@ pub(super) async fn write_multi_put(store: &Mvcc, entries: &[(&[u8], &[u8])]) ->
         })
         .await
         .unwrap()
-        .revision
+        .1
         .unwrap()
 }
 
@@ -3924,7 +3993,7 @@ async fn test_lease_mark_revoking_conflict() {
     let lessor = new_lessor(Arc::clone(&store));
     let (id, _) = lessor.grant(60).await.unwrap();
     let existing = b"/registry/pods/existing";
-    let early_key = b"/registry/pods/inflight-early";
+    let early_key = b"/registry/pods/a-inflight-early";
     let late_key = b"/registry/pods/inflight-late";
     let after_delete_key = b"/registry/pods/inflight-after-delete";
     store
@@ -3974,7 +4043,7 @@ async fn test_lease_mark_revoking_conflict() {
     let mut lease = ExpiredLease::for_test(id, expiry_ms);
     assert_eq!(
         store
-            .revoke_lease_step(&mut lease, 256, page_bytes)
+            .revoke_lease_step(&mut lease, 1, page_bytes)
             .await
             .unwrap(),
         RevokeStep::Continue
@@ -4057,12 +4126,14 @@ async fn test_lease_recover_revoking_future_expiry() {
     let store = Arc::new(new_store().await);
     let expiry_ms = now_ms() + 60_000;
     let id = store.put_lease(60, expiry_ms).await.unwrap();
-    let key = b"/registry/pods/recover-revoking";
+    let key = b"/registry/pods/recover-revoking-a";
+    let key2 = b"/registry/pods/recover-revoking-b";
     store.cas_txn(leased_put(key, b"v", 0, id)).await.unwrap();
+    store.cas_txn(leased_put(key2, b"v", 0, id)).await.unwrap();
     let mut lease = ExpiredLease::for_test(id, expiry_ms);
     assert_eq!(
         store
-            .revoke_lease_step(&mut lease, 256, LeaseConfig::default().revoke_page_bytes)
+            .revoke_lease_step(&mut lease, 1, LeaseConfig::default().revoke_page_bytes)
             .await
             .unwrap(),
         RevokeStep::Continue
@@ -4079,7 +4150,9 @@ async fn test_lease_recover_revoking_future_expiry() {
     .await
     .unwrap();
     assert_eq!(store.range(point_query(key)).await.unwrap().count, 0);
+    assert_eq!(store.range(point_query(key2)).await.unwrap().count, 0);
     assert!(!attachment_exists(&store, id, key).await);
+    assert!(!attachment_exists(&store, id, key2).await);
     drop(_stop_tx);
     reaper.await.unwrap().unwrap();
 }
@@ -4103,9 +4176,14 @@ async fn test_lessor_expiry_index_and_dangling_data_loss() {
         .await
         .unwrap()
         .expire_at_ms;
-    let promoted_key = b"/registry/pods/promoted-revoking";
+    let promoted_key = b"/registry/pods/promoted-revoking-a";
+    let promoted_key2 = b"/registry/pods/promoted-revoking-b";
     store
         .cas_txn(leased_put(promoted_key, b"v", 0, promoted_id))
+        .await
+        .unwrap();
+    store
+        .cas_txn(leased_put(promoted_key2, b"v", 0, promoted_id))
         .await
         .unwrap();
     let mut promoted_lease = ExpiredLease::for_test(promoted_id, promoted_expiry);
@@ -4113,7 +4191,7 @@ async fn test_lessor_expiry_index_and_dangling_data_loss() {
         store
             .revoke_lease_step(
                 &mut promoted_lease,
-                256,
+                1,
                 LeaseConfig::default().revoke_page_bytes,
             )
             .await
@@ -4124,9 +4202,19 @@ async fn test_lessor_expiry_index_and_dangling_data_loss() {
     let missed_id = store.put_lease(5, now_ms() - 10).await.unwrap();
     let missed_revoking_expiry = now_ms() + 60_000;
     let missed_revoking_id = store.put_lease(60, missed_revoking_expiry).await.unwrap();
-    let missed_revoking_key = b"/registry/pods/missed-revoking";
+    let missed_revoking_key = b"/registry/pods/missed-revoking-a";
+    let missed_revoking_key2 = b"/registry/pods/missed-revoking-b";
     store
         .cas_txn(leased_put(missed_revoking_key, b"v", 0, missed_revoking_id))
+        .await
+        .unwrap();
+    store
+        .cas_txn(leased_put(
+            missed_revoking_key2,
+            b"v",
+            0,
+            missed_revoking_id,
+        ))
         .await
         .unwrap();
     let mut missed_lease = ExpiredLease::for_test(missed_revoking_id, missed_revoking_expiry);
@@ -4134,7 +4222,7 @@ async fn test_lessor_expiry_index_and_dangling_data_loss() {
         store
             .revoke_lease_step(
                 &mut missed_lease,
-                256,
+                1,
                 LeaseConfig::default().revoke_page_bytes,
             )
             .await
@@ -4259,7 +4347,7 @@ async fn test_revoke_page_batch() {
             break;
         }
     }
-    assert_eq!(steps, 4);
+    assert_eq!(steps, 3);
     assert_eq!(store.range(pods_query(true, 1)).await.unwrap().count, 0);
     assert!(lease_record(&store, id).await.is_none());
 
@@ -4385,13 +4473,6 @@ async fn test_revoke_page_stale_attachments() {
     tx.commit().await.unwrap();
 
     let mut lease = ExpiredLease::for_test(id, expiry_ms);
-    assert_eq!(
-        store
-            .revoke_lease_step(&mut lease, 256, LeaseConfig::default().revoke_page_bytes)
-            .await
-            .unwrap(),
-        RevokeStep::Continue
-    );
     assert_eq!(
         store
             .revoke_lease_step(&mut lease, 256, LeaseConfig::default().revoke_page_bytes)
@@ -4541,19 +4622,12 @@ async fn test_counter_root() {
         .unwrap();
 
     let tx = store.cluster.db.tx(TxOp::RangeCounter).unwrap();
-    let (begin, end) = store.cluster.layout.counter_range();
-    let probe = tx
-        .get_range(
-            &RangeOption {
-                mode: StreamingMode::WantAll,
-                ..RangeOption::from((begin.as_slice(), end.as_slice()))
-            },
-            1,
-            true,
-        )
+    let root_raw = tx
+        .get(&store.cluster.layout.pack_counter_key(b"/"), true)
         .await
+        .unwrap()
         .unwrap();
-    assert!(probe.more());
+    assert_eq!(decode_i64(&root_raw, b"/").unwrap(), 3);
 
     let after_churn = store.range(root_count()).await.unwrap();
     assert_eq!(after_churn.count, 3);
@@ -4569,7 +4643,11 @@ async fn test_counter_data_loss() {
     let store = new_store().await;
     let tx = store.cluster.db.tx(TxOp::TxnCas).unwrap();
     tx.set(
-        &store.cluster.layout.pack_counter_key("pods"),
+        &store.cluster.layout.pack_counter_key(b"/pods/"),
+        &encode_i64(-1),
+    );
+    tx.set(
+        &store.cluster.layout.pack_counter_key(b"/"),
         &encode_i64(-1),
     );
     tx.commit().await.unwrap();
@@ -4592,21 +4670,6 @@ async fn test_counter_data_loss() {
         keys_only: false,
         count_only: true,
     };
-    assert!(matches!(
-        store.range(root_count.clone()).await,
-        Err(Error::DataLoss(_))
-    ));
-
-    let tx = store.cluster.db.tx(TxOp::TxnCas).unwrap();
-    tx.set(
-        &store.cluster.layout.pack_counter_key("pods"),
-        &encode_i64(i64::MAX),
-    );
-    tx.set(
-        &store.cluster.layout.pack_counter_key("nodes"),
-        &encode_i64(1),
-    );
-    tx.commit().await.unwrap();
     assert!(matches!(
         store.range(root_count).await,
         Err(Error::DataLoss(_))
@@ -5022,7 +5085,7 @@ async fn test_range_budget_timeout() {
                 bounds: (&begin, &end),
                 snapshot_on_entry: None,
                 known_total_on_entry: None,
-                counter_target: Some(CounterTarget::Prefix("pods")),
+                counter_target: Some(b"/pods/"),
                 outer_kvs_len: 0,
                 deadline: past,
                 max_batches: 16,
@@ -5295,16 +5358,14 @@ async fn test_change_page_soft_budget_first_group_exempt() {
 
     let page1 = store
         .change_page_with_budget_for_test(
-            r_large,
-            head1,
+            (r_large, head1),
             None,
             true,
             ChangePageLimit {
                 page_bytes: usize::MAX,
                 bucket_page: 64,
             },
-            1,
-            Duration::ZERO,
+            (1, Duration::ZERO),
         )
         .await
         .unwrap();
@@ -5317,16 +5378,14 @@ async fn test_change_page_soft_budget_first_group_exempt() {
 
     let page2 = store
         .change_page_with_budget_for_test(
-            page1.revision + 1,
-            head1,
+            (page1.revision + 1, head1),
             None,
             true,
             ChangePageLimit {
                 page_bytes: usize::MAX,
                 bucket_page: 64,
             },
-            1,
-            Duration::ZERO,
+            (1, Duration::ZERO),
         )
         .await
         .unwrap();
@@ -5359,16 +5418,14 @@ async fn test_change_page_soft_budget_first_group_exempt() {
     while next <= head2 {
         let page = store
             .change_page_with_budget_for_test(
-                next,
-                head2,
+                (next, head2),
                 None,
                 true,
                 ChangePageLimit {
                     page_bytes: usize::MAX,
                     bucket_page: 2,
                 },
-                16,
-                Duration::ZERO,
+                (16, Duration::ZERO),
             )
             .await
             .unwrap();
@@ -5418,16 +5475,14 @@ async fn test_change_page_soft_budget_first_group_exempt() {
     };
     let round0_only = store
         .change_page_with_budget_for_test(
-            r_miss_start,
-            r_match,
+            (r_miss_start, r_match),
             Some(&filter),
             false,
             ChangePageLimit {
                 page_bytes: usize::MAX,
                 bucket_page: 1,
             },
-            16,
-            Duration::ZERO,
+            (16, Duration::ZERO),
         )
         .await
         .unwrap();
@@ -5440,16 +5495,14 @@ async fn test_change_page_soft_budget_first_group_exempt() {
         bytes_samples.lock().unwrap().clear();
         let page = store
             .change_page_with_budget_for_test(
-                r_miss_start,
-                r_match,
+                (r_miss_start, r_match),
                 Some(&filter),
                 false,
                 ChangePageLimit {
                     page_bytes: usize::MAX,
                     bucket_page: 1,
                 },
-                1,
-                Duration::from_secs(5),
+                (1, Duration::from_secs(5)),
             )
             .await
             .unwrap();
@@ -5468,16 +5521,14 @@ async fn test_change_page_soft_budget_first_group_exempt() {
         let t_full = tokio::time::Instant::now();
         let full_scan = store
             .change_page_with_budget_for_test(
-                r_miss_start,
-                r_match,
+                (r_miss_start, r_match),
                 Some(&filter),
                 false,
                 ChangePageLimit {
                     page_bytes: usize::MAX,
                     bucket_page: 1,
                 },
-                16,
-                Duration::from_secs(5),
+                (16, Duration::from_secs(5)),
             )
             .await
             .unwrap();
@@ -5493,16 +5544,14 @@ async fn test_change_page_soft_budget_first_group_exempt() {
             bytes_samples.lock().unwrap().clear();
             let page = store
                 .change_page_with_budget_for_test(
-                    r_miss_start,
-                    r_match,
+                    (r_miss_start, r_match),
                     Some(&filter),
                     false,
                     ChangePageLimit {
                         page_bytes: usize::MAX,
                         bucket_page: 1,
                     },
-                    16,
-                    mid,
+                    (16, mid),
                 )
                 .await
                 .unwrap();
@@ -5530,16 +5579,14 @@ async fn test_change_page_soft_budget_first_group_exempt() {
     while cursor <= r_match {
         let page = store
             .change_page_with_budget_for_test(
-                cursor,
-                r_match,
+                (cursor, r_match),
                 Some(&filter),
                 false,
                 ChangePageLimit {
                     page_bytes: usize::MAX,
                     bucket_page: 2,
                 },
-                16,
-                Duration::ZERO,
+                (16, Duration::ZERO),
             )
             .await
             .unwrap();
@@ -5576,16 +5623,14 @@ async fn test_change_page_soft_budget_first_group_exempt() {
         let th1 = tokio::time::Instant::now();
         let _ = store
             .change_page_with_budget_for_test(
-                r_mf_0,
-                r_mf_tail,
+                (r_mf_0, r_mf_tail),
                 None,
                 false,
                 ChangePageLimit {
                     page_bytes: usize::MAX,
                     bucket_page: 256,
                 },
-                1,
-                Duration::from_secs(5),
+                (1, Duration::from_secs(5)),
             )
             .await
             .unwrap();
@@ -5598,16 +5643,14 @@ async fn test_change_page_soft_budget_first_group_exempt() {
             bytes_samples.lock().unwrap().clear();
             let page = store
                 .change_page_with_budget_for_test(
-                    r_mf_0,
-                    r_mf_tail,
+                    (r_mf_0, r_mf_tail),
                     None,
                     false,
                     ChangePageLimit {
                         page_bytes: usize::MAX,
                         bucket_page: 256,
                     },
-                    1,
-                    mid,
+                    (1, mid),
                 )
                 .await
                 .unwrap();
@@ -5632,16 +5675,14 @@ async fn test_change_page_soft_budget_first_group_exempt() {
 
     let big_page = store
         .change_page_with_budget_for_test(
-            r_mf_0 + 1,
-            r_mf_tail,
+            (r_mf_0 + 1, r_mf_tail),
             None,
             false,
             ChangePageLimit {
                 page_bytes: usize::MAX,
                 bucket_page: 256,
             },
-            1,
-            Duration::ZERO,
+            (1, Duration::ZERO),
         )
         .await
         .unwrap();
@@ -5659,16 +5700,14 @@ async fn test_change_page_soft_budget_first_group_exempt() {
 
     let tail_page = store
         .change_page_with_budget_for_test(
-            big_page.revision + 1,
-            r_mf_tail,
+            (big_page.revision + 1, r_mf_tail),
             None,
             false,
             ChangePageLimit {
                 page_bytes: usize::MAX,
                 bucket_page: 256,
             },
-            1,
-            Duration::ZERO,
+            (1, Duration::ZERO),
         )
         .await
         .unwrap();
@@ -5809,6 +5848,421 @@ async fn test_change_page_multi_window_small_groups() {
         assert_eq!(ev.kv.mod_revision, *rev);
         assert_eq!(ev.kv.key.as_ref(), key.as_slice());
     }
+}
+
+#[tokio::test]
+async fn test_lease_single_step_revoke_and_maybe_committed() {
+    let store = Arc::new(new_store().await);
+    let page_bytes = LeaseConfig::default().revoke_page_bytes;
+
+    let expiry1 = now_ms() + 60_000;
+    let id1 = store.put_lease(60, expiry1).await.unwrap();
+    let k1 = b"/registry/pods/single-step-1";
+    let k2 = b"/registry/pods/single-step-2";
+    store.cas_txn(leased_put(k1, b"v1", 0, id1)).await.unwrap();
+    store.cas_txn(leased_put(k2, b"v2", 0, id1)).await.unwrap();
+
+    let mut handle1 = ExpiredLease::for_test(id1, expiry1);
+    assert_eq!(
+        store
+            .revoke_lease_step(&mut handle1, 256, page_bytes)
+            .await
+            .unwrap(),
+        RevokeStep::Done
+    );
+    assert!(lease_record(&store, id1).await.is_none());
+    assert_eq!(store.range(point_query(k1)).await.unwrap().count, 0);
+    assert_eq!(store.range(point_query(k2)).await.unwrap().count, 0);
+    assert!(
+        store
+            .cluster
+            .db
+            .tx(TxOp::TxnCas)
+            .unwrap()
+            .get_range(
+                &RangeOption::from(store.cluster.layout.lease_expiry_range()),
+                1,
+                true,
+            )
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    let mut replay_done = ExpiredLease::for_test(id1, expiry1);
+    assert_eq!(
+        store
+            .revoke_lease_step(&mut replay_done, 256, page_bytes)
+            .await
+            .unwrap(),
+        RevokeStep::Done
+    );
+
+    let expiry2 = now_ms() + 60_000;
+    let id2 = store.put_lease(60, expiry2).await.unwrap();
+    let ka = b"/registry/pods/maybe-a";
+    let kb = b"/registry/pods/maybe-b";
+    let kc = b"/registry/pods/maybe-c";
+    store.cas_txn(leased_put(ka, b"va", 0, id2)).await.unwrap();
+    store.cas_txn(leased_put(kb, b"vb", 0, id2)).await.unwrap();
+
+    let tail_tx = store.cluster.db.tx(TxOp::TxnCas).unwrap();
+    let mut tail_mtxn = store.new_txn(&tail_tx);
+    assert!(matches!(
+        store
+            .prepare_cas(&mut tail_mtxn, &leased_put(kc, b"vc", 0, id2))
+            .await
+            .unwrap(),
+        WriteStep::Commit(_)
+    ));
+    tail_tx.commit().await.unwrap();
+
+    let mut first = ExpiredLease::for_test(id2, expiry2);
+    assert_eq!(
+        store
+            .revoke_lease_step(&mut first, 1, page_bytes)
+            .await
+            .unwrap(),
+        RevokeStep::Continue
+    );
+    assert!(lease_record(&store, id2).await.unwrap().revoking);
+
+    let mut replay_revoking = ExpiredLease::for_test(id2, expiry2);
+    assert_eq!(
+        store
+            .revoke_lease_step(&mut replay_revoking, 256, page_bytes)
+            .await
+            .unwrap(),
+        RevokeStep::Done
+    );
+    assert!(lease_record(&store, id2).await.is_none());
+    assert_eq!(store.range(point_query(ka)).await.unwrap().count, 0);
+    assert_eq!(store.range(point_query(kb)).await.unwrap().count, 0);
+    assert_eq!(store.range(point_query(kc)).await.unwrap().count, 0);
+
+    let expiry3 = now_ms() + 60_000;
+    let id3 = store.put_lease(60, expiry3).await.unwrap();
+    let kt1 = b"/registry/pods/interleave-tail-1";
+    let kt2 = b"/registry/pods/interleave-tail-2";
+    store.cas_txn(leased_put(kt1, b"v1", 0, id3)).await.unwrap();
+    let revoke_tx = store.cluster.db.tx(TxOp::LeaseRevoke).unwrap();
+    let mut revoke_mtxn = store.new_txn(&revoke_tx);
+    let mut handle3 = ExpiredLease::for_test(id3, expiry3);
+    assert!(matches!(
+        store
+            .prepare_revoke_lease_step_for_test(&mut revoke_mtxn, handle3, 256, page_bytes)
+            .await
+            .unwrap(),
+        WriteStep::Commit(RevokeStep::Done)
+    ));
+    drop(revoke_mtxn);
+    store.cas_txn(leased_put(kt2, b"v2", 0, id3)).await.unwrap();
+    assert_eq!(revoke_tx.commit().await.unwrap_err().code(), NOT_COMMITTED);
+    assert_eq!(
+        store
+            .revoke_lease_step(&mut handle3, 256, page_bytes)
+            .await
+            .unwrap(),
+        RevokeStep::Done
+    );
+    assert!(lease_record(&store, id3).await.is_none());
+    assert_eq!(store.range(point_query(kt1)).await.unwrap().count, 0);
+    assert_eq!(store.range(point_query(kt2)).await.unwrap().count, 0);
+
+    let expiry4 = now_ms() + 60_000;
+    let id4 = store.put_lease(60, expiry4).await.unwrap();
+    let id4_new = store.put_lease(60, now_ms() + 60_000).await.unwrap();
+    let kr = b"/registry/pods/interleave-rebind";
+    let r_kr = store
+        .cas_txn(leased_put(kr, b"orig", 0, id4))
+        .await
+        .unwrap()
+        .revision;
+    let revoke_rebind_tx = store.cluster.db.tx(TxOp::LeaseRevoke).unwrap();
+    let mut revoke_rebind_mtxn = store.new_txn(&revoke_rebind_tx);
+    let mut handle4 = ExpiredLease::for_test(id4, expiry4);
+    assert!(matches!(
+        store
+            .prepare_revoke_lease_step_for_test(&mut revoke_rebind_mtxn, handle4, 256, page_bytes)
+            .await
+            .unwrap(),
+        WriteStep::Commit(RevokeStep::Done)
+    ));
+    drop(revoke_rebind_mtxn);
+    let rebound = store
+        .cas_txn(leased_put(kr, b"rebound", r_kr, id4_new))
+        .await
+        .unwrap();
+    assert!(rebound.succeeded);
+    assert_eq!(
+        revoke_rebind_tx.commit().await.unwrap_err().code(),
+        NOT_COMMITTED
+    );
+    assert_eq!(
+        store
+            .revoke_lease_step(&mut handle4, 256, page_bytes)
+            .await
+            .unwrap(),
+        RevokeStep::Done
+    );
+    assert!(lease_record(&store, id4).await.is_none());
+    let live_kr = store.range(point_query(kr)).await.unwrap();
+    assert_eq!(live_kr.count, 1);
+    assert_eq!(live_kr.kvs[0].value.as_ref(), b"rebound");
+    assert_eq!(live_kr.kvs[0].lease, id4_new);
+}
+
+#[tokio::test]
+async fn test_post_commit_deadline_elapsed_succeeds() {
+    use std::future::Future;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::task::{Context, Poll, Wake};
+
+    struct NotifyWaker(tokio::sync::Notify);
+    impl Wake for NotifyWaker {
+        fn wake(self: Arc<Self>) {
+            self.0.notify_one();
+        }
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.0.notify_one();
+        }
+    }
+
+    let store = new_store().await;
+
+    let plain_key = store.cluster.layout.pack_meta_key(Meta::CompactRevision);
+    let plain_started = Arc::new(AtomicBool::new(false));
+    let plain_deadline = tokio::time::Instant::now() + Duration::from_millis(120);
+    let plain_ctx = (plain_key.as_slice(), Arc::clone(&plain_started));
+    let mut plain_fut = Box::pin(store.cluster.db.write(
+        TxOp::ClusterMeta,
+        WritePolicy::ReplaySafe,
+        TxBudget::Deadline(plain_deadline),
+        &plain_ctx,
+        |tx, (key, started)| {
+            Box::pin(async move {
+                let raw = tx.get(key, false).await?.unwrap();
+                tx.set(key, &raw);
+                started.store(true, Ordering::Release);
+                Ok(WriteStep::Commit(7u64))
+            })
+        },
+    ));
+    let waker_state = Arc::new(NotifyWaker(tokio::sync::Notify::new()));
+    let waker = std::task::Waker::from(Arc::clone(&waker_state));
+    let mut plain_done = None;
+    loop {
+        let notified = waker_state.0.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        let mut cx = Context::from_waker(&waker);
+        match plain_fut.as_mut().poll(&mut cx) {
+            Poll::Ready(res) => {
+                plain_done = Some(res);
+                break;
+            }
+            Poll::Pending => {
+                if plain_started.load(Ordering::Acquire) {
+                    break;
+                }
+                notified.await;
+            }
+        }
+    }
+    let plain_res = match plain_done {
+        Some(res) => res,
+        None => {
+            std::thread::sleep(Duration::from_millis(180));
+            assert!(tokio::time::Instant::now() >= plain_deadline);
+            plain_fut.await
+        }
+    };
+    assert_eq!(plain_res.unwrap(), 7);
+
+    let stamped_key = Bytes::from_static(b"/registry/pods/post-commit-deadline");
+    let stamped_deadline = tokio::time::Instant::now() + Duration::from_millis(120);
+    let mut stamped_fut = Box::pin(store.write_events(
+        TxOp::TxnCas,
+        TxBudget::Deadline(stamped_deadline),
+        &stamped_key,
+        |mvcc, key, txn| {
+            Box::pin(async move {
+                let rv = txn.tx().get_read_version().await?;
+                mvcc.fence_leader(txn.tx()).await?;
+                txn.set_read_version(rv);
+                txn.put(key, &Bytes::from_static(b"committed"), 0, None)?;
+                Ok(WriteStep::Commit(()))
+            })
+        },
+    ));
+    let waker_state2 = Arc::new(NotifyWaker(tokio::sync::Notify::new()));
+    let waker2 = std::task::Waker::from(Arc::clone(&waker_state2));
+    let mut stamped_done = None;
+    loop {
+        let notified = waker_state2.0.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        let mut cx = Context::from_waker(&waker2);
+        match stamped_fut.as_mut().poll(&mut cx) {
+            Poll::Ready(res) => {
+                stamped_done = Some(res);
+                break;
+            }
+            Poll::Pending => {
+                if store.commit_tracker().has_inflight() {
+                    break;
+                }
+                notified.await;
+            }
+        }
+    }
+    let (_, rev) = match stamped_done {
+        Some(res) => res.unwrap(),
+        None => {
+            std::thread::sleep(Duration::from_millis(180));
+            assert!(tokio::time::Instant::now() >= stamped_deadline);
+            stamped_fut.await.unwrap()
+        }
+    };
+    assert!(rev.is_some());
+    assert_eq!(store.commit_tracker().dirty_reason(), None);
+    assert_eq!(
+        store.range(point_query(&stamped_key)).await.unwrap().count,
+        1
+    );
+}
+
+#[tokio::test]
+async fn test_counter_byte_exact_and_bounded_depth() {
+    let store = new_store().await;
+    let keys: &[&[u8]] = &[
+        b"/registry/",
+        b"/registry/direct",
+        b"/registry/dir/",
+        b"/registry//x",
+        b"/registry/a//b",
+        b"/registry/bin/\x00\xff/item",
+        b"/registry/1/2/3/4/5/6/7/8/leaf",
+        b"/registry/1/2/3/4/5/6/7/8/9/deep",
+    ];
+    let mut revs = Vec::new();
+    for &key in keys {
+        let rev = store
+            .cas_txn(put_txn(key, b"v1", 0))
+            .await
+            .unwrap()
+            .revision;
+        revs.push(rev);
+    }
+    let updated = store
+        .cas_txn(put_txn(b"/registry/bin/\x00\xff/item", b"v2", revs[5]))
+        .await
+        .unwrap();
+    assert!(updated.succeeded);
+    revs[5] = updated.revision;
+
+    let prefixes: &[(&[u8], &[u8], i64)] = &[
+        (b"/registry/", b"/registry0", 8),
+        (b"/registry/dir/", b"/registry/dir0", 1),
+        (b"/registry//", b"/registry/0", 1),
+        (b"/registry/a/", b"/registry/a0", 1),
+        (b"/registry/a//", b"/registry/a/0", 1),
+        (b"/registry/bin/\x00\xff/", b"/registry/bin/\x00\xff0", 1),
+        (
+            b"/registry/1/2/3/4/5/6/7/8/",
+            b"/registry/1/2/3/4/5/6/7/80",
+            2,
+        ),
+        (
+            b"/registry/1/2/3/4/5/6/7/8/9/",
+            b"/registry/1/2/3/4/5/6/7/8/90",
+            1,
+        ),
+    ];
+    for &(start, end, expected) in prefixes {
+        let count_only = store
+            .range(count_prefix_query(start, end, 0))
+            .await
+            .unwrap();
+        assert_eq!(count_only.count, expected);
+        let full = store
+            .range(RangeQuery {
+                span: KeySpan::Range {
+                    start: Bytes::from_static(start),
+                    end: Bytes::from_static(end),
+                },
+                revision: 0,
+                limit: 0,
+                keys_only: false,
+                count_only: false,
+            })
+            .await
+            .unwrap();
+        assert_eq!(full.count, expected);
+        assert_eq!(full.kvs.len() as i64, expected);
+    }
+
+    store
+        .cas_txn(delete_txn(b"/registry/bin/\x00\xff/item", revs[5]))
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .range(count_prefix_query(
+                b"/registry/bin/\x00\xff/",
+                b"/registry/bin/\x00\xff0",
+                0,
+            ))
+            .await
+            .unwrap()
+            .count,
+        0
+    );
+    assert_eq!(
+        store
+            .range(count_prefix_query(b"/registry/", b"/registry0", 0))
+            .await
+            .unwrap()
+            .count,
+        7
+    );
+    store
+        .cas_txn(put_txn(b"/registry/bin/\x00\xff/item", b"v3", 0))
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .range(count_prefix_query(
+                b"/registry/bin/\x00\xff/",
+                b"/registry/bin/\x00\xff0",
+                0,
+            ))
+            .await
+            .unwrap()
+            .count,
+        1
+    );
+    assert_eq!(
+        store
+            .range(count_prefix_query(b"/registry/", b"/registry0", 0))
+            .await
+            .unwrap()
+            .count,
+        8
+    );
+}
+
+#[tokio::test]
+async fn test_leader_fence_wait_lost_fail_closed() {
+    let fence = election::LeaderFence::new(1, [1; 16]);
+    let mut rx = fence.subscribe();
+    drop(fence);
+    tokio::time::timeout(
+        Duration::from_millis(100),
+        election::LeaderFence::wait_lost(&mut rx),
+    )
+    .await
+    .expect("wait_lost must return when sender is dropped");
 }
 
 #[path = "watch.rs"]

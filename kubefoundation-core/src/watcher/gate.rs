@@ -64,8 +64,12 @@ impl PublishGate {
         &self,
         start: i64,
         end: i64,
+        cached_compact: i64,
         filter: &WatchFilter,
     ) -> Option<Result<Vec<Arc<ChangePage>>, i64>> {
+        if start < cached_compact {
+            return Some(Err(cached_compact));
+        }
         let gate = self.inner.lock().expect("watcher publish gate poisoned");
         if end > self.head() || start < gate.recent_start {
             return None;

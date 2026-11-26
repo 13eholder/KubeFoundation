@@ -663,7 +663,7 @@ async fn test_watch_lagged_resync() {
     .await;
     let runtime = Arc::clone(&watcher);
     let mut publisher = tokio::spawn(async move { crate::watcher::run_publisher(runtime).await });
-    let (session, mut receiver) = watcher.stream(1).split();
+    let (session, mut receiver) = watcher.stream_with_capacity(1).split();
     let key = b"/registry/pods/lagged";
     session
         .create(WatchCreate {
@@ -758,7 +758,7 @@ async fn test_watch_lagged_compacted() {
     .await;
     let runtime = Arc::clone(&watcher);
     let mut publisher = tokio::spawn(async move { crate::watcher::run_publisher(runtime).await });
-    let (session, mut receiver) = watcher.stream(1).split();
+    let (session, mut receiver) = watcher.stream_with_capacity(1).split();
     let key = b"/registry/pods/lagged-compacted";
     session
         .create(WatchCreate {
@@ -917,7 +917,7 @@ async fn test_watch_edge_transitions() {
         .unwrap()
         .revision;
 
-    let (control, mut receiver) = watcher.stream(1).split();
+    let (control, mut receiver) = watcher.stream_with_capacity(1).split();
     control
         .create(WatchCreate {
             filter: WatchFilter {
@@ -1108,7 +1108,6 @@ async fn test_watch_handoff_behind_local_head() {
             keys: KeySpan::Point(Bytes::from_static(key)),
             prev_kv: true,
         },
-        false,
         r1,
         sync_tx,
     ));
@@ -1175,7 +1174,7 @@ async fn test_watch_handoff_behind_local_head() {
         .unwrap();
     watcher.publish(p1);
 
-    let (session, mut receiver) = watcher.stream(1).split();
+    let (session, mut receiver) = watcher.stream_with_capacity(1).split();
     session
         .create(WatchCreate {
             filter: WatchFilter {
@@ -1619,7 +1618,7 @@ async fn test_watch_barrier_recovery_and_stall_sweep() {
         },
     )
     .await;
-    let (session, mut receiver) = watcher.stream(16).split();
+    let (session, mut receiver) = watcher.stream_with_capacity(16).split();
     let key = b"/registry/pods/barrier-recover";
     session
         .create(WatchCreate {
@@ -1904,7 +1903,7 @@ async fn test_watch_publisher_compact_split_and_idempotent_done() {
     let (_stop, stopped) = watch::channel(false);
     let watcher = new_watcher(&store, stopped, WatchConfig::default()).await;
 
-    let (expired_session, mut expired_rx) = watcher.stream(8).split();
+    let (expired_session, mut expired_rx) = watcher.stream_with_capacity(8).split();
     let key = b"/registry/pods/split-key";
     expired_session
         .create(WatchCreate {
@@ -1935,7 +1934,7 @@ async fn test_watch_publisher_compact_split_and_idempotent_done() {
         .unwrap()
         .revision;
 
-    let (live_session, mut live_rx) = watcher.stream(8).split();
+    let (live_session, mut live_rx) = watcher.stream_with_capacity(8).split();
     live_session
         .create(WatchCreate {
             filter: WatchFilter {
@@ -2272,7 +2271,7 @@ async fn test_decoupled_start_r_and_start_zero_causal_visibility() {
         .revision;
     assert!(watcher.head() < r1);
 
-    let (s_from_r1, mut s_from_r1_rx) = watcher.stream(8).split();
+    let (s_from_r1, mut s_from_r1_rx) = watcher.stream_with_capacity(8).split();
     s_from_r1
         .create(WatchCreate {
             filter: WatchFilter {
@@ -2294,7 +2293,7 @@ async fn test_decoupled_start_r_and_start_zero_causal_visibility() {
         .unwrap()
         .revision;
 
-    let (s_zero, mut s_zero_rx) = watcher.stream(8).split();
+    let (s_zero, mut s_zero_rx) = watcher.stream_with_capacity(8).split();
     s_zero
         .create(WatchCreate {
             filter: WatchFilter {
@@ -2363,7 +2362,7 @@ fn test_decoupled_recent_prev_kv_downgrade_and_miss_resync() {
             .await;
             let key = b"/registry/pods/decoupled-recent";
 
-            let (s_no_prev, mut s_no_prev_rx) = watcher.stream(8).split();
+            let (s_no_prev, mut s_no_prev_rx) = watcher.stream_with_capacity(8).split();
             s_no_prev
                 .create(WatchCreate {
                     filter: WatchFilter {
@@ -2404,7 +2403,7 @@ fn test_decoupled_recent_prev_kv_downgrade_and_miss_resync() {
                 vec![r1, r2, r3]
             );
 
-            let (s_recent_hit, mut s_recent_hit_rx) = watcher.stream(8).split();
+            let (s_recent_hit, mut s_recent_hit_rx) = watcher.stream_with_capacity(8).split();
             s_recent_hit
                 .create(WatchCreate {
                     filter: WatchFilter {
@@ -2418,7 +2417,7 @@ fn test_decoupled_recent_prev_kv_downgrade_and_miss_resync() {
                 .unwrap();
             let _ = s_recent_hit_rx.recv().await.unwrap().unwrap();
 
-            let (s_downgrade, mut s_downgrade_rx) = watcher.stream(8).split();
+            let (s_downgrade, mut s_downgrade_rx) = watcher.stream_with_capacity(8).split();
             s_downgrade
                 .create(WatchCreate {
                     filter: WatchFilter {
@@ -2432,7 +2431,7 @@ fn test_decoupled_recent_prev_kv_downgrade_and_miss_resync() {
                 .unwrap();
             let _ = s_downgrade_rx.recv().await.unwrap().unwrap();
 
-            let (s_miss, mut s_miss_rx) = watcher.stream(8).split();
+            let (s_miss, mut s_miss_rx) = watcher.stream_with_capacity(8).split();
             s_miss
                 .create(WatchCreate {
                     filter: WatchFilter {
@@ -2502,7 +2501,7 @@ fn test_decoupled_recent_prev_kv_downgrade_and_miss_resync() {
                 .lagged_resyncs
                 .store(0, std::sync::atomic::Ordering::Relaxed);
 
-            let (s_lag_prev, mut s_lag_prev_rx) = watcher.stream(1).split();
+            let (s_lag_prev, mut s_lag_prev_rx) = watcher.stream_with_capacity(1).split();
             s_lag_prev
                 .create(WatchCreate {
                     filter: WatchFilter {
@@ -2574,7 +2573,7 @@ async fn test_decoupled_mixed_and_future_progress_while_lagging() {
     assert!(watcher.head() < r1);
 
     let future_start = i64::MAX;
-    let (session, mut receiver) = watcher.stream(8).split();
+    let (session, mut receiver) = watcher.stream_with_capacity(8).split();
     session
         .create(WatchCreate {
             filter: WatchFilter {
@@ -2732,7 +2731,7 @@ fn test_decoupled_snapshot_loop_draining_lag_and_zero_after_drain() {
                 watch_cfg,
             ));
 
-            let (session, mut receiver) = watcher.stream(64).split();
+            let (session, mut receiver) = watcher.stream_with_capacity(64).split();
             session
                 .create(WatchCreate {
                     filter: WatchFilter {
@@ -2830,7 +2829,7 @@ async fn test_decoupled_buffer_offload_and_late_complete() {
     })
     .await;
 
-    let (session, mut receiver) = watcher.stream(32).split();
+    let (session, mut receiver) = watcher.stream_with_capacity(32).split();
     session
         .create(WatchCreate {
             filter: WatchFilter {
@@ -2849,33 +2848,30 @@ async fn test_decoupled_buffer_offload_and_late_complete() {
     let base = store.current_revision().await.unwrap();
     let late_guard = store.commit_tracker().register_inflight(base + 1);
     let late_txn = put_txn(late_key, b"late-val", 0);
-    let rev_late = {
-        let mut noop = crate::fdb::NoopHook;
-        match store
-            .cluster
-            .db
-            .write_stamped(
-                crate::metrics::TxOp::TxnCas,
-                crate::fdb::TxBudget::Op,
-                &(&store, &late_txn),
-                &mut noop,
-                |tx, &(mvcc, txn)| {
-                    Box::pin(async move {
-                        let mut mtxn = mvcc.new_txn(tx);
-                        mvcc.prepare_cas(&mut mtxn, txn).await
-                    })
-                },
-            )
-            .await
-            .unwrap()
-        {
-            crate::fdb::StampedResult::Committed { commit, .. } => {
-                store.cluster.codec.to_revision(commit)
-            }
-            crate::fdb::StampedResult::Done(_) => panic!("unexpected Done for late write"),
+    let rev_late = match store
+        .cluster
+        .db
+        .write_stamped(
+            crate::metrics::TxOp::TxnCas,
+            crate::fdb::WritePolicy::AtMostOnce,
+            crate::fdb::TxBudget::Op,
+            &(&store, &late_txn),
+            |tx, &(mvcc, txn)| {
+                Box::pin(async move {
+                    let mut mtxn = mvcc.new_txn(tx);
+                    mvcc.prepare_cas(&mut mtxn, txn).await
+                })
+            },
+        )
+        .await
+        .unwrap()
+    {
+        crate::fdb::StampedWrite::Committed { commit, .. } => {
+            store.cluster.codec.to_revision(commit)
         }
+        crate::fdb::StampedWrite::Done(_) => panic!("unexpected Done for late write"),
     };
-    let late_batch = crate::commit::CommitBatch::new(
+    let late_batch = crate::commit::CommitBatch::for_test(
         rev_late,
         tokio::time::Instant::now(),
         0,
@@ -3033,7 +3029,7 @@ fn test_decoupled_compact_and_reclaim_during_hydration() {
                 watch_cfg,
             ));
 
-            let (s_expired, mut s_expired_rx) = watcher.stream(8).split();
+            let (s_expired, mut s_expired_rx) = watcher.stream_with_capacity(8).split();
             s_expired
                 .create(WatchCreate {
                     filter: WatchFilter {
@@ -3063,7 +3059,7 @@ fn test_decoupled_compact_and_reclaim_during_hydration() {
                 .unwrap()
                 .revision;
 
-            let (s_live, mut s_live_rx) = watcher.stream(8).split();
+            let (s_live, mut s_live_rx) = watcher.stream_with_capacity(8).split();
             s_live
                 .create(WatchCreate {
                     filter: WatchFilter {
@@ -3178,7 +3174,7 @@ async fn test_conflict_barrier_commit_order_fencing() {
     let key_after = b"/registry/pods/barrier-full/after";
     let key_post = b"/registry/pods/barrier-full/post";
 
-    let (session, mut receiver) = watcher.stream(16).split();
+    let (session, mut receiver) = watcher.stream_with_capacity(16).split();
     session
         .create(WatchCreate {
             filter: WatchFilter {
@@ -3297,7 +3293,7 @@ async fn test_decoupled_same_revision_multi_events_pagination() {
         .await
         .unwrap();
 
-    let (session, mut receiver) = watcher.stream(8).split();
+    let (session, mut receiver) = watcher.stream_with_capacity(8).split();
     session
         .create(WatchCreate {
             filter: WatchFilter {
@@ -3528,7 +3524,7 @@ async fn test_watch_session_backpressure_sync_error_and_drop_cleanup() {
         .unwrap();
     watcher.publish(page);
 
-    let (drop_ctrl, mut drop_rx) = watcher.stream(1).split();
+    let (drop_ctrl, mut drop_rx) = watcher.stream_with_capacity(1).split();
     assert!(
         drop_ctrl
             .create(WatchCreate {
@@ -3566,7 +3562,7 @@ async fn test_watch_session_backpressure_sync_error_and_drop_cleanup() {
     tx.set(&corrupt_key, b"bad");
     tx.commit().await.unwrap();
 
-    let (err_ctrl, mut err_rx) = watcher.stream(1).split();
+    let (err_ctrl, mut err_rx) = watcher.stream_with_capacity(1).split();
     assert!(
         err_ctrl
             .create(WatchCreate {
@@ -3635,7 +3631,7 @@ fn test_watch_lag_recent_mixed_filters_and_counters() {
 
             let key_a = b"/registry/pods/lag-a/item";
             let key_b = b"/registry/pods/lag-b/item";
-            let (ctrl, mut rx) = watcher.stream(1).split();
+            let (ctrl, mut rx) = watcher.stream_with_capacity(1).split();
             ctrl.create(WatchCreate {
                 filter: WatchFilter {
                     keys: KeySpan::Range {
@@ -3869,7 +3865,7 @@ fn test_watch_lag_recent_mixed_filters_and_counters() {
             .unwrap();
             assert!(!watcher.needs_prev_kv());
 
-            let (abort_ctrl, mut abort_rx) = watcher.stream(1).split();
+            let (abort_ctrl, mut abort_rx) = watcher.stream_with_capacity(1).split();
             abort_ctrl
                 .create(WatchCreate {
                     filter: WatchFilter {
@@ -3956,7 +3952,7 @@ async fn test_watch_lag_compacted_single_cancel_and_abort() {
     let key_a = b"/registry/pods/lag-cmp-a";
     let key_b = b"/registry/pods/lag-cmp-b";
 
-    let (ctrl, mut rx) = watcher.stream(1).split();
+    let (ctrl, mut rx) = watcher.stream_with_capacity(1).split();
     ctrl.create(WatchCreate {
         filter: WatchFilter {
             keys: KeySpan::Point(Bytes::from_static(key_a)),
@@ -4038,7 +4034,7 @@ async fn test_watch_lag_compacted_single_cancel_and_abort() {
     assert!(!watcher.needs_prev_kv());
     drop((ctrl, rx));
 
-    let (abort_ctrl, mut abort_rx) = watcher.stream(1).split();
+    let (abort_ctrl, mut abort_rx) = watcher.stream_with_capacity(1).split();
     abort_ctrl
         .create(WatchCreate {
             filter: WatchFilter {
@@ -4193,5 +4189,93 @@ async fn test_watch_single_queue_half_close_and_terminal_error() {
     }
     assert!(saw_data_loss);
     drop(sender2);
+    server.finish().await;
+}
+
+#[tokio::test]
+async fn test_watch_periodic_progress_mixed_ready_and_future() {
+    let server = Server::start_with_watch(WatchConfig {
+        progress_interval_ms: 100,
+        ..WatchConfig::default()
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    let (sender, mut output) = server.stream().await;
+    sender
+        .send(WatchRequest {
+            request_union: Some(RequestUnion::CreateRequest(WatchCreateRequest {
+                key: Bytes::from_static(b"/registry/pods/ready"),
+                start_revision: 1,
+                progress_notify: true,
+                ..Default::default()
+            })),
+        })
+        .await
+        .unwrap();
+    let created_a = receive(&mut output).await;
+    assert!(created_a.created);
+    let rev_a = created_a.header.unwrap().revision;
+    let future_start = rev_a + (200_000i64 << 16);
+
+    sender
+        .send(WatchRequest {
+            request_union: Some(RequestUnion::CreateRequest(WatchCreateRequest {
+                key: Bytes::from_static(b"/registry/pods/future"),
+                start_revision: future_start,
+                progress_notify: true,
+                ..Default::default()
+            })),
+        })
+        .await
+        .unwrap();
+    let mut saw_a = false;
+    let mut saw_b = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let created_b = loop {
+        let msg = tokio::time::timeout_at(deadline, output.message())
+            .await
+            .expect("waiting for future watch creation timed out")
+            .unwrap()
+            .unwrap();
+        if msg.created {
+            break msg;
+        }
+        assert!(msg.events.is_empty() && !msg.canceled);
+        assert_eq!(msg.watch_id, created_a.watch_id);
+        saw_a = true;
+    };
+
+    while !(saw_a && saw_b) {
+        let msg = tokio::time::timeout_at(deadline, output.message())
+            .await
+            .expect("mixed ready and future periodic progress timed out")
+            .unwrap()
+            .unwrap();
+        if msg.events.is_empty() && !msg.created && !msg.canceled {
+            let rev = msg.header.unwrap().revision;
+            if msg.watch_id == created_a.watch_id {
+                saw_a = true;
+            } else if msg.watch_id == created_b.watch_id {
+                assert!(rev.saturating_add(1) >= future_start);
+                saw_b = true;
+            }
+        }
+    }
+
+    progress(&sender).await;
+    let explicit = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let msg = output.message().await.unwrap().unwrap();
+            if msg.events.is_empty() && !msg.created && !msg.canceled && msg.watch_id == -1 {
+                return msg;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert!(explicit.header.unwrap().revision >= future_start - 1);
+
+    drop(sender);
     server.finish().await;
 }

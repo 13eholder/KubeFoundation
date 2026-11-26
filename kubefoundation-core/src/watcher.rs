@@ -1,6 +1,7 @@
 mod cache;
 mod forward;
 mod gate;
+mod progress;
 mod publisher;
 mod stream;
 mod sync;
@@ -17,7 +18,7 @@ pub(crate) use stream::{SyncMsg, WatchStreamReceiver};
 pub(crate) use sync::sync_task;
 use tokio::sync::{broadcast, watch};
 
-use crate::command::{ChangePage, ChangePageLimit, Event, WatchFilter};
+use crate::command::{ChangePage, ChangePageLimit, Event};
 use crate::commit::CommitTracker;
 use crate::config::WatchConfig;
 use crate::metrics::{WatchSnapshot, record_watch_snapshot};
@@ -55,6 +56,7 @@ pub(crate) struct Watcher {
     syncing_watchers: AtomicUsize,
     synced_watchers: AtomicUsize,
     prev_kv_watchers: AtomicUsize,
+    progress_notify_watchers: AtomicUsize,
 }
 
 impl Watcher {
@@ -77,6 +79,7 @@ impl Watcher {
             syncing_watchers: AtomicUsize::new(0),
             synced_watchers: AtomicUsize::new(0),
             prev_kv_watchers: AtomicUsize::new(0),
+            progress_notify_watchers: AtomicUsize::new(0),
         }
     }
 
@@ -97,10 +100,6 @@ impl Watcher {
 
     pub(crate) fn subscribe_progress_target(&self) -> watch::Receiver<i64> {
         self.progress_target.subscribe()
-    }
-
-    pub(crate) fn event_queue(&self) -> usize {
-        self.config.event_queue
     }
 
     pub(crate) fn page_limit(&self) -> ChangePageLimit {
@@ -133,6 +132,10 @@ impl Watcher {
         self.prev_kv_watchers.load(Ordering::Acquire) > 0
     }
 
+    pub(crate) fn has_progress_notify_watchers(&self) -> bool {
+        self.progress_notify_watchers.load(Ordering::Acquire) > 0
+    }
+
     fn subscribe(&self) -> (broadcast::Receiver<Arc<ChangePage>>, i64) {
         self.gate.subscribe()
     }
@@ -145,10 +148,21 @@ impl Watcher {
         self.active_sessions.fetch_sub(1, Ordering::Relaxed);
     }
 
-    fn adjust_watchers(&self, syncing: isize, synced: isize, prev_kv: isize) {
+    fn adjust_watchers(
+        &self,
+        syncing: isize,
+        synced: isize,
+        prev_kv: isize,
+        progress_notify: isize,
+    ) {
         adjust_counter(&self.syncing_watchers, syncing, Ordering::Relaxed);
         adjust_counter(&self.synced_watchers, synced, Ordering::Relaxed);
         adjust_counter(&self.prev_kv_watchers, prev_kv, Ordering::Release);
+        adjust_counter(
+            &self.progress_notify_watchers,
+            progress_notify,
+            Ordering::Release,
+        );
     }
 
     pub(crate) fn record_snapshot(&self) {
@@ -163,19 +177,6 @@ impl Watcher {
             buffer_lag,
             recent_window: self.gate.recent_window(),
         });
-    }
-
-    fn replay_recent(
-        &self,
-        start: i64,
-        end: i64,
-        filter: &WatchFilter,
-    ) -> Option<Result<Vec<Arc<ChangePage>>, i64>> {
-        let compact = self.mvcc.cached_compact_revision();
-        if start < compact {
-            return Some(Err(compact));
-        }
-        self.gate.replay_recent(start, end, filter)
     }
 
     pub(crate) fn publish(&self, page: ChangePage) {

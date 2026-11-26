@@ -4,6 +4,8 @@ use metrics::{
     Unit, counter, describe_counter, describe_gauge, describe_histogram, gauge, histogram,
 };
 
+use crate::commit::DirtyReason;
+
 const WATCH_SESSIONS_ACTIVE: &str = "kubefoundation_watch_sessions_active";
 const WATCHERS_ACTIVE: &str = "kubefoundation_watchers_active";
 const WATCH_HEAD_REVISION: &str = "kubefoundation_watch_head_revision";
@@ -65,8 +67,8 @@ pub(super) fn register_descriptions() {
         Unit::Count,
         "Total watch publisher recovery barriers by reason"
     );
-    for reason in ["unknown_commit", "stall", "buffer_offload"] {
-        counter!(WATCH_BARRIER_TOTAL, "reason" => reason).increment(0);
+    for reason in DirtyReason::ALL {
+        counter!(WATCH_BARRIER_TOTAL, "reason" => reason.as_str()).increment(0);
     }
     describe_gauge!(
         WATCH_BUFFER_BYTES,
@@ -137,8 +139,8 @@ pub(crate) fn record_watch_commit_to_publish(duration: Duration) {
     histogram!(WATCH_COMMIT_TO_PUBLISH_SECONDS).record(duration.as_secs_f64());
 }
 
-pub(crate) fn record_watch_barrier(reason: &'static str) {
-    counter!(WATCH_BARRIER_TOTAL, "reason" => reason).increment(1);
+pub(crate) fn record_watch_barrier(reason: DirtyReason) {
+    counter!(WATCH_BARRIER_TOTAL, "reason" => reason.as_str()).increment(1);
 }
 
 pub(crate) fn record_watch_cache_lookup(hit: bool) {

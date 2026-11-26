@@ -11,7 +11,6 @@ pub(crate) async fn sync_task(
     watcher: Arc<Watcher>,
     watch_id: i64,
     filter: WatchFilter,
-    progress_notify: bool,
     start_rev: i64,
     sync_tx: mpsc::Sender<SyncMsg>,
 ) -> Result<(), Error> {
@@ -26,8 +25,6 @@ pub(crate) async fn sync_task(
                 .send(SyncMsg::TryHandoff {
                     watch_id,
                     next_rev,
-                    filter: filter.clone(),
-                    progress_notify,
                     reply,
                 })
                 .await
