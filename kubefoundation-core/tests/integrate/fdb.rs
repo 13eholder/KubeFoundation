@@ -1600,7 +1600,7 @@ async fn test_recover_dirty_single_barrier_and_stop() {
         watch_cfg,
     ));
 
-    let (session, mut receiver) = watcher.session(64).split();
+    let (session, mut receiver) = watcher.stream(64).split();
     session
         .create(crate::command::WatchCreate {
             filter: crate::command::WatchFilter {
@@ -1741,7 +1741,7 @@ async fn test_recover_dirty_single_barrier_and_stop() {
         watch_cfg,
     ));
 
-    let (session2, mut receiver2) = watcher2.session(64).split();
+    let (session2, mut receiver2) = watcher2.stream(64).split();
     session2
         .create(crate::command::WatchCreate {
             filter: crate::command::WatchFilter {

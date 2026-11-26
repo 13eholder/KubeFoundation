@@ -2,7 +2,7 @@ mod cache;
 mod forward;
 mod gate;
 mod publisher;
-mod session;
+mod stream;
 mod sync;
 
 use std::sync::Arc;
@@ -10,9 +10,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use gate::PublishGate;
 pub(crate) use publisher::run as run_publisher;
-pub(crate) use session::SessionControl;
+pub(crate) use stream::WatchStreamControl;
 #[cfg(all(test, feature = "fdb-tests"))]
-pub(crate) use session::{SessionReceiver, SyncMsg};
+pub(crate) use stream::{SyncMsg, WatchStreamReceiver};
 #[cfg(all(test, feature = "fdb-tests"))]
 pub(crate) use sync::sync_task;
 use tokio::sync::{broadcast, watch};
@@ -101,10 +101,6 @@ impl Watcher {
 
     pub(crate) fn event_queue(&self) -> usize {
         self.config.event_queue
-    }
-
-    pub(crate) fn output_queue(&self) -> usize {
-        self.config.output_queue
     }
 
     pub(crate) fn page_limit(&self) -> ChangePageLimit {
@@ -211,5 +207,9 @@ impl Watcher {
             self.syncing_watchers.load(Ordering::Relaxed),
             self.synced_watchers.load(Ordering::Relaxed),
         )
+    }
+
+    pub(crate) fn prev_kv_watchers(&self) -> usize {
+        self.prev_kv_watchers.load(Ordering::Acquire)
     }
 }

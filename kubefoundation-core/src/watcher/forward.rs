@@ -7,11 +7,11 @@ use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tokio::task::JoinSet;
 use tokio::time::Instant as TokioInstant;
 
-use super::session::{SessionCmd, SyncMsg, SyncedWatcher, SyncingWatcher, WatcherState};
+use super::stream::{StreamCmd, SyncMsg, SyncedWatcher, SyncingWatcher, WatcherState};
 use super::sync::sync_task;
 use super::{StreamMsg, Watcher};
 use crate::Error;
-use crate::command::{ChangePage, WatchCreate};
+use crate::command::{ChangePage, WatchCreate, WatchFilter};
 use crate::metrics::{
     record_watch_events_sent, record_watch_lagged_resync, record_watch_recent_lookup,
     record_watch_session_killed,
@@ -20,7 +20,7 @@ use crate::util::wait_stop;
 
 const SYNC_QUEUE: usize = 8;
 
-struct SessionState {
+struct StreamState {
     watcher: Arc<Watcher>,
     watchers: HashMap<i64, WatcherState>,
     pending_progress: Option<i64>,
@@ -28,7 +28,7 @@ struct SessionState {
     local_head: i64,
 }
 
-impl SessionState {
+impl StreamState {
     fn new(watcher: Arc<Watcher>, local_head: i64) -> Self {
         watcher.enter_session();
         Self {
@@ -70,9 +70,9 @@ impl SessionState {
         next_rev: i64,
         sync_tx: &mpsc::Sender<SyncMsg>,
         sync_tasks: &mut JoinSet<Result<(), Error>>,
-    ) -> bool {
+    ) {
         let Some(WatcherState::Synced(synced)) = self.watchers.remove(&watch_id) else {
-            return false;
+            return;
         };
         let prev_kv = synced.filter.prev_kv;
         let progress_notify = synced.progress_notify;
@@ -96,7 +96,6 @@ impl SessionState {
                 progress_notify,
             }),
         );
-        true
     }
 
     fn remove_watcher(&mut self, watch_id: i64) {
@@ -160,7 +159,7 @@ impl SessionState {
     }
 }
 
-impl Drop for SessionState {
+impl Drop for StreamState {
     fn drop(&mut self) {
         for (_, entry) in self.watchers.drain() {
             account_removed(&self.watcher, entry);
@@ -181,132 +180,568 @@ fn account_removed(watcher: &Watcher, entry: WatcherState) {
     }
 }
 
+enum CatchUpOutcome {
+    Synced,
+    Syncing,
+    Canceled,
+    Closed,
+}
+
+struct CatchUpSpec {
+    watch_id: i64,
+    min_rev: i64,
+    next_rev: i64,
+    handoff_head: i64,
+    filter: WatchFilter,
+    progress_notify: bool,
+    cancel_rev: i64,
+}
+
+struct WatchStreamRunner {
+    state: StreamState,
+    cmd_rx: mpsc::Receiver<StreamCmd>,
+    out_tx: mpsc::Sender<StreamMsg>,
+    sync_tx: mpsc::Sender<SyncMsg>,
+    sync_rx: mpsc::Receiver<SyncMsg>,
+    sync_tasks: JoinSet<Result<(), Error>>,
+    page_rx: broadcast::Receiver<Arc<ChangePage>>,
+    stop: watch::Receiver<bool>,
+    progress_interval: Duration,
+    last_sweep: TokioInstant,
+    sweep_target: Option<i64>,
+}
+
+impl WatchStreamRunner {
+    fn new(
+        watcher: Arc<Watcher>,
+        cmd_rx: mpsc::Receiver<StreamCmd>,
+        out_tx: mpsc::Sender<StreamMsg>,
+    ) -> Self {
+        let stop = watcher.subscribe_stop();
+        let (sync_tx, sync_rx) = mpsc::channel(SYNC_QUEUE);
+        let (page_rx, local_head) = watcher.subscribe();
+        let progress_interval = Duration::from_millis(watcher.config.progress_interval_ms);
+        let state = StreamState::new(watcher, local_head);
+        Self {
+            state,
+            cmd_rx,
+            out_tx,
+            sync_tx,
+            sync_rx,
+            sync_tasks: JoinSet::new(),
+            page_rx,
+            stop,
+            progress_interval,
+            last_sweep: TokioInstant::now(),
+            sweep_target: None,
+        }
+    }
+
+    async fn run(&mut self) -> Result<(), Error> {
+        if *self.stop.borrow() {
+            return Ok(());
+        }
+        loop {
+            if self.sweep_target.is_none() && !self.flush_progress().await? {
+                return Ok(());
+            }
+            let next_sweep = (self.state.has_progress_notify() && self.sweep_target.is_none())
+                .then_some(self.last_sweep + self.progress_interval);
+            tokio::select! {
+                _ = wait_stop(&mut self.stop) => return Ok(()),
+                err = next_sync_error(&mut self.sync_tasks) => return Err(err),
+                cmd = self.cmd_rx.recv() => {
+                    match cmd {
+                        Some(cmd) => {
+                            if !self.handle_cmd(cmd).await? {
+                                return Ok(());
+                            }
+                        }
+                        None => return Ok(()),
+                    }
+                }
+                Some(sync_msg) = self.sync_rx.recv() => {
+                    if !self.handle_sync(sync_msg).await? {
+                        return Ok(());
+                    }
+                }
+                page = self.page_rx.recv() => {
+                    match page {
+                        Ok(page) => {
+                            let page_rev = page.revision;
+                            if !self.handle_page(&page).await? {
+                                return Ok(());
+                            }
+                            if self.sweep_target.is_some_and(|target| page_rev >= target) {
+                                self.sweep_target = None;
+                            }
+                        }
+                        Err(RecvError::Lagged(_)) => {
+                            self.sweep_target = None;
+                            if !self.handle_lagged().await? {
+                                return Ok(());
+                            }
+                        }
+                        Err(RecvError::Closed) => return Ok(()),
+                    }
+                }
+                _ = async {
+                    if let Some(deadline) = next_sweep {
+                        tokio::time::sleep_until(deadline).await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => {
+                    if !self.state.has_ready_progress_notify() {
+                        let rev = tokio::select! {
+                            biased;
+                            _ = wait_stop(&mut self.stop) => return Ok(()),
+                            err = next_sync_error(&mut self.sync_tasks) => return Err(err),
+                            rev = self.state.watcher.mvcc.current_revision() => rev,
+                        };
+                        match rev {
+                            Ok(target) if target > self.state.local_head => {
+                                self.state.watcher.request_progress(target);
+                                self.sweep_target = Some(target);
+                            }
+                            Ok(_) => {
+                                self.last_sweep = TokioInstant::now();
+                            }
+                            Err(err) if err.is_transient() => {
+                                self.last_sweep = TokioInstant::now();
+                            }
+                            Err(err) => return Err(err),
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    async fn send_out(&mut self, msg: StreamMsg) -> Result<bool, Error> {
+        tokio::select! {
+            biased;
+            _ = wait_stop(&mut self.stop) => Ok(false),
+            err = next_sync_error(&mut self.sync_tasks) => Err(err),
+            res = self.out_tx.send(msg) => Ok(res.is_ok()),
+        }
+    }
+
+    async fn flush_progress(&mut self) -> Result<bool, Error> {
+        let msgs = self
+            .state
+            .collect_progress(&mut self.last_sweep, self.progress_interval);
+        for msg in msgs {
+            if !self.send_out(msg).await? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    async fn handle_cmd(&mut self, cmd: StreamCmd) -> Result<bool, Error> {
+        match cmd {
+            StreamCmd::Create {
+                request,
+                current,
+                compact,
+            } => self.create_watch(request, current, compact).await,
+            StreamCmd::Cancel { watch_id } => {
+                self.state.remove_watcher(watch_id);
+                self.send_out(StreamMsg::Canceled {
+                    watch_id,
+                    revision: self.state.local_head,
+                    compact_revision: 0,
+                })
+                .await
+            }
+            StreamCmd::Progress { target } => {
+                self.state.pending_progress = Some(
+                    self.state
+                        .pending_progress
+                        .map_or(target, |prev| prev.max(target)),
+                );
+                Ok(true)
+            }
+        }
+    }
+
+    async fn catch_up_or_sync(&mut self, spec: CatchUpSpec) -> Result<CatchUpOutcome, Error> {
+        if spec.next_rev > spec.handoff_head {
+            self.state.insert_synced(
+                spec.watch_id,
+                SyncedWatcher {
+                    min_rev: spec.min_rev,
+                    handoff_rev: spec.next_rev - 1,
+                    cur_rev: spec.handoff_head,
+                    filter: spec.filter,
+                    progress_notify: spec.progress_notify,
+                },
+            );
+            return Ok(CatchUpOutcome::Synced);
+        }
+        match self
+            .state
+            .watcher
+            .replay_recent(spec.next_rev, spec.handoff_head, &spec.filter)
+        {
+            Some(Err(compact_revision)) => {
+                self.state.remove_watcher(spec.watch_id);
+                if !self
+                    .send_out(StreamMsg::Canceled {
+                        watch_id: spec.watch_id,
+                        revision: spec.cancel_rev.max(spec.handoff_head),
+                        compact_revision,
+                    })
+                    .await?
+                {
+                    return Ok(CatchUpOutcome::Closed);
+                }
+                Ok(CatchUpOutcome::Canceled)
+            }
+            Some(Ok(pages)) => {
+                record_watch_recent_lookup(true);
+                for page in pages {
+                    let events: Vec<_> = page
+                        .events
+                        .iter()
+                        .filter(|event| spec.filter.matches(event, spec.next_rev))
+                        .map(|event| spec.filter.project(event))
+                        .collect();
+                    if !events.is_empty() {
+                        let count = events.len();
+                        if !self
+                            .send_out(StreamMsg::Event {
+                                watch_id: spec.watch_id,
+                                revision: page.revision,
+                                events,
+                            })
+                            .await?
+                        {
+                            return Ok(CatchUpOutcome::Closed);
+                        }
+                        record_watch_events_sent(count);
+                    }
+                }
+                self.state.insert_synced(
+                    spec.watch_id,
+                    SyncedWatcher {
+                        min_rev: spec.min_rev,
+                        handoff_rev: spec.handoff_head,
+                        cur_rev: spec.handoff_head,
+                        filter: spec.filter,
+                        progress_notify: spec.progress_notify,
+                    },
+                );
+                Ok(CatchUpOutcome::Synced)
+            }
+            None => {
+                record_watch_recent_lookup(false);
+                let prev_kv = spec.filter.prev_kv;
+                let progress_notify = spec.progress_notify;
+                let task = self.sync_tasks.spawn(sync_task(
+                    Arc::clone(&self.state.watcher),
+                    spec.watch_id,
+                    spec.filter,
+                    progress_notify,
+                    spec.next_rev,
+                    self.sync_tx.clone(),
+                ));
+                self.state.insert_syncing(
+                    spec.watch_id,
+                    SyncingWatcher {
+                        task,
+                        min_rev: spec.min_rev,
+                        cur_rev: spec.next_rev - 1,
+                        prev_kv,
+                        progress_notify,
+                    },
+                );
+                Ok(CatchUpOutcome::Syncing)
+            }
+        }
+    }
+
+    async fn create_watch(
+        &mut self,
+        request: WatchCreate,
+        current: i64,
+        compact: i64,
+    ) -> Result<bool, Error> {
+        let min_rev = if request.start_revision == 0 {
+            current + 1
+        } else {
+            request.start_revision
+        };
+        let watch_id = self.state.next_watch_id;
+        self.state.next_watch_id += 1;
+        if !self
+            .send_out(StreamMsg::Created {
+                watch_id,
+                revision: current,
+            })
+            .await?
+        {
+            return Ok(false);
+        }
+        if min_rev < compact {
+            return self
+                .send_out(StreamMsg::Canceled {
+                    watch_id,
+                    revision: current,
+                    compact_revision: compact,
+                })
+                .await;
+        }
+        let outcome = self
+            .catch_up_or_sync(CatchUpSpec {
+                watch_id,
+                min_rev,
+                next_rev: min_rev,
+                handoff_head: self.state.local_head,
+                filter: request.filter,
+                progress_notify: request.progress_notify,
+                cancel_rev: current,
+            })
+            .await?;
+        Ok(!matches!(outcome, CatchUpOutcome::Closed))
+    }
+
+    async fn handle_sync(&mut self, sync_msg: SyncMsg) -> Result<bool, Error> {
+        match sync_msg {
+            SyncMsg::Page {
+                watch_id,
+                revision,
+                events,
+            } => {
+                if !matches!(
+                    self.state.watchers.get(&watch_id),
+                    Some(WatcherState::Syncing(_))
+                ) {
+                    return Ok(true);
+                }
+                if !events.is_empty() {
+                    let event_count = events.len();
+                    if !self
+                        .send_out(StreamMsg::Event {
+                            watch_id,
+                            revision,
+                            events,
+                        })
+                        .await?
+                    {
+                        return Ok(false);
+                    }
+                    record_watch_events_sent(event_count);
+                }
+                if let Some(WatcherState::Syncing(syncing)) = self.state.watchers.get_mut(&watch_id)
+                {
+                    syncing.cur_rev = revision;
+                }
+                Ok(true)
+            }
+            SyncMsg::Compacted {
+                watch_id,
+                revision,
+                compact_revision,
+            } => {
+                if !matches!(
+                    self.state.watchers.get(&watch_id),
+                    Some(WatcherState::Syncing(_))
+                ) {
+                    return Ok(true);
+                }
+                self.state.remove_watcher(watch_id);
+                self.send_out(StreamMsg::Canceled {
+                    watch_id,
+                    revision,
+                    compact_revision,
+                })
+                .await
+            }
+            SyncMsg::TryHandoff {
+                watch_id,
+                next_rev,
+                filter,
+                progress_notify,
+                reply,
+            } => {
+                let Some(WatcherState::Syncing(syncing)) = self.state.watchers.get(&watch_id)
+                else {
+                    let _ = reply.send(None);
+                    return Ok(true);
+                };
+                if next_rev <= self.state.local_head {
+                    let _ = reply.send(Some(self.state.local_head));
+                    return Ok(true);
+                }
+                let min_rev = syncing.min_rev;
+                self.state.promote_to_synced(
+                    watch_id,
+                    SyncedWatcher {
+                        min_rev,
+                        handoff_rev: next_rev - 1,
+                        cur_rev: next_rev - 1,
+                        filter,
+                        progress_notify,
+                    },
+                );
+                let _ = reply.send(None);
+                Ok(true)
+            }
+        }
+    }
+
+    async fn handle_page(&mut self, page: &ChangePage) -> Result<bool, Error> {
+        self.state.local_head = self.state.local_head.max(page.revision);
+        let mut outbound = Vec::new();
+        let mut compacted = Vec::new();
+        let mut downgrades = Vec::new();
+        let mut advanced = Vec::new();
+
+        for (&watch_id, entry) in &self.state.watchers {
+            let WatcherState::Synced(synced) = entry else {
+                continue;
+            };
+            let next_rev = synced.cur_rev.saturating_add(1).max(synced.min_rev);
+            if next_rev < page.compact_revision {
+                compacted.push(watch_id);
+                continue;
+            }
+            if synced.filter.prev_kv && !page.has_prev_kv {
+                let has_match = page
+                    .events
+                    .iter()
+                    .any(|event| synced.filter.matches(event, synced.handoff_rev + 1));
+                if has_match {
+                    downgrades.push((watch_id, next_rev));
+                    continue;
+                }
+                advanced.push(watch_id);
+                continue;
+            }
+            let matched: Vec<_> = page
+                .events
+                .iter()
+                .filter(|event| synced.filter.matches(event, synced.handoff_rev + 1))
+                .map(|event| synced.filter.project(event))
+                .collect();
+            if !matched.is_empty() {
+                outbound.push((watch_id, matched));
+            }
+            advanced.push(watch_id);
+        }
+
+        for watch_id in compacted {
+            self.state.remove_watcher(watch_id);
+            if !self
+                .send_out(StreamMsg::Canceled {
+                    watch_id,
+                    revision: page.revision,
+                    compact_revision: page.compact_revision,
+                })
+                .await?
+            {
+                return Ok(false);
+            }
+        }
+
+        for (watch_id, next_rev) in downgrades {
+            self.state.downgrade_to_syncing(
+                watch_id,
+                next_rev,
+                &self.sync_tx,
+                &mut self.sync_tasks,
+            );
+        }
+
+        for (watch_id, events) in outbound {
+            let count = events.len();
+            if !self
+                .send_out(StreamMsg::Event {
+                    watch_id,
+                    revision: page.revision,
+                    events,
+                })
+                .await?
+            {
+                return Ok(false);
+            }
+            record_watch_events_sent(count);
+        }
+
+        for watch_id in advanced {
+            if let Some(WatcherState::Synced(synced)) = self.state.watchers.get_mut(&watch_id) {
+                synced.cur_rev = synced.cur_rev.max(page.revision);
+            }
+        }
+        Ok(true)
+    }
+
+    async fn handle_lagged(&mut self) -> Result<bool, Error> {
+        let (new_rx, new_head) = self.state.watcher.subscribe();
+        self.page_rx = new_rx;
+        self.state.local_head = self.state.local_head.max(new_head);
+        let handoff_head = self.state.local_head;
+
+        let mut pending = Vec::new();
+        for (&watch_id, entry) in &mut self.state.watchers {
+            let WatcherState::Synced(synced) = entry else {
+                continue;
+            };
+            let next_rev = synced.cur_rev.saturating_add(1).max(synced.min_rev);
+            if next_rev > handoff_head {
+                synced.cur_rev = synced.cur_rev.max(handoff_head);
+            } else {
+                pending.push((
+                    watch_id,
+                    synced.min_rev,
+                    next_rev,
+                    synced.filter.clone(),
+                    synced.progress_notify,
+                ));
+            }
+        }
+
+        let mut lagged_resync_count = 0usize;
+        for (watch_id, min_rev, next_rev, filter, progress_notify) in pending {
+            match self
+                .catch_up_or_sync(CatchUpSpec {
+                    watch_id,
+                    min_rev,
+                    next_rev,
+                    handoff_head,
+                    filter,
+                    progress_notify,
+                    cancel_rev: handoff_head,
+                })
+                .await?
+            {
+                CatchUpOutcome::Synced | CatchUpOutcome::Canceled => {}
+                CatchUpOutcome::Syncing => lagged_resync_count += 1,
+                CatchUpOutcome::Closed => {
+                    record_watch_lagged_resync(lagged_resync_count);
+                    return Ok(false);
+                }
+            }
+        }
+        record_watch_lagged_resync(lagged_resync_count);
+        Ok(true)
+    }
+}
+
 pub(super) async fn forward(
     watcher: Arc<Watcher>,
-    cmd_rx: mpsc::Receiver<SessionCmd>,
+    cmd_rx: mpsc::Receiver<StreamCmd>,
     out_tx: mpsc::Sender<StreamMsg>,
     close_tx: oneshot::Sender<Result<(), Error>>,
 ) {
-    let result = run_forward(watcher, cmd_rx, out_tx).await;
+    let mut runner = WatchStreamRunner::new(watcher, cmd_rx, out_tx);
+    let result = runner.run().await;
     if result.is_err() {
         record_watch_session_killed("sync_error");
     }
     let _ = close_tx.send(result);
-}
-
-async fn run_forward(
-    watcher: Arc<Watcher>,
-    mut cmd_rx: mpsc::Receiver<SessionCmd>,
-    out_tx: mpsc::Sender<StreamMsg>,
-) -> Result<(), Error> {
-    let mut stop = watcher.subscribe_stop();
-    if *stop.borrow() {
-        return Ok(());
-    }
-    let (sync_tx, mut sync_rx) = mpsc::channel(SYNC_QUEUE);
-    let mut sync_tasks = JoinSet::new();
-    let (mut page_rx, local_head) = watcher.subscribe();
-    let mut state = SessionState::new(Arc::clone(&watcher), local_head);
-    let progress_interval = Duration::from_millis(watcher.config.progress_interval_ms);
-    let mut last_sweep = TokioInstant::now();
-    let mut sweep_target: Option<i64> = None;
-
-    loop {
-        if sweep_target.is_none()
-            && !flush_progress(
-                &mut state,
-                &out_tx,
-                &mut sync_tasks,
-                &mut stop,
-                &mut last_sweep,
-                progress_interval,
-            )
-            .await?
-        {
-            return Ok(());
-        }
-        let next_sweep = (state.has_progress_notify() && sweep_target.is_none())
-            .then_some(last_sweep + progress_interval);
-        tokio::select! {
-            _ = wait_stop(&mut stop) => return Ok(()),
-            err = next_sync_error(&mut sync_tasks) => return Err(err),
-            cmd = cmd_rx.recv() => {
-                match cmd {
-                    Some(cmd) => {
-                        if !handle_cmd(
-                            &mut state,
-                            cmd,
-                            &out_tx,
-                            &sync_tx,
-                            &mut sync_tasks,
-                            &mut stop,
-                        )
-                        .await?
-                        {
-                            return Ok(());
-                        }
-                    }
-                    None => return Ok(()),
-                }
-            }
-            Some(sync_msg) = sync_rx.recv() => {
-                if !handle_sync(&mut state, sync_msg, &out_tx, &mut sync_tasks, &mut stop).await? {
-                    return Ok(());
-                }
-            }
-            page = page_rx.recv() => {
-                match page {
-                    Ok(page) => {
-                        let page_rev = page.revision;
-                        if !handle_page(
-                            &mut state,
-                            &page,
-                            &out_tx,
-                            &sync_tx,
-                            &mut sync_tasks,
-                            &mut stop,
-                        )
-                        .await?
-                        {
-                            return Ok(());
-                        }
-                        if sweep_target.is_some_and(|target| page_rev >= target) {
-                            sweep_target = None;
-                        }
-                    }
-                    Err(RecvError::Lagged(_)) => {
-                        sweep_target = None;
-                        handle_lagged(&mut state, &mut page_rx, &sync_tx, &mut sync_tasks);
-                    }
-                    Err(RecvError::Closed) => return Ok(()),
-                }
-            }
-            _ = async {
-                if let Some(deadline) = next_sweep {
-                    tokio::time::sleep_until(deadline).await;
-                } else {
-                    std::future::pending::<()>().await;
-                }
-            } => {
-                if !state.has_ready_progress_notify() {
-                    let refreshed = tokio::select! {
-                        biased;
-                        _ = wait_stop(&mut stop) => return Ok(()),
-                        err = next_sync_error(&mut sync_tasks) => return Err(err),
-                        rev = state.watcher.mvcc.current_revision() => {
-                            rev.ok().filter(|&target| target > state.local_head)
-                        }
-                    };
-                    if let Some(target) = refreshed {
-                        state.watcher.request_progress(target);
-                        sweep_target = Some(target);
-                    } else {
-                        last_sweep = TokioInstant::now();
-                    }
-                }
-            }
-        }
-    }
 }
 
 async fn next_sync_error(sync_tasks: &mut JoinSet<Result<(), Error>>) -> Error {
@@ -378,447 +813,6 @@ fn collect_ready_progress_msgs(
         .into_iter()
         .map(|(watch_id, revision)| StreamMsg::Progress { watch_id, revision })
         .collect()
-}
-
-async fn send_out(
-    out_tx: &mpsc::Sender<StreamMsg>,
-    msg: StreamMsg,
-    sync_tasks: &mut JoinSet<Result<(), Error>>,
-    stop: &mut watch::Receiver<bool>,
-) -> Result<bool, Error> {
-    tokio::select! {
-        biased;
-        _ = wait_stop(stop) => Ok(false),
-        err = next_sync_error(sync_tasks) => Err(err),
-        res = out_tx.send(msg) => Ok(res.is_ok()),
-    }
-}
-
-async fn flush_progress(
-    state: &mut SessionState,
-    out_tx: &mpsc::Sender<StreamMsg>,
-    sync_tasks: &mut JoinSet<Result<(), Error>>,
-    stop: &mut watch::Receiver<bool>,
-    last_sweep: &mut TokioInstant,
-    progress_interval: Duration,
-) -> Result<bool, Error> {
-    let msgs = state.collect_progress(last_sweep, progress_interval);
-    for msg in msgs {
-        if !send_out(out_tx, msg, sync_tasks, stop).await? {
-            return Ok(false);
-        }
-    }
-    Ok(true)
-}
-
-async fn handle_cmd(
-    state: &mut SessionState,
-    cmd: SessionCmd,
-    out_tx: &mpsc::Sender<StreamMsg>,
-    sync_tx: &mpsc::Sender<SyncMsg>,
-    sync_tasks: &mut JoinSet<Result<(), Error>>,
-    stop: &mut watch::Receiver<bool>,
-) -> Result<bool, Error> {
-    match cmd {
-        SessionCmd::Create {
-            request,
-            current,
-            compact,
-        } => {
-            create_watch(
-                state, request, current, compact, out_tx, sync_tx, sync_tasks, stop,
-            )
-            .await
-        }
-        SessionCmd::Cancel { watch_id } => {
-            state.remove_watcher(watch_id);
-            send_out(
-                out_tx,
-                StreamMsg::Canceled {
-                    watch_id,
-                    revision: state.local_head,
-                    compact_revision: 0,
-                },
-                sync_tasks,
-                stop,
-            )
-            .await
-        }
-        SessionCmd::Progress { target } => {
-            state.pending_progress = Some(
-                state
-                    .pending_progress
-                    .map_or(target, |prev| prev.max(target)),
-            );
-            Ok(true)
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn create_watch(
-    state: &mut SessionState,
-    request: WatchCreate,
-    current: i64,
-    compact: i64,
-    out_tx: &mpsc::Sender<StreamMsg>,
-    sync_tx: &mpsc::Sender<SyncMsg>,
-    sync_tasks: &mut JoinSet<Result<(), Error>>,
-    stop: &mut watch::Receiver<bool>,
-) -> Result<bool, Error> {
-    let min_rev = if request.start_revision == 0 {
-        current + 1
-    } else {
-        request.start_revision
-    };
-    let watch_id = state.next_watch_id;
-    state.next_watch_id += 1;
-    if !send_out(
-        out_tx,
-        StreamMsg::Created {
-            watch_id,
-            revision: current,
-        },
-        sync_tasks,
-        stop,
-    )
-    .await?
-    {
-        return Ok(false);
-    }
-    if min_rev < compact {
-        return send_out(
-            out_tx,
-            StreamMsg::Canceled {
-                watch_id,
-                revision: current,
-                compact_revision: compact,
-            },
-            sync_tasks,
-            stop,
-        )
-        .await;
-    }
-    if min_rev > state.local_head {
-        state.insert_synced(
-            watch_id,
-            SyncedWatcher {
-                min_rev,
-                handoff_rev: min_rev - 1,
-                cur_rev: state.local_head,
-                filter: request.filter,
-                progress_notify: request.progress_notify,
-            },
-        );
-        return Ok(true);
-    }
-    match state
-        .watcher
-        .replay_recent(min_rev, state.local_head, &request.filter)
-    {
-        Some(Err(compact_revision)) => {
-            send_out(
-                out_tx,
-                StreamMsg::Canceled {
-                    watch_id,
-                    revision: current.max(state.local_head),
-                    compact_revision,
-                },
-                sync_tasks,
-                stop,
-            )
-            .await
-        }
-        Some(Ok(pages)) => {
-            record_watch_recent_lookup(true);
-            for page in pages {
-                let events: Vec<_> = page
-                    .events
-                    .iter()
-                    .filter(|event| request.filter.matches(event, min_rev))
-                    .map(|event| request.filter.project(event))
-                    .collect();
-                if !events.is_empty() {
-                    let count = events.len();
-                    if !send_out(
-                        out_tx,
-                        StreamMsg::Event {
-                            watch_id,
-                            revision: page.revision,
-                            events,
-                        },
-                        sync_tasks,
-                        stop,
-                    )
-                    .await?
-                    {
-                        return Ok(false);
-                    }
-                    record_watch_events_sent(count);
-                }
-            }
-            state.insert_synced(
-                watch_id,
-                SyncedWatcher {
-                    min_rev,
-                    handoff_rev: state.local_head,
-                    cur_rev: state.local_head,
-                    filter: request.filter,
-                    progress_notify: request.progress_notify,
-                },
-            );
-            Ok(true)
-        }
-        None => {
-            record_watch_recent_lookup(false);
-            let prev_kv = request.filter.prev_kv;
-            let progress_notify = request.progress_notify;
-            let task = sync_tasks.spawn(sync_task(
-                Arc::clone(&state.watcher),
-                watch_id,
-                request.filter,
-                progress_notify,
-                min_rev,
-                sync_tx.clone(),
-            ));
-            state.insert_syncing(
-                watch_id,
-                SyncingWatcher {
-                    task,
-                    min_rev,
-                    cur_rev: min_rev - 1,
-                    prev_kv,
-                    progress_notify,
-                },
-            );
-            Ok(true)
-        }
-    }
-}
-
-async fn handle_sync(
-    state: &mut SessionState,
-    sync_msg: SyncMsg,
-    out_tx: &mpsc::Sender<StreamMsg>,
-    sync_tasks: &mut JoinSet<Result<(), Error>>,
-    stop: &mut watch::Receiver<bool>,
-) -> Result<bool, Error> {
-    match sync_msg {
-        SyncMsg::Page {
-            watch_id,
-            revision,
-            events,
-        } => {
-            if !matches!(
-                state.watchers.get(&watch_id),
-                Some(WatcherState::Syncing(_))
-            ) {
-                return Ok(true);
-            }
-            if !events.is_empty() {
-                let event_count = events.len();
-                if !send_out(
-                    out_tx,
-                    StreamMsg::Event {
-                        watch_id,
-                        revision,
-                        events,
-                    },
-                    sync_tasks,
-                    stop,
-                )
-                .await?
-                {
-                    return Ok(false);
-                }
-                record_watch_events_sent(event_count);
-            }
-            if let Some(WatcherState::Syncing(syncing)) = state.watchers.get_mut(&watch_id) {
-                syncing.cur_rev = revision;
-            }
-            Ok(true)
-        }
-        SyncMsg::Compacted {
-            watch_id,
-            revision,
-            compact_revision,
-        } => {
-            if !matches!(
-                state.watchers.get(&watch_id),
-                Some(WatcherState::Syncing(_))
-            ) {
-                return Ok(true);
-            }
-            state.remove_watcher(watch_id);
-            send_out(
-                out_tx,
-                StreamMsg::Canceled {
-                    watch_id,
-                    revision,
-                    compact_revision,
-                },
-                sync_tasks,
-                stop,
-            )
-            .await
-        }
-        SyncMsg::TryHandoff {
-            watch_id,
-            next_rev,
-            filter,
-            progress_notify,
-            reply,
-        } => {
-            let Some(WatcherState::Syncing(syncing)) = state.watchers.get(&watch_id) else {
-                let _ = reply.send(None);
-                return Ok(true);
-            };
-            if next_rev <= state.local_head {
-                let _ = reply.send(Some(state.local_head));
-                return Ok(true);
-            }
-            let min_rev = syncing.min_rev;
-            state.promote_to_synced(
-                watch_id,
-                SyncedWatcher {
-                    min_rev,
-                    handoff_rev: next_rev - 1,
-                    cur_rev: next_rev - 1,
-                    filter,
-                    progress_notify,
-                },
-            );
-            let _ = reply.send(None);
-            Ok(true)
-        }
-    }
-}
-
-async fn handle_page(
-    state: &mut SessionState,
-    page: &ChangePage,
-    out_tx: &mpsc::Sender<StreamMsg>,
-    sync_tx: &mpsc::Sender<SyncMsg>,
-    sync_tasks: &mut JoinSet<Result<(), Error>>,
-    stop: &mut watch::Receiver<bool>,
-) -> Result<bool, Error> {
-    state.local_head = state.local_head.max(page.revision);
-    let mut outbound = Vec::new();
-    let mut compacted = Vec::new();
-    let mut downgrades = Vec::new();
-    let mut advanced = Vec::new();
-
-    for (&watch_id, entry) in &state.watchers {
-        let WatcherState::Synced(synced) = entry else {
-            continue;
-        };
-        let next_rev = synced.cur_rev.saturating_add(1).max(synced.min_rev);
-        if next_rev < page.compact_revision {
-            compacted.push(watch_id);
-            continue;
-        }
-        if synced.filter.prev_kv && !page.has_prev_kv {
-            let has_match = page
-                .events
-                .iter()
-                .any(|event| synced.filter.matches(event, synced.handoff_rev + 1));
-            if has_match {
-                downgrades.push((watch_id, next_rev));
-                continue;
-            }
-            advanced.push(watch_id);
-            continue;
-        }
-        let matched: Vec<_> = page
-            .events
-            .iter()
-            .filter(|event| synced.filter.matches(event, synced.handoff_rev + 1))
-            .map(|event| synced.filter.project(event))
-            .collect();
-        if !matched.is_empty() {
-            outbound.push((watch_id, matched));
-        }
-        advanced.push(watch_id);
-    }
-
-    for watch_id in compacted {
-        state.remove_watcher(watch_id);
-        if !send_out(
-            out_tx,
-            StreamMsg::Canceled {
-                watch_id,
-                revision: page.revision,
-                compact_revision: page.compact_revision,
-            },
-            sync_tasks,
-            stop,
-        )
-        .await?
-        {
-            return Ok(false);
-        }
-    }
-
-    for (watch_id, next_rev) in downgrades {
-        state.downgrade_to_syncing(watch_id, next_rev, sync_tx, sync_tasks);
-    }
-
-    for (watch_id, events) in outbound {
-        let count = events.len();
-        if !send_out(
-            out_tx,
-            StreamMsg::Event {
-                watch_id,
-                revision: page.revision,
-                events,
-            },
-            sync_tasks,
-            stop,
-        )
-        .await?
-        {
-            return Ok(false);
-        }
-        record_watch_events_sent(count);
-    }
-
-    for watch_id in advanced {
-        if let Some(WatcherState::Synced(synced)) = state.watchers.get_mut(&watch_id) {
-            synced.cur_rev = synced.cur_rev.max(page.revision);
-        }
-    }
-    Ok(true)
-}
-
-fn handle_lagged(
-    state: &mut SessionState,
-    page_rx: &mut broadcast::Receiver<Arc<ChangePage>>,
-    sync_tx: &mpsc::Sender<SyncMsg>,
-    sync_tasks: &mut JoinSet<Result<(), Error>>,
-) {
-    let (new_rx, new_head) = state.watcher.subscribe();
-    *page_rx = new_rx;
-    state.local_head = state.local_head.max(new_head);
-
-    let mut downgrades = Vec::new();
-    for (&watch_id, entry) in &mut state.watchers {
-        let WatcherState::Synced(synced) = entry else {
-            continue;
-        };
-        let next_rev = synced.cur_rev.saturating_add(1).max(synced.min_rev);
-        if next_rev <= state.local_head {
-            downgrades.push((watch_id, next_rev));
-        } else {
-            synced.cur_rev = synced.cur_rev.max(state.local_head);
-        }
-    }
-    let mut count = 0;
-    for (watch_id, next_rev) in downgrades {
-        if state.downgrade_to_syncing(watch_id, next_rev, sync_tx, sync_tasks) {
-            count += 1;
-        }
-    }
-    record_watch_lagged_resync(count);
 }
 
 #[cfg(test)]

@@ -25,7 +25,9 @@ use crate::command::{ChangePageLimit, EventType, KeySpan, WatchCreate, WatchFilt
 use crate::config::WatchConfig;
 use crate::mvcc::{Mvcc, RevokeStep};
 use crate::util::now_ms;
-use crate::watcher::{SessionControl, SessionReceiver, StreamMsg, SyncMsg, Watcher, sync_task};
+use crate::watcher::{
+    StreamMsg, SyncMsg, WatchStreamControl, WatchStreamReceiver, Watcher, sync_task,
+};
 
 fn page_limit() -> ChangePageLimit {
     let cfg = WatchConfig::default();
@@ -661,7 +663,7 @@ async fn test_watch_lagged_resync() {
     .await;
     let runtime = Arc::clone(&watcher);
     let mut publisher = tokio::spawn(async move { crate::watcher::run_publisher(runtime).await });
-    let (session, mut receiver) = watcher.session(1).split();
+    let (session, mut receiver) = watcher.stream(1).split();
     let key = b"/registry/pods/lagged";
     session
         .create(WatchCreate {
@@ -756,7 +758,7 @@ async fn test_watch_lagged_compacted() {
     .await;
     let runtime = Arc::clone(&watcher);
     let mut publisher = tokio::spawn(async move { crate::watcher::run_publisher(runtime).await });
-    let (session, mut receiver) = watcher.session(1).split();
+    let (session, mut receiver) = watcher.stream(1).split();
     let key = b"/registry/pods/lagged-compacted";
     session
         .create(WatchCreate {
@@ -915,7 +917,7 @@ async fn test_watch_edge_transitions() {
         .unwrap()
         .revision;
 
-    let (control, mut receiver) = watcher.session(1).split();
+    let (control, mut receiver) = watcher.stream(1).split();
     control
         .create(WatchCreate {
             filter: WatchFilter {
@@ -1173,7 +1175,7 @@ async fn test_watch_handoff_behind_local_head() {
         .unwrap();
     watcher.publish(p1);
 
-    let (session, mut receiver) = watcher.session(1).split();
+    let (session, mut receiver) = watcher.stream(1).split();
     session
         .create(WatchCreate {
             filter: WatchFilter {
@@ -1619,7 +1621,7 @@ async fn test_watch_barrier_recovery_and_stall_sweep() {
         },
     )
     .await;
-    let (session, mut receiver) = watcher.session(16).split();
+    let (session, mut receiver) = watcher.stream(16).split();
     let key = b"/registry/pods/barrier-recover";
     session
         .create(WatchCreate {
@@ -1913,7 +1915,7 @@ async fn test_watch_publisher_compact_split_and_idempotent_done() {
     let (_stop, stopped) = watch::channel(false);
     let watcher = new_watcher(&store, stopped, WatchConfig::default()).await;
 
-    let (expired_session, mut expired_rx) = watcher.session(8).split();
+    let (expired_session, mut expired_rx) = watcher.stream(8).split();
     let key = b"/registry/pods/split-key";
     expired_session
         .create(WatchCreate {
@@ -1944,7 +1946,7 @@ async fn test_watch_publisher_compact_split_and_idempotent_done() {
         .unwrap()
         .revision;
 
-    let (live_session, mut live_rx) = watcher.session(8).split();
+    let (live_session, mut live_rx) = watcher.stream(8).split();
     live_session
         .create(WatchCreate {
             filter: WatchFilter {
@@ -2119,8 +2121,8 @@ async fn bootstrap_unstarted(
 }
 
 async fn drain_events_until_progress(
-    control: &SessionControl,
-    receiver: &mut SessionReceiver,
+    control: &WatchStreamControl,
+    receiver: &mut WatchStreamReceiver,
     min_progress: i64,
     allow_canceled: bool,
 ) -> Vec<crate::command::Event> {
@@ -2285,7 +2287,7 @@ async fn test_decoupled_start_r_and_start_zero_causal_visibility() {
         .revision;
     assert!(watcher.head() < r1);
 
-    let (s_from_r1, mut s_from_r1_rx) = watcher.session(8).split();
+    let (s_from_r1, mut s_from_r1_rx) = watcher.stream(8).split();
     s_from_r1
         .create(WatchCreate {
             filter: WatchFilter {
@@ -2307,7 +2309,7 @@ async fn test_decoupled_start_r_and_start_zero_causal_visibility() {
         .unwrap()
         .revision;
 
-    let (s_zero, mut s_zero_rx) = watcher.session(8).split();
+    let (s_zero, mut s_zero_rx) = watcher.stream(8).split();
     s_zero
         .create(WatchCreate {
             filter: WatchFilter {
@@ -2376,7 +2378,7 @@ fn test_decoupled_recent_prev_kv_downgrade_and_miss_resync() {
             .await;
             let key = b"/registry/pods/decoupled-recent";
 
-            let (s_no_prev, mut s_no_prev_rx) = watcher.session(8).split();
+            let (s_no_prev, mut s_no_prev_rx) = watcher.stream(8).split();
             s_no_prev
                 .create(WatchCreate {
                     filter: WatchFilter {
@@ -2405,7 +2407,7 @@ fn test_decoupled_recent_prev_kv_downgrade_and_miss_resync() {
                 vec![r1, r2, r3]
             );
 
-            let (s_recent_hit, mut s_recent_hit_rx) = watcher.session(8).split();
+            let (s_recent_hit, mut s_recent_hit_rx) = watcher.stream(8).split();
             s_recent_hit
                 .create(WatchCreate {
                     filter: WatchFilter {
@@ -2419,7 +2421,7 @@ fn test_decoupled_recent_prev_kv_downgrade_and_miss_resync() {
                 .unwrap();
             let _ = s_recent_hit_rx.recv().await.unwrap().unwrap();
 
-            let (s_downgrade, mut s_downgrade_rx) = watcher.session(8).split();
+            let (s_downgrade, mut s_downgrade_rx) = watcher.stream(8).split();
             s_downgrade
                 .create(WatchCreate {
                     filter: WatchFilter {
@@ -2433,7 +2435,7 @@ fn test_decoupled_recent_prev_kv_downgrade_and_miss_resync() {
                 .unwrap();
             let _ = s_downgrade_rx.recv().await.unwrap().unwrap();
 
-            let (s_miss, mut s_miss_rx) = watcher.session(8).split();
+            let (s_miss, mut s_miss_rx) = watcher.stream(8).split();
             s_miss
                 .create(WatchCreate {
                     filter: WatchFilter {
@@ -2499,7 +2501,7 @@ fn test_decoupled_recent_prev_kv_downgrade_and_miss_resync() {
                 .lagged_resyncs
                 .store(0, std::sync::atomic::Ordering::Relaxed);
 
-            let (s_lag_prev, mut s_lag_prev_rx) = watcher.session(1).split();
+            let (s_lag_prev, mut s_lag_prev_rx) = watcher.stream(1).split();
             s_lag_prev
                 .create(WatchCreate {
                     filter: WatchFilter {
@@ -2571,7 +2573,7 @@ async fn test_decoupled_mixed_and_future_progress_while_lagging() {
     assert!(watcher.head() < r1);
 
     let future_start = i64::MAX;
-    let (session, mut receiver) = watcher.session(8).split();
+    let (session, mut receiver) = watcher.stream(8).split();
     session
         .create(WatchCreate {
             filter: WatchFilter {
@@ -2738,7 +2740,7 @@ fn test_decoupled_snapshot_loop_draining_lag_and_zero_after_drain() {
                 watch_cfg,
             ));
 
-            let (session, mut receiver) = watcher.session(64).split();
+            let (session, mut receiver) = watcher.stream(64).split();
             session
                 .create(WatchCreate {
                     filter: WatchFilter {
@@ -2836,7 +2838,7 @@ async fn test_decoupled_buffer_offload_and_late_complete() {
     })
     .await;
 
-    let (session, mut receiver) = watcher.session(32).split();
+    let (session, mut receiver) = watcher.stream(32).split();
     session
         .create(WatchCreate {
             filter: WatchFilter {
@@ -3048,7 +3050,7 @@ fn test_decoupled_compact_and_reclaim_during_hydration() {
                 watch_cfg,
             ));
 
-            let (s_expired, mut s_expired_rx) = watcher.session(8).split();
+            let (s_expired, mut s_expired_rx) = watcher.stream(8).split();
             s_expired
                 .create(WatchCreate {
                     filter: WatchFilter {
@@ -3078,7 +3080,7 @@ fn test_decoupled_compact_and_reclaim_during_hydration() {
                 .unwrap()
                 .revision;
 
-            let (s_live, mut s_live_rx) = watcher.session(8).split();
+            let (s_live, mut s_live_rx) = watcher.stream(8).split();
             s_live
                 .create(WatchCreate {
                     filter: WatchFilter {
@@ -3194,7 +3196,7 @@ async fn test_conflict_barrier_commit_order_fencing() {
     let key_after = b"/registry/pods/barrier-full/after";
     let key_post = b"/registry/pods/barrier-full/post";
 
-    let (session, mut receiver) = watcher.session(16).split();
+    let (session, mut receiver) = watcher.stream(16).split();
     session
         .create(WatchCreate {
             filter: WatchFilter {
@@ -3313,7 +3315,7 @@ async fn test_decoupled_same_revision_multi_events_pagination() {
         .await
         .unwrap();
 
-    let (session, mut receiver) = watcher.session(8).split();
+    let (session, mut receiver) = watcher.stream(8).split();
     session
         .create(WatchCreate {
             filter: WatchFilter {
@@ -3551,7 +3553,7 @@ async fn test_watch_session_backpressure_sync_error_and_drop_cleanup() {
         .unwrap();
     watcher.publish(page);
 
-    let (drop_ctrl, mut drop_rx) = watcher.session(1).split();
+    let (drop_ctrl, mut drop_rx) = watcher.stream(1).split();
     assert!(
         drop_ctrl
             .create(WatchCreate {
@@ -3589,7 +3591,7 @@ async fn test_watch_session_backpressure_sync_error_and_drop_cleanup() {
     tx.set(&corrupt_key, b"bad");
     tx.commit().await.unwrap();
 
-    let (err_ctrl, mut err_rx) = watcher.session(1).split();
+    let (err_ctrl, mut err_rx) = watcher.stream(1).split();
     assert!(
         err_ctrl
             .create(WatchCreate {
@@ -3628,4 +3630,593 @@ async fn test_watch_session_backpressure_sync_error_and_drop_cleanup() {
         }
     }
     assert!(saw_error);
+}
+
+#[test]
+fn test_watch_lag_recent_mixed_filters_and_counters() {
+    let state = Arc::new(LagRecorderState {
+        lags: std::sync::Mutex::new(Vec::new()),
+        hydrate_ops: std::sync::atomic::AtomicU64::new(0),
+        recent_hits: std::sync::atomic::AtomicU64::new(0),
+        lagged_resyncs: std::sync::atomic::AtomicU64::new(0),
+    });
+    let recorder = LagRecorder(Arc::clone(&state));
+    metrics::with_local_recorder(&recorder, || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let (_, _, _, applier, watcher, stop_tx) = bootstrap_unstarted(WatchConfig {
+                broadcast_capacity: 2,
+                page_bytes: 1,
+                recent_max_pages: 64,
+                recent_bytes: 16 * 1024 * 1024,
+                publish_batch_ms: 0,
+                ..WatchConfig::default()
+            })
+            .await;
+            let publisher = tokio::spawn(crate::watcher::run_publisher(Arc::clone(&watcher)));
+
+            let key_a = b"/registry/pods/lag-a/item";
+            let key_b = b"/registry/pods/lag-b/item";
+            let (ctrl, mut rx) = watcher.stream(1).split();
+            ctrl.create(WatchCreate {
+                filter: WatchFilter {
+                    keys: KeySpan::Range {
+                        start: Bytes::from_static(b"/registry/pods/lag-a/"),
+                        end: Bytes::from_static(b"/registry/pods/lag-a0"),
+                    },
+                    prev_kv: true,
+                },
+                start_revision: 0,
+                progress_notify: false,
+            })
+            .await
+            .unwrap();
+            let StreamMsg::Created { watch_id: id_a, .. } = rx.recv().await.unwrap().unwrap()
+            else {
+                panic!("expected Created for id_a");
+            };
+            ctrl.create(WatchCreate {
+                filter: WatchFilter {
+                    keys: KeySpan::Range {
+                        start: Bytes::from_static(b"/registry/pods/lag-b/"),
+                        end: Bytes::from_static(b"/registry/pods/lag-b0"),
+                    },
+                    prev_kv: false,
+                },
+                start_revision: 0,
+                progress_notify: false,
+            })
+            .await
+            .unwrap();
+            let StreamMsg::Created { watch_id: id_b, .. } = rx.recv().await.unwrap().unwrap()
+            else {
+                panic!("expected Created for id_b");
+            };
+            ctrl.create(WatchCreate {
+                filter: WatchFilter {
+                    keys: KeySpan::Point(Bytes::from_static(b"/registry/pods/lag-f/item")),
+                    prev_kv: false,
+                },
+                start_revision: i64::MAX,
+                progress_notify: false,
+            })
+            .await
+            .unwrap();
+            let StreamMsg::Created {
+                watch_id: id_future,
+                ..
+            } = rx.recv().await.unwrap().unwrap()
+            else {
+                panic!("expected Created for id_future");
+            };
+
+            let mut rev_a = 0;
+            let mut rev_b = 0;
+            let mut next_idx = 0usize;
+            for round in 0..2usize {
+                let mut expected_a: Vec<(i64, Option<Vec<u8>>)> = Vec::new();
+                let mut expected_b: Vec<i64> = Vec::new();
+                let hits_before = state.recent_hits.load(std::sync::atomic::Ordering::Relaxed);
+                for _ in 0..6usize {
+                    let prev_a_val =
+                        (next_idx > 0).then(|| format!("a{}", next_idx - 1).into_bytes());
+                    let val_a = format!("a{next_idx}");
+                    rev_a = applier
+                        .txn(put_txn(key_a, val_a.as_bytes(), rev_a))
+                        .await
+                        .unwrap()
+                        .revision;
+                    expected_a.push((rev_a, prev_a_val));
+                    tokio::time::timeout(Duration::from_secs(5), watcher.wait_head(rev_a))
+                        .await
+                        .unwrap();
+
+                    let val_b = format!("b{next_idx}");
+                    rev_b = applier
+                        .txn(put_txn(key_b, val_b.as_bytes(), rev_b))
+                        .await
+                        .unwrap()
+                        .revision;
+                    expected_b.push(rev_b);
+                    tokio::time::timeout(Duration::from_secs(5), watcher.wait_head(rev_b))
+                        .await
+                        .unwrap();
+                    next_idx += 1;
+                }
+
+                let mut got_a: Vec<(i64, Option<Vec<u8>>)> = Vec::new();
+                let mut got_b: Vec<i64> = Vec::new();
+                let mut prog_a: Option<i64> = None;
+                let mut prog_b: Option<i64> = None;
+
+                if round == 0 {
+                    for _ in 0..2 {
+                        let StreamMsg::Event {
+                            watch_id, events, ..
+                        } = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                            .await
+                            .unwrap()
+                            .unwrap()
+                            .unwrap()
+                        else {
+                            panic!("expected pre-lag event");
+                        };
+                        for ev in events {
+                            if watch_id == id_a {
+                                assert!(ev.kv.key.starts_with(b"/registry/pods/lag-a/"));
+                                got_a.push((
+                                    ev.kv.mod_revision,
+                                    ev.prev_kv.as_ref().map(|p| p.value.to_vec()),
+                                ));
+                            } else {
+                                assert_eq!(watch_id, id_b);
+                                assert!(ev.kv.key.starts_with(b"/registry/pods/lag-b/"));
+                                assert!(ev.prev_kv.is_none());
+                                got_b.push(ev.kv.mod_revision);
+                            }
+                        }
+                    }
+                    tokio::time::timeout(Duration::from_secs(2), async {
+                        while state.recent_hits.load(std::sync::atomic::Ordering::Relaxed)
+                            <= hits_before
+                        {
+                            tokio::time::sleep(Duration::from_millis(5)).await;
+                        }
+                    })
+                    .await
+                    .unwrap();
+
+                    let prev_a_val = Some(format!("a{}", next_idx - 1).into_bytes());
+                    let val_a = format!("a{next_idx}");
+                    rev_a = applier
+                        .txn(put_txn(key_a, val_a.as_bytes(), rev_a))
+                        .await
+                        .unwrap()
+                        .revision;
+                    expected_a.push((rev_a, prev_a_val));
+                    tokio::time::timeout(Duration::from_secs(5), watcher.wait_head(rev_a))
+                        .await
+                        .unwrap();
+
+                    let val_b = format!("b{next_idx}");
+                    rev_b = applier
+                        .txn(put_txn(key_b, val_b.as_bytes(), rev_b))
+                        .await
+                        .unwrap()
+                        .revision;
+                    expected_b.push(rev_b);
+                    tokio::time::timeout(Duration::from_secs(5), watcher.wait_head(rev_b))
+                        .await
+                        .unwrap();
+                    next_idx += 1;
+                }
+
+                ctrl.progress().await.unwrap();
+                while prog_a.is_none_or(|r| r < rev_b) || prog_b.is_none_or(|r| r < rev_b) {
+                    match tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                        .await
+                        .unwrap()
+                        .unwrap()
+                        .unwrap()
+                    {
+                        StreamMsg::Event {
+                            watch_id, events, ..
+                        } => {
+                            assert_ne!(watch_id, id_future);
+                            for ev in events {
+                                if watch_id == id_a {
+                                    assert!(prog_a.is_none_or(|p| ev.kv.mod_revision > p));
+                                    assert!(ev.kv.key.starts_with(b"/registry/pods/lag-a/"));
+                                    got_a.push((
+                                        ev.kv.mod_revision,
+                                        ev.prev_kv.as_ref().map(|p| p.value.to_vec()),
+                                    ));
+                                } else {
+                                    assert_eq!(watch_id, id_b);
+                                    assert!(prog_b.is_none_or(|p| ev.kv.mod_revision > p));
+                                    assert!(ev.kv.key.starts_with(b"/registry/pods/lag-b/"));
+                                    assert!(ev.prev_kv.is_none());
+                                    got_b.push(ev.kv.mod_revision);
+                                }
+                            }
+                        }
+                        StreamMsg::Progress { watch_id, revision } => {
+                            assert_ne!(watch_id, id_future);
+                            if watch_id == id_a {
+                                prog_a = Some(prog_a.map_or(revision, |p| p.max(revision)));
+                                let covered: Vec<_> = expected_a
+                                    .iter()
+                                    .filter(|(r, _)| *r <= revision)
+                                    .cloned()
+                                    .collect();
+                                assert_eq!(got_a, covered);
+                            } else if watch_id == id_b {
+                                prog_b = Some(prog_b.map_or(revision, |p| p.max(revision)));
+                                let covered: Vec<_> = expected_b
+                                    .iter()
+                                    .copied()
+                                    .filter(|r| *r <= revision)
+                                    .collect();
+                                assert_eq!(got_b, covered);
+                            }
+                        }
+                        StreamMsg::Canceled { .. } => panic!("unexpected Canceled"),
+                        StreamMsg::Created { .. } => {}
+                    }
+                }
+                assert_eq!(got_a, expected_a);
+                assert_eq!(got_b, expected_b);
+                assert!(state.recent_hits.load(std::sync::atomic::Ordering::Relaxed) > hits_before);
+                assert_eq!(watcher.watcher_counts(), (0, 3));
+                assert_eq!(watcher.prev_kv_watchers(), 1);
+            }
+
+            assert!(state.recent_hits.load(std::sync::atomic::Ordering::Relaxed) >= 2);
+            assert_eq!(
+                state
+                    .lagged_resyncs
+                    .load(std::sync::atomic::Ordering::Relaxed),
+                0
+            );
+            drop((ctrl, rx));
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while watcher.active_sessions() != 0
+                    || watcher.watcher_counts() != (0, 0)
+                    || watcher.prev_kv_watchers() != 0
+                {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .unwrap();
+            assert!(!watcher.needs_prev_kv());
+
+            let (abort_ctrl, mut abort_rx) = watcher.stream(1).split();
+            abort_ctrl
+                .create(WatchCreate {
+                    filter: WatchFilter {
+                        keys: KeySpan::Point(Bytes::from_static(key_a)),
+                        prev_kv: true,
+                    },
+                    start_revision: 0,
+                    progress_notify: false,
+                })
+                .await
+                .unwrap();
+            let _ = abort_rx.recv().await.unwrap().unwrap();
+            abort_ctrl
+                .create(WatchCreate {
+                    filter: WatchFilter {
+                        keys: KeySpan::Point(Bytes::from_static(key_b)),
+                        prev_kv: false,
+                    },
+                    start_revision: 0,
+                    progress_notify: false,
+                })
+                .await
+                .unwrap();
+            let _ = abort_rx.recv().await.unwrap().unwrap();
+            assert_eq!(watcher.watcher_counts(), (0, 2));
+            assert_eq!(watcher.prev_kv_watchers(), 1);
+            assert!(watcher.needs_prev_kv());
+
+            let hits_before_abort = state.recent_hits.load(std::sync::atomic::Ordering::Relaxed);
+            for i in 0..10usize {
+                rev_a = applier
+                    .txn(put_txn(key_a, format!("abort-a-{i}").as_bytes(), rev_a))
+                    .await
+                    .unwrap()
+                    .revision;
+                tokio::time::timeout(Duration::from_secs(5), watcher.wait_head(rev_a))
+                    .await
+                    .unwrap();
+            }
+            let _ = abort_rx.recv().await.unwrap().unwrap();
+            let _ = abort_rx.recv().await.unwrap().unwrap();
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while state.recent_hits.load(std::sync::atomic::Ordering::Relaxed)
+                    <= hits_before_abort
+                {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .unwrap();
+            assert_eq!(watcher.watcher_counts(), (0, 2));
+            assert_eq!(watcher.prev_kv_watchers(), 1);
+            drop((abort_ctrl, abort_rx));
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while watcher.active_sessions() != 0
+                    || watcher.watcher_counts() != (0, 0)
+                    || watcher.prev_kv_watchers() != 0
+                {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .unwrap();
+            assert!(!watcher.needs_prev_kv());
+
+            let _ = stop_tx.send(true);
+            let _ = publisher.await;
+        });
+    });
+}
+
+#[tokio::test]
+async fn test_watch_lag_compacted_single_cancel_and_abort() {
+    let (_, store, _, applier, watcher, stop_tx) = bootstrap_unstarted(WatchConfig {
+        broadcast_capacity: 2,
+        page_bytes: 1,
+        recent_max_pages: 64,
+        recent_bytes: 16 * 1024 * 1024,
+        publish_batch_ms: 0,
+        ..WatchConfig::default()
+    })
+    .await;
+    let publisher = tokio::spawn(crate::watcher::run_publisher(Arc::clone(&watcher)));
+    let key_a = b"/registry/pods/lag-cmp-a";
+    let key_b = b"/registry/pods/lag-cmp-b";
+
+    let (ctrl, mut rx) = watcher.stream(1).split();
+    ctrl.create(WatchCreate {
+        filter: WatchFilter {
+            keys: KeySpan::Point(Bytes::from_static(key_a)),
+            prev_kv: true,
+        },
+        start_revision: 0,
+        progress_notify: false,
+    })
+    .await
+    .unwrap();
+    let StreamMsg::Created { watch_id: id_a, .. } = rx.recv().await.unwrap().unwrap() else {
+        panic!("expected Created for id_a");
+    };
+    ctrl.create(WatchCreate {
+        filter: WatchFilter {
+            keys: KeySpan::Point(Bytes::from_static(key_b)),
+            prev_kv: true,
+        },
+        start_revision: 0,
+        progress_notify: false,
+    })
+    .await
+    .unwrap();
+    let StreamMsg::Created { watch_id: id_b, .. } = rx.recv().await.unwrap().unwrap() else {
+        panic!("expected Created for id_b");
+    };
+
+    let mut rev_a = 0;
+    let mut rev_b = 0;
+    let mut revs = Vec::new();
+    for i in 0..10usize {
+        rev_a = applier
+            .txn(put_txn(key_a, format!("a{i}").as_bytes(), rev_a))
+            .await
+            .unwrap()
+            .revision;
+        revs.push(rev_a);
+        tokio::time::timeout(Duration::from_secs(5), watcher.wait_head(rev_a))
+            .await
+            .unwrap();
+        rev_b = applier
+            .txn(put_txn(key_b, format!("b{i}").as_bytes(), rev_b))
+            .await
+            .unwrap()
+            .revision;
+        revs.push(rev_b);
+        tokio::time::timeout(Duration::from_secs(5), watcher.wait_head(rev_b))
+            .await
+            .unwrap();
+    }
+    let compact_rev = revs[14];
+    store.compact(compact_rev).await.unwrap();
+
+    ctrl.progress().await.unwrap();
+    let mut canceled = Vec::new();
+    loop {
+        match tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+        {
+            StreamMsg::Canceled {
+                watch_id,
+                compact_revision,
+                ..
+            } => {
+                assert_eq!(compact_revision, compact_rev);
+                canceled.push(watch_id);
+            }
+            StreamMsg::Progress { watch_id: -1, .. } => break,
+            StreamMsg::Event { .. } | StreamMsg::Created { .. } | StreamMsg::Progress { .. } => {}
+        }
+    }
+    canceled.sort_unstable();
+    assert_eq!(canceled, vec![id_a, id_b]);
+    assert_eq!(watcher.watcher_counts(), (0, 0));
+    assert_eq!(watcher.prev_kv_watchers(), 0);
+    assert!(!watcher.needs_prev_kv());
+    drop((ctrl, rx));
+
+    let (abort_ctrl, mut abort_rx) = watcher.stream(1).split();
+    abort_ctrl
+        .create(WatchCreate {
+            filter: WatchFilter {
+                keys: KeySpan::Point(Bytes::from_static(key_a)),
+                prev_kv: true,
+            },
+            start_revision: 0,
+            progress_notify: false,
+        })
+        .await
+        .unwrap();
+    let _ = abort_rx.recv().await.unwrap().unwrap();
+    abort_ctrl
+        .create(WatchCreate {
+            filter: WatchFilter {
+                keys: KeySpan::Point(Bytes::from_static(key_b)),
+                prev_kv: true,
+            },
+            start_revision: 0,
+            progress_notify: false,
+        })
+        .await
+        .unwrap();
+    let _ = abort_rx.recv().await.unwrap().unwrap();
+    let mut revs2 = Vec::new();
+    for i in 10..20usize {
+        rev_a = applier
+            .txn(put_txn(key_a, format!("a{i}").as_bytes(), rev_a))
+            .await
+            .unwrap()
+            .revision;
+        revs2.push(rev_a);
+        tokio::time::timeout(Duration::from_secs(5), watcher.wait_head(rev_a))
+            .await
+            .unwrap();
+    }
+    store.compact(revs2[7]).await.unwrap();
+    let _ = abort_rx.recv().await.unwrap().unwrap();
+    let _ = abort_rx.recv().await.unwrap().unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while watcher.watcher_counts() != (0, 0) || watcher.prev_kv_watchers() != 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    drop((abort_ctrl, abort_rx));
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while watcher.active_sessions() != 0
+            || watcher.watcher_counts() != (0, 0)
+            || watcher.prev_kv_watchers() != 0
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(!watcher.needs_prev_kv());
+
+    let _ = stop_tx.send(true);
+    let _ = publisher.await;
+}
+
+#[tokio::test]
+async fn test_watch_single_queue_half_close_and_terminal_error() {
+    let server = Server::start_with_watch(WatchConfig {
+        event_queue: 1,
+        recent_max_pages: 0,
+        recent_bytes: 0,
+        ..WatchConfig::default()
+    })
+    .await;
+    let key = b"/registry/pods/single-queue";
+    let r1 = server
+        .store
+        .cas_txn(put_txn(key, b"v1", 0))
+        .await
+        .unwrap()
+        .revision;
+    let r2 = server
+        .store
+        .cas_txn(put_txn(key, b"v2", r1))
+        .await
+        .unwrap()
+        .revision;
+    server.store.compact(r2).await.unwrap();
+
+    let (sender, mut output) = server.stream().await;
+    sender.send(create(key, b"", r1)).await.unwrap();
+    drop(sender);
+    let created = receive(&mut output).await;
+    assert!(created.created && !created.canceled);
+    let canceled = receive(&mut output).await;
+    assert!(canceled.canceled);
+    assert_eq!(canceled.watch_id, created.watch_id);
+    assert_eq!(canceled.compact_revision, r2);
+    assert!(
+        tokio::time::timeout(Duration::from_secs(5), output.message())
+            .await
+            .unwrap()
+            .unwrap()
+            .is_none()
+    );
+
+    let r3 = server
+        .store
+        .cas_txn(put_txn(key, b"v3", r2))
+        .await
+        .unwrap()
+        .revision;
+    let (probe_tx, mut probe_out) = server.stream().await;
+    progress(&probe_tx).await;
+    loop {
+        let msg = receive(&mut probe_out).await;
+        if msg.header.unwrap().revision >= r3 {
+            break;
+        }
+    }
+    drop((probe_tx, probe_out));
+
+    let corrupt_commit = server.store.cluster.codec.versionstamp(r3);
+    let (corrupt_key, _) = server.store.cluster.layout.change_bucket_range(
+        crate::layout::change_bucket(key),
+        corrupt_commit,
+        corrupt_commit,
+    );
+    let tx = server
+        .store
+        .cluster
+        .db
+        .tx(crate::metrics::TxOp::TxnCas)
+        .unwrap();
+    tx.set(&corrupt_key, b"corrupt");
+    tx.commit().await.unwrap();
+
+    let (sender2, mut output2) = server.stream().await;
+    sender2.send(create(key, b"", r2)).await.unwrap();
+    let mut saw_data_loss = false;
+    for _ in 0..4 {
+        match tokio::time::timeout(Duration::from_secs(5), output2.message())
+            .await
+            .unwrap()
+        {
+            Ok(Some(_)) => {}
+            Ok(None) => panic!("expected DataLoss status on corrupted sync"),
+            Err(status) => {
+                assert_eq!(status.code(), Code::DataLoss);
+                saw_data_loss = true;
+                break;
+            }
+        }
+    }
+    assert!(saw_data_loss);
+    drop(sender2);
+    server.finish().await;
 }

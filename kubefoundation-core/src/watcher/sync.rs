@@ -3,7 +3,7 @@ use std::sync::Arc;
 use tokio::sync::{mpsc, oneshot};
 
 use super::Watcher;
-use super::session::SyncMsg;
+use super::stream::SyncMsg;
 use crate::Error;
 use crate::command::{Event, WatchFilter};
 
@@ -67,9 +67,9 @@ pub(crate) async fn sync_task(
 
         let events: Vec<Event> = page
             .events
-            .iter()
+            .into_iter()
             .filter(|event| filter.matches(event, next_rev))
-            .map(|event| filter.project(event))
+            .map(|event| filter.project_owned(event))
             .collect();
 
         next_rev = page.revision + 1;

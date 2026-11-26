@@ -40,11 +40,14 @@ impl WatchFilter {
     }
 
     pub(crate) fn project(&self, event: &Event) -> Event {
-        let mut out = event.clone();
+        self.project_owned(event.clone())
+    }
+
+    pub(crate) fn project_owned(&self, mut event: Event) -> Event {
         if !self.prev_kv {
-            out.prev_kv = None;
+            event.prev_kv = None;
         }
-        out
+        event
     }
 }
 

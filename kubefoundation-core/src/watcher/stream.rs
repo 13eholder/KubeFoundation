@@ -52,7 +52,7 @@ impl WatcherState {
     }
 }
 
-pub(super) enum SessionCmd {
+pub(super) enum StreamCmd {
     Create {
         request: WatchCreate,
         current: i64,
@@ -87,18 +87,18 @@ pub(crate) enum SyncMsg {
 }
 
 impl Watcher {
-    pub(crate) fn session(self: &Arc<Self>, capacity: usize) -> Session {
+    pub(crate) fn stream(self: &Arc<Self>, capacity: usize) -> WatchStream {
         let (out_tx, out_rx) = mpsc::channel(capacity);
         let (cmd_tx, cmd_rx) = mpsc::channel(capacity);
         let (close_tx, close_rx) = oneshot::channel();
         let task = tokio::spawn(forward(Arc::clone(self), cmd_rx, out_tx, close_tx));
 
-        Session {
-            control: SessionControl {
+        WatchStream {
+            control: WatchStreamControl {
                 watcher: Arc::clone(self),
                 cmd_tx,
             },
-            receiver: SessionReceiver {
+            receiver: WatchStreamReceiver {
                 rx: out_rx,
                 close_rx: Some(close_rx),
                 forwarder: task.abort_handle(),
@@ -107,17 +107,17 @@ impl Watcher {
     }
 }
 
-pub(crate) struct SessionControl {
+pub(crate) struct WatchStreamControl {
     watcher: Arc<Watcher>,
-    cmd_tx: mpsc::Sender<SessionCmd>,
+    cmd_tx: mpsc::Sender<StreamCmd>,
 }
 
-impl SessionControl {
+impl WatchStreamControl {
     pub(crate) async fn create(&self, request: WatchCreate) -> Result<bool, Error> {
         let (current, compact) = self.watcher.mvcc.watch_create_snapshot().await?;
         Ok(self
             .cmd_tx
-            .send(SessionCmd::Create {
+            .send(StreamCmd::Create {
                 request,
                 current,
                 compact,
@@ -128,7 +128,7 @@ impl SessionControl {
 
     pub(crate) async fn cancel(&self, watch_id: i64) -> bool {
         self.cmd_tx
-            .send(SessionCmd::Cancel { watch_id })
+            .send(StreamCmd::Cancel { watch_id })
             .await
             .is_ok()
     }
@@ -138,47 +138,53 @@ impl SessionControl {
         self.watcher.request_progress(target);
         Ok(self
             .cmd_tx
-            .send(SessionCmd::Progress { target })
+            .send(StreamCmd::Progress { target })
             .await
             .is_ok())
     }
 }
 
-pub(crate) struct SessionReceiver {
+pub(crate) struct WatchStreamReceiver {
     rx: mpsc::Receiver<StreamMsg>,
     close_rx: Option<oneshot::Receiver<Result<(), Error>>>,
     forwarder: AbortHandle,
 }
 
-impl SessionReceiver {
+impl WatchStreamReceiver {
     pub(crate) async fn recv(&mut self) -> Result<Option<StreamMsg>, Error> {
         if let Some(msg) = self.rx.recv().await {
             return Ok(Some(msg));
         }
-        let Some(close_rx) = self.close_rx.take() else {
+        let Some(close_rx) = self.close_rx.as_mut() else {
             return Ok(None);
         };
-        match close_rx.await {
+        let res = close_rx.await;
+        self.close_rx = None;
+        match res {
             Ok(Ok(())) => Ok(None),
             Ok(Err(err)) => Err(err),
-            Err(_) => Err(Error::Internal("watch session closed".into())),
+            Err(_) => Err(Error::Internal("watch stream closed".into())),
         }
     }
 }
 
-impl Drop for SessionReceiver {
+impl Drop for WatchStreamReceiver {
     fn drop(&mut self) {
         self.forwarder.abort();
     }
 }
 
-pub(crate) struct Session {
-    control: SessionControl,
-    receiver: SessionReceiver,
+pub(crate) struct WatchStream {
+    control: WatchStreamControl,
+    receiver: WatchStreamReceiver,
 }
 
-impl Session {
-    pub(crate) fn split(self) -> (SessionControl, SessionReceiver) {
+impl WatchStream {
+    pub(crate) fn split(self) -> (WatchStreamControl, WatchStreamReceiver) {
         (self.control, self.receiver)
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/watch_stream.rs"]
+mod tests;

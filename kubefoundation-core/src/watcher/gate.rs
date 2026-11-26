@@ -1,8 +1,11 @@
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use tokio::sync::{broadcast, watch};
+use tokio::sync::broadcast;
+#[cfg(all(test, feature = "fdb-tests"))]
+use tokio::sync::watch;
 
 use crate::command::{ChangePage, ENTRY_OVERHEAD_BYTES, WatchFilter, event_bytes};
 
@@ -23,13 +26,12 @@ struct GateInner {
 
 pub(super) struct PublishGate {
     inner: Mutex<GateInner>,
-    head_tx: watch::Sender<i64>,
+    head: AtomicI64,
 }
 
 impl PublishGate {
     pub(super) fn new(initial_head: i64, broadcast_capacity: usize) -> Self {
         let (page_tx, _) = broadcast::channel(broadcast_capacity);
-        let (head_tx, _) = watch::channel(initial_head);
         Self {
             inner: Mutex::new(GateInner {
                 head: initial_head,
@@ -38,12 +40,12 @@ impl PublishGate {
                 recent: VecDeque::new(),
                 page_tx,
             }),
-            head_tx,
+            head: AtomicI64::new(initial_head),
         }
     }
 
     pub(super) fn head(&self) -> i64 {
-        *self.head_tx.borrow()
+        self.head.load(Ordering::Acquire)
     }
 
     pub(super) fn subscribe(&self) -> (broadcast::Receiver<Arc<ChangePage>>, i64) {
@@ -127,14 +129,7 @@ impl PublishGate {
                 gate.recent_bytes = 0;
                 gate.recent_start = gate.head + 1;
             }
-            self.head_tx.send_if_modified(|current| {
-                if rev > *current {
-                    *current = rev;
-                    true
-                } else {
-                    false
-                }
-            });
+            self.head.store(rev, Ordering::Release);
         }
     }
 }
@@ -142,19 +137,22 @@ impl PublishGate {
 #[cfg(all(test, feature = "fdb-tests"))]
 impl PublishGate {
     pub(super) async fn wait_head(&self, target: i64, mut stop: watch::Receiver<bool>) {
-        let mut head = self.head_tx.subscribe();
+        let (mut rx, head) = self.subscribe();
+        if head >= target || *stop.borrow() {
+            return;
+        }
         loop {
-            if *head.borrow_and_update() >= target || *stop.borrow() {
+            if self.head() >= target || *stop.borrow() {
                 return;
             }
             tokio::select! {
                 biased;
-                _ = stop.changed() => return,
-                res = head.changed() => {
-                    if res.is_err() {
-                        return;
-                    }
-                }
+                _ = crate::util::wait_stop(&mut stop) => return,
+                res = rx.recv() => match res {
+                    Ok(page) if page.revision >= target => return,
+                    Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(broadcast::error::RecvError::Closed) => return,
+                },
             }
         }
     }
