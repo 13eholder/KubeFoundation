@@ -10,14 +10,14 @@
 | --------------------------------------------------- | -------------------------------------- | ------------------------------------------------------------------------------------------------------------ |
 | `Compacted` / `FutureRevision` / `LeaseTtlTooLarge` | `OutOfRange`                           | 固定 etcdserver 错误字符串                                                                                   |
 | `LeaseNotFound`                                     | `NotFound`                             | 固定 etcdserver 错误字符串                                                                                   |
-| `Invalid(&'static str)`                             | `InvalidArgument`                      | 携带静态原因描述                                                                                             |
+| `Invalid(&'static str)` / `Config(String)`          | `InvalidArgument`                      | 校验错误携带静态原因描述；TOML 解析失败经 `Config(String)` 保留行列与字段详情                                |
 | `Timeout` / `LeadershipLost`                        | `Unavailable`                          | `FDB TRANSACTION_TIMED_OUT (1031)` 经 `From<FdbError>` 自动转为 `Error::Timeout`                             |
 | `Unsupported(&'static str)`                         | `Unimplemented`                        | 明确标示未实现的 etcd API 子集字段                                                                           |
 | `DataLoss(String)`                                  | `DataLoss`                             | 必须使用 `Error::data_loss(context, key)` 构造，仅输出 `fnv1a32(key)` 8 位十六进制摘要，禁止泄露原始用户 key |
 | `Internal(String)`                                  | `Internal`                             | 内部状态异常或 schema 不匹配                                                                                 |
 | `Fdb(FdbError)`                                     | `Aborted` / `Unavailable` / `Internal` | `NOT_COMMITTED (1020)` -> `Aborted`；`e.is_retryable()` -> `Unavailable`；其余 -> `Internal`                 |
 
-特殊路径：[service/maintenance.rs](../../../kubefoundation-core/src/service/maintenance.rs) 的未实现 RPC 及 [service/watch.rs](../../../kubefoundation-core/src/service/watch.rs) 的停服/空请求检测直接构造 `tonic::Status` 返回；`WatchService` 的流内请求校验失败后向下游发送 `Err(Error)` 并立即结束对应流。
+特殊路径：[service/maintenance.rs](../../../kubefoundation-core/src/service/maintenance.rs) 的未实现 RPC 与 [service/watch.rs](../../../kubefoundation-core/src/service/watch.rs) 的停服检测直接构造 `tonic::Status` 返回；空 Watch 请求经 `into_status(Error::Invalid(...))` 统一映射；`WatchService` 的流内请求校验失败后向下游发送 `Err(Error)` 并立即结束对应流。
 
 ## 2. 事务重试与未知提交收敛协议
 
@@ -26,16 +26,16 @@
 - 单次存储/选主操作重试上限默认为 `max_attempts = 6`（[fdb.rs](../../../kubefoundation-core/src/fdb.rs)）；所有 FDB 调用均使用二变体 `TxBudget` 有界预算：
   - `TxBudget::Op`：固定 `SINGLE_OP_TIMEOUT = 5s` 整体墙钟预算（覆盖单点读写、`RangeScan` 单次读事务、CAS、选主观察/竞选、`LeaseGrant`、`Compact`、`CompactRevision`、`WatchHead`、`WatchBarrier`、`StorageStatus`、`ClusterMeta`）；
   - `TxBudget::Deadline(TokioInstant)`：对齐上层绝对截止（`renew_once`、`step_down`），或经 `TxBudget::batch_op()` 设 `BATCH_OP_TIMEOUT = 10s` 硬护栏（`reclaim_step`、`revoke_lease_step`、`resolve_watch_values`、`change_page`、`sync_change_page`）。
-- FDB `TransactionOption::Timeout` 仅在事务创建时一次性设置（跨 `on_error()` 保留，以 `creationTime` 计时），绝不在重试循环内重设。外部 Future 取消落入 `TxOutcome::Cancelled`。
-- 所有重试判断**必须**使用 `FdbError` 原生 predicate（`is_retryable()`、`is_retryable_not_committed()`、`is_maybe_committed()`），严禁自建可重试错误码白名单（[foundationdb.md](../domain/foundationdb.md) §4.1）；后台任务的瞬态重试统一经 `Error::is_transient()` 判定并配合 `util::BG_RETRY_BACKOFF`（100ms）与 `sleep_or_stop` 立即响应停服。
+- FDB `TransactionOption::Timeout` 仅在事务创建时一次性设置（跨 `on_error()` 保留，以 `creationTime` 计时），绝不在重试循环内重设。外部 Future 取消落入 `TxOutcome::Cancelled`；一旦 `tx.commit()` 与所需 `get_versionstamp()` 均已返回成功，立即以成功返回，绝不再因墙钟越线改判 `Error::Timeout`。
+- 所有重试判断**必须**使用 `FdbError` 原生 predicate（`is_retryable()`、`is_retryable_not_committed()`、`is_maybe_committed()`），严禁自建可重试错误码白名单（[foundationdb.md](../domain/foundationdb.md) §4.1）；后台任务的瞬态重试统一经 `Error::is_transient()` 判定并配合 `util::BG_RETRY_BACKOFF`（100ms），由外层 `util::run_until_stop` 统一响应停服（竞选循环 `election/campaign.rs` 使用 `sleep_or_stop`）。
 
 ### 2.2 读写两类重试路径
 
 | 路径                   | 入口                                                                                                     | 预处理 / 读取错误                                                                                                   | 提交错误                                                                                                                                                                                                |
 | ---------------------- | -------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | 只读事务               | `Fdb::read`（[fdb.rs](../../../kubefoundation-core/src/fdb.rs)）                                         | 仅对 `Error::Fdb(e)` 且 `e.is_retryable()` 调用原生 `tx.on_error(e)` 退避重试，超次或超时返回 `Error::Timeout`     | 无提交                                                                                                                                                                                                  |
-| 可重放写（`ReplaySafe`） | `Fdb::write`：`cluster_meta::ensure_cluster_meta`、`election::{try_campaign, renew_once, step_down}`、`Mvcc::{reclaim_step, conflict_barrier_revision}` | 仅对 `Error::Fdb(e)` 且 `e.is_retryable()` 调用 `tx.on_error(e)`，超次或超时返回 `Error::Timeout` | `is_retryable()` 调用 `on_error()` 重试（`try_campaign` 对同一 `owner` + `epoch` 幂等，已落盘重放直接收敛为赢主） |
-| 写一次非幂等写（`AtMostOnce`） | `Fdb::write`（`compact`）与 `Fdb::write_stamped`（`put_lease`、`cas_txn`、`revoke_lease_step`）          | 同上                                                                                                                | 仅 `is_retryable_not_committed()` 经 `CommitHook::on_not_committed` 立即释放 `CommitGuard` 后调用 `on_error()` 重试；`is_maybe_committed()` 或 `get_versionstamp()` 失败/超时**禁止重放也不等待 `on_error()`**，活动 `CommitGuard` 析构标 `UnknownCommit` 触发屏障恢复，立即返回 `Error::Timeout` |
+| 可重放写（`ReplaySafe`） | `Fdb::write`（`cluster_meta::ensure_cluster_meta`、`election::{try_campaign, renew_once, step_down}`、`Mvcc::reclaim_step`）与 `Fdb::write_stamped`（`Mvcc::conflict_barrier_revision`） | 仅对 `Error::Fdb(e)` 且 `e.is_retryable()` 调用 `tx.on_error(e)`，超次或超时返回 `Error::Timeout` | `is_retryable()` 调用 `on_error()` 重试（`try_campaign` 对同一 `owner` + `epoch` 幂等，已落盘重放直接收敛为赢主） |
+| 写一次非幂等写（`AtMostOnce`） | `Fdb::write`（`compact`）、`Fdb::write_stamped`（`put_lease`）与 `Fdb::write_stamped_with_hook`（`cas_txn`、`revoke_lease_step`） | 同上                                                                                                                | 仅 `is_retryable_not_committed()` 经 `CommitHook::on_not_committed` 立即释放 `CommitGuard` 后调用 `on_error()` 重试；`is_maybe_committed()` 或 `get_versionstamp()` 失败/超时**禁止重放也不等待 `on_error()`**，活动 `CommitGuard` 析构标 `UnknownCommit` 触发屏障恢复，立即返回 `Error::Timeout` |
 
 明确未提交的错误回调必须在 `on_error()` 退避前经 `CommitHook::on_not_committed` 调用 `CommitGuard::release()` 释放旧尝试的 `CommitTracker` inflight 水位；不能把原生退避时间继续计作可能提交的在途区间。下一次尝试在 `on_before_commit`（`get_approximate_size().await` 之后、紧贴 `tx.commit()` 之前）重新登记，未知提交、版本戳失败及提交中的取消仍保留 `UnknownCommit` 保护。
 
@@ -59,7 +59,7 @@
 - **进程级 Abort**：`NetworkAutoStop::drop` 停止 FDB 网络线程失败时由底层绑定 `abort()`（[foundationdb-rust.md](../domain/foundationdb-rust.md) §1.2）。
 - **Panic 传播**：`Backend::wait` / `shutdown` 与 `watcher::forward` 遇到后台 Tokio 任务 panic 时通过 `std::panic::resume_unwind` 显式向上传播（[backend.rs](../../../kubefoundation-core/src/backend.rs)、[forward.rs](../../../kubefoundation-core/src/watcher/forward.rs)）；所有互斥锁（`CommitTracker`、`PublishGate`、`Mvcc::page_counts`）在 poisoned 时直接 `.expect(...)`。
 - **Fail-fast 不变量检查**：
-  - 系统时钟早于 Unix epoch 或超过 `i64` 毫秒上限时在 `now_ms()` 中 `expect` 崩溃（[util.rs](../../../kubefoundation-core/src/util.rs)）；`Fdb::write_stamped` 在 `get_versionstamp()` 失败或超时时返回 `Error::Timeout`（不 panic）。
+  - 系统时钟早于 Unix epoch 或超过 `i64` 毫秒上限时在 `now_ms()` 中 `expect` 崩溃（[util.rs](../../../kubefoundation-core/src/util.rs)）；`RevisionCodec::shift()` 在 `commit_version < base` 或 47-bit 版本差（含 `+1` 余量）耗尽时直接 `assert!` 停服（[rev.rs](../../../kubefoundation-core/src/rev.rs)）；`Fdb::write_stamped` 在 `get_versionstamp()` 失败或超时时返回 `Error::Timeout`（不 panic）。
 
 ## 5. 持久化损坏规范
 

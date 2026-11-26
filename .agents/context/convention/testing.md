@@ -4,7 +4,7 @@
 
 - 当前阶段不做注入测试与冒烟测试。
 - 禁止在生产逻辑中加入 `#[cfg(test)]` 测试分支、埋点或注入钩子；仅为测试开放内部入口时须使用独立的 `#[cfg(test)] impl ...` 块。
-- 公开门面黑盒测试挂在 `tests/unit/main.rs`（`config.rs`）；内部纯逻辑测试（`tests/unit/{cache,commit_status,error,layout,range,service,watch_progress,watch_stream}.rs`）与集成测试（`tests/integrate/fdb.rs`）通过 `#[cfg(test)] #[path = "..."]` 挂载在对应模块下（`watcher/cache.rs`、`commit.rs`、`service.rs`、`layout.rs`、`mvcc.rs`、`watcher/forward.rs`、`watcher/stream.rs`）；源文件内不放 `#[cfg(test)] mod tests` 内联测试块。
+- 公开门面黑盒测试挂在 `tests/unit/main.rs`（`config.rs`）；内部纯逻辑测试（`tests/unit/{cache,commit_status,error,layout,range,service,watch_progress,watch_stream}.rs`）与集成测试（`tests/integrate/fdb.rs`）通过 `#[cfg(test)] #[path = "..."]` 挂载在对应模块下（`watcher/cache.rs`、`commit.rs`、`service.rs`、`layout.rs`、`mvcc.rs`、`watcher/progress.rs`、`watcher/stream.rs`）；源文件内不放 `#[cfg(test)] mod tests` 内联测试块。
 - 测试代码同受仓库规则约束：不新增注释。
 
 ## 命名
