@@ -1,11 +1,11 @@
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 
-use super::{KeyValueMeta, Layout, VALUE_CODEC, ValueHeader};
+use super::{KeyValueMeta, Layout, ValueHeader, decode_fixed, encode_fixed};
 use crate::Error;
 use crate::rev::CommitVersion;
 
-const LATEST_RECORD_LEN: usize = 41;
+pub(crate) const LATEST_RECORD_LEN: usize = 41;
 const LATEST_VERSIONSTAMP_OFFSET: u32 = 0;
 
 impl Layout {
@@ -42,10 +42,7 @@ impl LatestRecord {
     }
 
     pub(crate) fn encode(&self) -> [u8; LATEST_RECORD_LEN] {
-        let mut buf = [0u8; LATEST_RECORD_LEN];
-        bincode::serde::encode_into_slice(self, &mut buf, VALUE_CODEC)
-            .expect("latest record fits LATEST_RECORD_LEN");
-        buf
+        encode_fixed(self)
     }
 
     pub(crate) fn encode_versionstamped(&self) -> Vec<u8> {
@@ -57,13 +54,7 @@ impl LatestRecord {
     }
 
     pub(crate) fn decode(bytes: &[u8], key: &[u8]) -> Result<Self, Error> {
-        let (record, used): (Self, usize) =
-            bincode::serde::decode_from_slice(bytes, VALUE_CODEC)
-                .map_err(|_| Error::data_loss("bad latest record", key))?;
-        if used != bytes.len() {
-            return Err(Error::data_loss("bad latest record length", key));
-        }
-        Ok(record)
+        decode_fixed::<Self, LATEST_RECORD_LEN>(bytes, key, "bad latest record")
     }
 
     pub(crate) fn view(&self, mod_rev: i64) -> Option<KeyValueMeta> {

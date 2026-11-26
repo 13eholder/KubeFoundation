@@ -2,7 +2,7 @@ use bytes::Bytes;
 use foundationdb::tuple::Versionstamp;
 use serde::{Deserialize, Serialize};
 
-use super::{Layout, VALUE_CODEC, VERSIONSTAMP_USER_VERSION};
+use super::{Layout, VALUE_CODEC, VERSIONSTAMP_USER_VERSION, unpack_vs10};
 use crate::Error;
 use crate::rev::CommitVersion;
 use crate::util::fnv1a32;
@@ -59,16 +59,8 @@ impl Layout {
         if !(0..CHANGE_BUCKETS as i64).contains(&bucket) {
             return Err(Error::data_loss("bad change bucket", key));
         }
-        Ok((
-            bucket,
-            CommitVersion::from_vs10(
-                versionstamp
-                    .transaction_version()
-                    .try_into()
-                    .expect("versionstamp is 10 bytes"),
-            ),
-            versionstamp.user_version(),
-        ))
+        let (commit, seq) = unpack_vs10(&versionstamp);
+        Ok((bucket, commit, seq))
     }
 }
 

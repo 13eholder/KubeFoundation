@@ -3,8 +3,8 @@ use tonic::Status;
 use crate::Error;
 use crate::error::NOT_COMMITTED;
 
-pub(super) fn to_status(error: &Error) -> Status {
-    match error {
+pub(super) fn into_status(error: Error) -> Status {
+    match &error {
         Error::Compacted | Error::FutureRevision | Error::LeaseTtlTooLarge => {
             Status::out_of_range(error.to_string())
         }
@@ -24,8 +24,4 @@ pub(super) fn to_status(error: &Error) -> Status {
             }
         }
     }
-}
-
-pub(super) fn into_status(error: Error) -> Status {
-    to_status(&error)
 }

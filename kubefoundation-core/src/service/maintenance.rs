@@ -6,7 +6,7 @@ use kubefoundation_proto::etcdserverpb::{
 };
 use tonic::{Request, Response, Status};
 
-use super::{HeaderCtx, into_status, to_status};
+use super::{HeaderCtx, into_status};
 use crate::Error;
 use crate::mvcc::StorageStatus;
 
@@ -39,38 +39,38 @@ impl Maintenance for MaintenanceService {
     }
 
     async fn alarm(&self, _: Request<AlarmRequest>) -> Result<Response<AlarmResponse>, Status> {
-        Err(to_status(&Error::Unsupported("Alarm is not supported")))
+        Err(into_status(Error::Unsupported("Alarm is not supported")))
     }
 
     async fn defragment(
         &self,
         _: Request<DefragmentRequest>,
     ) -> Result<Response<DefragmentResponse>, Status> {
-        Err(to_status(&Error::Unsupported(
+        Err(into_status(Error::Unsupported(
             "Defragment is not supported",
         )))
     }
 
     async fn hash(&self, _: Request<HashRequest>) -> Result<Response<HashResponse>, Status> {
-        Err(to_status(&Error::Unsupported("Hash is not supported")))
+        Err(into_status(Error::Unsupported("Hash is not supported")))
     }
 
     async fn hash_kv(&self, _: Request<HashKvRequest>) -> Result<Response<HashKvResponse>, Status> {
-        Err(to_status(&Error::Unsupported("HashKV is not supported")))
+        Err(into_status(Error::Unsupported("HashKV is not supported")))
     }
 
     async fn snapshot(
         &self,
         _: Request<SnapshotRequest>,
     ) -> Result<Response<Self::SnapshotStream>, Status> {
-        Err(to_status(&Error::Unsupported("Snapshot is not supported")))
+        Err(into_status(Error::Unsupported("Snapshot is not supported")))
     }
 
     async fn move_leader(
         &self,
         _: Request<MoveLeaderRequest>,
     ) -> Result<Response<MoveLeaderResponse>, Status> {
-        Err(to_status(&Error::Unsupported(
+        Err(into_status(Error::Unsupported(
             "MoveLeader is not supported",
         )))
     }
@@ -79,6 +79,8 @@ impl Maintenance for MaintenanceService {
         &self,
         _: Request<DowngradeRequest>,
     ) -> Result<Response<DowngradeResponse>, Status> {
-        Err(to_status(&Error::Unsupported("Downgrade is not supported")))
+        Err(into_status(Error::Unsupported(
+            "Downgrade is not supported",
+        )))
     }
 }

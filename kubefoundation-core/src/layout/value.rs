@@ -2,7 +2,9 @@ use bytes::Bytes;
 use foundationdb::tuple::Versionstamp;
 use serde::{Deserialize, Serialize};
 
-use super::{KeyValueMeta, Layout, VALUE_CODEC, VERSIONSTAMP_USER_VERSION};
+use super::{
+    KeyValueMeta, Layout, VERSIONSTAMP_USER_VERSION, decode_fixed, encode_fixed, unpack_vs10,
+};
 use crate::Error;
 use crate::rev::CommitVersion;
 
@@ -37,14 +39,11 @@ impl Layout {
             .value
             .unpack::<(Vec<u8>, Versionstamp, i64)>(key)
             .map_err(|_| Error::data_loss("unparsable value key", key))?;
-        if versionstamp.user_version() != VERSIONSTAMP_USER_VERSION {
+        let (commit, user_version) = unpack_vs10(&versionstamp);
+        if user_version != VERSIONSTAMP_USER_VERSION {
             return Err(Error::data_loss("bad value versionstamp", key));
         }
-        let vs10 = versionstamp
-            .transaction_version()
-            .try_into()
-            .expect("versionstamp is 10 bytes");
-        Ok((Bytes::from(raw_key), CommitVersion::from_vs10(&vs10), chunk))
+        Ok((Bytes::from(raw_key), commit, chunk))
     }
 
     pub(crate) fn value_range(&self, key: &[u8]) -> (Vec<u8>, Vec<u8>) {
@@ -86,20 +85,11 @@ pub(crate) struct ValueHeader {
 
 impl ValueHeader {
     pub(crate) fn encode(&self) -> [u8; VALUE_HEADER_LEN] {
-        let mut buf = [0u8; VALUE_HEADER_LEN];
-        bincode::serde::encode_into_slice(self, &mut buf, VALUE_CODEC)
-            .expect("value header fits VALUE_HEADER_LEN");
-        buf
+        encode_fixed(self)
     }
 
     pub(crate) fn decode(bytes: &[u8], key: &[u8]) -> Result<Self, Error> {
-        let (record, used): (Self, usize) =
-            bincode::serde::decode_from_slice(bytes, VALUE_CODEC)
-                .map_err(|_| Error::data_loss("bad value header", key))?;
-        if used != bytes.len() {
-            return Err(Error::data_loss("bad value header length", key));
-        }
-        Ok(record)
+        decode_fixed::<Self, VALUE_HEADER_LEN>(bytes, key, "bad value header")
     }
 
     pub(crate) fn tombstone() -> Self {

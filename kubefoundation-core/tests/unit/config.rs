@@ -2,7 +2,7 @@ use kubefoundation_core::Config;
 
 fn config(identity: &str, extra: &str) -> String {
     format!(
-        "{identity}\n[listen]\nclient = '127.0.0.1:12379'\n[fdb]\nclusterFile = 'var/fdb.cluster'\n{extra}"
+        "{identity}\n[listen]\nclient = '127.0.0.1:12379'\n[fdb]\ncluster_file = 'var/fdb.cluster'\n{extra}"
     )
 }
 
@@ -33,7 +33,6 @@ fn test_config_load() {
     assert_eq!(cfg.watch.metrics_interval_ms, 1000);
     assert_eq!(cfg.watch.progress_interval_ms, 10_000);
     assert_eq!(cfg.watch.event_queue, 1024);
-    assert_eq!(cfg.watch.output_queue, 1024);
     assert_eq!(cfg.watch.prev_kv_cache_bytes, 128 * 1024 * 1024);
     assert_eq!(cfg.watch.publish_buffer_bytes, 128 * 1024 * 1024);
     assert_eq!(cfg.watch.recent_bytes, 32 * 1024 * 1024);
@@ -46,12 +45,12 @@ fn test_config_load() {
     let custom = Config::load(
         "cluster_id = 42\n\
          [listen]\nclient = '127.0.0.1:12379'\nadmin = '127.0.0.1:12380'\n\
-         [fdb]\nclusterFile = 'var/fdb.cluster'\nmax_attempts = 10\n\
+         [fdb]\ncluster_file = 'var/fdb.cluster'\nmax_attempts = 10\n\
          [election]\nlease_ms = 9000\nrenew_interval_ms = 2000\nself_fence_ms = 7000\nstep_down_timeout_ms = 2000\n\
          [mvcc]\nscan_batch = 512\nscan_concurrency = 16\ncompact_batch = 128\n\
          [compactor]\ninterval_ms = 60000\nconcurrency = 16\n\
          [lease]\nrevoke_batch = 500\nrevoke_page_bytes = 524288\nscan_interval_ms = 30000\n\
-         [watch]\nbroadcast_capacity = 128\npage_bytes = 262144\nbucket_page = 32\nsync_bucket_page = 64\nmetrics_interval_ms = 50\nprogress_interval_ms = 5000\nevent_queue = 512\noutput_queue = 2048\nprev_kv_cache_bytes = 67108864\npublish_buffer_bytes = 33554432\nrecent_bytes = 16777216\nrecent_max_pages = 128\npublish_batch_ms = 5\npublish_stall_ms = 80\n\
+         [watch]\nbroadcast_capacity = 128\npage_bytes = 262144\nbucket_page = 32\nsync_bucket_page = 64\nmetrics_interval_ms = 50\nprogress_interval_ms = 5000\nevent_queue = 512\nprev_kv_cache_bytes = 67108864\npublish_buffer_bytes = 33554432\nrecent_bytes = 16777216\nrecent_max_pages = 128\npublish_batch_ms = 5\npublish_stall_ms = 80\n\
          [server]\nloss_drain_timeout_ms = 500\ngraceful_drain_timeout_ms = 10000",
     )
     .unwrap();
@@ -76,7 +75,6 @@ fn test_config_load() {
     assert_eq!(custom.watch.metrics_interval_ms, 50);
     assert_eq!(custom.watch.progress_interval_ms, 5000);
     assert_eq!(custom.watch.event_queue, 512);
-    assert_eq!(custom.watch.output_queue, 2048);
     assert_eq!(custom.watch.prev_kv_cache_bytes, 67_108_864);
     assert_eq!(custom.watch.publish_buffer_bytes, 33_554_432);
     assert_eq!(custom.watch.recent_bytes, 16_777_216);
@@ -148,10 +146,17 @@ fn test_unknown_key() {
     );
     assert!(
         Config::load(
-            "cluster_id = 42\n[listen]\nclient = '127.0.0.1:1'\nextra = '127.0.0.1:2'\n[fdb]\nclusterFile = 'var/fdb.cluster'"
+            "cluster_id = 42\n[listen]\nclient = '127.0.0.1:1'\nextra = '127.0.0.1:2'\n[fdb]\ncluster_file = 'var/fdb.cluster'"
         )
         .is_err()
     );
+    assert!(
+        Config::load(
+            "cluster_id = 42\n[listen]\nclient = '127.0.0.1:12379'\n[fdb]\nclusterFile = 'var/fdb.cluster'"
+        )
+        .is_err()
+    );
+    assert!(Config::load(&config("cluster_id = 42", "[watch]\noutput_queue = 1024")).is_err());
 }
 
 #[test]
@@ -181,8 +186,8 @@ fn test_invalid_values() {
         "[watch]\nmetrics_interval_ms = 0",
         "[watch]\nprogress_interval_ms = 0",
         "[watch]\nevent_queue = 0",
-        "[watch]\noutput_queue = 0",
         "[watch]\npublish_buffer_bytes = 0",
+        "[watch]\npage_bytes = 2048\npublish_buffer_bytes = 1024",
         "[watch]\npublish_stall_ms = 0",
         "[server]\nloss_drain_timeout_ms = 0",
         "[server]\ngraceful_drain_timeout_ms = 0",
@@ -191,25 +196,25 @@ fn test_invalid_values() {
     }
     assert!(
         Config::load(
-            "cluster_id = 42\n[listen]\nclient = '127.0.0.1:12379'\n[fdb]\nclusterFile = 'var/fdb.cluster'\nmax_attempts = 0"
+            "cluster_id = 42\n[listen]\nclient = '127.0.0.1:12379'\n[fdb]\ncluster_file = 'var/fdb.cluster'\nmax_attempts = 0"
         )
         .is_err()
     );
     assert!(
         Config::load(
-            "cluster_id = 42\n[listen]\nclient = '127.0.0.1:12379'\nadmin = '127.0.0.1:12379'\n[fdb]\nclusterFile = 'var/fdb.cluster'"
+            "cluster_id = 42\n[listen]\nclient = '127.0.0.1:12379'\nadmin = '127.0.0.1:12379'\n[fdb]\ncluster_file = 'var/fdb.cluster'"
         )
         .is_err()
     );
     assert!(
         Config::load(
-            "cluster_id = 42\n[listen]\nclient = '127.0.0.1:12379'\n[fdb]\nclusterFile = ''"
+            "cluster_id = 42\n[listen]\nclient = '127.0.0.1:12379'\n[fdb]\ncluster_file = ''"
         )
         .is_err()
     );
     assert!(
         Config::load(
-            "cluster_id = 42\n[listen]\nclient = 'invalid'\n[fdb]\nclusterFile = 'var/fdb.cluster'"
+            "cluster_id = 42\n[listen]\nclient = 'invalid'\n[fdb]\ncluster_file = 'var/fdb.cluster'"
         )
         .is_err()
     );

@@ -13,19 +13,25 @@ use kubefoundation_proto::etcdserverpb::{
 use tonic::codegen::async_trait;
 use tonic::{Request, Response, Status};
 
-use super::{HeaderCtx, into_proto_kv, into_status, to_status};
+use super::{HeaderCtx, into_proto_kv, into_status};
 use crate::Error;
-use crate::apply::Applier;
 use crate::command::{CasTxn, Compare, KeySpan, Mutation, RangeQuery};
+use crate::compactor::Compactor;
+use crate::mvcc::Mvcc;
 
 pub struct KvService {
-    applier: Arc<Applier>,
+    mvcc: Arc<Mvcc>,
+    compactor: Arc<Compactor>,
     header: HeaderCtx,
 }
 
 impl KvService {
-    pub(crate) fn new(applier: Arc<Applier>, header: HeaderCtx) -> Self {
-        Self { applier, header }
+    pub(crate) fn new(mvcc: Arc<Mvcc>, compactor: Arc<Compactor>, header: HeaderCtx) -> Self {
+        Self {
+            mvcc,
+            compactor,
+            header,
+        }
     }
 }
 
@@ -200,7 +206,7 @@ impl Kv for KvService {
     ) -> Result<Response<RangeResponse>, Status> {
         let inner = request.into_inner();
         let query = to_query(&inner).map_err(into_status)?;
-        let result = self.applier.range(query).await.map_err(into_status)?;
+        let result = self.mvcc.range(query).await.map_err(into_status)?;
         let header = self.header.header(result.revision);
         Ok(Response::new(RangeResponse {
             header: Some(header),
@@ -211,7 +217,7 @@ impl Kv for KvService {
     }
 
     async fn put(&self, _request: Request<PutRequest>) -> Result<Response<PutResponse>, Status> {
-        Err(to_status(&Error::Unsupported(
+        Err(into_status(Error::Unsupported(
             "KV.Put is not supported, use KV.Txn",
         )))
     }
@@ -220,7 +226,7 @@ impl Kv for KvService {
         &self,
         _request: Request<DeleteRangeRequest>,
     ) -> Result<Response<DeleteRangeResponse>, Status> {
-        Err(to_status(&Error::Unsupported(
+        Err(into_status(Error::Unsupported(
             "KV.DeleteRange is not supported, use KV.Txn",
         )))
     }
@@ -230,7 +236,7 @@ impl Kv for KvService {
         let cas = to_cas(&inner).map_err(into_status)?;
         let get_on_failure = cas.get_on_failure;
         let is_put = matches!(cas.then, Mutation::Put { .. });
-        let outcome = self.applier.txn(cas).await.map_err(into_status)?;
+        let outcome = self.mvcc.cas_txn(cas).await.map_err(into_status)?;
         let header = self.header.header(outcome.revision);
         let responses = if outcome.succeeded {
             if is_put {
@@ -279,7 +285,7 @@ impl Kv for KvService {
     ) -> Result<Response<CompactionResponse>, Status> {
         let req = request.into_inner();
         let revision = self
-            .applier
+            .compactor
             .compact(req.revision, req.physical)
             .await
             .map_err(into_status)?;

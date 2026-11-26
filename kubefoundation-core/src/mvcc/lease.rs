@@ -19,8 +19,15 @@ pub(crate) enum RevokeStep {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ExpiredLease {
-    pub(crate) id: i64,
-    pub(crate) expiry_ms: i64,
+    id: i64,
+    expiry_ms: i64,
+}
+
+#[cfg(all(test, feature = "fdb-tests"))]
+impl ExpiredLease {
+    pub(crate) fn for_test(id: i64, expiry_ms: i64) -> Self {
+        Self { id, expiry_ms }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -153,11 +160,12 @@ impl Mvcc {
 
     pub(crate) async fn revoke_lease_step(
         &self,
-        id: i64,
-        expiry_ms: i64,
+        lease: &mut ExpiredLease,
         batch: usize,
         page_bytes: usize,
     ) -> Result<RevokeStep, Error> {
+        let id = lease.id;
+        let expiry_ms = lease.expiry_ms;
         let commit = self.cluster.codec.versionstamp(id);
         let committed = self
             .write_events(
@@ -173,6 +181,9 @@ impl Mvcc {
                 },
             )
             .await?;
+        if committed.value == RevokeStep::Continue {
+            lease.expiry_ms = LEASE_REVOKING_EXPIRY_MS;
+        }
         Ok(committed.value)
     }
 

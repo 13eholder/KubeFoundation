@@ -6,7 +6,9 @@ mod meta;
 mod value;
 
 pub(crate) use change::{CHANGE_BUCKETS, ChangeRecord, OP_DELETE, OP_PUT, change_bucket};
-use foundationdb::tuple::Subspace;
+use foundationdb::tuple::{Subspace, Versionstamp};
+#[cfg(test)]
+pub(crate) use latest::LATEST_RECORD_LEN;
 pub(crate) use latest::LatestRecord;
 #[cfg(test)]
 pub(crate) use lease::LEASE_RECORD_LEN;
@@ -17,7 +19,9 @@ pub(crate) use meta::{
     LEADER_STATE_ACTIVE, LEADER_STATE_VACANT, LeaderEpochRecord, LeaderHeartbeatRecord, Meta,
     SCHEMA_VERSION,
 };
-#[cfg(all(test, feature = "fdb-tests"))]
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+#[cfg(test)]
 pub(crate) use value::VALUE_HEADER_LEN;
 pub(crate) use value::{CHUNK_SIZE, ValueHeader};
 
@@ -38,6 +42,38 @@ const VALUE_CODEC: bincode::config::Configuration<
     bincode::config::Fixint,
     bincode::config::NoLimit,
 > = bincode::config::standard().with_fixed_int_encoding();
+
+fn encode_fixed<T: Serialize, const N: usize>(value: &T) -> [u8; N] {
+    let mut buf = [0u8; N];
+    let used = bincode::serde::encode_into_slice(value, &mut buf, VALUE_CODEC)
+        .expect("fixed record fits buffer");
+    debug_assert_eq!(used, N);
+    buf
+}
+
+fn decode_fixed<T: DeserializeOwned, const N: usize>(
+    bytes: &[u8],
+    key: &[u8],
+    ctx: &str,
+) -> Result<T, Error> {
+    if bytes.len() != N {
+        return Err(Error::data_loss(ctx, key));
+    }
+    let (record, used): (T, usize) = bincode::serde::decode_from_slice(bytes, VALUE_CODEC)
+        .map_err(|_| Error::data_loss(ctx, key))?;
+    if used != N {
+        return Err(Error::data_loss(ctx, key));
+    }
+    Ok(record)
+}
+
+fn unpack_vs10(vs: &Versionstamp) -> (CommitVersion, u16) {
+    let raw: [u8; 10] = vs
+        .transaction_version()
+        .try_into()
+        .expect("versionstamp is 10 bytes");
+    (CommitVersion::from_vs10(&raw), vs.user_version())
+}
 
 pub(crate) fn encode_i64(value: i64) -> [u8; 8] {
     value.to_le_bytes()

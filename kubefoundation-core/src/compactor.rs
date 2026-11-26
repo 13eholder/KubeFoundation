@@ -9,48 +9,47 @@ use crate::metrics::record_compact_revisions;
 use crate::mvcc::Mvcc;
 use crate::{Error, util};
 
-#[derive(Clone)]
-pub(crate) struct CompactorWake(Arc<Notify>);
+pub(crate) struct Compactor {
+    mvcc: Arc<Mvcc>,
+    wake: Notify,
+    config: CompactorConfig,
+}
 
-impl CompactorWake {
-    pub(crate) fn notify(&self) {
-        self.0.notify_one();
+impl Compactor {
+    pub(crate) fn new(mvcc: Arc<Mvcc>, config: CompactorConfig) -> Arc<Self> {
+        Arc::new(Self {
+            mvcc,
+            wake: Notify::new(),
+            config,
+        })
+    }
+
+    pub(crate) async fn compact(&self, revision: i64, physical: bool) -> Result<i64, Error> {
+        let rev = self.mvcc.compact(revision).await?;
+        if physical {
+            self.wake.notify_one();
+        }
+        Ok(rev)
     }
 }
 
-pub(crate) fn wake_channel() -> CompactorWake {
-    CompactorWake(Arc::new(Notify::new()))
-}
-
 pub(crate) async fn run(
-    mvcc: Arc<Mvcc>,
-    wake: CompactorWake,
-    config: CompactorConfig,
+    compactor: Arc<Compactor>,
     stop: watch::Receiver<bool>,
 ) -> Result<(), Error> {
-    util::run_until_stop(
-        stop.clone(),
-        compact_loop(
-            &mvcc,
-            &wake,
-            Duration::from_millis(config.interval_ms),
-            config.concurrency,
-            stop,
-        ),
-    )
-    .await
+    util::run_until_stop(stop.clone(), compact_loop(&compactor, stop)).await
 }
 
-async fn compact_loop(
-    mvcc: &Mvcc,
-    wake: &CompactorWake,
-    interval: Duration,
-    concurrency: usize,
-    mut stop: watch::Receiver<bool>,
-) -> Result<(), Error> {
+async fn compact_loop(compactor: &Compactor, mut stop: watch::Receiver<bool>) -> Result<(), Error> {
+    let interval = Duration::from_millis(compactor.config.interval_ms);
+    let concurrency = compactor.config.concurrency;
     let mut last_reclaimed = 0;
     loop {
-        let compact = match mvcc.compact_revision().await {
+        let notified = compactor.wake.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+
+        let compact = match compactor.mvcc.compact_revision().await {
             Ok(compact) => compact,
             Err(err) if err.is_transient() => {
                 tracing::warn!("compactor read compact revision failed, retrying: {err}");
@@ -63,7 +62,7 @@ async fn compact_loop(
         };
         record_compact_revisions(compact, last_reclaimed);
         if compact > last_reclaimed {
-            match reclaim_compacted(mvcc, compact, concurrency).await {
+            match reclaim_compacted(&compactor.mvcc, compact, concurrency).await {
                 Ok(()) => {
                     last_reclaimed = compact;
                     record_compact_revisions(compact, last_reclaimed);
@@ -80,7 +79,7 @@ async fn compact_loop(
             }
         }
         tokio::select! {
-            _ = wake.0.notified() => {}
+            _ = &mut notified => {}
             _ = tokio::time::sleep(interval) => {}
         }
     }

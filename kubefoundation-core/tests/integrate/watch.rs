@@ -20,10 +20,10 @@ use super::{
     pods_query, put_txn, random_cluster, step_down_store, write_multi_put,
 };
 use crate::Backend;
-use crate::apply::Applier;
 use crate::command::{ChangePageLimit, EventType, KeySpan, WatchCreate, WatchFilter};
 use crate::config::WatchConfig;
-use crate::mvcc::{Mvcc, RevokeStep};
+use crate::lessor::Lessor;
+use crate::mvcc::{ExpiredLease, Mvcc, RevokeStep};
 use crate::util::now_ms;
 use crate::watcher::{
     StreamMsg, SyncMsg, WatchStreamControl, WatchStreamReceiver, Watcher, sync_task,
@@ -57,7 +57,7 @@ struct Server {
     task: JoinHandle<Result<(), tonic::transport::Error>>,
     stop: Option<oneshot::Sender<()>>,
     store: Arc<Mvcc>,
-    applier: Arc<Applier>,
+    lessor: Arc<Lessor>,
     endpoint: String,
 }
 
@@ -78,7 +78,7 @@ impl Server {
 
     async fn from_backend(backend: Backend) -> Self {
         let store = Arc::clone(&backend.mvcc);
-        let applier = Arc::clone(&backend.applier);
+        let lessor = Arc::clone(&backend.lessor);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = format!("http://{}", listener.local_addr().unwrap());
         let incoming = futures::stream::unfold(listener, |listener| async {
@@ -97,7 +97,7 @@ impl Server {
             task,
             stop: Some(stop),
             store,
-            applier,
+            lessor,
             endpoint,
         }
     }
@@ -612,10 +612,10 @@ async fn test_watch_ttl_status() {
     let (sender, mut output) = server.stream().await;
     sender.send(create(key, b"", 0)).await.unwrap();
     assert!(receive(&mut output).await.created);
-    let lease = server.applier.grant(5).await.unwrap().0;
+    let lease = server.lessor.grant(5).await.unwrap().0;
     let written = server
-        .applier
-        .txn(leased_put(key, b"expires", 0, lease))
+        .store
+        .cas_txn(leased_put(key, b"expires", 0, lease))
         .await
         .unwrap()
         .revision;
@@ -1267,7 +1267,6 @@ async fn test_watch_periodic_progress() {
 async fn test_watch_minimal_queue_control() {
     let server = Server::start_with_watch(WatchConfig {
         event_queue: 1,
-        output_queue: 1,
         ..WatchConfig::default()
     })
     .await;
@@ -1340,7 +1339,6 @@ async fn test_watch_minimal_queue_control() {
 async fn test_watch_progress_order() {
     let server = Server::start_with_watch(WatchConfig {
         event_queue: 2,
-        output_queue: 2,
         metrics_interval_ms: 10,
         ..WatchConfig::default()
     })
@@ -1562,15 +1560,15 @@ async fn test_watch_lease_revoke_batch_events() {
         .unwrap();
     assert!(receive(&mut output).await.created);
 
-    let lease = server.applier.grant(5).await.unwrap().0;
+    let lease = server.lessor.grant(5).await.unwrap().0;
     let total = 30usize;
     let mut put_values = std::collections::HashMap::new();
     for i in 0..total {
         let key = format!("/registry/pods/batch-watch-{i:02}");
         let val = format!("val-{i:02}");
         server
-            .applier
-            .txn(leased_put(key.as_bytes(), val.as_bytes(), 0, lease))
+            .store
+            .cas_txn(leased_put(key.as_bytes(), val.as_bytes(), 0, lease))
             .await
             .unwrap();
         put_values.insert(key.into_bytes(), val.into_bytes());
@@ -1715,20 +1713,20 @@ async fn test_watch_value_cache_and_compact_split() {
     assert!(live_created.created);
 
     let r1 = server
-        .applier
-        .txn(put_txn(key, b"v1", 0))
+        .store
+        .cas_txn(put_txn(key, b"v1", 0))
         .await
         .unwrap()
         .revision;
     let r2 = server
-        .applier
-        .txn(put_txn(key, b"v2", r1))
+        .store
+        .cas_txn(put_txn(key, b"v2", r1))
         .await
         .unwrap()
         .revision;
     let r3 = server
-        .applier
-        .txn(crate::command::CasTxn {
+        .store
+        .cas_txn(crate::command::CasTxn {
             key: Bytes::from_static(key),
             compare: crate::command::Compare::Mod(r2),
             then: crate::command::Mutation::Delete,
@@ -1738,8 +1736,8 @@ async fn test_watch_value_cache_and_compact_split() {
         .unwrap()
         .revision;
     let r4 = server
-        .applier
-        .txn(put_txn(key, b"v4", 0))
+        .store
+        .cas_txn(put_txn(key, b"v4", 0))
         .await
         .unwrap()
         .revision;
@@ -1823,7 +1821,7 @@ async fn test_revoke_page_byte_budget_and_sync_scan() {
         .unwrap();
     let server = Server::from_backend(backend).await;
 
-    let lease = server.applier.grant(30).await.unwrap().0;
+    let lease = server.lessor.grant(30).await.unwrap().0;
     let expiry_ms = super::lease_record(&server.store, lease)
         .await
         .unwrap()
@@ -1832,15 +1830,16 @@ async fn test_revoke_page_byte_budget_and_sync_scan() {
     for i in 0..5usize {
         let key = format!("/registry/pods/revoke-budget-{i}");
         server
-            .applier
-            .txn(leased_put(key.as_bytes(), &payload, 0, lease))
+            .store
+            .cas_txn(leased_put(key.as_bytes(), &payload, 0, lease))
             .await
             .unwrap();
     }
+    let mut handle = ExpiredLease::for_test(lease, expiry_ms);
     assert_eq!(
         server
             .store
-            .revoke_lease_step(lease, expiry_ms, 1000, watch.page_bytes)
+            .revoke_lease_step(&mut handle, 1000, watch.page_bytes)
             .await
             .unwrap(),
         crate::mvcc::RevokeStep::Continue
@@ -1848,29 +1847,19 @@ async fn test_revoke_page_byte_budget_and_sync_scan() {
     assert_eq!(
         server
             .store
-            .revoke_lease_step(
-                lease,
-                crate::layout::LEASE_REVOKING_EXPIRY_MS,
-                1000,
-                watch.page_bytes
-            )
+            .revoke_lease_step(&mut handle, 1000, watch.page_bytes)
             .await
             .unwrap(),
         crate::mvcc::RevokeStep::Continue
     );
     while server
         .store
-        .revoke_lease_step(
-            lease,
-            crate::layout::LEASE_REVOKING_EXPIRY_MS,
-            1000,
-            watch.page_bytes,
-        )
+        .revoke_lease_step(&mut handle, 1000, watch.page_bytes)
         .await
         .unwrap()
         == RevokeStep::Continue
     {}
-    let remaining = server.applier.range(pods_query(true, 0)).await.unwrap();
+    let remaining = server.store.range(pods_query(true, 0)).await.unwrap();
     assert_eq!(remaining.count, 0);
 
     let target_key = b"/registry/pods/sync-target";
@@ -2072,8 +2061,7 @@ async fn bootstrap_unstarted(
 ) -> (
     u64,
     Arc<Mvcc>,
-    Arc<crate::lessor::Lessor>,
-    Arc<Applier>,
+    Arc<Lessor>,
     Arc<Watcher>,
     watch::Sender<bool>,
 ) {
@@ -2103,13 +2091,7 @@ async fn bootstrap_unstarted(
         Arc::clone(&commit_tracker),
         compact,
     ));
-    let lessor =
-        crate::lessor::Lessor::new(Arc::clone(&mvcc), crate::config::LeaseConfig::default());
-    let applier = Arc::new(Applier::new(
-        Arc::clone(&mvcc),
-        Arc::clone(&lessor),
-        crate::compactor::wake_channel(),
-    ));
+    let lessor = Lessor::new(Arc::clone(&mvcc), crate::config::LeaseConfig::default());
     let watcher = Arc::new(Watcher::new(
         Arc::clone(&mvcc),
         commit_tracker,
@@ -2117,7 +2099,7 @@ async fn bootstrap_unstarted(
         stop_rx,
         watch,
     ));
-    (cluster_id, mvcc, lessor, applier, watcher, stop_tx)
+    (cluster_id, mvcc, lessor, watcher, stop_tx)
 }
 
 async fn drain_events_until_progress(
@@ -2277,11 +2259,11 @@ impl metrics::Recorder for LagRecorder {
 
 #[tokio::test]
 async fn test_decoupled_start_r_and_start_zero_causal_visibility() {
-    let (_, _, _, applier, watcher, _stop_tx) = bootstrap_unstarted(WatchConfig::default()).await;
+    let (_, store, _, watcher, _stop_tx) = bootstrap_unstarted(WatchConfig::default()).await;
     let prefix = KeySpan::From(Bytes::from_static(b"/registry/pods/causal/"));
 
-    let r1 = applier
-        .txn(put_txn(b"/registry/pods/causal/k1", b"v1", 0))
+    let r1 = store
+        .cas_txn(put_txn(b"/registry/pods/causal/k1", b"v1", 0))
         .await
         .unwrap()
         .revision;
@@ -2303,8 +2285,8 @@ async fn test_decoupled_start_r_and_start_zero_causal_visibility() {
         panic!("expected Created for s_from_r1");
     };
 
-    let r2 = applier
-        .txn(put_txn(b"/registry/pods/causal/k2", b"v2", 0))
+    let r2 = store
+        .cas_txn(put_txn(b"/registry/pods/causal/k2", b"v2", 0))
         .await
         .unwrap()
         .revision;
@@ -2330,8 +2312,8 @@ async fn test_decoupled_start_r_and_start_zero_causal_visibility() {
     };
     assert!(created_rev >= r2);
 
-    let r3 = applier
-        .txn(put_txn(b"/registry/pods/causal/k3", b"v3", 0))
+    let r3 = store
+        .cas_txn(put_txn(b"/registry/pods/causal/k3", b"v3", 0))
         .await
         .unwrap()
         .revision;
@@ -2368,7 +2350,7 @@ fn test_decoupled_recent_prev_kv_downgrade_and_miss_resync() {
             .build()
             .unwrap();
         rt.block_on(async {
-            let (_, _, _, applier, watcher, stop_tx) = bootstrap_unstarted(WatchConfig {
+            let (_, store, _, watcher, stop_tx) = bootstrap_unstarted(WatchConfig {
                 broadcast_capacity: 2,
                 page_bytes: 1,
                 recent_max_pages: 3,
@@ -2392,9 +2374,21 @@ fn test_decoupled_recent_prev_kv_downgrade_and_miss_resync() {
                 .unwrap();
             let _ = s_no_prev_rx.recv().await.unwrap().unwrap();
 
-            let r1 = applier.txn(put_txn(key, b"v1", 0)).await.unwrap().revision;
-            let r2 = applier.txn(put_txn(key, b"v2", r1)).await.unwrap().revision;
-            let r3 = applier.txn(put_txn(key, b"v3", r2)).await.unwrap().revision;
+            let r1 = store
+                .cas_txn(put_txn(key, b"v1", 0))
+                .await
+                .unwrap()
+                .revision;
+            let r2 = store
+                .cas_txn(put_txn(key, b"v2", r1))
+                .await
+                .unwrap()
+                .revision;
+            let r3 = store
+                .cas_txn(put_txn(key, b"v3", r2))
+                .await
+                .unwrap()
+                .revision;
 
             let publisher = tokio::spawn(crate::watcher::run_publisher(Arc::clone(&watcher)));
             let initial_no_prev =
@@ -2449,7 +2443,11 @@ fn test_decoupled_recent_prev_kv_downgrade_and_miss_resync() {
                 .unwrap();
             let _ = s_miss_rx.recv().await.unwrap().unwrap();
 
-            let r4 = applier.txn(put_txn(key, b"v4", r3)).await.unwrap().revision;
+            let r4 = store
+                .cas_txn(put_txn(key, b"v4", r3))
+                .await
+                .unwrap()
+                .revision;
 
             let hit_events =
                 drain_events_until_progress(&s_recent_hit, &mut s_recent_hit_rx, r4, false).await;
@@ -2519,8 +2517,8 @@ fn test_decoupled_recent_prev_kv_downgrade_and_miss_resync() {
             let mut tail_revs = Vec::new();
             for i in 5..15usize {
                 let val = format!("v{i}");
-                prev_rev = applier
-                    .txn(put_txn(key, val.as_bytes(), prev_rev))
+                prev_rev = store
+                    .cas_txn(put_txn(key, val.as_bytes(), prev_rev))
                     .await
                     .unwrap()
                     .revision;
@@ -2564,9 +2562,9 @@ fn test_decoupled_recent_prev_kv_downgrade_and_miss_resync() {
 
 #[tokio::test]
 async fn test_decoupled_mixed_and_future_progress_while_lagging() {
-    let (_, _, _, applier, watcher, _stop_tx) = bootstrap_unstarted(WatchConfig::default()).await;
-    let r1 = applier
-        .txn(put_txn(b"/registry/pods/future-lag/k1", b"v1", 0))
+    let (_, store, _, watcher, _stop_tx) = bootstrap_unstarted(WatchConfig::default()).await;
+    let r1 = store
+        .cas_txn(put_txn(b"/registry/pods/future-lag/k1", b"v1", 0))
         .await
         .unwrap()
         .revision;
@@ -2723,15 +2721,6 @@ fn test_decoupled_snapshot_loop_draining_lag_and_zero_after_drain() {
                 Arc::clone(&commit_tracker),
                 compact,
             ));
-            let lessor = crate::lessor::Lessor::new(
-                Arc::clone(&store),
-                crate::config::LeaseConfig::default(),
-            );
-            let applier = Arc::new(Applier::new(
-                Arc::clone(&store),
-                Arc::clone(&lessor),
-                crate::compactor::wake_channel(),
-            ));
             let watcher = Arc::new(Watcher::new(
                 Arc::clone(&store),
                 commit_tracker,
@@ -2756,8 +2745,8 @@ fn test_decoupled_snapshot_loop_draining_lag_and_zero_after_drain() {
 
             let mut last_rev = 0;
             for (key, r1) in revs {
-                last_rev = applier
-                    .txn(put_txn(key.as_bytes(), b"v2", r1))
+                last_rev = store
+                    .cas_txn(put_txn(key.as_bytes(), b"v2", r1))
                     .await
                     .unwrap()
                     .revision;
@@ -2829,7 +2818,7 @@ fn test_decoupled_snapshot_loop_draining_lag_and_zero_after_drain() {
 
 #[tokio::test]
 async fn test_decoupled_buffer_offload_and_late_complete() {
-    let (_, store, _, applier, watcher, _stop_tx) = bootstrap_unstarted(WatchConfig {
+    let (_, store, _, watcher, _stop_tx) = bootstrap_unstarted(WatchConfig {
         publish_buffer_bytes: 512,
         page_bytes: 1024 * 1024,
         publish_stall_ms: 40,
@@ -2909,7 +2898,7 @@ async fn test_decoupled_buffer_offload_and_late_complete() {
         let key = format!("/registry/pods/offload/k{i}");
         let rev = tokio::time::timeout(
             Duration::from_secs(2),
-            applier.txn(put_txn(key.as_bytes(), &payload, 0)),
+            store.cas_txn(put_txn(key.as_bytes(), &payload, 0)),
         )
         .await
         .unwrap()
@@ -2942,8 +2931,8 @@ async fn test_decoupled_buffer_offload_and_late_complete() {
     assert_eq!(received, expected);
 
     late_guard.complete(rev_late, late_batch);
-    let r_tail = applier
-        .txn(put_txn(b"/registry/pods/offload/tail", b"tail", 0))
+    let r_tail = store
+        .cas_txn(put_txn(b"/registry/pods/offload/tail", b"tail", 0))
         .await
         .unwrap()
         .revision;
@@ -3033,15 +3022,6 @@ fn test_decoupled_compact_and_reclaim_during_hydration() {
                 Arc::clone(&commit_tracker),
                 compact,
             ));
-            let lessor = crate::lessor::Lessor::new(
-                Arc::clone(&store),
-                crate::config::LeaseConfig::default(),
-            );
-            let applier = Arc::new(Applier::new(
-                Arc::clone(&store),
-                Arc::clone(&lessor),
-                crate::compactor::wake_channel(),
-            ));
             let watcher = Arc::new(Watcher::new(
                 Arc::clone(&store),
                 commit_tracker,
@@ -3064,18 +3044,18 @@ fn test_decoupled_compact_and_reclaim_during_hydration() {
                 .unwrap();
             let _ = s_expired_rx.recv().await.unwrap().unwrap();
 
-            let r_mid = applier
-                .txn(put_txn(k_compacted, b"old-v1", r_old_seed))
+            let r_mid = store
+                .cas_txn(put_txn(k_compacted, b"old-v1", r_old_seed))
                 .await
                 .unwrap()
                 .revision;
-            let r_int2 = applier
-                .txn(put_txn(k_interleave, b"int-v2", r_int1))
+            let r_int2 = store
+                .cas_txn(put_txn(k_interleave, b"int-v2", r_int1))
                 .await
                 .unwrap()
                 .revision;
-            let r3 = applier
-                .txn(put_txn(k_kept, b"v3", r_k2))
+            let r3 = store
+                .cas_txn(put_txn(k_kept, b"v3", r_k2))
                 .await
                 .unwrap()
                 .revision;
@@ -3189,8 +3169,7 @@ fn test_decoupled_compact_and_reclaim_during_hydration() {
 
 #[tokio::test]
 async fn test_conflict_barrier_commit_order_fencing() {
-    let (_, store, _, applier, watcher, _stop_tx) =
-        bootstrap_unstarted(WatchConfig::default()).await;
+    let (_, store, _, watcher, _stop_tx) = bootstrap_unstarted(WatchConfig::default()).await;
     let prefix = KeySpan::From(Bytes::from_static(b"/registry/pods/barrier-full/"));
     let key_before = b"/registry/pods/barrier-full/before";
     let key_after = b"/registry/pods/barrier-full/after";
@@ -3264,8 +3243,8 @@ async fn test_conflict_barrier_commit_order_fencing() {
     let late_err = tx_after.commit().await.unwrap_err();
     assert!(late_err.is_retryable_not_committed());
 
-    let r_post = applier
-        .txn(put_txn(key_post, b"after-barrier", 0))
+    let r_post = store
+        .cas_txn(put_txn(key_post, b"after-barrier", 0))
         .await
         .unwrap()
         .revision;
@@ -3279,7 +3258,7 @@ async fn test_conflict_barrier_commit_order_fencing() {
 
 #[tokio::test]
 async fn test_decoupled_same_revision_multi_events_pagination() {
-    let (_, store, _, applier, watcher, _stop_tx) = bootstrap_unstarted(WatchConfig {
+    let (_, store, _, watcher, _stop_tx) = bootstrap_unstarted(WatchConfig {
         page_bytes: 1,
         sync_bucket_page: 2,
         recent_max_pages: 0,
@@ -3304,8 +3283,8 @@ async fn test_decoupled_same_revision_multi_events_pagination() {
         })
         .collect();
     let r_multi = write_multi_put(&store, &items).await;
-    let r_next = applier
-        .txn(put_txn(b"/registry/pods/multi-page/next", b"v8", 0))
+    let r_next = store
+        .cas_txn(put_txn(b"/registry/pods/multi-page/next", b"v8", 0))
         .await
         .unwrap()
         .revision;
@@ -3329,8 +3308,8 @@ async fn test_decoupled_same_revision_multi_events_pagination() {
         .unwrap();
     let _ = receiver.recv().await.unwrap().unwrap();
 
-    let r_live = applier
-        .txn(put_txn(b"/registry/pods/multi-page/live", b"v9", 0))
+    let r_live = store
+        .cas_txn(put_txn(b"/registry/pods/multi-page/live", b"v9", 0))
         .await
         .unwrap()
         .revision;
@@ -3379,13 +3358,6 @@ async fn test_decoupled_failover_resume_after_unpublished_commit() {
         Arc::clone(&commit_tracker),
         compact,
     ));
-    let lessor =
-        crate::lessor::Lessor::new(Arc::clone(&mvcc), crate::config::LeaseConfig::default());
-    let applier = Applier::new(
-        Arc::clone(&mvcc),
-        Arc::clone(&lessor),
-        crate::compactor::wake_channel(),
-    );
     let watcher = Arc::new(Watcher::new(
         Arc::clone(&mvcc),
         commit_tracker,
@@ -3433,13 +3405,13 @@ async fn test_decoupled_failover_resume_after_unpublished_commit() {
     assert!(old_created.created);
     let confirmed_rev = old_created.header.unwrap().revision;
 
-    let r1 = applier
-        .txn(put_txn(b"/registry/pods/failover/k1", b"v1", 0))
+    let r1 = mvcc
+        .cas_txn(put_txn(b"/registry/pods/failover/k1", b"v1", 0))
         .await
         .unwrap()
         .revision;
-    let r2 = applier
-        .txn(put_txn(b"/registry/pods/failover/k2", b"v2", 0))
+    let r2 = mvcc
+        .cas_txn(put_txn(b"/registry/pods/failover/k2", b"v2", 0))
         .await
         .unwrap()
         .revision;
@@ -3477,8 +3449,8 @@ async fn test_decoupled_failover_resume_after_unpublished_commit() {
     assert!(receive(&mut output).await.created);
 
     let r3 = server
-        .applier
-        .txn(put_txn(b"/registry/pods/failover/k3", b"v3", 0))
+        .store
+        .cas_txn(put_txn(b"/registry/pods/failover/k3", b"v3", 0))
         .await
         .unwrap()
         .revision;
@@ -3647,7 +3619,7 @@ fn test_watch_lag_recent_mixed_filters_and_counters() {
             .build()
             .unwrap();
         rt.block_on(async {
-            let (_, _, _, applier, watcher, stop_tx) = bootstrap_unstarted(WatchConfig {
+            let (_, store, _, watcher, stop_tx) = bootstrap_unstarted(WatchConfig {
                 broadcast_capacity: 2,
                 page_bytes: 1,
                 recent_max_pages: 64,
@@ -3724,8 +3696,8 @@ fn test_watch_lag_recent_mixed_filters_and_counters() {
                     let prev_a_val =
                         (next_idx > 0).then(|| format!("a{}", next_idx - 1).into_bytes());
                     let val_a = format!("a{next_idx}");
-                    rev_a = applier
-                        .txn(put_txn(key_a, val_a.as_bytes(), rev_a))
+                    rev_a = store
+                        .cas_txn(put_txn(key_a, val_a.as_bytes(), rev_a))
                         .await
                         .unwrap()
                         .revision;
@@ -3735,8 +3707,8 @@ fn test_watch_lag_recent_mixed_filters_and_counters() {
                         .unwrap();
 
                     let val_b = format!("b{next_idx}");
-                    rev_b = applier
-                        .txn(put_txn(key_b, val_b.as_bytes(), rev_b))
+                    rev_b = store
+                        .cas_txn(put_txn(key_b, val_b.as_bytes(), rev_b))
                         .await
                         .unwrap()
                         .revision;
@@ -3791,8 +3763,8 @@ fn test_watch_lag_recent_mixed_filters_and_counters() {
 
                     let prev_a_val = Some(format!("a{}", next_idx - 1).into_bytes());
                     let val_a = format!("a{next_idx}");
-                    rev_a = applier
-                        .txn(put_txn(key_a, val_a.as_bytes(), rev_a))
+                    rev_a = store
+                        .cas_txn(put_txn(key_a, val_a.as_bytes(), rev_a))
                         .await
                         .unwrap()
                         .revision;
@@ -3802,8 +3774,8 @@ fn test_watch_lag_recent_mixed_filters_and_counters() {
                         .unwrap();
 
                     let val_b = format!("b{next_idx}");
-                    rev_b = applier
-                        .txn(put_txn(key_b, val_b.as_bytes(), rev_b))
+                    rev_b = store
+                        .cas_txn(put_txn(key_b, val_b.as_bytes(), rev_b))
                         .await
                         .unwrap()
                         .revision;
@@ -3925,8 +3897,8 @@ fn test_watch_lag_recent_mixed_filters_and_counters() {
 
             let hits_before_abort = state.recent_hits.load(std::sync::atomic::Ordering::Relaxed);
             for i in 0..10usize {
-                rev_a = applier
-                    .txn(put_txn(key_a, format!("abort-a-{i}").as_bytes(), rev_a))
+                rev_a = store
+                    .cas_txn(put_txn(key_a, format!("abort-a-{i}").as_bytes(), rev_a))
                     .await
                     .unwrap()
                     .revision;
@@ -3968,7 +3940,7 @@ fn test_watch_lag_recent_mixed_filters_and_counters() {
 
 #[tokio::test]
 async fn test_watch_lag_compacted_single_cancel_and_abort() {
-    let (_, store, _, applier, watcher, stop_tx) = bootstrap_unstarted(WatchConfig {
+    let (_, store, _, watcher, stop_tx) = bootstrap_unstarted(WatchConfig {
         broadcast_capacity: 2,
         page_bytes: 1,
         recent_max_pages: 64,
@@ -4013,8 +3985,8 @@ async fn test_watch_lag_compacted_single_cancel_and_abort() {
     let mut rev_b = 0;
     let mut revs = Vec::new();
     for i in 0..10usize {
-        rev_a = applier
-            .txn(put_txn(key_a, format!("a{i}").as_bytes(), rev_a))
+        rev_a = store
+            .cas_txn(put_txn(key_a, format!("a{i}").as_bytes(), rev_a))
             .await
             .unwrap()
             .revision;
@@ -4022,8 +3994,8 @@ async fn test_watch_lag_compacted_single_cancel_and_abort() {
         tokio::time::timeout(Duration::from_secs(5), watcher.wait_head(rev_a))
             .await
             .unwrap();
-        rev_b = applier
-            .txn(put_txn(key_b, format!("b{i}").as_bytes(), rev_b))
+        rev_b = store
+            .cas_txn(put_txn(key_b, format!("b{i}").as_bytes(), rev_b))
             .await
             .unwrap()
             .revision;
@@ -4090,8 +4062,8 @@ async fn test_watch_lag_compacted_single_cancel_and_abort() {
     let _ = abort_rx.recv().await.unwrap().unwrap();
     let mut revs2 = Vec::new();
     for i in 10..20usize {
-        rev_a = applier
-            .txn(put_txn(key_a, format!("a{i}").as_bytes(), rev_a))
+        rev_a = store
+            .cas_txn(put_txn(key_a, format!("a{i}").as_bytes(), rev_a))
             .await
             .unwrap()
             .revision;

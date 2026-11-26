@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use super::{Layout, VALUE_CODEC};
+use super::{Layout, decode_fixed, encode_fixed};
 use crate::Error;
 
 pub(crate) const SCHEMA_VERSION: u64 = 14;
@@ -42,18 +42,12 @@ pub(crate) struct LeaderEpochRecord {
 
 impl LeaderEpochRecord {
     pub(crate) fn encode(&self) -> [u8; LEADER_EPOCH_RECORD_LEN] {
-        let mut bytes = [0; LEADER_EPOCH_RECORD_LEN];
-        bincode::serde::encode_into_slice(self, &mut bytes, VALUE_CODEC)
-            .expect("leader epoch record fits LEADER_EPOCH_RECORD_LEN");
-        bytes
+        encode_fixed(self)
     }
 
     pub(crate) fn decode(bytes: &[u8], key: &[u8]) -> Result<Self, Error> {
-        if bytes.len() != LEADER_EPOCH_RECORD_LEN {
-            return Err(Error::data_loss("bad leader epoch record length", key));
-        }
-        let (record, _): (Self, _) = bincode::serde::decode_from_slice(bytes, VALUE_CODEC)
-            .map_err(|_| Error::data_loss("bad leader epoch record", key))?;
+        let record =
+            decode_fixed::<Self, LEADER_EPOCH_RECORD_LEN>(bytes, key, "bad leader epoch record")?;
         if record.state != LEADER_STATE_VACANT && record.state != LEADER_STATE_ACTIVE {
             return Err(Error::data_loss("bad leader state", key));
         }
@@ -69,19 +63,11 @@ pub(crate) struct LeaderHeartbeatRecord {
 
 impl LeaderHeartbeatRecord {
     pub(crate) fn encode(&self) -> [u8; LEADER_HEARTBEAT_RECORD_LEN] {
-        let mut bytes = [0; LEADER_HEARTBEAT_RECORD_LEN];
-        bincode::serde::encode_into_slice(self, &mut bytes, VALUE_CODEC)
-            .expect("leader heartbeat record fits LEADER_HEARTBEAT_RECORD_LEN");
-        bytes
+        encode_fixed(self)
     }
 
     pub(crate) fn decode(bytes: &[u8], key: &[u8]) -> Result<Self, Error> {
-        if bytes.len() != LEADER_HEARTBEAT_RECORD_LEN {
-            return Err(Error::data_loss("bad leader heartbeat record length", key));
-        }
-        bincode::serde::decode_from_slice(bytes, VALUE_CODEC)
-            .map(|(record, _)| record)
-            .map_err(|_| Error::data_loss("bad leader heartbeat record", key))
+        decode_fixed::<Self, LEADER_HEARTBEAT_RECORD_LEN>(bytes, key, "bad leader heartbeat record")
     }
 }
 

@@ -8,7 +8,6 @@ use tokio::sync::Notify;
 
 use crate::Error;
 use crate::config::LeaseConfig;
-use crate::layout::LEASE_REVOKING_EXPIRY_MS;
 use crate::metrics::{ReapOutcome, record_lessor_reap};
 use crate::mvcc::{ExpiredLease, Mvcc, RevokeStep};
 use crate::util::now_ms;
@@ -45,22 +44,18 @@ impl Lessor {
         Ok((id, ttl))
     }
 
-    async fn revoke(&self, lease: ExpiredLease) -> Result<(), Error> {
-        let mut expiry_ms = lease.expiry_ms;
+    async fn revoke(&self, mut lease: ExpiredLease) -> Result<(), Error> {
         loop {
             match self
                 .mvcc
                 .revoke_lease_step(
-                    lease.id,
-                    expiry_ms,
+                    &mut lease,
                     self.config.revoke_batch,
                     self.config.revoke_page_bytes,
                 )
                 .await
             {
-                Ok(RevokeStep::Continue) => {
-                    expiry_ms = LEASE_REVOKING_EXPIRY_MS;
-                }
+                Ok(RevokeStep::Continue) => {}
                 Ok(RevokeStep::Done) => {
                     record_lessor_reap(ReapOutcome::Ok);
                     return Ok(());

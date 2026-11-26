@@ -8,18 +8,18 @@ use kubefoundation_proto::etcdserverpb::{
 };
 use tonic::{Request, Response, Status, Streaming};
 
-use super::{HeaderCtx, into_status, to_status};
+use super::{HeaderCtx, into_status};
 use crate::Error;
-use crate::apply::Applier;
+use crate::lessor::Lessor;
 
 pub struct LeaseService {
-    applier: Arc<Applier>,
+    lessor: Arc<Lessor>,
     header: HeaderCtx,
 }
 
 impl LeaseService {
-    pub(crate) fn new(applier: Arc<Applier>, header: HeaderCtx) -> Self {
-        Self { applier, header }
+    pub(crate) fn new(lessor: Arc<Lessor>, header: HeaderCtx) -> Self {
+        Self { lessor, header }
     }
 }
 
@@ -33,11 +33,11 @@ impl Lease for LeaseService {
     ) -> Result<Response<LeaseGrantResponse>, Status> {
         let request = request.into_inner();
         if request.id != 0 {
-            return Err(to_status(&Error::Unsupported(
+            return Err(into_status(Error::Unsupported(
                 "explicit lease ID is not supported",
             )));
         }
-        let (id, ttl) = self.applier.grant(request.ttl).await.map_err(into_status)?;
+        let (id, ttl) = self.lessor.grant(request.ttl).await.map_err(into_status)?;
         Ok(Response::new(LeaseGrantResponse {
             header: Some(self.header.header(id)),
             id,
@@ -50,7 +50,7 @@ impl Lease for LeaseService {
         &self,
         _request: Request<LeaseRevokeRequest>,
     ) -> Result<Response<LeaseRevokeResponse>, Status> {
-        Err(to_status(&Error::Unsupported(
+        Err(into_status(Error::Unsupported(
             "LeaseRevoke is not supported",
         )))
     }
@@ -59,7 +59,7 @@ impl Lease for LeaseService {
         &self,
         _request: Request<Streaming<LeaseKeepAliveRequest>>,
     ) -> Result<Response<Self::LeaseKeepAliveStream>, Status> {
-        Err(to_status(&Error::Unsupported(
+        Err(into_status(Error::Unsupported(
             "LeaseKeepAlive is not supported",
         )))
     }
@@ -68,7 +68,7 @@ impl Lease for LeaseService {
         &self,
         _request: Request<LeaseTimeToLiveRequest>,
     ) -> Result<Response<LeaseTimeToLiveResponse>, Status> {
-        Err(to_status(&Error::Unsupported(
+        Err(into_status(Error::Unsupported(
             "LeaseTimeToLive is not supported",
         )))
     }
@@ -77,7 +77,7 @@ impl Lease for LeaseService {
         &self,
         _request: Request<LeaseLeasesRequest>,
     ) -> Result<Response<LeaseLeasesResponse>, Status> {
-        Err(to_status(&Error::Unsupported(
+        Err(into_status(Error::Unsupported(
             "LeaseLeases is not supported",
         )))
     }

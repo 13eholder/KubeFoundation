@@ -41,9 +41,9 @@
 
 - **模块文件组织**：采用 Rust 2018+ 扁平风格（如 `layout.rs` + `layout/value.rs`、`mvcc.rs` + `mvcc/write.rs`），不使用 `mod.rs`。
 - **异步与锁使用**：
-  - 使用 Tokio 多线程运行时；阻塞网络 I/O 之外的共享内存状态（`CommitStatus`、`PublishGate`、`SessionRegistry`）使用 `std::sync::Mutex`，持有锁的临界区仅做内存操作并在 `.await` 前显式释放（如 [mvcc/commit_status.rs](../../../kubefoundation-core/src/mvcc/commit_status.rs)、[watcher/gate.rs](../../../kubefoundation-core/src/watcher/gate.rs)、[watcher/registry.rs](../../../kubefoundation-core/src/watcher/registry.rs)）。
-  - 后台任务取消与状态传播优先使用 `tokio::sync::watch` 与 `tokio::sync::Notify`；拥有独立 `JoinHandle` / `AbortHandle` 的组件（`Backend`、`Session`、`Server` 测试辅助）通过 `Drop` 兜底 `abort` 并提供显式异步 `shutdown` 方法。
+  - 使用 Tokio 多线程运行时；阻塞网络 I/O 之外的共享内存状态（`CommitTracker`、`PublishGate`、`Mvcc::page_counts`）使用 `std::sync::Mutex`，持有锁的临界区仅做内存操作并在 `.await` 前显式释放（如 [commit.rs](../../../kubefoundation-core/src/commit.rs)、[watcher/gate.rs](../../../kubefoundation-core/src/watcher/gate.rs)）。
+  - 后台任务取消与状态传播优先使用 `tokio::sync::watch` 与 `tokio::sync::Notify`；拥有独立 `JoinHandle` / `AbortHandle` 的组件（`Backend`、`WatchStreamReceiver`、`Server` 测试辅助）通过 `Drop` 兜底 `abort` 并提供显式异步 `shutdown` 方法。
 - **零拷贝编码**：Proto 层的 `bytes` 字段在 [build.rs](../../../kubefoundation-proto/build.rs) 中配置为 `.bytes(".etcdserverpb")` / `.mvccpb` / `.authpb` 以使用 `bytes::Bytes`；FDB 持久化结构使用定长整型 `bincode::config::standard().with_fixed_int_encoding()`。
-- **最小 `#[allow]`**：源码中未使用 `#[allow(...)]`（`election.rs` 中仅测试复用的 `try_campaign` 重导出使用 `#[cfg(all(test, feature = "fdb-tests"))]` 门控）。
+- **最小 `#[allow]`**：尽量通过结构体收口参数减少 `#[allow(clippy::too_many_arguments)]`（`election.rs` 中仅测试复用的 `try_campaign` 重导出使用 `#[cfg(all(test, feature = "fdb-tests"))]` 门控）。
 
 

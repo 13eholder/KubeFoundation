@@ -1,8 +1,14 @@
+use bytes::Bytes;
+use foundationdb::tuple::Versionstamp;
+
 use super::{
-    LEADER_EPOCH_RECORD_LEN, LEADER_HEARTBEAT_RECORD_LEN, LEADER_STATE_ACTIVE, LEADER_STATE_VACANT,
-    LEASE_RECORD_LEN, LeaderEpochRecord, LeaderHeartbeatRecord, LeaseRecord, Meta,
+    ChangeRecord, LATEST_RECORD_LEN, LEADER_EPOCH_RECORD_LEN, LEADER_HEARTBEAT_RECORD_LEN,
+    LEADER_STATE_ACTIVE, LEADER_STATE_VACANT, LEASE_RECORD_LEN, LatestRecord, Layout,
+    LeaderEpochRecord, LeaderHeartbeatRecord, LeaseRecord, Meta, OP_DELETE, OP_PUT,
+    VALUE_HEADER_LEN, ValueHeader,
 };
 use crate::Error;
+use crate::rev::CommitVersion;
 
 #[test]
 fn test_lease_record_codec() {
@@ -73,6 +79,106 @@ fn test_election_record_codec() {
     );
     assert!(matches!(
         LeaderHeartbeatRecord::decode(&encoded_hb[..LEADER_HEARTBEAT_RECORD_LEN - 1], hb_key),
+        Err(Error::DataLoss(_))
+    ));
+}
+
+#[test]
+fn test_change_value_and_latest_codec() {
+    let layout = Layout::new(42);
+    let commit = CommitVersion::from_vs10(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+
+    let change = ChangeRecord {
+        op: OP_PUT,
+        prev_tombstone: false,
+        prev_commit: commit,
+        key: Bytes::from_static(b"/registry/pods/p1"),
+    };
+    let encoded_change = change.encode();
+    assert_eq!(
+        ChangeRecord::decode(&encoded_change, b"chg").unwrap(),
+        change
+    );
+    let mut bad_op = change.clone();
+    bad_op.op = 0;
+    assert!(matches!(
+        ChangeRecord::decode(&bad_op.encode(), b"chg"),
+        Err(Error::DataLoss(_))
+    ));
+    let mut empty_key = change.clone();
+    empty_key.op = OP_DELETE;
+    empty_key.key = Bytes::new();
+    assert!(matches!(
+        ChangeRecord::decode(&empty_key.encode(), b"chg"),
+        Err(Error::DataLoss(_))
+    ));
+    let mut trailing = encoded_change.clone();
+    trailing.push(0);
+    assert!(matches!(
+        ChangeRecord::decode(&trailing, b"chg"),
+        Err(Error::DataLoss(_))
+    ));
+
+    let change_key = layout
+        .change
+        .pack(&(3i64, Versionstamp::complete(*commit.as_vs10(), 7)));
+    assert_eq!(
+        layout.unpack_change_key(&change_key).unwrap(),
+        (3, commit, 7)
+    );
+
+    let bad_val_key = layout.value.pack(&(
+        b"/registry/pods/p1".as_slice(),
+        Versionstamp::complete(*commit.as_vs10(), 1),
+        0i64,
+    ));
+    assert!(matches!(
+        layout.unpack_value_key(&bad_val_key),
+        Err(Error::DataLoss(_))
+    ));
+
+    let bad_lease_key =
+        layout
+            .lease
+            .pack(&(2i64, 1234i64, Versionstamp::complete(*commit.as_vs10(), 1)));
+    assert!(matches!(
+        layout.unpack_lease_expiry_key(&bad_lease_key),
+        Err(Error::DataLoss(_))
+    ));
+
+    let header = ValueHeader {
+        chunks: 2,
+        raw_len: 5000,
+        create_self: false,
+        create_rev: 100,
+        version: 3,
+        lease: 99,
+    };
+    let encoded_header = header.encode();
+    assert_eq!(encoded_header.len(), VALUE_HEADER_LEN);
+    assert_eq!(ValueHeader::decode(&encoded_header, b"vh").unwrap(), header);
+    assert!(matches!(
+        ValueHeader::decode(&encoded_header[..VALUE_HEADER_LEN - 1], b"vh"),
+        Err(Error::DataLoss(_))
+    ));
+
+    let latest = LatestRecord {
+        mod_commit: commit,
+        header,
+    };
+    let encoded_latest = latest.encode();
+    assert_eq!(encoded_latest.len(), LATEST_RECORD_LEN);
+    assert_eq!(
+        LatestRecord::decode(&encoded_latest, b"lat").unwrap(),
+        latest
+    );
+    let versionstamped = latest.encode_versionstamped();
+    assert_eq!(versionstamped.len(), LATEST_RECORD_LEN + 4);
+    assert_eq!(&versionstamped[..10], CommitVersion::PLACEHOLDER.as_vs10());
+    assert_eq!(&versionstamped[10..LATEST_RECORD_LEN], &encoded_header);
+    assert_eq!(&versionstamped[LATEST_RECORD_LEN..], &0u32.to_le_bytes());
+    assert!(matches!(
+        LatestRecord::decode(&encoded_latest[..LATEST_RECORD_LEN - 1], b"lat"),
         Err(Error::DataLoss(_))
     ));
 }

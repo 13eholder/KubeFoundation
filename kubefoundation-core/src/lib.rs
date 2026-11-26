@@ -1,6 +1,5 @@
 #![deny(unreachable_pub)]
 
-mod apply;
 mod backend;
 mod cluster_meta;
 mod command;

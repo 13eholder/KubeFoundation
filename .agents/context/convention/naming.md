@@ -16,6 +16,6 @@
 | Layout 键打包 / 解包 | `pack_<目标>_key` / `unpack_<目标>_key` / `<目标>_range`                | `pack_latest_key`、`pack_value_versionstamped_key`、`change_bucket_range`                   |
 | 编解码方法           | `encode` / `encode_versionstamped` / `decode`                           | `LatestRecord::encode`、`LeaderEpochRecord::decode`                                         |
 | 协议转换函数         | `to_<目标模型>`                                                         | `to_query`、`to_cas`（[service/kv.rs](../../../kubefoundation-core/src/service/kv.rs)）     |
-| 事务两阶段辅助方法   | `prepare_<动作>` / `resolve_<动作>`                                     | `prepare_cas`、`prepare_compact`、`resolve_campaign`                                        |
+| 事务准备辅助方法     | `prepare_<动作>`                                                        | `prepare_cas`、`prepare_compact`、`prepare_renew`                                           |
 | 常量                 | `SCREAMING_SNAKE_CASE`                                                  | `MAX_ATTEMPTS`、`CHUNK_SIZE`、`CHANGE_BUCKETS`、`SCHEMA_VERSION`、`SUB_*`、`REQUEST_KIND_*` |
 | 单元测试文件         | 按被测模块命名置于 `kubefoundation-core/tests/unit/`，在 `main.rs` 注册 | `config.rs`、`error.rs`、`range.rs`、`service.rs`                                           |

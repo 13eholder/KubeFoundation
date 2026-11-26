@@ -27,7 +27,6 @@ const DEFAULT_WATCH_SYNC_BUCKET_PAGE: usize = 128;
 const DEFAULT_WATCH_METRICS_INTERVAL_MS: u64 = 1000;
 const DEFAULT_WATCH_PROGRESS_INTERVAL_MS: u64 = 10_000;
 const DEFAULT_WATCH_EVENT_QUEUE: usize = 1024;
-const DEFAULT_WATCH_OUTPUT_QUEUE: usize = 1024;
 const DEFAULT_WATCH_PREV_KV_CACHE_BYTES: usize = 128 * 1024 * 1024;
 const DEFAULT_WATCH_PUBLISH_BUFFER_BYTES: usize = 128 * 1024 * 1024;
 const DEFAULT_WATCH_RECENT_BYTES: usize = 32 * 1024 * 1024;
@@ -68,7 +67,6 @@ struct ListenFile {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct FdbFile {
-    #[serde(rename = "clusterFile")]
     cluster_file: String,
     #[serde(default = "default_fdb_max_attempts")]
     max_attempts: usize,
@@ -174,7 +172,6 @@ pub struct WatchConfig {
     pub metrics_interval_ms: u64,
     pub progress_interval_ms: u64,
     pub event_queue: usize,
-    pub output_queue: usize,
     pub prev_kv_cache_bytes: usize,
     pub publish_buffer_bytes: usize,
     pub recent_bytes: usize,
@@ -193,7 +190,6 @@ impl Default for WatchConfig {
             metrics_interval_ms: DEFAULT_WATCH_METRICS_INTERVAL_MS,
             progress_interval_ms: DEFAULT_WATCH_PROGRESS_INTERVAL_MS,
             event_queue: DEFAULT_WATCH_EVENT_QUEUE,
-            output_queue: DEFAULT_WATCH_OUTPUT_QUEUE,
             prev_kv_cache_bytes: DEFAULT_WATCH_PREV_KV_CACHE_BYTES,
             publish_buffer_bytes: DEFAULT_WATCH_PUBLISH_BUFFER_BYTES,
             recent_bytes: DEFAULT_WATCH_RECENT_BYTES,
@@ -259,25 +255,23 @@ impl Config {
     }
 
     pub(crate) fn validate(&self) -> Result<(), Error> {
-        if self.cluster_id == 0 {
-            return Err(Error::Invalid("cluster_id must not be zero"));
-        }
+        ensure_positive(self.cluster_id, "cluster_id must not be zero")?;
         if self.listen_admin == Some(self.listen_client) {
             return Err(Error::Invalid(
                 "listen.admin must differ from listen.client",
             ));
         }
         if self.cluster_file.trim().is_empty() {
-            return Err(Error::Invalid("fdb.clusterFile must not be empty"));
+            return Err(Error::Invalid("fdb.cluster_file must not be empty"));
         }
-        if self.fdb.max_attempts == 0 {
-            return Err(Error::Invalid("fdb.max_attempts must be positive"));
-        }
-        if self.election.renew_interval_ms == 0 {
-            return Err(Error::Invalid(
-                "election.renew_interval_ms must be positive",
-            ));
-        }
+        ensure_positive(
+            self.fdb.max_attempts as u64,
+            "fdb.max_attempts must be positive",
+        )?;
+        ensure_positive(
+            self.election.renew_interval_ms,
+            "election.renew_interval_ms must be positive",
+        )?;
         if self.election.self_fence_ms <= self.election.renew_interval_ms {
             return Err(Error::Invalid(
                 "election.self_fence_ms must exceed renew_interval_ms",
@@ -293,81 +287,100 @@ impl Config {
                 "election.lease_ms must be at least 3x renew_interval_ms",
             ));
         }
-        if self.election.step_down_timeout_ms == 0 {
+        ensure_positive(
+            self.election.step_down_timeout_ms,
+            "election.step_down_timeout_ms must be positive",
+        )?;
+        ensure_positive(
+            self.mvcc.scan_batch as u64,
+            "mvcc.scan_batch must be positive",
+        )?;
+        ensure_positive(
+            self.mvcc.scan_concurrency as u64,
+            "mvcc.scan_concurrency must be positive",
+        )?;
+        ensure_positive(
+            self.mvcc.compact_batch as u64,
+            "mvcc.compact_batch must be positive",
+        )?;
+        ensure_positive(
+            self.compactor.interval_ms,
+            "compactor.interval_ms must be positive",
+        )?;
+        ensure_positive(
+            self.compactor.concurrency as u64,
+            "compactor.concurrency must be positive",
+        )?;
+        ensure_positive(
+            self.lease.revoke_batch as u64,
+            "lease.revoke_batch must be positive",
+        )?;
+        ensure_positive(
+            self.lease.revoke_page_bytes as u64,
+            "lease.revoke_page_bytes must be positive",
+        )?;
+        ensure_positive(
+            self.lease.scan_interval_ms,
+            "lease.scan_interval_ms must be positive",
+        )?;
+        ensure_positive(
+            self.watch.broadcast_capacity as u64,
+            "watch.broadcast_capacity must be positive",
+        )?;
+        ensure_positive(
+            self.watch.page_bytes as u64,
+            "watch.page_bytes must be positive",
+        )?;
+        ensure_positive(
+            self.watch.bucket_page as u64,
+            "watch.bucket_page must be positive",
+        )?;
+        ensure_positive(
+            self.watch.sync_bucket_page as u64,
+            "watch.sync_bucket_page must be positive",
+        )?;
+        ensure_positive(
+            self.watch.metrics_interval_ms,
+            "watch.metrics_interval_ms must be positive",
+        )?;
+        ensure_positive(
+            self.watch.progress_interval_ms,
+            "watch.progress_interval_ms must be positive",
+        )?;
+        ensure_positive(
+            self.watch.event_queue as u64,
+            "watch.event_queue must be positive",
+        )?;
+        ensure_positive(
+            self.watch.publish_buffer_bytes as u64,
+            "watch.publish_buffer_bytes must be positive",
+        )?;
+        if self.watch.publish_buffer_bytes < self.watch.page_bytes {
             return Err(Error::Invalid(
-                "election.step_down_timeout_ms must be positive",
+                "watch.publish_buffer_bytes must be at least page_bytes",
             ));
         }
-        if self.mvcc.scan_batch == 0 {
-            return Err(Error::Invalid("mvcc.scan_batch must be positive"));
-        }
-        if self.mvcc.scan_concurrency == 0 {
-            return Err(Error::Invalid("mvcc.scan_concurrency must be positive"));
-        }
-        if self.mvcc.compact_batch == 0 {
-            return Err(Error::Invalid("mvcc.compact_batch must be positive"));
-        }
-        if self.compactor.interval_ms == 0 {
-            return Err(Error::Invalid("compactor.interval_ms must be positive"));
-        }
-        if self.compactor.concurrency == 0 {
-            return Err(Error::Invalid("compactor.concurrency must be positive"));
-        }
-        if self.lease.revoke_batch == 0 {
-            return Err(Error::Invalid("lease.revoke_batch must be positive"));
-        }
-        if self.lease.revoke_page_bytes == 0 {
-            return Err(Error::Invalid("lease.revoke_page_bytes must be positive"));
-        }
-        if self.lease.scan_interval_ms == 0 {
-            return Err(Error::Invalid("lease.scan_interval_ms must be positive"));
-        }
-        if self.watch.broadcast_capacity == 0 {
-            return Err(Error::Invalid("watch.broadcast_capacity must be positive"));
-        }
-        if self.watch.page_bytes == 0 {
-            return Err(Error::Invalid("watch.page_bytes must be positive"));
-        }
-        if self.watch.bucket_page == 0 {
-            return Err(Error::Invalid("watch.bucket_page must be positive"));
-        }
-        if self.watch.sync_bucket_page == 0 {
-            return Err(Error::Invalid("watch.sync_bucket_page must be positive"));
-        }
-        if self.watch.metrics_interval_ms == 0 {
-            return Err(Error::Invalid("watch.metrics_interval_ms must be positive"));
-        }
-        if self.watch.progress_interval_ms == 0 {
-            return Err(Error::Invalid(
-                "watch.progress_interval_ms must be positive",
-            ));
-        }
-        if self.watch.event_queue == 0 {
-            return Err(Error::Invalid("watch.event_queue must be positive"));
-        }
-        if self.watch.output_queue == 0 {
-            return Err(Error::Invalid("watch.output_queue must be positive"));
-        }
-        if self.watch.publish_buffer_bytes == 0 {
-            return Err(Error::Invalid(
-                "watch.publish_buffer_bytes must be positive",
-            ));
-        }
-        if self.watch.publish_stall_ms == 0 {
-            return Err(Error::Invalid("watch.publish_stall_ms must be positive"));
-        }
-        if self.server.loss_drain_timeout_ms == 0 {
-            return Err(Error::Invalid(
-                "server.loss_drain_timeout_ms must be positive",
-            ));
-        }
-        if self.server.graceful_drain_timeout_ms == 0 {
-            return Err(Error::Invalid(
-                "server.graceful_drain_timeout_ms must be positive",
-            ));
-        }
+        ensure_positive(
+            self.watch.publish_stall_ms,
+            "watch.publish_stall_ms must be positive",
+        )?;
+        ensure_positive(
+            self.server.loss_drain_timeout_ms,
+            "server.loss_drain_timeout_ms must be positive",
+        )?;
+        ensure_positive(
+            self.server.graceful_drain_timeout_ms,
+            "server.graceful_drain_timeout_ms must be positive",
+        )?;
         Ok(())
     }
+}
+
+fn ensure_positive(value: u64, message: &'static str) -> Result<(), Error> {
+    if value == 0 {
+        return Err(Error::Invalid(message));
+    }
+    Ok(())
 }
 
 fn invalid_config(e: toml::de::Error) -> &'static str {

@@ -5,9 +5,9 @@ use std::time::Duration;
 use tokio::sync::watch;
 use tokio::task::{JoinError, JoinSet};
 
-use crate::apply::Applier;
 use crate::cluster_meta::ClusterDb;
 use crate::commit::CommitTracker;
+use crate::compactor::{self, Compactor};
 use crate::config::{CompactorConfig, ElectionConfig, LeaseConfig, MvccConfig, WatchConfig};
 use crate::election::{self, LeaderFence, Leadership};
 use crate::fdb::{self, Fdb};
@@ -16,7 +16,7 @@ use crate::metrics::record_main_thread_busyness;
 use crate::mvcc::{Mvcc, StorageStatus};
 use crate::service::{HeaderCtx, KvService, LeaseService, MaintenanceService, WatchService};
 use crate::watcher::Watcher;
-use crate::{Config, Error, compactor, util};
+use crate::{Config, Error, util};
 
 #[derive(Clone, Copy, Default)]
 pub(crate) struct BackendConfig {
@@ -186,9 +186,9 @@ impl Drop for TaskGroup {
 }
 
 pub struct Backend {
-    #[cfg(all(test, feature = "fdb-tests"))]
     pub(crate) mvcc: Arc<Mvcc>,
-    pub(crate) applier: Arc<Applier>,
+    pub(crate) lessor: Arc<Lessor>,
+    compactor: Arc<Compactor>,
     cluster: ClusterDb,
     storage: StorageStatus,
     header: HeaderCtx,
@@ -246,12 +246,7 @@ impl Backend {
             election::confirm_leader(&cluster.db, &cluster.layout, &leadership, self_fence).await?;
         leadership.lease_anchor = anchor;
 
-        let compactor_wake = compactor::wake_channel();
-        let applier = Arc::new(Applier::new(
-            Arc::clone(&mvcc),
-            Arc::clone(&lessor),
-            compactor_wake.clone(),
-        ));
+        let compactor = Compactor::new(Arc::clone(&mvcc), config.compactor);
 
         let mut tasks = TaskGroup::new(stop);
         tasks.spawn(
@@ -264,12 +259,7 @@ impl Backend {
         );
         tasks.spawn(
             "compactor",
-            compactor::run(
-                Arc::clone(&mvcc),
-                compactor_wake,
-                config.compactor,
-                receiver.clone(),
-            ),
+            compactor::run(Arc::clone(&compactor), receiver.clone()),
         );
         tasks.spawn(
             "renewer",
@@ -284,9 +274,9 @@ impl Backend {
 
         let storage = StorageStatus::new(cluster.clone());
         Ok(Self {
-            #[cfg(all(test, feature = "fdb-tests"))]
             mvcc,
-            applier,
+            lessor,
+            compactor,
             cluster,
             storage,
             header,
@@ -298,11 +288,15 @@ impl Backend {
     }
 
     pub fn kv_service(&self) -> KvService {
-        KvService::new(Arc::clone(&self.applier), self.header)
+        KvService::new(
+            Arc::clone(&self.mvcc),
+            Arc::clone(&self.compactor),
+            self.header,
+        )
     }
 
     pub fn lease_service(&self) -> LeaseService {
-        LeaseService::new(Arc::clone(&self.applier), self.header)
+        LeaseService::new(Arc::clone(&self.lessor), self.header)
     }
 
     pub fn watch_service(&self) -> WatchService {
