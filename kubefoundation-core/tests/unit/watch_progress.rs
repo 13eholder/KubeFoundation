@@ -3,7 +3,7 @@ use super::*;
 fn progress_pairs(msgs: Vec<StreamMsg>) -> Vec<(i64, i64)> {
     msgs.into_iter()
         .map(|msg| match msg {
-            StreamMsg::Progress { id, revision } => (id, revision),
+            StreamMsg::Progress { watch_id, revision } => (watch_id, revision),
             _ => panic!("expected progress message"),
         })
         .collect()

@@ -28,10 +28,8 @@ pub(crate) enum TxOp {
     WatchHydrate,
     WatchSync,
     WatchRecover,
-    LeaseLoad,
-    LeaseMarkRevoking,
-    LeaseRevokePage,
-    LeaseDelete,
+    LeaseFindExpired,
+    LeaseRevoke,
     StorageStatus,
     ClusterMeta,
     ElectionObserve,
@@ -54,10 +52,8 @@ impl TxOp {
             TxOp::WatchHydrate => "watch_hydrate",
             TxOp::WatchSync => "watch_sync",
             TxOp::WatchRecover => "watch_recover",
-            TxOp::LeaseLoad => "lease_load",
-            TxOp::LeaseMarkRevoking => "lease_mark_revoking",
-            TxOp::LeaseRevokePage => "lease_revoke_page",
-            TxOp::LeaseDelete => "lease_delete",
+            TxOp::LeaseFindExpired => "lease_find_expired",
+            TxOp::LeaseRevoke => "lease_revoke",
             TxOp::StorageStatus => "storage_status",
             TxOp::ClusterMeta => "cluster_meta",
             TxOp::ElectionObserve => "election_observe",
@@ -74,9 +70,7 @@ impl TxOp {
                 | TxOp::LeaseGrant
                 | TxOp::Compact
                 | TxOp::CompactReclaim
-                | TxOp::LeaseMarkRevoking
-                | TxOp::LeaseRevokePage
-                | TxOp::LeaseDelete
+                | TxOp::LeaseRevoke
         )
     }
 }

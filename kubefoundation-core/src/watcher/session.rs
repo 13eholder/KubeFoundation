@@ -1,4 +1,4 @@
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::AbortHandle;
@@ -8,59 +8,48 @@ use super::{StreamMsg, Watcher};
 use crate::Error;
 use crate::command::{Event, WatchCreate, WatchFilter};
 
-pub(super) struct Syncing {
+pub(super) struct SyncingWatcher {
     pub(super) task: AbortHandle,
-    pub(super) start: i64,
-    pub(super) delivered: i64,
+    pub(super) min_rev: i64,
+    pub(super) cur_rev: i64,
     pub(super) prev_kv: bool,
     pub(super) progress_notify: bool,
 }
 
-pub(super) struct Synced {
-    pub(super) start: i64,
-    pub(super) replayed: i64,
-    pub(super) delivered: i64,
+pub(super) struct SyncedWatcher {
+    pub(super) min_rev: i64,
+    pub(super) handoff_rev: i64,
+    pub(super) cur_rev: i64,
     pub(super) filter: WatchFilter,
     pub(super) progress_notify: bool,
 }
 
-pub(super) enum Handle {
-    Syncing(Syncing),
-    Synced(Synced),
+pub(super) enum WatcherState {
+    Syncing(SyncingWatcher),
+    Synced(SyncedWatcher),
 }
 
-impl Handle {
-    pub(super) fn delivered(&self) -> i64 {
+impl WatcherState {
+    pub(super) fn cur_rev(&self) -> i64 {
         match self {
-            Handle::Syncing(syncing) => syncing.delivered,
-            Handle::Synced(synced) => synced.delivered,
+            WatcherState::Syncing(syncing) => syncing.cur_rev,
+            WatcherState::Synced(synced) => synced.cur_rev,
         }
     }
 
-    pub(super) fn start(&self) -> i64 {
+    pub(super) fn min_rev(&self) -> i64 {
         match self {
-            Handle::Syncing(syncing) => syncing.start,
-            Handle::Synced(synced) => synced.start,
+            WatcherState::Syncing(syncing) => syncing.min_rev,
+            WatcherState::Synced(synced) => synced.min_rev,
         }
     }
 
     pub(super) fn progress_notify(&self) -> bool {
         match self {
-            Handle::Syncing(syncing) => syncing.progress_notify,
-            Handle::Synced(synced) => synced.progress_notify,
+            WatcherState::Syncing(syncing) => syncing.progress_notify,
+            WatcherState::Synced(synced) => synced.progress_notify,
         }
     }
-}
-
-pub(super) enum CloseState {
-    Open,
-    Closed,
-    Killed(Error),
-}
-
-pub(super) struct SessionHandle {
-    pub(super) forwarder: Option<AbortHandle>,
-    pub(super) close_state: Arc<Mutex<CloseState>>,
 }
 
 pub(super) enum SessionCmd {
@@ -90,7 +79,7 @@ pub(crate) enum SyncMsg {
     },
     TryHandoff {
         watch_id: i64,
-        next: i64,
+        next_rev: i64,
         filter: WatchFilter,
         progress_notify: bool,
         reply: oneshot::Sender<Option<i64>>,
@@ -101,105 +90,85 @@ impl Watcher {
     pub(crate) fn session(self: &Arc<Self>, capacity: usize) -> Session {
         let (out_tx, out_rx) = mpsc::channel(capacity);
         let (cmd_tx, cmd_rx) = mpsc::channel(capacity);
-        let close_state = Arc::new(Mutex::new(CloseState::Open));
-        let session_id = self.registry.register(Arc::clone(&close_state));
-        let task = tokio::spawn(forward(Arc::clone(self), session_id, cmd_rx, out_tx));
-        self.registry
-            .attach_forwarder(session_id, task.abort_handle());
+        let (close_tx, close_rx) = oneshot::channel();
+        let task = tokio::spawn(forward(Arc::clone(self), cmd_rx, out_tx, close_tx));
 
         Session {
             control: SessionControl {
                 watcher: Arc::clone(self),
                 cmd_tx,
-                close_state: Arc::clone(&close_state),
             },
             receiver: SessionReceiver {
-                watcher: Arc::clone(self),
-                session_id,
                 rx: out_rx,
-                close_state,
+                close_rx: Some(close_rx),
+                forwarder: task.abort_handle(),
             },
         }
-    }
-}
-
-fn take_close_state(close_state: &Mutex<CloseState>) -> CloseState {
-    let mut guard = close_state.lock().expect("watcher lock poisoned");
-    match std::mem::replace(&mut *guard, CloseState::Open) {
-        CloseState::Closed => {
-            *guard = CloseState::Closed;
-            CloseState::Closed
-        }
-        other => other,
-    }
-}
-
-fn take_close_error(close_state: &Mutex<CloseState>) -> Error {
-    match take_close_state(close_state) {
-        CloseState::Killed(err) => err,
-        CloseState::Closed | CloseState::Open => Error::Internal("watch session closed".into()),
     }
 }
 
 pub(crate) struct SessionControl {
     watcher: Arc<Watcher>,
     cmd_tx: mpsc::Sender<SessionCmd>,
-    close_state: Arc<Mutex<CloseState>>,
 }
 
 impl SessionControl {
-    pub(crate) async fn create(&self, request: WatchCreate) -> Result<(), Error> {
+    pub(crate) async fn create(&self, request: WatchCreate) -> Result<bool, Error> {
         let (current, compact) = self.watcher.mvcc.watch_create_snapshot().await?;
-        self.cmd_tx
+        Ok(self
+            .cmd_tx
             .send(SessionCmd::Create {
                 request,
                 current,
                 compact,
             })
             .await
-            .map_err(|_| take_close_error(&self.close_state))
+            .is_ok())
     }
 
-    pub(crate) async fn cancel(&self, watch_id: i64) -> Result<(), Error> {
+    pub(crate) async fn cancel(&self, watch_id: i64) -> bool {
         self.cmd_tx
             .send(SessionCmd::Cancel { watch_id })
             .await
-            .map_err(|_| take_close_error(&self.close_state))
+            .is_ok()
     }
 
-    pub(crate) async fn progress(&self) -> Result<(), Error> {
+    pub(crate) async fn progress(&self) -> Result<bool, Error> {
         let target = self.watcher.mvcc.current_revision().await?;
         self.watcher.request_progress(target);
-        self.cmd_tx
+        Ok(self
+            .cmd_tx
             .send(SessionCmd::Progress { target })
             .await
-            .map_err(|_| take_close_error(&self.close_state))
+            .is_ok())
     }
 }
 
 pub(crate) struct SessionReceiver {
-    watcher: Arc<Watcher>,
-    session_id: u64,
     rx: mpsc::Receiver<StreamMsg>,
-    close_state: Arc<Mutex<CloseState>>,
+    close_rx: Option<oneshot::Receiver<Result<(), Error>>>,
+    forwarder: AbortHandle,
 }
 
 impl SessionReceiver {
     pub(crate) async fn recv(&mut self) -> Result<Option<StreamMsg>, Error> {
-        match self.rx.recv().await {
-            Some(msg) => Ok(Some(msg)),
-            None => match take_close_state(&self.close_state) {
-                CloseState::Closed => Ok(None),
-                CloseState::Killed(err) => Err(err),
-                CloseState::Open => Err(Error::Internal("watch session closed".into())),
-            },
+        if let Some(msg) = self.rx.recv().await {
+            return Ok(Some(msg));
+        }
+        let Some(close_rx) = self.close_rx.take() else {
+            return Ok(None);
+        };
+        match close_rx.await {
+            Ok(Ok(())) => Ok(None),
+            Ok(Err(err)) => Err(err),
+            Err(_) => Err(Error::Internal("watch session closed".into())),
         }
     }
 }
 
 impl Drop for SessionReceiver {
     fn drop(&mut self) {
-        self.watcher.registry.remove(self.session_id);
+        self.forwarder.abort();
     }
 }
 

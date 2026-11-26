@@ -221,7 +221,7 @@ impl Backend {
                 Arc::clone(&commit_status),
                 compact,
             ));
-            let lessor = Lessor::recover(Arc::clone(&mvcc), config.lease).await?;
+            let lessor = Lessor::new(Arc::clone(&mvcc), config.lease);
             let watcher = Arc::new(Watcher::new(
                 Arc::clone(&mvcc),
                 commit_status,
@@ -260,10 +260,6 @@ impl Backend {
         tasks.spawn(
             "reaper",
             lessor::run_reaper(Arc::clone(&lessor), receiver.clone()),
-        );
-        tasks.spawn(
-            "reconcile",
-            lessor::run_reconcile(Arc::clone(&lessor), receiver.clone()),
         );
         tasks.spawn(
             "compactor",

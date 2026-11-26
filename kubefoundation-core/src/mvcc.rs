@@ -11,7 +11,7 @@ mod write;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 
-pub(crate) use lease::RevokeStep;
+pub(crate) use lease::{ExpiredLease, ExpiredLeases, RevokeStep};
 use range::PageCountCache;
 pub(crate) use status::StorageStatus;
 

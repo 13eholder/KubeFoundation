@@ -10,7 +10,7 @@ use foundationdb::tuple::Subspace;
 pub(crate) use latest::LatestRecord;
 #[cfg(all(test, feature = "fdb-tests"))]
 pub(crate) use lease::LEASE_RECORD_LEN;
-pub(crate) use lease::LeaseRecord;
+pub(crate) use lease::{LEASE_REVOKING_EXPIRY_MS, LeaseRecord};
 #[cfg(all(test, feature = "fdb-tests"))]
 pub(crate) use meta::{LEADER_EPOCH_RECORD_LEN, LEADER_HEARTBEAT_RECORD_LEN};
 pub(crate) use meta::{

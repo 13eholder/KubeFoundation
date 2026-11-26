@@ -114,34 +114,34 @@ fn into_proto_event(event: Event) -> mvccpb::Event {
 
 fn response(header: HeaderCtx, msg: StreamMsg) -> WatchResponse {
     match msg {
-        StreamMsg::Created { id, revision } => WatchResponse {
+        StreamMsg::Created { watch_id, revision } => WatchResponse {
             header: Some(header.header(revision)),
-            watch_id: id,
+            watch_id,
             created: true,
             ..Default::default()
         },
         StreamMsg::Event {
-            id,
+            watch_id,
             revision,
             events,
         } => WatchResponse {
             header: Some(header.header(revision)),
-            watch_id: id,
+            watch_id,
             events: events.into_iter().map(into_proto_event).collect(),
             ..Default::default()
         },
-        StreamMsg::Progress { id, revision } => WatchResponse {
+        StreamMsg::Progress { watch_id, revision } => WatchResponse {
             header: Some(header.header(revision)),
-            watch_id: id,
+            watch_id,
             ..Default::default()
         },
         StreamMsg::Canceled {
-            id,
+            watch_id,
             revision,
             compact_revision,
         } => WatchResponse {
             header: Some(header.header(revision)),
-            watch_id: id,
+            watch_id,
             canceled: true,
             compact_revision,
             ..Default::default()
@@ -169,22 +169,27 @@ async fn read_requests(
         match request.request_union {
             Some(RequestUnion::CreateRequest(request)) => {
                 let create = to_watch(request).map_err(InboundError::Protocol)?;
-                control
+                if !control
                     .create(create)
                     .await
-                    .map_err(|err| InboundError::Status(into_status(err)))?;
+                    .map_err(|err| InboundError::Status(into_status(err)))?
+                {
+                    return Ok(());
+                }
             }
             Some(RequestUnion::CancelRequest(request)) => {
-                control
-                    .cancel(request.watch_id)
-                    .await
-                    .map_err(|err| InboundError::Status(into_status(err)))?;
+                if !control.cancel(request.watch_id).await {
+                    return Ok(());
+                }
             }
             Some(RequestUnion::ProgressRequest(_)) => {
-                control
+                if !control
                     .progress()
                     .await
-                    .map_err(|err| InboundError::Status(into_status(err)))?;
+                    .map_err(|err| InboundError::Status(into_status(err)))?
+                {
+                    return Ok(());
+                }
             }
             None => {
                 return Err(InboundError::Status(Status::invalid_argument(
@@ -257,7 +262,12 @@ async fn run_stream(
             }
             msg = events.recv() => match msg.map_err(into_status)? {
                 Some(msg) => permit.send(Ok(response(header, msg))),
-                None => return Ok(()),
+                None => {
+                    if *stop.borrow() {
+                        return Err(stopped(require_leader));
+                    }
+                    return Ok(());
+                }
             },
         }
     }

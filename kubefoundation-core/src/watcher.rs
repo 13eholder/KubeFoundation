@@ -2,7 +2,6 @@ mod cache;
 mod forward;
 mod gate;
 mod publisher;
-mod registry;
 mod session;
 mod sync;
 
@@ -11,7 +10,6 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use gate::PublishGate;
 pub(crate) use publisher::run as run_publisher;
-use registry::SessionRegistry;
 pub(crate) use session::SessionControl;
 #[cfg(all(test, feature = "fdb-tests"))]
 pub(crate) use session::{SessionReceiver, SyncMsg};
@@ -27,20 +25,20 @@ use crate::mvcc::Mvcc;
 
 pub(crate) enum StreamMsg {
     Created {
-        id: i64,
+        watch_id: i64,
         revision: i64,
     },
     Event {
-        id: i64,
+        watch_id: i64,
         revision: i64,
         events: Vec<Event>,
     },
     Progress {
-        id: i64,
+        watch_id: i64,
         revision: i64,
     },
     Canceled {
-        id: i64,
+        watch_id: i64,
         revision: i64,
         compact_revision: i64,
     },
@@ -53,7 +51,7 @@ pub(crate) struct Watcher {
     config: WatchConfig,
     gate: PublishGate,
     progress_target: watch::Sender<i64>,
-    registry: SessionRegistry,
+    active_sessions: AtomicUsize,
     syncing_watchers: AtomicUsize,
     synced_watchers: AtomicUsize,
     prev_kv_watchers: AtomicUsize,
@@ -75,7 +73,7 @@ impl Watcher {
             config,
             gate: PublishGate::new(initial_head, config.broadcast_capacity),
             progress_target,
-            registry: SessionRegistry::new(),
+            active_sessions: AtomicUsize::new(0),
             syncing_watchers: AtomicUsize::new(0),
             synced_watchers: AtomicUsize::new(0),
             prev_kv_watchers: AtomicUsize::new(0),
@@ -143,6 +141,14 @@ impl Watcher {
         self.gate.subscribe()
     }
 
+    fn enter_session(&self) {
+        self.active_sessions.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn exit_session(&self) {
+        self.active_sessions.fetch_sub(1, Ordering::Relaxed);
+    }
+
     fn adjust_watchers(&self, syncing: isize, synced: isize, prev_kv: isize) {
         adjust_counter(&self.syncing_watchers, syncing, Ordering::Relaxed);
         adjust_counter(&self.synced_watchers, synced, Ordering::Relaxed);
@@ -152,7 +158,7 @@ impl Watcher {
     pub(crate) fn record_snapshot(&self) {
         let (buffer_bytes, buffer_lag) = self.commit_status.metrics_snapshot();
         record_watch_snapshot(WatchSnapshot {
-            sessions: self.registry.active_count(),
+            sessions: self.active_sessions.load(Ordering::Relaxed),
             syncing: self.syncing_watchers.load(Ordering::Relaxed),
             synced: self.synced_watchers.load(Ordering::Relaxed),
             head: self.head(),
@@ -194,6 +200,10 @@ fn adjust_counter(counter: &AtomicUsize, delta: isize, order: Ordering) {
 impl Watcher {
     pub(crate) async fn wait_head(&self, target: i64) {
         self.gate.wait_head(target, self.stop.clone()).await;
+    }
+
+    pub(crate) fn active_sessions(&self) -> usize {
+        self.active_sessions.load(Ordering::Relaxed)
     }
 
     pub(crate) fn watcher_counts(&self) -> (usize, usize) {

@@ -18,7 +18,7 @@ const DEFAULT_COMPACTOR_INTERVAL_MS: u64 = 300_000;
 const DEFAULT_COMPACTOR_CONCURRENCY: usize = 8;
 const DEFAULT_REVOKE_BATCH: usize = 1000;
 const DEFAULT_REVOKE_PAGE_BYTES: usize = 1024 * 1024;
-const DEFAULT_RECONCILE_INTERVAL_MS: u64 = 60_000;
+const DEFAULT_SCAN_INTERVAL_MS: u64 = 60_000;
 
 const DEFAULT_WATCH_BROADCAST_CAPACITY: usize = 64;
 const DEFAULT_WATCH_PAGE_BYTES: usize = 1024 * 1024;
@@ -151,7 +151,7 @@ impl Default for CompactorConfig {
 pub struct LeaseConfig {
     pub revoke_batch: usize,
     pub revoke_page_bytes: usize,
-    pub reconcile_interval_ms: u64,
+    pub scan_interval_ms: u64,
 }
 
 impl Default for LeaseConfig {
@@ -159,7 +159,7 @@ impl Default for LeaseConfig {
         Self {
             revoke_batch: DEFAULT_REVOKE_BATCH,
             revoke_page_bytes: DEFAULT_REVOKE_PAGE_BYTES,
-            reconcile_interval_ms: DEFAULT_RECONCILE_INTERVAL_MS,
+            scan_interval_ms: DEFAULT_SCAN_INTERVAL_MS,
         }
     }
 }
@@ -319,10 +319,8 @@ impl Config {
         if self.lease.revoke_page_bytes == 0 {
             return Err(Error::Invalid("lease.revoke_page_bytes must be positive"));
         }
-        if self.lease.reconcile_interval_ms == 0 {
-            return Err(Error::Invalid(
-                "lease.reconcile_interval_ms must be positive",
-            ));
+        if self.lease.scan_interval_ms == 0 {
+            return Err(Error::Invalid("lease.scan_interval_ms must be positive"));
         }
         if self.watch.broadcast_capacity == 0 {
             return Err(Error::Invalid("watch.broadcast_capacity must be positive"));

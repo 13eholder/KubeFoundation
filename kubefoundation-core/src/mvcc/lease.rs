@@ -1,5 +1,3 @@
-use std::collections::HashMap;
-
 use futures::{StreamExt, TryStreamExt, stream};
 
 use super::Mvcc;
@@ -10,10 +8,9 @@ use crate::fdb::{
     MutationType, RangeOption, ReadOutcome, StepOutcome, StreamingMode, TxBudget, WritePolicy,
     WriteStep, run_at,
 };
-use crate::layout::{LatestRecord, LeaseRecord};
+use crate::layout::{LEASE_REVOKING_EXPIRY_MS, LatestRecord, LeaseRecord};
 use crate::metrics::{TxOp, record_revision_current};
 use crate::rev::CommitVersion;
-use crate::util::continue_key;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RevokeStep {
@@ -21,13 +18,23 @@ pub(crate) enum RevokeStep {
     Done,
 }
 
-pub(crate) struct LeasePage {
-    pub(crate) leases: Vec<(i64, LeaseRecord)>,
-    pub(crate) next: Option<Vec<u8>>,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ExpiredLease {
+    pub(crate) id: i64,
+    pub(crate) expiry_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ExpiredLeases {
+    Expired(Vec<ExpiredLease>),
+    NextExpiry(Option<i64>),
 }
 
 impl Mvcc {
     pub(crate) async fn put_lease(&self, ttl_secs: i64, expire_at_ms: i64) -> Result<i64, Error> {
+        if expire_at_ms <= LEASE_REVOKING_EXPIRY_MS {
+            return Err(Error::Invalid("lease expiry must be positive"));
+        }
         let mut writer = self
             .cluster
             .db
@@ -47,6 +54,14 @@ impl Mvcc {
                 tx.atomic_op(
                     &self.cluster.layout.pack_lease_record_versionstamped_key(),
                     &record.encode(),
+                    MutationType::SetVersionstampedKey,
+                );
+                tx.atomic_op(
+                    &self
+                        .cluster
+                        .layout
+                        .pack_lease_expiry_versionstamped_key(expire_at_ms),
+                    &[],
                     MutationType::SetVersionstampedKey,
                 );
                 Ok(WriteStep::Commit(()))
@@ -75,178 +90,152 @@ impl Mvcc {
         }
     }
 
-    pub(crate) async fn load_leases(&self, cursor: Option<&[u8]>) -> Result<LeasePage, Error> {
-        let (begin, end) = self.cluster.layout.lease_record_range();
-        let begin = cursor.unwrap_or(&begin);
-        if begin >= end.as_slice() {
-            return Ok(LeasePage {
-                leases: Vec::new(),
-                next: None,
-            });
-        }
+    pub(crate) async fn find_expired_leases(
+        &self,
+        now_ms: i64,
+        limit: usize,
+    ) -> Result<ExpiredLeases, Error> {
+        let (expired_begin, expired_end) = self.cluster.layout.lease_expired_range(now_ms);
+        let (unexpired_begin, unexpired_end) = self.cluster.layout.lease_unexpired_range(now_ms);
         let mut reader = self
             .cluster
             .db
-            .read_tx(TxOp::LeaseLoad, TxBudget::Unbounded)?;
-        let rows = loop {
+            .read_tx(TxOp::LeaseFindExpired, TxBudget::SinglePoint)?;
+        loop {
             let res = run_at(reader.deadline(), async {
-                reader
-                    .tx()
+                let tx = reader.tx();
+                let rows = tx
                     .get_range(
                         &RangeOption {
-                            limit: Some(self.config.scan_batch),
+                            limit: Some(limit),
                             mode: StreamingMode::WantAll,
-                            ..RangeOption::from((begin, end.as_slice()))
+                            ..RangeOption::from((expired_begin.as_slice(), expired_end.as_slice()))
                         },
                         1,
                         true,
                     )
-                    .await
-                    .map_err(Error::from)
-            })
-            .await;
-            if let ReadOutcome::Done(rows) = reader.step(res).await? {
-                break rows;
-            }
-        };
-        let next = if rows.more() {
-            Some(continue_key(rows.last().expect("nonempty lease page with more").key()).to_vec())
-        } else {
-            None
-        };
-        let mut leases = Vec::with_capacity(rows.len());
-        for row in rows.iter() {
-            let commit = self.cluster.layout.unpack_lease_record_key(row.key())?;
-            let id = self.cluster.codec.to_revision(commit);
-            let record = LeaseRecord::decode(row.value())?;
-            leases.push((id, record));
-        }
-        Ok(LeasePage { leases, next })
-    }
-
-    pub(crate) async fn load_all_leases(&self) -> Result<HashMap<i64, LeaseRecord>, Error> {
-        let mut leases = HashMap::new();
-        let mut cursor = None;
-        loop {
-            let page = self.load_leases(cursor.as_deref()).await?;
-            for (id, record) in page.leases {
-                leases.insert(id, record);
-            }
-            if page.next.is_none() {
-                break;
-            }
-            cursor = page.next;
-        }
-        Ok(leases)
-    }
-
-    pub(crate) async fn mark_lease_revoking(&self, id: i64) -> Result<(), Error> {
-        let key = self
-            .cluster
-            .layout
-            .pack_lease_record_key(self.cluster.codec.versionstamp(id));
-        let mut writer = self
-            .cluster
-            .db
-            .write_tx(TxOp::LeaseMarkRevoking, TxBudget::SinglePoint)?;
-        loop {
-            let res = run_at(writer.deadline(), async {
-                let tx = writer.tx();
-                let ((), raw) = futures::try_join!(self.fence_leader(tx), async {
-                    tx.get(&key, false).await.map_err(Error::from)
-                })?;
-                let Some(raw) = raw else {
-                    return Ok(WriteStep::Done(()));
+                    .await?;
+                if !rows.is_empty() {
+                    let mut expired = Vec::with_capacity(rows.len());
+                    for row in rows.iter() {
+                        let (expiry_ms, commit) =
+                            self.cluster.layout.unpack_lease_expiry_key(row.key())?;
+                        let id = self.cluster.codec.to_revision(commit);
+                        expired.push(ExpiredLease { id, expiry_ms });
+                    }
+                    return Ok(ExpiredLeases::Expired(expired));
+                }
+                let next_rows = tx
+                    .get_range(
+                        &RangeOption {
+                            limit: Some(1),
+                            mode: StreamingMode::Exact,
+                            ..RangeOption::from((
+                                unexpired_begin.as_slice(),
+                                unexpired_end.as_slice(),
+                            ))
+                        },
+                        1,
+                        true,
+                    )
+                    .await?;
+                let next_expiry_ms = if let Some(row) = next_rows.iter().next() {
+                    let (expiry_ms, _) = self.cluster.layout.unpack_lease_expiry_key(row.key())?;
+                    Some(expiry_ms)
+                } else {
+                    None
                 };
-                let mut record = LeaseRecord::decode(&raw)?;
-                if record.revoking {
-                    return Ok(WriteStep::Done(()));
-                }
-                record.revoking = true;
-                tx.set(&key, &record.encode());
-                Ok(WriteStep::Commit(()))
+                Ok(ExpiredLeases::NextExpiry(next_expiry_ms))
             })
             .await;
-            match writer
-                .step(WritePolicy::ReplaySafe, false, res, |_| {})
-                .await?
-            {
-                StepOutcome::Retry => {}
-                StepOutcome::Done(()) | StepOutcome::Committed { .. } => return Ok(()),
-                StepOutcome::CommitUnknown => {
-                    writer.timeout();
-                    return Err(Error::Timeout);
-                }
+            if let ReadOutcome::Done(result) = reader.step(res).await? {
+                return Ok(result);
             }
         }
     }
 
-    pub(crate) async fn delete_lease(&self, id: i64) -> Result<(), Error> {
-        let key = self
-            .cluster
-            .layout
-            .pack_lease_record_key(self.cluster.codec.versionstamp(id));
-        let mut writer = self
-            .cluster
-            .db
-            .write_tx(TxOp::LeaseDelete, TxBudget::SinglePoint)?;
-        loop {
-            let res = run_at(writer.deadline(), async {
-                let tx = writer.tx();
-                self.fence_leader(tx).await?;
-                tx.clear(&key);
-                Ok(WriteStep::Commit(()))
-            })
-            .await;
-            match writer
-                .step(WritePolicy::ReplaySafe, false, res, |_| {})
-                .await?
-            {
-                StepOutcome::Retry => {}
-                StepOutcome::Done(()) | StepOutcome::Committed { .. } => return Ok(()),
-                StepOutcome::CommitUnknown => {
-                    writer.timeout();
-                    return Err(Error::Timeout);
-                }
-            }
-        }
-    }
-
-    pub(crate) async fn revoke_page(
+    pub(crate) async fn revoke_lease_step(
         &self,
         id: i64,
+        expiry_ms: i64,
         batch: usize,
         page_bytes: usize,
     ) -> Result<RevokeStep, Error> {
         let commit = self.cluster.codec.versionstamp(id);
         let committed = self
             .write_events(
-                TxOp::LeaseRevokePage,
+                TxOp::LeaseRevoke,
                 WritePolicy::ReplaySafe,
                 TxBudget::Unbounded,
-                &(id, commit, batch, page_bytes),
-                |mvcc, &(id, commit, batch, page_bytes), txn| {
-                    Box::pin(mvcc.prepare_revoke_page(txn, id, commit, batch, page_bytes))
+                &(id, commit, expiry_ms, batch, page_bytes),
+                |mvcc, &(id, commit, expiry_ms, batch, page_bytes), txn| {
+                    Box::pin(
+                        mvcc.prepare_revoke_lease_step(
+                            txn, id, commit, expiry_ms, batch, page_bytes,
+                        ),
+                    )
                 },
             )
             .await?;
         Ok(committed.value)
     }
 
-    async fn prepare_revoke_page(
+    async fn prepare_revoke_lease_step(
         &self,
         txn: &mut MvccTxn<'_>,
         id: i64,
         commit: CommitVersion,
+        expiry_ms: i64,
         batch: usize,
         page_bytes: usize,
     ) -> Result<WriteStep<RevokeStep>, Error> {
+        let record_key = self.cluster.layout.pack_lease_record_key(commit);
+        let expiry_key = self.cluster.layout.pack_lease_expiry_key(expiry_ms, commit);
+        let revoking_expiry_key = self
+            .cluster
+            .layout
+            .pack_lease_expiry_key(LEASE_REVOKING_EXPIRY_MS, commit);
+
         let (rv, more, records) = {
             let tx = txn.tx();
-            let (rv, ()) = futures::try_join!(
+            let (rv, (), raw_record) = futures::try_join!(
                 async { tx.get_read_version().await.map_err(Error::from) },
                 self.fence_leader(tx),
+                async { tx.get(&record_key, false).await.map_err(Error::from) },
             )?;
+
+            let Some(raw_record) = raw_record else {
+                let dangling = if expiry_ms == LEASE_REVOKING_EXPIRY_MS {
+                    tx.get(&expiry_key, false).await?.is_some()
+                } else {
+                    let (a, b) = futures::try_join!(
+                        async { tx.get(&expiry_key, false).await.map_err(Error::from) },
+                        async {
+                            tx.get(&revoking_expiry_key, false)
+                                .await
+                                .map_err(Error::from)
+                        },
+                    )?;
+                    a.is_some() || b.is_some()
+                };
+                if dangling {
+                    return Err(Error::data_loss("dangling lease expiry index", &expiry_key));
+                }
+                return Ok(WriteStep::Done(RevokeStep::Done));
+            };
+
+            let mut record = LeaseRecord::decode(&raw_record)?;
+            if !record.revoking {
+                if expiry_ms != record.expire_at_ms {
+                    return Err(Error::data_loss("lease expiry index mismatch", &expiry_key));
+                }
+                record.revoking = true;
+                tx.set(&record_key, &record.encode());
+                tx.clear(&expiry_key);
+                tx.set(&revoking_expiry_key, &[]);
+                return Ok(WriteStep::Commit(RevokeStep::Continue));
+            }
+
             let bounds = self.cluster.layout.lease_attachment_range(commit);
             let rows = tx
                 .get_range(
@@ -259,9 +248,6 @@ impl Mvcc {
                     false,
                 )
                 .await?;
-            if rows.is_empty() {
-                return Ok(WriteStep::Done(RevokeStep::Done));
-            }
             let more = rows.more();
             let mut keys = Vec::with_capacity(rows.len());
             for row in rows.iter() {
@@ -310,10 +296,12 @@ impl Mvcc {
                 txn.detach(id, &key);
             }
         }
-        Ok(WriteStep::Commit(if more || truncated {
-            RevokeStep::Continue
+        if !more && !truncated {
+            txn.tx().clear(&record_key);
+            txn.tx().clear(&revoking_expiry_key);
+            Ok(WriteStep::Commit(RevokeStep::Done))
         } else {
-            RevokeStep::Done
-        }))
+            Ok(WriteStep::Commit(RevokeStep::Continue))
+        }
     }
 }

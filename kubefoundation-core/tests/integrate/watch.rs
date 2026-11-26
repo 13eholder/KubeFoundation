@@ -674,7 +674,7 @@ async fn test_watch_lagged_resync() {
         })
         .await
         .unwrap();
-    let StreamMsg::Created { id, .. } = receiver.recv().await.unwrap().unwrap() else {
+    let StreamMsg::Created { watch_id: id, .. } = receiver.recv().await.unwrap().unwrap() else {
         panic!("expected created")
     };
 
@@ -699,9 +699,7 @@ async fn test_watch_lagged_resync() {
             .unwrap()
         {
             StreamMsg::Event {
-                id: watch_id,
-                events,
-                ..
+                watch_id, events, ..
             } => {
                 assert_eq!(watch_id, id);
                 for event in events {
@@ -725,9 +723,7 @@ async fn test_watch_lagged_resync() {
         .unwrap()
         .revision;
     let StreamMsg::Event {
-        id: watch_id,
-        events,
-        ..
+        watch_id, events, ..
     } = tokio::time::timeout(Duration::from_secs(5), receiver.recv())
         .await
         .unwrap()
@@ -773,7 +769,7 @@ async fn test_watch_lagged_compacted() {
         })
         .await
         .unwrap();
-    let StreamMsg::Created { id, .. } = receiver.recv().await.unwrap().unwrap() else {
+    let StreamMsg::Created { watch_id: id, .. } = receiver.recv().await.unwrap().unwrap() else {
         panic!("expected created")
     };
 
@@ -799,7 +795,7 @@ async fn test_watch_lagged_compacted() {
             .unwrap()
         {
             StreamMsg::Canceled {
-                id: canceled,
+                watch_id: canceled,
                 compact_revision,
                 ..
             } => {
@@ -931,7 +927,10 @@ async fn test_watch_edge_transitions() {
         })
         .await
         .unwrap();
-    let StreamMsg::Created { id: prev_id, .. } = receiver.recv().await.unwrap().unwrap() else {
+    let StreamMsg::Created {
+        watch_id: prev_id, ..
+    } = receiver.recv().await.unwrap().unwrap()
+    else {
         panic!("expected created")
     };
     assert!(watcher.needs_prev_kv());
@@ -943,12 +942,15 @@ async fn test_watch_edge_transitions() {
     assert!(!no_prev_page.has_prev_kv);
     watcher.publish(no_prev_page);
 
-    let StreamMsg::Event { id, events, .. } =
-        tokio::time::timeout(Duration::from_secs(5), receiver.recv())
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap()
+    let StreamMsg::Event {
+        watch_id: id,
+        events,
+        ..
+    } = tokio::time::timeout(Duration::from_secs(5), receiver.recv())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap()
     else {
         panic!("expected downgraded prev_kv event")
     };
@@ -968,7 +970,11 @@ async fn test_watch_edge_transitions() {
         })
         .await
         .unwrap();
-    let StreamMsg::Created { id: future_id, .. } = receiver.recv().await.unwrap().unwrap() else {
+    let StreamMsg::Created {
+        watch_id: future_id,
+        ..
+    } = receiver.recv().await.unwrap().unwrap()
+    else {
         panic!("expected future created")
     };
 
@@ -1005,7 +1011,11 @@ async fn test_watch_edge_transitions() {
             .unwrap()
             .unwrap()
         {
-            StreamMsg::Event { id, events, .. } => {
+            StreamMsg::Event {
+                watch_id: id,
+                events,
+                ..
+            } => {
                 assert_eq!(id, prev_id);
                 for event in events {
                     got.push(event.kv.mod_revision);
@@ -1024,20 +1034,22 @@ async fn test_watch_edge_transitions() {
         .await
         .unwrap();
     watcher.publish(empty_page);
-    let StreamMsg::Progress { id, revision } =
-        tokio::time::timeout(Duration::from_secs(5), receiver.recv())
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap()
+    let StreamMsg::Progress {
+        watch_id: id,
+        revision,
+    } = tokio::time::timeout(Duration::from_secs(5), receiver.recv())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap()
     else {
         panic!("expected per-watch progress excluding future watch")
     };
     assert_eq!(id, prev_id);
     assert!(revision >= prev_rev);
 
-    control.cancel(prev_id).await.unwrap();
-    let StreamMsg::Canceled { id, .. } =
+    assert!(control.cancel(prev_id).await);
+    let StreamMsg::Canceled { watch_id: id, .. } =
         tokio::time::timeout(Duration::from_secs(5), receiver.recv())
             .await
             .unwrap()
@@ -1089,7 +1101,6 @@ async fn test_watch_handoff_behind_local_head() {
     let (sync_tx, mut sync_rx) = mpsc::channel(8);
     let sync_handle = tokio::spawn(sync_task(
         Arc::clone(&watcher),
-        0,
         7,
         WatchFilter {
             keys: KeySpan::Point(Bytes::from_static(key)),
@@ -1102,7 +1113,7 @@ async fn test_watch_handoff_behind_local_head() {
 
     let SyncMsg::TryHandoff {
         watch_id,
-        next,
+        next_rev: next,
         reply,
         ..
     } = tokio::time::timeout(Duration::from_secs(5), sync_rx.recv())
@@ -1138,7 +1149,7 @@ async fn test_watch_handoff_behind_local_head() {
             }
             SyncMsg::TryHandoff {
                 watch_id,
-                next,
+                next_rev: next,
                 reply,
                 ..
             } => {
@@ -1152,6 +1163,7 @@ async fn test_watch_handoff_behind_local_head() {
     final_reply.send(None).unwrap();
     tokio::time::timeout(Duration::from_secs(5), sync_handle)
         .await
+        .unwrap()
         .unwrap()
         .unwrap();
 
@@ -1173,7 +1185,7 @@ async fn test_watch_handoff_behind_local_head() {
         })
         .await
         .unwrap();
-    let StreamMsg::Created { id, .. } = receiver.recv().await.unwrap().unwrap() else {
+    let StreamMsg::Created { watch_id: id, .. } = receiver.recv().await.unwrap().unwrap() else {
         panic!("expected created")
     };
 
@@ -1186,9 +1198,7 @@ async fn test_watch_handoff_behind_local_head() {
     let mut seen = Vec::new();
     while seen.len() < 3 {
         let StreamMsg::Event {
-            id: watch_id,
-            events,
-            ..
+            watch_id, events, ..
         } = tokio::time::timeout(Duration::from_secs(5), receiver.recv())
             .await
             .unwrap()
@@ -1622,7 +1632,11 @@ async fn test_watch_barrier_recovery_and_stall_sweep() {
         })
         .await
         .unwrap();
-    let StreamMsg::Created { id, revision } = receiver.recv().await.unwrap().unwrap() else {
+    let StreamMsg::Created {
+        watch_id: id,
+        revision,
+    } = receiver.recv().await.unwrap().unwrap()
+    else {
         panic!("expected created")
     };
 
@@ -1664,7 +1678,9 @@ async fn test_watch_barrier_recovery_and_stall_sweep() {
     drop(slow_guard);
 
     let StreamMsg::Event {
-        id: ev_id, events, ..
+        watch_id: ev_id,
+        events,
+        ..
     } = tokio::time::timeout(Duration::from_secs(5), receiver.recv())
         .await
         .unwrap()
@@ -1807,6 +1823,10 @@ async fn test_revoke_page_byte_budget_and_sync_scan() {
     let server = Server::from_backend(backend).await;
 
     let lease = server.applier.grant(30).await.unwrap().0;
+    let expiry_ms = super::lease_record(&server.store, lease)
+        .await
+        .unwrap()
+        .expire_at_ms;
     let payload = vec![b'z'; 4096];
     for i in 0..5usize {
         let key = format!("/registry/pods/revoke-budget-{i}");
@@ -1819,14 +1839,32 @@ async fn test_revoke_page_byte_budget_and_sync_scan() {
     assert_eq!(
         server
             .store
-            .revoke_page(lease, 1000, watch.page_bytes)
+            .revoke_lease_step(lease, expiry_ms, 1000, watch.page_bytes)
+            .await
+            .unwrap(),
+        crate::mvcc::RevokeStep::Continue
+    );
+    assert_eq!(
+        server
+            .store
+            .revoke_lease_step(
+                lease,
+                crate::layout::LEASE_REVOKING_EXPIRY_MS,
+                1000,
+                watch.page_bytes
+            )
             .await
             .unwrap(),
         crate::mvcc::RevokeStep::Continue
     );
     while server
         .store
-        .revoke_page(lease, 1000, watch.page_bytes)
+        .revoke_lease_step(
+            lease,
+            crate::layout::LEASE_REVOKING_EXPIRY_MS,
+            1000,
+            watch.page_bytes,
+        )
         .await
         .unwrap()
         == RevokeStep::Continue
@@ -1919,7 +1957,10 @@ async fn test_watch_publisher_compact_split_and_idempotent_done() {
         })
         .await
         .unwrap();
-    let StreamMsg::Created { id: live_id, .. } = live_rx.recv().await.unwrap().unwrap() else {
+    let StreamMsg::Created {
+        watch_id: live_id, ..
+    } = live_rx.recv().await.unwrap().unwrap()
+    else {
         panic!("expected live created")
     };
 
@@ -1942,12 +1983,15 @@ async fn test_watch_publisher_compact_split_and_idempotent_done() {
 
     let mut received = Vec::new();
     while received.len() < 2 {
-        if let StreamMsg::Event { id, events, .. } =
-            tokio::time::timeout(Duration::from_secs(5), live_rx.recv())
-                .await
-                .unwrap()
-                .unwrap()
-                .unwrap()
+        if let StreamMsg::Event {
+            watch_id: id,
+            events,
+            ..
+        } = tokio::time::timeout(Duration::from_secs(5), live_rx.recv())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
         {
             assert_eq!(id, live_id);
             received.extend(events);
@@ -2060,9 +2104,7 @@ async fn bootstrap_unstarted(
         compact,
     ));
     let lessor =
-        crate::lessor::Lessor::recover(Arc::clone(&mvcc), crate::config::LeaseConfig::default())
-            .await
-            .unwrap();
+        crate::lessor::Lessor::new(Arc::clone(&mvcc), crate::config::LeaseConfig::default());
     let applier = Arc::new(Applier::new(
         Arc::clone(&mvcc),
         Arc::clone(&lessor),
@@ -2543,7 +2585,10 @@ async fn test_decoupled_mixed_and_future_progress_while_lagging() {
         })
         .await
         .unwrap();
-    let StreamMsg::Created { id: live_id, .. } = receiver.recv().await.unwrap().unwrap() else {
+    let StreamMsg::Created {
+        watch_id: live_id, ..
+    } = receiver.recv().await.unwrap().unwrap()
+    else {
         panic!("expected Created for live");
     };
 
@@ -2558,7 +2603,11 @@ async fn test_decoupled_mixed_and_future_progress_while_lagging() {
         })
         .await
         .unwrap();
-    let StreamMsg::Created { id: future_id, .. } = receiver.recv().await.unwrap().unwrap() else {
+    let StreamMsg::Created {
+        watch_id: future_id,
+        ..
+    } = receiver.recv().await.unwrap().unwrap()
+    else {
         panic!("expected Created for future");
     };
 
@@ -2577,7 +2626,10 @@ async fn test_decoupled_mixed_and_future_progress_while_lagging() {
             .unwrap()
             .unwrap()
         {
-            StreamMsg::Progress { id, revision } => break (id, revision),
+            StreamMsg::Progress {
+                watch_id: id,
+                revision,
+            } => break (id, revision),
             StreamMsg::Event { .. } => {}
             StreamMsg::Created { .. } | StreamMsg::Canceled { .. } => {
                 panic!("unexpected stream msg")
@@ -2587,8 +2639,8 @@ async fn test_decoupled_mixed_and_future_progress_while_lagging() {
     assert_eq!(pid, live_id);
     assert!(prev >= r1 && prev < future_start - 1);
 
-    session.cancel(live_id).await.unwrap();
-    let StreamMsg::Canceled { id, .. } = receiver.recv().await.unwrap().unwrap() else {
+    assert!(session.cancel(live_id).await);
+    let StreamMsg::Canceled { watch_id: id, .. } = receiver.recv().await.unwrap().unwrap() else {
         panic!("expected cancel live");
     };
     assert_eq!(id, live_id);
@@ -2600,8 +2652,8 @@ async fn test_decoupled_mixed_and_future_progress_while_lagging() {
             .is_err()
     );
 
-    session.cancel(future_id).await.unwrap();
-    let StreamMsg::Canceled { id, .. } = receiver.recv().await.unwrap().unwrap() else {
+    assert!(session.cancel(future_id).await);
+    let StreamMsg::Canceled { watch_id: id, .. } = receiver.recv().await.unwrap().unwrap() else {
         panic!("expected cancel future");
     };
     assert_eq!(id, future_id);
@@ -2671,12 +2723,10 @@ fn test_decoupled_snapshot_loop_draining_lag_and_zero_after_drain() {
                 Arc::clone(&commit_status),
                 compact,
             ));
-            let lessor = crate::lessor::Lessor::recover(
+            let lessor = crate::lessor::Lessor::new(
                 Arc::clone(&store),
                 crate::config::LeaseConfig::default(),
-            )
-            .await
-            .unwrap();
+            );
             let applier = Arc::new(Applier::new(
                 Arc::clone(&store),
                 Arc::clone(&lessor),
@@ -2984,12 +3034,10 @@ fn test_decoupled_compact_and_reclaim_during_hydration() {
                 Arc::clone(&commit_status),
                 compact,
             ));
-            let lessor = crate::lessor::Lessor::recover(
+            let lessor = crate::lessor::Lessor::new(
                 Arc::clone(&store),
                 crate::config::LeaseConfig::default(),
-            )
-            .await
-            .unwrap();
+            );
             let applier = Arc::new(Applier::new(
                 Arc::clone(&store),
                 Arc::clone(&lessor),
@@ -3334,9 +3382,7 @@ async fn test_decoupled_failover_resume_after_unpublished_commit() {
         compact,
     ));
     let lessor =
-        crate::lessor::Lessor::recover(Arc::clone(&mvcc), crate::config::LeaseConfig::default())
-            .await
-            .unwrap();
+        crate::lessor::Lessor::new(Arc::clone(&mvcc), crate::config::LeaseConfig::default());
     let applier = Applier::new(
         Arc::clone(&mvcc),
         Arc::clone(&lessor),
@@ -3464,4 +3510,126 @@ async fn test_decoupled_failover_resume_after_unpublished_commit() {
         ]
     );
     server.finish().await;
+}
+
+#[tokio::test]
+async fn test_watch_session_backpressure_sync_error_and_drop_cleanup() {
+    let store = Arc::new(new_store().await);
+    let (_stop, stopped) = watch::channel(false);
+    let watcher = new_watcher(
+        &store,
+        stopped,
+        WatchConfig {
+            page_bytes: 1,
+            recent_max_pages: 0,
+            recent_bytes: 0,
+            ..WatchConfig::default()
+        },
+    )
+    .await;
+    let base_head = watcher.head();
+    let key = b"/registry/pods/session-ownership";
+    let r1 = store
+        .cas_txn(put_txn(key, b"v1", 0))
+        .await
+        .unwrap()
+        .revision;
+    let r2 = store
+        .cas_txn(put_txn(key, b"v2", r1))
+        .await
+        .unwrap()
+        .revision;
+    let r3 = store
+        .cas_txn(put_txn(key, b"v3", r2))
+        .await
+        .unwrap()
+        .revision;
+    let r4 = store
+        .cas_txn(put_txn(key, b"v4", r3))
+        .await
+        .unwrap()
+        .revision;
+    let page = store
+        .change_page(base_head + 1, r4, None, false, page_limit())
+        .await
+        .unwrap();
+    watcher.publish(page);
+
+    let (drop_ctrl, mut drop_rx) = watcher.session(1).split();
+    assert!(
+        drop_ctrl
+            .create(WatchCreate {
+                filter: WatchFilter {
+                    keys: KeySpan::Point(Bytes::from_static(key)),
+                    prev_kv: false,
+                },
+                start_revision: r1,
+                progress_notify: false,
+            })
+            .await
+            .unwrap()
+    );
+    let StreamMsg::Created { .. } = drop_rx.recv().await.unwrap().unwrap() else {
+        panic!("expected Created");
+    };
+    assert_eq!(watcher.active_sessions(), 1);
+    drop(drop_rx);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while watcher.active_sessions() != 0 || watcher.watcher_counts() != (0, 0) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(!drop_ctrl.cancel(0).await);
+
+    let corrupt_commit = store.cluster.codec.versionstamp(r3);
+    let (corrupt_key, _) = store.cluster.layout.change_bucket_range(
+        crate::layout::change_bucket(key),
+        corrupt_commit,
+        corrupt_commit,
+    );
+    let tx = store.cluster.db.tx(crate::metrics::TxOp::TxnCas).unwrap();
+    tx.set(&corrupt_key, b"bad");
+    tx.commit().await.unwrap();
+
+    let (err_ctrl, mut err_rx) = watcher.session(1).split();
+    assert!(
+        err_ctrl
+            .create(WatchCreate {
+                filter: WatchFilter {
+                    keys: KeySpan::Point(Bytes::from_static(key)),
+                    prev_kv: false,
+                },
+                start_revision: r1,
+                progress_notify: false,
+            })
+            .await
+            .unwrap()
+    );
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while watcher.active_sessions() != 0 || watcher.watcher_counts() != (0, 0) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(!err_ctrl.cancel(0).await);
+
+    let mut saw_error = false;
+    for _ in 0..4 {
+        match tokio::time::timeout(Duration::from_secs(2), err_rx.recv())
+            .await
+            .unwrap()
+        {
+            Ok(Some(_)) => {}
+            Ok(None) => panic!("expected DataLoss error instead of clean close"),
+            Err(crate::Error::DataLoss { .. }) => {
+                saw_error = true;
+                break;
+            }
+            Err(other) => panic!("unexpected error: {other:?}"),
+        }
+    }
+    assert!(saw_error);
 }

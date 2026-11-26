@@ -5,7 +5,10 @@ use tokio::sync::watch;
 
 use super::Lessor;
 use crate::Error;
+use crate::mvcc::ExpiredLeases;
 use crate::util::{now_ms, run_until_stop};
+
+const EXPIRED_SCAN_BATCH: usize = 64;
 
 pub(crate) async fn run_reaper(
     lessor: Arc<Lessor>,
@@ -16,29 +19,36 @@ pub(crate) async fn run_reaper(
 
 async fn reap_loop(lessor: &Lessor) -> Result<(), Error> {
     loop {
-        let expired = lessor.take_expired(now_ms());
-        if !expired.is_empty() {
-            for id in expired {
-                lessor.revoke_lease(id).await?;
-            }
-            continue;
-        }
         let notified = lessor.wake.notified();
         tokio::pin!(notified);
         notified.as_mut().enable();
-        match lessor.next_expiry() {
-            Some(deadline) => {
-                let now = now_ms();
-                if deadline <= now {
+
+        match lessor
+            .mvcc
+            .find_expired_leases(now_ms(), EXPIRED_SCAN_BATCH)
+            .await?
+        {
+            ExpiredLeases::Expired(expired) => {
+                for lease in expired {
+                    lessor.revoke(lease).await?;
+                }
+            }
+            ExpiredLeases::NextExpiry(next_expiry_ms) => {
+                let wait = match next_expiry_ms {
+                    Some(deadline) => {
+                        let delay_ms = deadline.saturating_sub(now_ms()) as u64;
+                        Duration::from_millis(delay_ms).min(lessor.scan_interval())
+                    }
+                    None => lessor.scan_interval(),
+                };
+                if wait.is_zero() {
                     continue;
                 }
-                let wait = Duration::from_millis((deadline - now) as u64);
                 tokio::select! {
                     _ = &mut notified => {}
                     _ = tokio::time::sleep(wait) => {}
                 }
             }
-            None => notified.await,
         }
     }
 }

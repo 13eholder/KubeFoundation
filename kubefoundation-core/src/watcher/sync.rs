@@ -4,28 +4,28 @@ use tokio::sync::{mpsc, oneshot};
 
 use super::Watcher;
 use super::session::SyncMsg;
+use crate::Error;
 use crate::command::{Event, WatchFilter};
 
 pub(crate) async fn sync_task(
     watcher: Arc<Watcher>,
-    session_id: u64,
     watch_id: i64,
     filter: WatchFilter,
     progress_notify: bool,
-    start: i64,
+    start_rev: i64,
     sync_tx: mpsc::Sender<SyncMsg>,
-) {
-    let mut next = start;
+) -> Result<(), Error> {
+    let mut next_rev = start_rev;
     let mut min_target = 0;
 
     loop {
         let target = watcher.head().max(min_target);
-        if next > target {
+        if next_rev > target {
             let (reply, done) = oneshot::channel();
             if sync_tx
                 .send(SyncMsg::TryHandoff {
                     watch_id,
-                    next,
+                    next_rev,
                     filter: filter.clone(),
                     progress_notify,
                     reply,
@@ -33,35 +33,28 @@ pub(crate) async fn sync_task(
                 .await
                 .is_err()
             {
-                return;
+                return Ok(());
             }
             match done.await {
-                Ok(None) | Err(_) => return,
+                Ok(None) | Err(_) => return Ok(()),
                 Ok(Some(head)) => {
                     min_target = head;
                     continue;
                 }
             }
         }
-        let page = match watcher
+        let page = watcher
             .mvcc
             .sync_change_page(
-                next,
+                next_rev,
                 target,
                 &filter.keys,
                 filter.prev_kv,
                 watcher.sync_page_limit(),
             )
-            .await
-        {
-            Ok(page) => page,
-            Err(error) => {
-                watcher.registry.kill(session_id, error, "sync_error");
-                return;
-            }
-        };
+            .await?;
 
-        if next < page.compact_revision {
+        if next_rev < page.compact_revision {
             let _ = sync_tx
                 .send(SyncMsg::Compacted {
                     watch_id,
@@ -69,17 +62,17 @@ pub(crate) async fn sync_task(
                     compact_revision: page.compact_revision,
                 })
                 .await;
-            return;
+            return Ok(());
         }
 
         let events: Vec<Event> = page
             .events
             .iter()
-            .filter(|event| filter.matches(event, next))
+            .filter(|event| filter.matches(event, next_rev))
             .map(|event| filter.project(event))
             .collect();
 
-        next = page.revision + 1;
+        next_rev = page.revision + 1;
         if sync_tx
             .send(SyncMsg::Page {
                 watch_id,
@@ -89,7 +82,7 @@ pub(crate) async fn sync_task(
             .await
             .is_err()
         {
-            return;
+            return Ok(());
         }
     }
 }

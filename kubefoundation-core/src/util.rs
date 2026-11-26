@@ -55,6 +55,17 @@ pub(crate) async fn wait_flag(rx: &mut watch::Receiver<bool>) {
     std::future::pending::<()>().await
 }
 
+pub(crate) async fn wait_stop(rx: &mut watch::Receiver<bool>) {
+    if *rx.borrow() {
+        return;
+    }
+    while rx.changed().await.is_ok() {
+        if *rx.borrow() {
+            return;
+        }
+    }
+}
+
 pub(crate) async fn sleep_or_stop(duration: Duration, stop: &mut watch::Receiver<bool>) -> bool {
     tokio::select! {
         biased;

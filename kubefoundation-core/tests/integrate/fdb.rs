@@ -136,9 +136,7 @@ pub(super) async fn bootstrap_backend_with_watch(
 }
 
 async fn new_applier(store: Arc<Mvcc>) -> (Arc<Lessor>, Arc<Applier>) {
-    let lessor = Lessor::recover(Arc::clone(&store), LeaseConfig::default())
-        .await
-        .unwrap();
+    let lessor = Lessor::new(Arc::clone(&store), LeaseConfig::default());
     let applier = Arc::new(Applier::new(
         store,
         Arc::clone(&lessor),
@@ -728,13 +726,20 @@ async fn test_fast_path_count() {
             .count,
         2
     );
+    let mut expiry_ms = lease_record(&store, lease_id).await.unwrap().expire_at_ms;
     while store
-        .revoke_page(lease_id, 256, LeaseConfig::default().revoke_page_bytes)
+        .revoke_lease_step(
+            lease_id,
+            expiry_ms,
+            256,
+            LeaseConfig::default().revoke_page_bytes,
+        )
         .await
         .unwrap()
         == RevokeStep::Continue
-    {}
-    store.delete_lease(lease_id).await.unwrap();
+    {
+        expiry_ms = crate::layout::LEASE_REVOKING_EXPIRY_MS;
+    }
     assert_eq!(store.range(pods_query(true, 0)).await.unwrap().count, 2);
     assert_eq!(
         store
@@ -1562,8 +1567,20 @@ async fn test_lease_grant() {
     let record = lease_record(&store, response.id).await.unwrap();
     assert_eq!(record.ttl_secs, 5);
     assert!(!record.revoking);
-    let loaded = store.load_leases(None).await.unwrap();
-    assert_eq!(loaded.leases, vec![(response.id, record)]);
+    assert_eq!(
+        store.find_expired_leases(now_ms(), 16).await.unwrap(),
+        crate::mvcc::ExpiredLeases::NextExpiry(Some(record.expire_at_ms))
+    );
+    assert_eq!(
+        store
+            .find_expired_leases(record.expire_at_ms, 16)
+            .await
+            .unwrap(),
+        crate::mvcc::ExpiredLeases::Expired(vec![crate::mvcc::ExpiredLease {
+            id: response.id,
+            expiry_ms: record.expire_at_ms,
+        }])
+    );
     assert_eq!(store.range(pods_query(true, 1)).await.unwrap().count, 0);
     let tx = store.cluster.db.tx(TxOp::TxnCas).unwrap();
     assert!(
@@ -1839,7 +1856,27 @@ async fn test_lessor_shared_lease() {
     .unwrap();
     eprintln!("1000-key shared lease reclaimed in {:?}", started.elapsed());
     assert_eq!(store.range(pods_query(true, 1)).await.unwrap().count, 0);
-    assert!(store.load_leases(None).await.unwrap().leases.is_empty());
+    let tx = store.cluster.db.tx(TxOp::TxnCas).unwrap();
+    assert!(
+        tx.get_range(
+            &RangeOption::from(store.cluster.layout.lease_record_range()),
+            1,
+            true
+        )
+        .await
+        .unwrap()
+        .is_empty()
+    );
+    assert!(
+        tx.get_range(
+            &RangeOption::from(store.cluster.layout.lease_expiry_range()),
+            1,
+            true
+        )
+        .await
+        .unwrap()
+        .is_empty()
+    );
     let (mut begin, end) = store.cluster.layout.change_range();
     let mut puts = std::collections::BTreeMap::new();
     let mut deletes = std::collections::BTreeMap::new();
@@ -2865,9 +2902,15 @@ async fn test_leader_fencing() {
     let err = old_store.compact(written.revision).await.unwrap_err();
     assert!(matches!(err, Error::LeadershipLost));
 
-    let active_lease = new_store.put_lease(60, now_ms() + 60_000).await.unwrap();
+    let active_expiry = now_ms() + 60_000;
+    let active_lease = new_store.put_lease(60, active_expiry).await.unwrap();
     let err = old_store
-        .mark_lease_revoking(active_lease)
+        .revoke_lease_step(
+            active_lease,
+            active_expiry,
+            256,
+            LeaseConfig::default().revoke_page_bytes,
+        )
         .await
         .unwrap_err();
     assert!(matches!(err, Error::LeadershipLost));
@@ -2885,7 +2928,12 @@ async fn test_leader_fencing() {
     assert_eq!(third.fence.epoch(), 3);
     assert!(!new_store.fence.is_lost());
     let err = new_store
-        .mark_lease_revoking(active_lease)
+        .revoke_lease_step(
+            active_lease,
+            active_expiry,
+            256,
+            LeaseConfig::default().revoke_page_bytes,
+        )
         .await
         .unwrap_err();
     assert!(matches!(err, Error::LeadershipLost));
@@ -3573,9 +3621,16 @@ async fn test_lease_mark_revoking_conflict() {
     assert_eq!(store.range(point_query(early_key)).await.unwrap().count, 1);
     assert!(attachment_exists(&store, id, early_key).await);
 
-    store.mark_lease_revoking(id).await.unwrap();
+    let page_bytes = LeaseConfig::default().revoke_page_bytes;
+    let expiry_ms = lease_record(&store, id).await.unwrap().expire_at_ms;
+    assert_eq!(
+        store
+            .revoke_lease_step(id, expiry_ms, 256, page_bytes)
+            .await
+            .unwrap(),
+        RevokeStep::Continue
+    );
     assert!(lease_record(&store, id).await.unwrap().revoking);
-    store.mark_lease_revoking(id).await.unwrap();
 
     assert_eq!(late_tx.commit().await.unwrap_err().code(), NOT_COMMITTED);
     assert_eq!(store.range(point_query(late_key)).await.unwrap().count, 0);
@@ -3599,19 +3654,39 @@ async fn test_lease_mark_revoking_conflict() {
     assert_eq!(mismatch.kv.unwrap().value.as_ref(), b"v1");
 
     while store
-        .revoke_page(id, 256, LeaseConfig::default().revoke_page_bytes)
+        .revoke_lease_step(id, crate::layout::LEASE_REVOKING_EXPIRY_MS, 256, page_bytes)
         .await
         .unwrap()
         == RevokeStep::Continue
     {}
-    store.delete_lease(id).await.unwrap();
     assert_eq!(store.range(point_query(existing)).await.unwrap().count, 0);
     assert_eq!(store.range(point_query(early_key)).await.unwrap().count, 0);
     assert!(!attachment_exists(&store, id, existing).await);
     assert!(!attachment_exists(&store, id, early_key).await);
 
-    store.mark_lease_revoking(id).await.unwrap();
+    assert_eq!(
+        store
+            .revoke_lease_step(id, crate::layout::LEASE_REVOKING_EXPIRY_MS, 256, page_bytes)
+            .await
+            .unwrap(),
+        RevokeStep::Done
+    );
     assert!(lease_record(&store, id).await.is_none());
+    assert!(
+        store
+            .cluster
+            .db
+            .tx(TxOp::TxnCas)
+            .unwrap()
+            .get_range(
+                &RangeOption::from(store.cluster.layout.lease_expiry_range()),
+                1,
+                true,
+            )
+            .await
+            .unwrap()
+            .is_empty()
+    );
 
     assert_eq!(
         after_delete_tx.commit().await.unwrap_err().code(),
@@ -3631,14 +3706,19 @@ async fn test_lease_mark_revoking_conflict() {
 #[tokio::test]
 async fn test_lease_recover_revoking_future_expiry() {
     let store = Arc::new(new_store().await);
-    let id = store.put_lease(60, now_ms() + 60_000).await.unwrap();
+    let expiry_ms = now_ms() + 60_000;
+    let id = store.put_lease(60, expiry_ms).await.unwrap();
     let key = b"/registry/pods/recover-revoking";
     store.cas_txn(leased_put(key, b"v", 0, id)).await.unwrap();
-    store.mark_lease_revoking(id).await.unwrap();
+    assert_eq!(
+        store
+            .revoke_lease_step(id, expiry_ms, 256, LeaseConfig::default().revoke_page_bytes)
+            .await
+            .unwrap(),
+        RevokeStep::Continue
+    );
 
-    let lessor = Lessor::recover(Arc::clone(&store), LeaseConfig::default())
-        .await
-        .unwrap();
+    let lessor = Lessor::new(Arc::clone(&store), LeaseConfig::default());
     let (_stop_tx, stop_rx) = tokio::sync::watch::channel(false);
     let reaper = tokio::spawn(run_reaper(Arc::clone(&lessor), stop_rx));
     tokio::time::timeout(Duration::from_secs(5), async {
@@ -3655,32 +3735,64 @@ async fn test_lease_recover_revoking_future_expiry() {
 }
 
 #[tokio::test]
-async fn test_lessor_reconcile() {
+async fn test_lessor_expiry_index_and_dangling_data_loss() {
     use futures::{StreamExt, TryStreamExt, stream};
 
     let store = Arc::new(new_store().await);
-    let (lessor, _) = new_applier(Arc::clone(&store)).await;
+    let lessor = Lessor::new(
+        Arc::clone(&store),
+        LeaseConfig {
+            scan_interval_ms: 50,
+            ..LeaseConfig::default()
+        },
+    );
     let (active_id, _) = lessor.grant(60).await.unwrap();
+    let active_expiry = lease_record(&store, active_id).await.unwrap().expire_at_ms;
     let (promoted_id, _) = lessor.grant(60).await.unwrap();
+    let promoted_expiry = lease_record(&store, promoted_id)
+        .await
+        .unwrap()
+        .expire_at_ms;
     let promoted_key = b"/registry/pods/promoted-revoking";
     store
         .cas_txn(leased_put(promoted_key, b"v", 0, promoted_id))
         .await
         .unwrap();
-    store.mark_lease_revoking(promoted_id).await.unwrap();
+    assert_eq!(
+        store
+            .revoke_lease_step(
+                promoted_id,
+                promoted_expiry,
+                256,
+                LeaseConfig::default().revoke_page_bytes,
+            )
+            .await
+            .unwrap(),
+        RevokeStep::Continue
+    );
 
     let missed_id = store.put_lease(5, now_ms() - 10).await.unwrap();
-    let missed_revoking_id = store.put_lease(60, now_ms() + 60_000).await.unwrap();
+    let missed_revoking_expiry = now_ms() + 60_000;
+    let missed_revoking_id = store.put_lease(60, missed_revoking_expiry).await.unwrap();
     let missed_revoking_key = b"/registry/pods/missed-revoking";
     store
         .cas_txn(leased_put(missed_revoking_key, b"v", 0, missed_revoking_id))
         .await
         .unwrap();
-    store.mark_lease_revoking(missed_revoking_id).await.unwrap();
+    assert_eq!(
+        store
+            .revoke_lease_step(
+                missed_revoking_id,
+                missed_revoking_expiry,
+                256,
+                LeaseConfig::default().revoke_page_bytes,
+            )
+            .await
+            .unwrap(),
+        RevokeStep::Continue
+    );
 
-    lessor.reconcile().await.unwrap();
-
-    let (_stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
     let reaper = tokio::spawn(run_reaper(Arc::clone(&lessor), stop_rx));
     tokio::time::timeout(Duration::from_secs(5), async {
         while lease_record(&store, missed_id).await.is_some()
@@ -3705,29 +3817,59 @@ async fn test_lessor_reconcile() {
         0
     );
 
-    let reconcile_fut = async {
-        for _ in 0..10 {
-            lessor.reconcile().await?;
-        }
-        Ok::<_, Error>(())
-    };
-    let grant_fut = stream::iter(0..20)
+    let granted = stream::iter(0..20)
         .map(|_| lessor.grant(60))
         .buffer_unordered(4)
-        .try_collect::<Vec<_>>();
-    let (rec_res, grant_res) = join!(reconcile_fut, grant_fut);
-    rec_res.unwrap();
-    assert_eq!(grant_res.unwrap().len(), 20);
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    assert_eq!(granted.len(), 20);
+    assert!(lease_record(&store, active_id).await.is_some());
 
-    lessor.reconcile().await.unwrap();
-    assert!(lease_record(&store, missed_id).await.is_none());
+    let mismatch_err = store
+        .revoke_lease_step(
+            active_id,
+            active_expiry + 1,
+            256,
+            LeaseConfig::default().revoke_page_bytes,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(mismatch_err, Error::DataLoss { .. }));
 
-    store.delete_lease(active_id).await.unwrap();
-    let err = lessor.reconcile().await.unwrap_err();
-    assert!(matches!(err, Error::DataLoss { .. }));
+    let active_commit = store.cluster.codec.versionstamp(active_id);
+    let tx = store.cluster.db.tx(TxOp::TxnCas).unwrap();
+    tx.clear(&store.cluster.layout.pack_lease_record_key(active_commit));
+    tx.commit().await.unwrap();
+    let dangling_err = store
+        .revoke_lease_step(
+            active_id,
+            active_expiry,
+            256,
+            LeaseConfig::default().revoke_page_bytes,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(dangling_err, Error::DataLoss { .. }));
 
-    drop(_stop_tx);
-    reaper.await.unwrap().unwrap();
+    let dangling_due_id = store.put_lease(5, now_ms() - 10).await.unwrap();
+    let dangling_due_commit = store.cluster.codec.versionstamp(dangling_due_id);
+    let tx = store.cluster.db.tx(TxOp::TxnCas).unwrap();
+    tx.clear(
+        &store
+            .cluster
+            .layout
+            .pack_lease_record_key(dangling_due_commit),
+    );
+    tx.commit().await.unwrap();
+
+    let reaper_err = tokio::time::timeout(Duration::from_secs(5), reaper)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap_err();
+    assert!(matches!(reaper_err, Error::DataLoss { .. }));
+    drop(stop_tx);
 }
 
 #[tokio::test]
@@ -3735,7 +3877,8 @@ async fn test_revoke_page_batch() {
     use futures::{StreamExt, TryStreamExt, stream};
 
     let store = Arc::new(new_store().await);
-    let id = store.put_lease(60, now_ms() + 60_000).await.unwrap();
+    let expiry_ms = now_ms() + 60_000;
+    let id = store.put_lease(60, expiry_ms).await.unwrap();
     stream::iter(0..600)
         .map(|i| {
             let store = &store;
@@ -3750,19 +3893,25 @@ async fn test_revoke_page_batch() {
         .unwrap();
 
     let mut steps = 0usize;
+    let mut cur_expiry = expiry_ms;
     loop {
         steps += 1;
         if store
-            .revoke_page(id, 256, LeaseConfig::default().revoke_page_bytes)
+            .revoke_lease_step(
+                id,
+                cur_expiry,
+                256,
+                LeaseConfig::default().revoke_page_bytes,
+            )
             .await
             .unwrap()
             == RevokeStep::Done
         {
             break;
         }
+        cur_expiry = crate::layout::LEASE_REVOKING_EXPIRY_MS;
     }
-    store.delete_lease(id).await.unwrap();
-    assert_eq!(steps, 3);
+    assert_eq!(steps, 4);
     assert_eq!(store.range(pods_query(true, 1)).await.unwrap().count, 0);
     assert!(lease_record(&store, id).await.is_none());
 
@@ -3776,6 +3925,21 @@ async fn test_revoke_page_batch() {
             .unwrap()
             .get_range(
                 &RangeOption::from((attach_bounds.0.as_slice(), attach_bounds.1.as_slice())),
+                1,
+                true,
+            )
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        store
+            .cluster
+            .db
+            .tx(TxOp::TxnCas)
+            .unwrap()
+            .get_range(
+                &RangeOption::from(store.cluster.layout.lease_expiry_range()),
                 1,
                 true,
             )
@@ -3830,7 +3994,8 @@ async fn test_revoke_page_batch() {
 #[tokio::test]
 async fn test_revoke_page_stale_attachments() {
     let store = new_store().await;
-    let id = store.put_lease(5, now_ms() - 10).await.unwrap();
+    let expiry_ms = now_ms() - 10;
+    let id = store.put_lease(5, expiry_ms).await.unwrap();
     let replacement = store.put_lease(60, now_ms() + 60_000).await.unwrap();
 
     let k_live = b"/registry/pods/stale-live";
@@ -3873,12 +4038,24 @@ async fn test_revoke_page_stale_attachments() {
 
     assert_eq!(
         store
-            .revoke_page(id, 256, LeaseConfig::default().revoke_page_bytes)
+            .revoke_lease_step(id, expiry_ms, 256, LeaseConfig::default().revoke_page_bytes)
+            .await
+            .unwrap(),
+        RevokeStep::Continue
+    );
+    assert_eq!(
+        store
+            .revoke_lease_step(
+                id,
+                crate::layout::LEASE_REVOKING_EXPIRY_MS,
+                256,
+                LeaseConfig::default().revoke_page_bytes,
+            )
             .await
             .unwrap(),
         RevokeStep::Done
     );
-    store.delete_lease(id).await.unwrap();
+    assert!(lease_record(&store, id).await.is_none());
 
     assert_eq!(store.range(point_query(k_live)).await.unwrap().count, 0);
     assert_eq!(
