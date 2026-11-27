@@ -1,43 +1,30 @@
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use tokio::sync::Notify;
 use tokio::time::Instant;
 
+use crate::command::Event;
 #[cfg(test)]
 use crate::command::{BATCH_OVERHEAD_BYTES, event_bytes};
-use crate::command::{Event, PrevValueRef};
-
-#[derive(Debug, Clone)]
-pub(crate) struct PendingEvent {
-    pub(crate) event: Event,
-    pub(crate) prev: Option<PrevValueRef>,
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DirtyReason {
     UnknownCommit,
     Stall,
     BufferOffload,
-    HydrateFailed,
 }
 
 impl DirtyReason {
-    pub(crate) const ALL: [Self; 4] = [
-        Self::UnknownCommit,
-        Self::Stall,
-        Self::BufferOffload,
-        Self::HydrateFailed,
-    ];
+    pub(crate) const ALL: [Self; 3] = [Self::UnknownCommit, Self::Stall, Self::BufferOffload];
 
     pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::UnknownCommit => "unknown_commit",
             Self::Stall => "stall",
             Self::BufferOffload => "buffer_offload",
-            Self::HydrateFailed => "hydrate_failed",
         }
     }
 }
@@ -47,7 +34,7 @@ pub(crate) struct CommitBatch {
     pub(crate) revision: i64,
     pub(crate) committed_at: Instant,
     pub(crate) bytes: usize,
-    pub(crate) events: Vec<PendingEvent>,
+    pub(crate) events: Vec<Event>,
 }
 
 impl CommitBatch {
@@ -55,7 +42,7 @@ impl CommitBatch {
         revision: i64,
         committed_at: Instant,
         bytes: usize,
-        events: Vec<PendingEvent>,
+        events: Vec<Event>,
     ) -> Self {
         Self {
             revision,
@@ -64,20 +51,16 @@ impl CommitBatch {
             events,
         }
     }
+}
 
-    #[cfg(test)]
-    pub(crate) fn for_test(
-        revision: i64,
-        committed_at: Instant,
-        prev_bytes: usize,
-        events: Vec<PendingEvent>,
-    ) -> Self {
+#[cfg(test)]
+impl CommitBatch {
+    pub(crate) fn for_test(revision: i64, committed_at: Instant, events: Vec<Event>) -> Self {
         let bytes = events
             .iter()
-            .map(|pending| event_bytes(&pending.event))
+            .map(event_bytes)
             .sum::<usize>()
-            .saturating_add(BATCH_OVERHEAD_BYTES)
-            .saturating_add(prev_bytes);
+            .saturating_add(BATCH_OVERHEAD_BYTES);
         Self::new(revision, committed_at, bytes, events)
     }
 }
@@ -326,7 +309,6 @@ pub(crate) enum CommitAction {
 pub(crate) struct CommitTracker {
     inner: Mutex<Inner>,
     local_committed_max: AtomicI64,
-    prev_kv_watchers: AtomicUsize,
     notify: Notify,
 }
 
@@ -335,28 +317,8 @@ impl CommitTracker {
         Self {
             inner: Mutex::new(Inner::new(initial_head, max_buffered_bytes)),
             local_committed_max: AtomicI64::new(initial_head),
-            prev_kv_watchers: AtomicUsize::new(0),
             notify: Notify::new(),
         }
-    }
-
-    pub(crate) fn adjust_prev_kv_watchers(&self, delta: isize) {
-        if delta > 0 {
-            self.prev_kv_watchers
-                .fetch_add(delta as usize, Ordering::Release);
-        } else if delta < 0 {
-            self.prev_kv_watchers
-                .fetch_sub(delta.unsigned_abs(), Ordering::Release);
-        }
-    }
-
-    pub(crate) fn needs_prev_kv(&self) -> bool {
-        self.prev_kv_watchers.load(Ordering::Acquire) > 0
-    }
-
-    #[cfg(all(test, feature = "fdb-tests"))]
-    pub(crate) fn prev_kv_watchers(&self) -> usize {
-        self.prev_kv_watchers.load(Ordering::Acquire)
     }
 
     pub(crate) fn notify(&self) -> &Notify {
@@ -438,14 +400,6 @@ impl CommitTracker {
             inner.advance_head(head_rev, &mut dropped);
         }
         drop(dropped);
-        self.notify.notify_one();
-    }
-
-    pub(crate) fn abort_drain(&self, reason: DirtyReason) {
-        let mut inner = self.inner.lock().expect("commit tracker lock poisoned");
-        inner.in_publish = None;
-        inner.mark_dirty(reason);
-        drop(inner);
         self.notify.notify_one();
     }
 

@@ -73,6 +73,9 @@ pub(super) async fn read_value(
     chunks: usize,
 ) -> Result<Bytes, Error> {
     if chunks == 0 {
+        if raw_len != 0 {
+            return Err(Error::data_loss("missing value chunks", key));
+        }
         return Ok(Bytes::new());
     }
 

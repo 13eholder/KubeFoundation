@@ -1,3 +1,4 @@
+use bytes::Bytes;
 use futures::{StreamExt, TryStreamExt, stream};
 
 use super::Mvcc;
@@ -41,6 +42,11 @@ struct ExpiredScanBounds<'a> {
     expired: (&'a [u8], &'a [u8]),
     unexpired: (&'a [u8], &'a [u8]),
     limit: usize,
+}
+
+enum RevokeAction {
+    Delete(Bytes, LatestRecord),
+    Detach(Bytes),
 }
 
 struct RevokeArgs {
@@ -221,7 +227,7 @@ impl Mvcc {
             .layout
             .pack_lease_expiry_key(LEASE_REVOKING_EXPIRY_MS, commit);
 
-        let (rv, mut record, was_revoking, more, records) = {
+        let (rv, mut record, was_revoking, more, actions, prev_kvs, truncated) = {
             let tx = txn.tx();
             let (rv, (), raw_record) = futures::try_join!(
                 async { tx.get_read_version().await.map_err(Error::from) },
@@ -290,32 +296,56 @@ impl Mvcc {
                 .buffered(super::BG_SCAN_CONCURRENCY)
                 .try_collect::<Vec<_>>()
                 .await?;
-            (rv, record, was_revoking, more, records)
+
+            let mut deleted = 0usize;
+            let mut est_bytes = 0usize;
+            let mut truncated = false;
+            let mut actions = Vec::with_capacity(records.len());
+            for (key, current) in records {
+                if let Some(latest) = current
+                    && !latest.is_tombstone()
+                    && latest.header.lease == id
+                {
+                    let est = key
+                        .len()
+                        .saturating_mul(2)
+                        .saturating_add(latest.header.raw_len as usize)
+                        .saturating_add(REVOKE_EVENT_OVERHEAD_BYTES);
+                    if deleted > 0 && est_bytes.saturating_add(est) > page_bytes {
+                        truncated = true;
+                        break;
+                    }
+                    est_bytes = est_bytes.saturating_add(est);
+                    deleted += 1;
+                    actions.push(RevokeAction::Delete(key, latest));
+                } else {
+                    actions.push(RevokeAction::Detach(key));
+                }
+            }
+
+            let refs: Vec<(&Bytes, &LatestRecord)> = actions
+                .iter()
+                .filter_map(|action| match action {
+                    RevokeAction::Delete(key, latest) => Some((key, latest)),
+                    RevokeAction::Detach(_) => None,
+                })
+                .collect();
+            let prev_kvs = self.prefetch_revoke_prev_kvs(tx, &refs).await?;
+
+            (rv, record, was_revoking, more, actions, prev_kvs, truncated)
         };
 
         txn.set_read_version(rv);
-        let mut deleted = 0usize;
-        let mut est_bytes = 0usize;
-        let mut truncated = false;
-        for (key, current) in records {
-            if let Some(latest) = current
-                && !latest.is_tombstone()
-                && latest.header.lease == id
-            {
-                let est = key
-                    .len()
-                    .saturating_mul(2)
-                    .saturating_add(latest.header.raw_len as usize)
-                    .saturating_add(REVOKE_EVENT_OVERHEAD_BYTES);
-                if deleted > 0 && est_bytes + est > page_bytes {
-                    truncated = true;
-                    break;
+        let mut prev_kvs = prev_kvs.into_iter();
+        for action in actions {
+            match action {
+                RevokeAction::Delete(key, latest) => {
+                    let prev_kv = prev_kvs.next().expect("prefetched prev_kv count matches");
+                    txn.delete(&key, &latest, prev_kv)?;
                 }
-                est_bytes += est;
-                deleted += 1;
-                txn.delete(&key, &latest)?;
-            } else {
-                txn.detach(id, &key);
+                RevokeAction::Detach(key) => {
+                    txn.detach(id, &key);
+                }
             }
         }
         if !more && !truncated {
@@ -335,6 +365,18 @@ impl Mvcc {
             }
             Ok(WriteStep::Commit(RevokeStep::Continue))
         }
+    }
+
+    async fn prefetch_revoke_prev_kvs(
+        &self,
+        tx: &crate::fdb::Tx,
+        refs: &[(&Bytes, &LatestRecord)],
+    ) -> Result<Vec<crate::command::KeyValue>, Error> {
+        stream::iter(0..refs.len())
+            .map(|i| self.read_prev_kv(tx, refs[i].0, refs[i].1))
+            .buffered(super::BG_SCAN_CONCURRENCY)
+            .try_collect()
+            .await
     }
 }
 

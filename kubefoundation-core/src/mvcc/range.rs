@@ -173,6 +173,7 @@ impl<'a> RangeScan<'a> {
             } else {
                 None
             };
+
         let mut state = ScanState::new(self.initial_cursor.clone(), cached_count);
 
         loop {

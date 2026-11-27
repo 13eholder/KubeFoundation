@@ -8,6 +8,7 @@ use super::stream::WatcherEntry;
 
 pub(super) struct ProgressTracker {
     manual_target: Option<i64>,
+    queued_manual_target: Option<i64>,
     interval: Duration,
     last_periodic: TokioInstant,
     periodic_pending: bool,
@@ -17,6 +18,7 @@ impl ProgressTracker {
     pub(super) fn new(interval: Duration) -> Self {
         Self {
             manual_target: None,
+            queued_manual_target: None,
             interval,
             last_periodic: TokioInstant::now(),
             periodic_pending: false,
@@ -24,7 +26,20 @@ impl ProgressTracker {
     }
 
     pub(super) fn request_manual(&mut self, target: i64) {
-        self.manual_target = Some(self.manual_target.map_or(target, |prev| prev.max(target)));
+        match self.manual_target {
+            None => self.manual_target = Some(target),
+            Some(current) if target > current => {
+                self.queued_manual_target = Some(
+                    self.queued_manual_target
+                        .map_or(target, |prev| prev.max(target)),
+                );
+            }
+            Some(_) => {}
+        }
+    }
+
+    pub(super) fn has_pending_manual(&self) -> bool {
+        self.manual_target.is_some()
     }
 
     pub(super) fn next_periodic_deadline(&self, has_progress_notify: bool) -> Option<TokioInstant> {
@@ -41,8 +56,18 @@ impl ProgressTracker {
         if let Some(target) = self.manual_target {
             let iter = watchers.iter().map(|(&id, w)| (id, w.min_rev, w.cur_rev));
             if let Some(manual) = take_ready_progress_from(target, iter) {
-                self.manual_target = None;
-                msgs.extend(manual);
+                self.manual_target = self.queued_manual_target.take();
+                let mut latest_manual = manual;
+                while let Some(next_target) = self.manual_target {
+                    let iter = watchers.iter().map(|(&id, w)| (id, w.min_rev, w.cur_rev));
+                    if let Some(next_manual) = take_ready_progress_from(next_target, iter) {
+                        self.manual_target = None;
+                        latest_manual = next_manual;
+                    } else {
+                        break;
+                    }
+                }
+                msgs.extend(latest_manual);
             }
         }
 

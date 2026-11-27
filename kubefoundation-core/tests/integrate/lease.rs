@@ -1044,3 +1044,231 @@ async fn test_lease_revoke_maybe_committed() {
     assert_eq!(live_kr.kvs[0].value.as_ref(), b"rebound");
     assert_eq!(live_kr.kvs[0].lease, id4_new);
 }
+
+#[tokio::test]
+async fn test_revoke_interleaved_budget() {
+    let store = Arc::new(new_store().await);
+    let expiry1 = now_ms() + 60_000;
+    let id1 = store.put_lease(60, expiry1).await.unwrap();
+    let id_other = store.put_lease(60, now_ms() + 60_000).await.unwrap();
+
+    let k0 = b"/registry/pods/rev-bud-0";
+    let k1 = b"/registry/pods/rev-bud-1";
+    let k2 = b"/registry/pods/rev-bud-2";
+    let k3 = b"/registry/pods/rev-bud-3";
+    let k4 = b"/registry/pods/rev-bud-4";
+
+    store.cas_txn(leased_put(k0, b"", 0, id1)).await.unwrap();
+    let r1 = store
+        .cas_txn(leased_put(k1, b"stale-del", 0, id1))
+        .await
+        .unwrap()
+        .revision;
+    store.cas_txn(delete_txn(k1, r1)).await.unwrap();
+    store
+        .cas_txn(leased_put(k2, b"alpha-val", 0, id1))
+        .await
+        .unwrap();
+    let r3 = store
+        .cas_txn(leased_put(k3, b"rebind-src", 0, id1))
+        .await
+        .unwrap()
+        .revision;
+    store
+        .cas_txn(leased_put(k3, b"rebound-dst", r3, id_other))
+        .await
+        .unwrap();
+    let commit1 = store.cluster.codec.versionstamp(id1);
+    let attach_tx = store.cluster.db.tx(TxOp::TxnCas).unwrap();
+    for stale in [k1.as_slice(), k3.as_slice()] {
+        attach_tx.set(
+            &store
+                .cluster
+                .layout
+                .pack_lease_attachment_key(commit1, stale),
+            &[],
+        );
+    }
+    attach_tx.commit().await.unwrap();
+    store
+        .cas_txn(leased_put(k4, b"bravo-value", 0, id1))
+        .await
+        .unwrap();
+
+    let rev_before = store.current_revision().await.unwrap();
+    let (stop_tx, stopped) = tokio::sync::watch::channel(false);
+    let watcher = Arc::new(crate::watcher::Watcher::new(
+        Arc::clone(&store),
+        Arc::clone(store.commit_tracker()),
+        rev_before,
+        stopped,
+        crate::config::WatchConfig::default(),
+    ));
+    let publisher = tokio::spawn(crate::watcher::run_publisher(Arc::clone(&watcher)));
+    let (session, mut receiver) = watcher.stream_with_capacity(8).split();
+    session
+        .create(crate::command::WatchCreate {
+            filter: crate::command::WatchFilter {
+                keys: crate::command::KeySpan::Range {
+                    start: bytes::Bytes::from_static(b"/registry/pods/rev-bud-"),
+                    end: bytes::Bytes::from_static(b"/registry/pods/rev-bud."),
+                },
+                prev_kv: true,
+            },
+            start_revision: 0,
+            progress_notify: false,
+        })
+        .await
+        .unwrap();
+    let crate::watcher::StreamMsg::Created { watch_id, .. } =
+        tokio::time::timeout(Duration::from_secs(5), receiver.recv())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+    else {
+        panic!("expected Created for lease revoke watch");
+    };
+
+    let est = |key: &[u8], val: &[u8]| {
+        key.len() * 2 + val.len() + crate::command::REVOKE_EVENT_OVERHEAD_BYTES
+    };
+    let mut handle = ExpiredLease::for_test(id1, expiry1);
+    let step1 = store
+        .revoke_lease_step(&mut handle, 100, est(k0, b"") + est(k2, b"alpha-val") - 1)
+        .await
+        .unwrap();
+    assert_eq!(step1, RevokeStep::Continue);
+    assert!(!attachment_exists(&store, id1, k0).await);
+    assert!(!attachment_exists(&store, id1, k1).await);
+    assert!(attachment_exists(&store, id1, k2).await);
+    assert!(attachment_exists(&store, id1, k3).await);
+    assert!(attachment_exists(&store, id1, k4).await);
+    assert_eq!(store.range(point_query(k2)).await.unwrap().count, 1);
+
+    let crate::watcher::StreamMsg::Event {
+        watch_id: ev_watch1,
+        events: step1_events,
+        ..
+    } = tokio::time::timeout(Duration::from_secs(5), receiver.recv())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap()
+    else {
+        panic!("expected live Delete event after step1");
+    };
+    assert_eq!(ev_watch1, watch_id);
+    assert_eq!(step1_events.len(), 1);
+    assert_eq!(step1_events[0].kind, crate::command::EventType::Delete);
+    assert_eq!(step1_events[0].kv.key.as_ref(), k0);
+    assert_eq!(
+        step1_events[0].prev_kv.as_ref().unwrap().value.as_ref(),
+        b""
+    );
+    let step1_rev = step1_events[0].kv.mod_revision;
+
+    let step2 = store
+        .revoke_lease_step(
+            &mut handle,
+            100,
+            est(k2, b"alpha-val") + est(k4, b"bravo-value"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(step2, RevokeStep::Done);
+    assert!(lease_record(&store, id1).await.is_none());
+    assert_eq!(store.range(point_query(k0)).await.unwrap().count, 0);
+    assert_eq!(store.range(point_query(k2)).await.unwrap().count, 0);
+    assert_eq!(store.range(point_query(k4)).await.unwrap().count, 0);
+    assert_eq!(store.range(point_query(k3)).await.unwrap().count, 1);
+
+    let mut step2_events = Vec::new();
+    while step2_events.len() < 2 {
+        let crate::watcher::StreamMsg::Event {
+            watch_id: ev_watch2,
+            events,
+            ..
+        } = tokio::time::timeout(Duration::from_secs(5), receiver.recv())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+        else {
+            panic!("expected live Delete events after step2");
+        };
+        assert_eq!(ev_watch2, watch_id);
+        step2_events.extend(events);
+    }
+    assert_eq!(step2_events.len(), 2);
+    assert!(step2_events[0].kv.mod_revision > step1_rev);
+    assert_eq!(
+        step2_events[0].kv.mod_revision,
+        step2_events[1].kv.mod_revision
+    );
+    assert!(
+        step2_events
+            .iter()
+            .all(|ev| ev.kind == crate::command::EventType::Delete)
+    );
+    let live_step2: Vec<(Vec<u8>, Vec<u8>)> = step2_events
+        .into_iter()
+        .map(|ev| (ev.kv.key.to_vec(), ev.prev_kv.unwrap().value.to_vec()))
+        .collect();
+    assert_eq!(
+        live_step2,
+        vec![
+            (k2.to_vec(), b"alpha-val".to_vec()),
+            (k4.to_vec(), b"bravo-value".to_vec()),
+        ]
+    );
+    let _ = stop_tx.send(true);
+    publisher.abort();
+    drop(session);
+    drop(receiver);
+
+    let page = store
+        .change_page(
+            rev_before + 1,
+            store.current_revision().await.unwrap(),
+            None,
+            true,
+            crate::command::ChangePageLimit {
+                page_bytes: 1024 * 1024,
+                bucket_page: 64,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(page.events.len(), 3);
+    assert!(page.events[0].kv.mod_revision < page.events[1].kv.mod_revision);
+    assert_eq!(
+        page.events[1].kv.mod_revision,
+        page.events[2].kv.mod_revision
+    );
+    let deleted: Vec<(Vec<u8>, Vec<u8>)> = page
+        .events
+        .into_iter()
+        .map(|ev| (ev.kv.key.to_vec(), ev.prev_kv.unwrap().value.to_vec()))
+        .collect();
+    assert_eq!(
+        deleted,
+        vec![
+            (k0.to_vec(), b"".to_vec()),
+            (k2.to_vec(), b"alpha-val".to_vec()),
+            (k4.to_vec(), b"bravo-value".to_vec()),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn test_read_value_missing_chunks() {
+    let store = new_store().await;
+    let key = Bytes::from_static(b"/registry/pods/missing-chunks");
+    let commit = store.cluster.codec.versionstamp(1);
+    let tx = store.cluster.db.tx(TxOp::Range).unwrap();
+    let err = read_value(&tx, &store.cluster.layout, &key, commit, 12, 0)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::DataLoss(_)));
+}

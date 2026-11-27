@@ -93,12 +93,8 @@ impl Mvcc {
                 let Some(record) = live else {
                     return Ok(WriteStep::Done(outcome));
                 };
-                let prev_kv = if self.commit_tracker.needs_prev_kv() {
-                    Some(self.read_prev_kv(txn.tx(), &cas.key, record).await?)
-                } else {
-                    None
-                };
-                txn.delete_with_prev(&cas.key, record, prev_kv)?;
+                let prev_kv = self.read_prev_kv(txn.tx(), &cas.key, record).await?;
+                txn.delete(&cas.key, record, prev_kv)?;
                 outcome.deleted = 1;
             }
             Mutation::Put { value, lease } => {
@@ -113,18 +109,16 @@ impl Mvcc {
                     }
                 }
                 let prev_kv = match live {
-                    Some(record) if self.commit_tracker.needs_prev_kv() => {
-                        Some(self.read_prev_kv(txn.tx(), &cas.key, record).await?)
-                    }
-                    _ => None,
+                    Some(record) => Some(self.read_prev_kv(txn.tx(), &cas.key, record).await?),
+                    None => None,
                 };
-                txn.put_with_prev(&cas.key, value, *lease, latest.as_ref(), prev_kv)?;
+                txn.put(&cas.key, value, *lease, latest.as_ref(), prev_kv)?;
             }
         }
         Ok(WriteStep::Commit(outcome))
     }
 
-    async fn read_prev_kv(
+    pub(super) async fn read_prev_kv(
         &self,
         tx: &Tx,
         key: &bytes::Bytes,

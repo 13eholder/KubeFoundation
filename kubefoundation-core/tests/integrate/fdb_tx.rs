@@ -248,6 +248,7 @@ async fn test_at_most_once_retry() {
                         &Bytes::from_static(b"v1"),
                         0,
                         None,
+                        None,
                     )?;
                     Ok(WriteStep::Commit(cur))
                 })
@@ -293,6 +294,7 @@ async fn test_at_most_once_retry() {
                         &Bytes::copy_from_slice(key_ref),
                         &Bytes::from_static(b"never"),
                         0,
+                        None,
                         None,
                     )?;
                     tokio::time::sleep(Duration::from_millis(70)).await;
@@ -348,6 +350,7 @@ async fn test_at_most_once_retry() {
                         &Bytes::copy_from_slice(key_ref),
                         &Bytes::from_static(b"never"),
                         0,
+                        None,
                         None,
                     )?;
                     tokio::time::sleep(Duration::from_millis(60)).await;
@@ -473,7 +476,7 @@ async fn test_idempotent_campaign() {
 }
 
 #[tokio::test]
-async fn test_delete_hydrate_budget() {
+async fn test_delete_prev_kv_page_budget() {
     let store = new_store().await;
     let payload = vec![b'p'; 4096];
     let mut revs = Vec::new();
@@ -829,7 +832,7 @@ async fn test_post_commit_deadline_elapsed() {
                 let rv = txn.tx().get_read_version().await?;
                 mvcc.fence_leader(txn.tx()).await?;
                 txn.set_read_version(rv);
-                txn.put(key, &Bytes::from_static(b"committed"), 0, None)?;
+                txn.put(key, &Bytes::from_static(b"committed"), 0, None, None)?;
                 Ok(WriteStep::Commit(()))
             })
         },

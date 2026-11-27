@@ -1,19 +1,10 @@
-use bytes::Bytes;
-
 use super::{KeySpan, KeyValue};
 
 pub(crate) const KV_OVERHEAD_BYTES: usize = 64;
 pub(crate) const EVENT_OVERHEAD_BYTES: usize = 32;
 pub(crate) const BATCH_OVERHEAD_BYTES: usize = 64;
 pub(crate) const ENTRY_OVERHEAD_BYTES: usize = 128;
-pub(crate) const REVOKE_EVENT_OVERHEAD_BYTES: usize = 96;
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct PrevValueRef {
-    pub(crate) key: Bytes,
-    pub(crate) value_revision: i64,
-    pub(crate) required_at_revision: i64,
-}
+pub(crate) const REVOKE_EVENT_OVERHEAD_BYTES: usize = KV_OVERHEAD_BYTES * 2 + EVENT_OVERHEAD_BYTES;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum EventType {
@@ -74,5 +65,5 @@ pub(crate) struct ChangePage {
     pub(crate) events: Vec<Event>,
     pub(crate) revision: i64,
     pub(crate) compact_revision: i64,
-    pub(crate) has_prev_kv: bool,
+    pub(crate) compacted: bool,
 }

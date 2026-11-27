@@ -109,4 +109,26 @@ fn test_progress_tracker_periodic_and_manual() {
         progress_pairs(tracker.collect_ready(25, t2 + Duration::from_millis(2), &watchers)),
         vec![(-1, 25)]
     );
+
+    watchers.get_mut(&1).unwrap().cur_rev = 90;
+    tracker.request_manual(100);
+    tracker.request_manual(110);
+    tracker.request_manual(120);
+    assert!(
+        tracker
+            .collect_ready(90, t2 + Duration::from_millis(3), &watchers)
+            .is_empty()
+    );
+    watchers.get_mut(&1).unwrap().cur_rev = 100;
+    assert_eq!(
+        progress_pairs(tracker.collect_ready(100, t2 + Duration::from_millis(4), &watchers)),
+        vec![(-1, 100)]
+    );
+    assert!(tracker.has_pending_manual());
+    watchers.get_mut(&1).unwrap().cur_rev = 125;
+    assert_eq!(
+        progress_pairs(tracker.collect_ready(125, t2 + Duration::from_millis(5), &watchers)),
+        vec![(-1, 125)]
+    );
+    assert!(!tracker.has_pending_manual());
 }

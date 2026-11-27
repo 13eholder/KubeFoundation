@@ -642,26 +642,31 @@ async fn test_counter_root() {
         store
             .write_events(TxOp::TxnCas, TxBudget::Op, chunk, |mvcc, keys, txn| {
                 Box::pin(async move {
-                    let (rv, latests) = {
+                    let (rv, latests, prev_kvs) = {
                         let tx = txn.tx();
                         let (rv, ()) = futures::try_join!(
                             async { tx.get_read_version().await.map_err(Error::from) },
                             mvcc.fence_leader(tx),
                         )?;
                         let mut latests = Vec::with_capacity(keys.len());
+                        let mut prev_kvs = Vec::with_capacity(keys.len());
                         for key in keys {
                             let raw = tx
                                 .get(&mvcc.cluster.layout.pack_latest_key(key.as_bytes()), false)
                                 .await?
                                 .unwrap();
-                            latests
-                                .push(crate::layout::LatestRecord::decode(&raw, key.as_bytes())?);
+                            let latest = crate::layout::LatestRecord::decode(&raw, key.as_bytes())?;
+                            let prev_kv = mvcc
+                                .read_prev_kv(tx, &Bytes::copy_from_slice(key.as_bytes()), &latest)
+                                .await?;
+                            latests.push(latest);
+                            prev_kvs.push(prev_kv);
                         }
-                        (rv, latests)
+                        (rv, latests, prev_kvs)
                     };
                     txn.set_read_version(rv);
-                    for (key, latest) in keys.iter().zip(latests) {
-                        txn.delete(&Bytes::copy_from_slice(key.as_bytes()), &latest)?;
+                    for ((key, latest), prev_kv) in keys.iter().zip(latests).zip(prev_kvs) {
+                        txn.delete(&Bytes::copy_from_slice(key.as_bytes()), &latest, prev_kv)?;
                     }
                     Ok(WriteStep::Commit(()))
                 })

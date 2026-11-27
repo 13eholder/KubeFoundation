@@ -324,29 +324,34 @@ pub(super) async fn write_multi_put(store: &Mvcc, entries: &[(&[u8], &[u8])]) ->
     store
         .write_events(TxOp::TxnCas, TxBudget::Op, &items, |mvcc, items, txn| {
             Box::pin(async move {
-                let (rv, olds) = {
+                let (rv, olds, prev_kvs) = {
                     let tx = txn.tx();
                     let (rv, ()) = futures::try_join!(
                         async { tx.get_read_version().await.map_err(Error::from) },
                         mvcc.fence_leader(tx),
                     )?;
                     let mut olds = Vec::with_capacity(items.len());
+                    let mut prev_kvs = Vec::with_capacity(items.len());
                     for (key, _) in items {
                         let latest_raw = tx
                             .get(&mvcc.cluster.layout.pack_latest_key(key), false)
                             .await?;
-                        olds.push(
-                            latest_raw
-                                .as_deref()
-                                .map(|raw| crate::layout::LatestRecord::decode(raw, key))
-                                .transpose()?,
-                        );
+                        let old = latest_raw
+                            .as_deref()
+                            .map(|raw| crate::layout::LatestRecord::decode(raw, key))
+                            .transpose()?;
+                        let prev_kv = match old.as_ref().filter(|r| !r.is_tombstone()) {
+                            Some(record) => Some(mvcc.read_prev_kv(tx, key, record).await?),
+                            None => None,
+                        };
+                        olds.push(old);
+                        prev_kvs.push(prev_kv);
                     }
-                    (rv, olds)
+                    (rv, olds, prev_kvs)
                 };
                 txn.set_read_version(rv);
-                for ((key, value), old) in items.iter().zip(olds) {
-                    txn.put(key, value, 0, old.as_ref())?;
+                for (((key, value), old), prev_kv) in items.iter().zip(olds).zip(prev_kvs) {
+                    txn.put(key, value, 0, old.as_ref(), prev_kv)?;
                 }
                 Ok(WriteStep::Commit(()))
             })

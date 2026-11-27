@@ -228,12 +228,12 @@ pub(super) async fn bootstrap_unstarted(
     (cluster_id, mvcc, lessor, watcher, stop_tx)
 }
 
-pub(super) async fn drain_events_until_progress(
+pub(super) async fn drain_watch_events_until_progress(
     control: &WatchStreamControl,
-    receiver: &mut WatchStreamReceiver,
+    receiver: &mut WatchStreamReceiver<std::convert::Infallible>,
     min_progress: i64,
     allow_canceled: bool,
-) -> Vec<crate::command::Event> {
+) -> Vec<(i64, crate::command::Event)> {
     control.progress().await.unwrap();
     let mut events = Vec::new();
     loop {
@@ -243,7 +243,15 @@ pub(super) async fn drain_events_until_progress(
             .unwrap()
             .unwrap()
         {
-            StreamMsg::Event { events: batch, .. } => events.extend(batch),
+            StreamMsg::Event {
+                watch_id,
+                events: batch,
+                ..
+            } => {
+                for event in batch {
+                    events.push((watch_id, event));
+                }
+            }
             StreamMsg::Progress { revision, .. } if revision >= min_progress => return events,
             StreamMsg::Progress { .. } | StreamMsg::Created { .. } => {}
             StreamMsg::Canceled { .. } if allow_canceled => return events,
@@ -252,9 +260,21 @@ pub(super) async fn drain_events_until_progress(
     }
 }
 
+pub(super) async fn drain_events_until_progress(
+    control: &WatchStreamControl,
+    receiver: &mut WatchStreamReceiver<std::convert::Infallible>,
+    min_progress: i64,
+    allow_canceled: bool,
+) -> Vec<crate::command::Event> {
+    drain_watch_events_until_progress(control, receiver, min_progress, allow_canceled)
+        .await
+        .into_iter()
+        .map(|(_, event)| event)
+        .collect()
+}
+
 pub(super) struct LagRecorderState {
     pub(super) lags: std::sync::Mutex<Vec<(std::time::Instant, f64)>>,
-    pub(super) hydrate_ops: std::sync::atomic::AtomicU64,
     pub(super) recent_hits: std::sync::atomic::AtomicU64,
     pub(super) lagged_resyncs: std::sync::atomic::AtomicU64,
 }
@@ -271,18 +291,6 @@ impl metrics::GaugeFn for LagGaugeHandle {
             .unwrap()
             .push((std::time::Instant::now(), value));
     }
-}
-
-struct HydrateCounterHandle(Arc<LagRecorderState>);
-
-impl metrics::CounterFn for HydrateCounterHandle {
-    fn increment(&self, value: u64) {
-        self.0
-            .hydrate_ops
-            .fetch_add(value, std::sync::atomic::Ordering::Relaxed);
-    }
-
-    fn absolute(&self, _value: u64) {}
 }
 
 struct RecentHitCounterHandle(Arc<LagRecorderState>);
@@ -339,13 +347,6 @@ impl metrics::Recorder for LagRecorder {
         key: &metrics::Key,
         _metadata: &metrics::Metadata<'_>,
     ) -> metrics::Counter {
-        if key.name() == "kubefoundation_tx_fdb_ops_total"
-            && key
-                .labels()
-                .any(|l| l.key() == "op" && l.value() == "watch_hydrate")
-        {
-            return metrics::Counter::from_arc(Arc::new(HydrateCounterHandle(Arc::clone(&self.0))));
-        }
         if key.name() == "kubefoundation_watch_recent_lookups_total"
             && key
                 .labels()

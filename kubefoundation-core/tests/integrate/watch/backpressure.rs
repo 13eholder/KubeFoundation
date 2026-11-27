@@ -251,10 +251,9 @@ async fn test_watch_minimal_queue_control() {
 }
 
 #[test]
-fn test_watch_recent_prev_kv_miss() {
+fn test_watch_recent_replay_and_lag_resync() {
     let state = Arc::new(LagRecorderState {
         lags: std::sync::Mutex::new(Vec::new()),
-        hydrate_ops: std::sync::atomic::AtomicU64::new(0),
         recent_hits: std::sync::atomic::AtomicU64::new(0),
         lagged_resyncs: std::sync::atomic::AtomicU64::new(0),
     });
@@ -330,8 +329,8 @@ fn test_watch_recent_prev_kv_miss() {
                 .unwrap();
             let _ = s_recent_hit_rx.recv().await.unwrap().unwrap();
 
-            let (s_downgrade, mut s_downgrade_rx) = watcher.stream_with_capacity(8).split();
-            s_downgrade
+            let (s_with_prev_hit, mut s_with_prev_hit_rx) = watcher.stream_with_capacity(8).split();
+            s_with_prev_hit
                 .create(WatchCreate {
                     filter: WatchFilter {
                         keys: KeySpan::Point(Bytes::from_static(key)),
@@ -342,7 +341,16 @@ fn test_watch_recent_prev_kv_miss() {
                 })
                 .await
                 .unwrap();
-            let _ = s_downgrade_rx.recv().await.unwrap().unwrap();
+            let _ = s_with_prev_hit_rx.recv().await.unwrap().unwrap();
+
+            let r4 = store
+                .cas_txn(put_txn(key, b"v4", r3))
+                .await
+                .unwrap()
+                .revision;
+            tokio::time::timeout(Duration::from_secs(5), watcher.wait_head(r4))
+                .await
+                .unwrap();
 
             let (s_miss, mut s_miss_rx) = watcher.stream_with_capacity(8).split();
             s_miss
@@ -358,24 +366,19 @@ fn test_watch_recent_prev_kv_miss() {
                 .unwrap();
             let _ = s_miss_rx.recv().await.unwrap().unwrap();
 
-            let r4 = store
-                .cas_txn(put_txn(key, b"v4", r3))
-                .await
-                .unwrap()
-                .revision;
-
             let hit_events =
                 drain_events_until_progress(&s_recent_hit, &mut s_recent_hit_rx, r4, false).await;
             assert_eq!(hit_events.len(), 3);
             assert!(
-                state.recent_hits.load(std::sync::atomic::Ordering::Relaxed) >= 1,
-                "expected recent buffer hit"
+                state.recent_hits.load(std::sync::atomic::Ordering::Relaxed) >= 2,
+                "expected recent buffer hits for both filters"
             );
 
-            let downgraded =
-                drain_events_until_progress(&s_downgrade, &mut s_downgrade_rx, r4, false).await;
+            let prev_hit_events =
+                drain_events_until_progress(&s_with_prev_hit, &mut s_with_prev_hit_rx, r4, false)
+                    .await;
             assert_eq!(
-                downgraded
+                prev_hit_events
                     .iter()
                     .map(|e| (
                         e.kv.mod_revision,
@@ -408,7 +411,7 @@ fn test_watch_recent_prev_kv_miss() {
 
             drop((s_no_prev, s_no_prev_rx));
             drop((s_recent_hit, s_recent_hit_rx));
-            drop((s_downgrade, s_downgrade_rx));
+            drop((s_with_prev_hit, s_with_prev_hit_rx));
             drop((s_miss, s_miss_rx));
             state
                 .lagged_resyncs
@@ -587,7 +590,7 @@ async fn test_watch_session_backpressure() {
         {
             Ok(Some(_)) => {}
             Ok(None) => panic!("expected DataLoss error instead of clean close"),
-            Err(crate::Error::DataLoss { .. }) => {
+            Err(crate::watcher::SessionError::Core(crate::Error::DataLoss { .. })) => {
                 saw_error = true;
                 break;
             }
@@ -601,7 +604,6 @@ async fn test_watch_session_backpressure() {
 fn test_watch_lag_recent_filters() {
     let state = Arc::new(LagRecorderState {
         lags: std::sync::Mutex::new(Vec::new()),
-        hydrate_ops: std::sync::atomic::AtomicU64::new(0),
         recent_hits: std::sync::atomic::AtomicU64::new(0),
         lagged_resyncs: std::sync::atomic::AtomicU64::new(0),
     });
@@ -836,7 +838,6 @@ fn test_watch_lag_recent_filters() {
                 assert_eq!(got_b, expected_b);
                 assert!(state.recent_hits.load(std::sync::atomic::Ordering::Relaxed) > hits_before);
                 assert_eq!(watcher.watcher_counts(), (0, 3));
-                assert_eq!(watcher.prev_kv_watchers(), 1);
             }
 
             assert!(state.recent_hits.load(std::sync::atomic::Ordering::Relaxed) >= 2);
@@ -848,16 +849,12 @@ fn test_watch_lag_recent_filters() {
             );
             drop((ctrl, rx));
             tokio::time::timeout(Duration::from_secs(2), async {
-                while watcher.active_sessions() != 0
-                    || watcher.watcher_counts() != (0, 0)
-                    || watcher.prev_kv_watchers() != 0
-                {
+                while watcher.active_sessions() != 0 || watcher.watcher_counts() != (0, 0) {
                     tokio::time::sleep(Duration::from_millis(5)).await;
                 }
             })
             .await
             .unwrap();
-            assert!(!watcher.needs_prev_kv());
 
             let (abort_ctrl, mut abort_rx) = watcher.stream_with_capacity(1).split();
             abort_ctrl
@@ -885,8 +882,6 @@ fn test_watch_lag_recent_filters() {
                 .unwrap();
             let _ = abort_rx.recv().await.unwrap().unwrap();
             assert_eq!(watcher.watcher_counts(), (0, 2));
-            assert_eq!(watcher.prev_kv_watchers(), 1);
-            assert!(watcher.needs_prev_kv());
 
             let hits_before_abort = state.recent_hits.load(std::sync::atomic::Ordering::Relaxed);
             for i in 0..10usize {
@@ -911,19 +906,14 @@ fn test_watch_lag_recent_filters() {
             .await
             .unwrap();
             assert_eq!(watcher.watcher_counts(), (0, 2));
-            assert_eq!(watcher.prev_kv_watchers(), 1);
             drop((abort_ctrl, abort_rx));
             tokio::time::timeout(Duration::from_secs(2), async {
-                while watcher.active_sessions() != 0
-                    || watcher.watcher_counts() != (0, 0)
-                    || watcher.prev_kv_watchers() != 0
-                {
+                while watcher.active_sessions() != 0 || watcher.watcher_counts() != (0, 0) {
                     tokio::time::sleep(Duration::from_millis(5)).await;
                 }
             })
             .await
             .unwrap();
-            assert!(!watcher.needs_prev_kv());
 
             let _ = stop_tx.send(true);
             let _ = publisher.await;
@@ -1024,8 +1014,6 @@ async fn test_watch_lag_compacted_cancel() {
     canceled.sort_unstable();
     assert_eq!(canceled, vec![id_a, id_b]);
     assert_eq!(watcher.watcher_counts(), (0, 0));
-    assert_eq!(watcher.prev_kv_watchers(), 0);
-    assert!(!watcher.needs_prev_kv());
     drop((ctrl, rx));
 
     let (abort_ctrl, mut abort_rx) = watcher.stream_with_capacity(1).split();
@@ -1069,7 +1057,7 @@ async fn test_watch_lag_compacted_cancel() {
     let _ = abort_rx.recv().await.unwrap().unwrap();
     let _ = abort_rx.recv().await.unwrap().unwrap();
     tokio::time::timeout(Duration::from_secs(2), async {
-        while watcher.watcher_counts() != (0, 0) || watcher.prev_kv_watchers() != 0 {
+        while watcher.watcher_counts() != (0, 0) {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     })
@@ -1077,16 +1065,12 @@ async fn test_watch_lag_compacted_cancel() {
     .unwrap();
     drop((abort_ctrl, abort_rx));
     tokio::time::timeout(Duration::from_secs(2), async {
-        while watcher.active_sessions() != 0
-            || watcher.watcher_counts() != (0, 0)
-            || watcher.prev_kv_watchers() != 0
-        {
+        while watcher.active_sessions() != 0 || watcher.watcher_counts() != (0, 0) {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     })
     .await
     .unwrap();
-    assert!(!watcher.needs_prev_kv());
 
     let _ = stop_tx.send(true);
     let _ = publisher.await;
@@ -1133,20 +1117,20 @@ async fn test_watch_half_close() {
             .is_none()
     );
 
+    let (probe_tx, mut probe_out) = server.stream().await;
+    probe_tx.send(create(key, b"", 0)).await.unwrap();
+    let probe_created = receive(&mut probe_out).await;
+    assert!(probe_created.created);
+
     let r3 = server
         .store
         .cas_txn(put_txn(key, b"v3", r2))
         .await
         .unwrap()
         .revision;
-    let (probe_tx, mut probe_out) = server.stream().await;
-    progress(&probe_tx).await;
-    loop {
-        let msg = receive(&mut probe_out).await;
-        if msg.header.unwrap().revision >= r3 {
-            break;
-        }
-    }
+    let probe_ev = receive(&mut probe_out).await;
+    assert_eq!(probe_ev.watch_id, probe_created.watch_id);
+    assert_eq!(probe_ev.events[0].kv.as_ref().unwrap().mod_revision, r3);
     drop((probe_tx, probe_out));
 
     let corrupt_commit = server.store.cluster.codec.versionstamp(r3);
@@ -1183,5 +1167,73 @@ async fn test_watch_half_close() {
     }
     assert!(saw_data_loss);
     drop(sender2);
+    server.finish().await;
+}
+
+#[tokio::test]
+async fn test_watch_half_close_active() {
+    let server = Server::start_with_watch(WatchConfig {
+        recent_max_pages: 0,
+        recent_bytes: 0,
+        page_bytes: 1,
+        ..WatchConfig::default()
+    })
+    .await;
+    let key_live = b"/registry/pods/half-close-live";
+    let key_hist = b"/registry/pods/half-close-hist";
+    let r_hist1 = server
+        .store
+        .cas_txn(put_txn(key_hist, b"h1", 0))
+        .await
+        .unwrap()
+        .revision;
+    let r_hist2 = server
+        .store
+        .cas_txn(put_txn(key_hist, b"h2", r_hist1))
+        .await
+        .unwrap()
+        .revision;
+
+    let (sender, mut output) = server.stream().await;
+    sender.send(create(key_live, b"", 0)).await.unwrap();
+    let created_live = receive(&mut output).await;
+    assert!(created_live.created);
+    progress(&sender).await;
+    let barrier = receive(&mut output).await;
+    assert!(!barrier.canceled);
+    assert!(barrier.events.is_empty());
+    assert!(barrier.header.as_ref().unwrap().revision >= r_hist2);
+
+    sender.send(create(key_hist, b"", r_hist1)).await.unwrap();
+    drop(sender);
+
+    let created_hist = receive(&mut output).await;
+    assert!(created_hist.created);
+
+    let mut hist_seen = Vec::new();
+    while hist_seen.len() < 2 {
+        let msg = receive(&mut output).await;
+        assert_eq!(msg.watch_id, created_hist.watch_id);
+        for ev in msg.events {
+            hist_seen.push((
+                ev.kv.unwrap().mod_revision,
+                ev.prev_kv.map(|prev| prev.value.to_vec()),
+            ));
+        }
+    }
+    assert_eq!(
+        hist_seen,
+        vec![(r_hist1, None), (r_hist2, Some(b"h1".to_vec()))]
+    );
+
+    let r_live = server
+        .store
+        .cas_txn(put_txn(key_live, b"v2", 0))
+        .await
+        .unwrap()
+        .revision;
+    let live_ev = receive(&mut output).await;
+    assert_eq!(live_ev.watch_id, created_live.watch_id);
+    assert_eq!(live_ev.events[0].kv.as_ref().unwrap().mod_revision, r_live);
     server.finish().await;
 }

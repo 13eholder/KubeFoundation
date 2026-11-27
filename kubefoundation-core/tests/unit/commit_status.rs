@@ -11,24 +11,28 @@ fn make_batch_at(
     committed_at: Instant,
 ) -> CommitBatch {
     let key = bytes::Bytes::from(vec![b'k'; events_bytes_hint]);
+    let prev_kv = (prev_bytes > 0).then(|| crate::command::KeyValue {
+        key: key.clone(),
+        create_revision: 1,
+        mod_revision: revision.saturating_sub(1),
+        version: 1,
+        value: bytes::Bytes::from(vec![b'p'; prev_bytes]),
+        lease: 0,
+    });
     CommitBatch::for_test(
         revision,
         committed_at,
-        prev_bytes,
-        vec![PendingEvent {
-            event: Event {
-                kind: crate::command::EventType::Put,
-                kv: crate::command::KeyValue {
-                    key,
-                    create_revision: 1,
-                    mod_revision: revision,
-                    version: 1,
-                    value: bytes::Bytes::new(),
-                    lease: 0,
-                },
-                prev_kv: None,
+        vec![Event {
+            kind: crate::command::EventType::Put,
+            kv: crate::command::KeyValue {
+                key,
+                create_revision: 1,
+                mod_revision: revision,
+                version: 1,
+                value: bytes::Bytes::new(),
+                lease: 0,
             },
-            prev: None,
+            prev_kv,
         }],
     )
 }
@@ -42,7 +46,7 @@ fn test_commit_tracker_dirty_merge() {
     let mut inner = tracker.inner.lock().unwrap();
     inner.mark_dirty(DirtyReason::BufferOffload);
     assert_eq!(inner.pending_dirty, Some(DirtyReason::UnknownCommit));
-    inner.mark_dirty(DirtyReason::HydrateFailed);
+    inner.mark_dirty(DirtyReason::Stall);
     assert_eq!(inner.pending_dirty, Some(DirtyReason::UnknownCommit));
 }
 
@@ -331,40 +335,6 @@ fn test_commit_tracker_draining_lag_and_recovery_bytes() {
     assert!(inner.pending_dirty.is_none());
     assert_eq!(inner.ordered_head, 8);
     assert_eq!(inner.barrier_floor, 9);
-}
-
-#[test]
-fn test_commit_tracker_abort_drain() {
-    let tracker = Arc::new(CommitTracker::new(0, 1024 * 1024));
-    let b1 = make_batch(1, 32, 4096);
-    let b2 = make_batch(2, 32, 4096);
-    let b2_bytes = b2.bytes;
-
-    tracker.register_inflight(1).complete(1, b1);
-    tracker.register_inflight(2).complete(2, b2);
-
-    assert!(matches!(
-        tracker.poll_action(5000, 0, Duration::ZERO, Duration::from_millis(50)),
-        CommitAction::Publish { batches } if batches.len() == 1 && batches[0].revision == 1
-    ));
-
-    tracker.abort_drain(DirtyReason::HydrateFailed);
-    {
-        let inner = tracker.inner.lock().unwrap();
-        assert!(inner.in_publish.is_none());
-        assert_eq!(inner.pending_dirty, Some(DirtyReason::HydrateFailed));
-        assert_eq!(inner.buffered.len(), 1);
-        assert_eq!(inner.buffered_bytes, b2_bytes);
-    }
-
-    assert!(matches!(
-        tracker.poll_action(5000, 0, Duration::ZERO, Duration::from_millis(50)),
-        CommitAction::Recover {
-            reason: DirtyReason::HydrateFailed,
-            from_head: 0,
-        }
-    ));
-    assert_eq!(tracker.inner.lock().unwrap().pending_dirty, None);
 }
 
 #[test]

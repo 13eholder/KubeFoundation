@@ -398,3 +398,698 @@ async fn test_watch_periodic_progress_mixed() {
     drop(sender);
     server.finish().await;
 }
+
+#[tokio::test]
+async fn test_watch_manual_progress_stream() {
+    let (_, store, _, watcher, _stop_tx) = bootstrap_unstarted(WatchConfig {
+        page_bytes: 1,
+        recent_max_pages: 0,
+        recent_bytes: 0,
+        ..WatchConfig::default()
+    })
+    .await;
+    let key = b"/registry/pods/manual-no-starve";
+    let r1 = store
+        .cas_txn(put_txn(key, b"v1", 0))
+        .await
+        .unwrap()
+        .revision;
+
+    let (session, mut receiver) = watcher.stream_with_capacity(8).split();
+    session
+        .create(WatchCreate {
+            filter: WatchFilter {
+                keys: KeySpan::Point(Bytes::from_static(key)),
+                prev_kv: true,
+            },
+            start_revision: r1,
+            progress_notify: false,
+        })
+        .await
+        .unwrap();
+    let _ = receiver.recv().await.unwrap().unwrap();
+
+    session.progress().await.unwrap();
+    session
+        .create(WatchCreate {
+            filter: WatchFilter {
+                keys: KeySpan::Point(Bytes::from_static(b"/registry/pods/manual-barrier-1")),
+                prev_kv: false,
+            },
+            start_revision: i64::MAX,
+            progress_notify: false,
+        })
+        .await
+        .unwrap();
+    let _ = receiver.recv().await.unwrap().unwrap();
+    let t1 = store.current_revision().await.unwrap();
+
+    let r2 = store
+        .cas_txn(put_txn(key, b"v2", r1))
+        .await
+        .unwrap()
+        .revision;
+    let r3 = store
+        .cas_txn(put_txn(key, b"v3", r2))
+        .await
+        .unwrap()
+        .revision;
+    session.progress().await.unwrap();
+    session
+        .create(WatchCreate {
+            filter: WatchFilter {
+                keys: KeySpan::Point(Bytes::from_static(b"/registry/pods/manual-barrier-2")),
+                prev_kv: false,
+            },
+            start_revision: i64::MAX,
+            progress_notify: false,
+        })
+        .await
+        .unwrap();
+    let _ = receiver.recv().await.unwrap().unwrap();
+    let t2 = store.current_revision().await.unwrap();
+
+    let p1 = store
+        .change_page(1, t1, None, true, page_limit())
+        .await
+        .unwrap();
+    watcher.publish(p1);
+
+    let mut saw_v1 = false;
+    let mut first_progress = None;
+    while !saw_v1 || first_progress.is_none() {
+        match tokio::time::timeout(Duration::from_secs(5), receiver.recv())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+        {
+            StreamMsg::Event { events, .. } => {
+                if events.iter().any(|e| e.kv.mod_revision == r1) {
+                    saw_v1 = true;
+                }
+            }
+            StreamMsg::Progress { revision, .. } => {
+                first_progress = Some(revision);
+            }
+            StreamMsg::Created { .. } | StreamMsg::Canceled { .. } => {}
+        }
+    }
+    let first_progress = first_progress.unwrap();
+    assert!(first_progress >= r1 && first_progress < r2);
+
+    let p23 = store
+        .change_page(t1 + 1, t2, None, true, page_limit())
+        .await
+        .unwrap();
+    watcher.publish(p23);
+    let mut saw_v3 = false;
+    let mut second_progress = 0;
+    while !saw_v3 || second_progress < r3 {
+        match tokio::time::timeout(Duration::from_secs(5), receiver.recv())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+        {
+            StreamMsg::Event { events, .. } => {
+                if events.iter().any(|e| e.kv.mod_revision == r3) {
+                    saw_v3 = true;
+                }
+            }
+            StreamMsg::Progress { revision, .. } => second_progress = second_progress.max(revision),
+            StreamMsg::Created { .. } | StreamMsg::Canceled { .. } => {}
+        }
+    }
+    assert!(second_progress >= r3);
+}
+
+struct TxFinishRecorderState {
+    watch_head: std::sync::atomic::AtomicUsize,
+    watch_sync: std::sync::atomic::AtomicUsize,
+    notify: tokio::sync::Notify,
+}
+
+impl TxFinishRecorderState {
+    fn new() -> Self {
+        Self {
+            watch_head: std::sync::atomic::AtomicUsize::new(0),
+            watch_sync: std::sync::atomic::AtomicUsize::new(0),
+            notify: tokio::sync::Notify::new(),
+        }
+    }
+}
+
+struct TxFinishHandle {
+    counter: Option<&'static str>,
+    state: Arc<TxFinishRecorderState>,
+}
+
+impl metrics::HistogramFn for TxFinishHandle {
+    fn record(&self, _value: f64) {
+        match self.counter {
+            Some("watch_head") => {
+                self.state
+                    .watch_head
+                    .fetch_add(1, std::sync::atomic::Ordering::Release);
+            }
+            Some("watch_sync") => {
+                self.state
+                    .watch_sync
+                    .fetch_add(1, std::sync::atomic::Ordering::Release);
+            }
+            _ => {}
+        }
+        self.state.notify.notify_waiters();
+    }
+}
+
+struct TxFinishRecorder(Arc<TxFinishRecorderState>);
+
+impl metrics::Recorder for TxFinishRecorder {
+    fn describe_counter(
+        &self,
+        _key: metrics::KeyName,
+        _unit: Option<metrics::Unit>,
+        _description: metrics::SharedString,
+    ) {
+    }
+
+    fn describe_gauge(
+        &self,
+        _key: metrics::KeyName,
+        _unit: Option<metrics::Unit>,
+        _description: metrics::SharedString,
+    ) {
+    }
+
+    fn describe_histogram(
+        &self,
+        _key: metrics::KeyName,
+        _unit: Option<metrics::Unit>,
+        _description: metrics::SharedString,
+    ) {
+    }
+
+    fn register_counter(
+        &self,
+        _key: &metrics::Key,
+        _metadata: &metrics::Metadata<'_>,
+    ) -> metrics::Counter {
+        metrics::Counter::noop()
+    }
+
+    fn register_gauge(
+        &self,
+        _key: &metrics::Key,
+        _metadata: &metrics::Metadata<'_>,
+    ) -> metrics::Gauge {
+        metrics::Gauge::noop()
+    }
+
+    fn register_histogram(
+        &self,
+        key: &metrics::Key,
+        _metadata: &metrics::Metadata<'_>,
+    ) -> metrics::Histogram {
+        if key.name() != "kubefoundation_tx_duration_seconds"
+            || !key
+                .labels()
+                .any(|l| l.key() == "outcome" && l.value() == "ok")
+        {
+            return metrics::Histogram::noop();
+        }
+        let counter = key
+            .labels()
+            .find(|l| l.key() == "op")
+            .and_then(|l| match l.value() {
+                "watch_head" => Some("watch_head"),
+                "watch_sync" => Some("watch_sync"),
+                _ => None,
+            });
+        match counter {
+            Some(op) => metrics::Histogram::from_arc(Arc::new(TxFinishHandle {
+                counter: Some(op),
+                state: Arc::clone(&self.0),
+            })),
+            None => metrics::Histogram::noop(),
+        }
+    }
+}
+
+enum ScriptStep {
+    Cmd(crate::watcher::StreamCmd),
+    NotifyCmd {
+        cmd: crate::watcher::StreamCmd,
+        notify: Option<tokio::sync::oneshot::Sender<()>>,
+    },
+    PublishAndCreate {
+        watcher: Arc<Watcher>,
+        page: crate::command::ChangePage,
+        create: WatchCreate,
+        armed: Option<tokio::sync::oneshot::Sender<()>>,
+    },
+}
+
+struct ScriptedInbound(tokio::sync::mpsc::UnboundedReceiver<ScriptStep>);
+
+impl futures::Stream for ScriptedInbound {
+    type Item = Result<crate::watcher::StreamCmd, std::convert::Infallible>;
+
+    fn poll_next(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        match self.0.poll_recv(cx) {
+            std::task::Poll::Ready(Some(ScriptStep::Cmd(cmd))) => {
+                std::task::Poll::Ready(Some(Ok(cmd)))
+            }
+            std::task::Poll::Ready(Some(ScriptStep::NotifyCmd { cmd, mut notify })) => {
+                if let Some(tx) = notify.take() {
+                    let _ = tx.send(());
+                }
+                std::task::Poll::Ready(Some(Ok(cmd)))
+            }
+            std::task::Poll::Ready(Some(ScriptStep::PublishAndCreate {
+                watcher,
+                page,
+                create,
+                mut armed,
+            })) => {
+                watcher.publish(page);
+                if let Some(tx) = armed.take() {
+                    let _ = tx.send(());
+                }
+                std::task::Poll::Ready(Some(Ok(crate::watcher::StreamCmd::Create(create))))
+            }
+            std::task::Poll::Ready(None) => std::task::Poll::Ready(None),
+            std::task::Poll::Pending => std::task::Poll::Pending,
+        }
+    }
+}
+
+#[test]
+fn test_watch_ready_cmd_during_flush_progress() {
+    let tx_state = Arc::new(TxFinishRecorderState::new());
+    let recorder = TxFinishRecorder(Arc::clone(&tx_state));
+    metrics::with_local_recorder(&recorder, || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let store = Arc::new(super::super::new_store().await);
+            let (stop_tx, stopped) = tokio::sync::watch::channel(false);
+            let watcher = new_watcher(
+                &store,
+                stopped,
+                WatchConfig {
+                    event_queue: 1,
+                    progress_interval_ms: 60_000,
+                    ..WatchConfig::default()
+                },
+            )
+            .await;
+            let head_init = watcher.head();
+            let (cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+            let mut receiver = watcher.stream_with(ScriptedInbound(cmd_rx));
+
+            let key_a = b"/registry/pods/stall-a";
+            let key_b = b"/registry/pods/stall-b";
+            cmd_tx
+                .send(ScriptStep::Cmd(crate::watcher::StreamCmd::Create(
+                    WatchCreate {
+                        filter: WatchFilter {
+                            keys: KeySpan::Point(Bytes::from_static(key_a)),
+                            prev_kv: true,
+                        },
+                        start_revision: 0,
+                        progress_notify: false,
+                    },
+                )))
+                .unwrap();
+            let StreamMsg::Created {
+                watch_id: watch_a, ..
+            } = tokio::time::timeout(Duration::from_secs(5), receiver.recv())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap()
+            else {
+                panic!("expected watch_a Created");
+            };
+
+            let r1 = store
+                .cas_txn(put_txn(key_a, b"v1", 0))
+                .await
+                .unwrap()
+                .revision;
+            assert!(r1 > head_init);
+
+            let (prog_done_tx, prog_done_rx) = tokio::sync::oneshot::channel();
+            cmd_tx
+                .send(ScriptStep::Cmd(crate::watcher::StreamCmd::Progress))
+                .unwrap();
+            cmd_tx
+                .send(ScriptStep::NotifyCmd {
+                    cmd: crate::watcher::StreamCmd::Cancel(-999),
+                    notify: Some(prog_done_tx),
+                })
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(5), prog_done_rx)
+                .await
+                .unwrap()
+                .unwrap();
+
+            let r2 = store
+                .cas_txn(put_txn(key_a, b"v2", r1))
+                .await
+                .unwrap()
+                .revision;
+            let p1 = store
+                .change_page(head_init + 1, r2, None, true, page_limit())
+                .await
+                .unwrap();
+            let target_watch_head = tx_state
+                .watch_head
+                .load(std::sync::atomic::Ordering::Acquire)
+                + 1;
+            let (armed_tx, armed_rx) = tokio::sync::oneshot::channel();
+            cmd_tx
+                .send(ScriptStep::PublishAndCreate {
+                    watcher: Arc::clone(&watcher),
+                    page: p1,
+                    create: WatchCreate {
+                        filter: WatchFilter {
+                            keys: KeySpan::Point(Bytes::from_static(key_b)),
+                            prev_kv: true,
+                        },
+                        start_revision: 0,
+                        progress_notify: false,
+                    },
+                    armed: Some(armed_tx),
+                })
+                .unwrap();
+
+            tokio::time::timeout(Duration::from_secs(5), armed_rx)
+                .await
+                .unwrap()
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    let notified = tx_state.notify.notified();
+                    if tx_state
+                        .watch_head
+                        .load(std::sync::atomic::Ordering::Acquire)
+                        >= target_watch_head
+                    {
+                        break;
+                    }
+                    notified.await;
+                }
+            })
+            .await
+            .unwrap();
+            for _ in 0..3 {
+                tokio::task::yield_now().await;
+            }
+
+            let first = tokio::time::timeout(Duration::from_secs(2), receiver.recv())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            let StreamMsg::Event {
+                watch_id, events, ..
+            } = first
+            else {
+                panic!("expected stalled event first");
+            };
+            assert_eq!(watch_id, watch_a);
+            assert_eq!(events.len(), 2);
+            assert_eq!(events[0].kv.mod_revision, r1);
+            assert_eq!(events[1].kv.mod_revision, r2);
+
+            let second = tokio::time::timeout(Duration::from_secs(2), receiver.recv())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            let StreamMsg::Progress { revision, .. } = second else {
+                panic!("expected manual progress second");
+            };
+            assert!(revision >= r2);
+
+            let third = tokio::time::timeout(Duration::from_secs(2), receiver.recv())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            let StreamMsg::Created {
+                watch_id: watch_b, ..
+            } = third
+            else {
+                panic!("expected watch_b Created without waiting for extra traffic");
+            };
+            assert_ne!(watch_b, watch_a);
+
+            let r3 = store
+                .cas_txn(put_txn(key_b, b"b1", 0))
+                .await
+                .unwrap()
+                .revision;
+            let p2 = store
+                .change_page(r2 + 1, r3, None, true, page_limit())
+                .await
+                .unwrap();
+            watcher.publish(p2);
+            let fourth = tokio::time::timeout(Duration::from_secs(2), receiver.recv())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            let StreamMsg::Event {
+                watch_id, events, ..
+            } = fourth
+            else {
+                panic!("expected watch_b live event");
+            };
+            assert_eq!(watch_id, watch_b);
+            assert_eq!(events[0].kv.mod_revision, r3);
+
+            drop(cmd_tx);
+            let _ = stop_tx.send(true);
+            drop(receiver);
+        });
+    });
+}
+
+#[test]
+fn test_watch_sync_ready_during_flush_progress() {
+    let tx_state = Arc::new(TxFinishRecorderState::new());
+    let recorder = TxFinishRecorder(Arc::clone(&tx_state));
+    metrics::with_local_recorder(&recorder, || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let store = Arc::new(super::super::new_store().await);
+            let (stop_tx, stopped) = tokio::sync::watch::channel(false);
+            let watcher = new_watcher(
+                &store,
+                stopped,
+                WatchConfig {
+                    broadcast_capacity: 2,
+                    recent_max_pages: 0,
+                    recent_bytes: 0,
+                    page_bytes: 1,
+                    event_queue: 1,
+                    progress_interval_ms: 60_000,
+                    ..WatchConfig::default()
+                },
+            )
+            .await;
+            let head_init = watcher.head();
+            let (cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+            let mut receiver = watcher.stream_with(ScriptedInbound(cmd_rx));
+
+            let key_s = b"/registry/pods/sync-ready-solo";
+            let key_unused = b"/registry/pods/sync-ready-barrier";
+
+            cmd_tx
+                .send(ScriptStep::Cmd(crate::watcher::StreamCmd::Create(
+                    WatchCreate {
+                        filter: WatchFilter {
+                            keys: KeySpan::Point(Bytes::from_static(key_s)),
+                            prev_kv: true,
+                        },
+                        start_revision: 0,
+                        progress_notify: false,
+                    },
+                )))
+                .unwrap();
+            let StreamMsg::Created { watch_id: id_s, .. } =
+                tokio::time::timeout(Duration::from_secs(5), receiver.recv())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unwrap()
+            else {
+                panic!("expected id_s Created");
+            };
+
+            let r_barrier = store
+                .cas_txn(put_txn(key_unused, b"b0", 0))
+                .await
+                .unwrap()
+                .revision;
+            assert!(r_barrier > head_init);
+
+            let (prog_done_tx, prog_done_rx) = tokio::sync::oneshot::channel();
+            cmd_tx
+                .send(ScriptStep::Cmd(crate::watcher::StreamCmd::Progress))
+                .unwrap();
+            cmd_tx
+                .send(ScriptStep::NotifyCmd {
+                    cmd: crate::watcher::StreamCmd::Cancel(-999),
+                    notify: Some(prog_done_tx),
+                })
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(5), prog_done_rx)
+                .await
+                .unwrap()
+                .unwrap();
+
+            let r1 = store
+                .cas_txn(put_txn(key_s, b"s1", 0))
+                .await
+                .unwrap()
+                .revision;
+            let r2 = store
+                .cas_txn(put_txn(key_s, b"s2", r1))
+                .await
+                .unwrap()
+                .revision;
+            let r_pad = store
+                .cas_txn(put_txn(key_unused, b"b1", r_barrier))
+                .await
+                .unwrap()
+                .revision;
+            assert!(r1 > r_barrier && r2 > r1 && r_pad > r2);
+
+            let p1 = store
+                .change_page(head_init + 1, r_barrier, None, true, page_limit())
+                .await
+                .unwrap();
+            let p2 = store
+                .change_page(r_barrier + 1, r1, None, true, page_limit())
+                .await
+                .unwrap();
+            let p3 = store
+                .change_page(r1 + 1, r2, None, true, page_limit())
+                .await
+                .unwrap();
+            let p4 = store
+                .change_page(r2 + 1, r_pad, None, true, page_limit())
+                .await
+                .unwrap();
+
+            watcher.publish(p1);
+            watcher.publish(p2);
+            watcher.publish(p3);
+            watcher.publish(p4);
+
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    let notified = tx_state.notify.notified();
+                    if tx_state
+                        .watch_sync
+                        .load(std::sync::atomic::Ordering::Acquire)
+                        >= 2
+                    {
+                        break;
+                    }
+                    notified.await;
+                }
+            })
+            .await
+            .unwrap();
+            for _ in 0..3 {
+                tokio::task::yield_now().await;
+            }
+
+            let first = tokio::time::timeout(Duration::from_secs(2), receiver.recv())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            let StreamMsg::Event {
+                watch_id, events, ..
+            } = first
+            else {
+                panic!("expected first sync event");
+            };
+            assert_eq!(watch_id, id_s);
+            assert_eq!(events.len(), 1);
+            assert_eq!(events[0].kv.mod_revision, r1);
+            assert_eq!(events[0].kv.value.as_ref(), b"s1");
+
+            let second = tokio::time::timeout(Duration::from_secs(2), receiver.recv())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            let StreamMsg::Progress { revision, .. } = second else {
+                panic!("expected manual progress second");
+            };
+            assert!(revision >= r1);
+
+            let third = tokio::time::timeout(Duration::from_secs(2), receiver.recv())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            let StreamMsg::Event {
+                watch_id, events, ..
+            } = third
+            else {
+                panic!("expected second ready sync event without extra wakeup");
+            };
+            assert_eq!(watch_id, id_s);
+            assert_eq!(events.len(), 1);
+            assert_eq!(events[0].kv.mod_revision, r2);
+            assert_eq!(events[0].kv.value.as_ref(), b"s2");
+            assert_eq!(events[0].prev_kv.as_ref().unwrap().value.as_ref(), b"s1");
+
+            let r_live = store
+                .cas_txn(put_txn(key_s, b"s3", r2))
+                .await
+                .unwrap()
+                .revision;
+            let p_live = store
+                .change_page(r_pad + 1, r_live, None, true, page_limit())
+                .await
+                .unwrap();
+            watcher.publish(p_live);
+            let fourth = tokio::time::timeout(Duration::from_secs(2), receiver.recv())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            let StreamMsg::Event {
+                watch_id, events, ..
+            } = fourth
+            else {
+                panic!("expected post-sync live event");
+            };
+            assert_eq!(watch_id, id_s);
+            assert_eq!(events[0].kv.mod_revision, r_live);
+            assert_eq!(events[0].prev_kv.as_ref().unwrap().value.as_ref(), b"s2");
+
+            drop(cmd_tx);
+            let _ = stop_tx.send(true);
+            drop(receiver);
+        });
+    });
+}

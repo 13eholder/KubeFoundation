@@ -1,24 +1,19 @@
-mod cache;
-mod forward;
-mod gate;
 mod progress;
 mod publisher;
 mod stream;
-mod sync;
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
-use gate::PublishGate;
 pub(crate) use publisher::run as run_publisher;
-pub(crate) use stream::WatchStreamControl;
+pub(crate) use stream::{SessionError, StreamCmd};
 #[cfg(all(test, feature = "fdb-tests"))]
-pub(crate) use stream::{SyncMsg, WatchStreamReceiver};
-#[cfg(all(test, feature = "fdb-tests"))]
-pub(crate) use sync::sync_task;
+pub(crate) use stream::{WatchStreamControl, WatchStreamReceiver};
 use tokio::sync::{broadcast, watch};
 
-use crate::command::{ChangePage, ChangePageLimit, Event};
+use crate::command::{ChangePage, ChangePageLimit, ENTRY_OVERHEAD_BYTES, Event, event_bytes};
 use crate::commit::CommitTracker;
 use crate::config::WatchConfig;
 use crate::metrics::{WatchSnapshot, record_watch_snapshot};
@@ -45,12 +40,27 @@ pub(crate) enum StreamMsg {
     },
 }
 
+struct RecentPage {
+    start_rev: i64,
+    page: Arc<ChangePage>,
+    bytes: usize,
+    published_at: Instant,
+}
+
+struct PublishState {
+    recent_start: i64,
+    recent_bytes: usize,
+    recent: VecDeque<RecentPage>,
+    page_tx: broadcast::Sender<Arc<ChangePage>>,
+}
+
 pub(crate) struct Watcher {
     mvcc: Arc<Mvcc>,
     commit_tracker: Arc<CommitTracker>,
     stop: watch::Receiver<bool>,
     config: WatchConfig,
-    gate: PublishGate,
+    publish: Mutex<PublishState>,
+    head: AtomicI64,
     progress_target: watch::Sender<i64>,
     active_sessions: AtomicUsize,
     syncing_watchers: AtomicUsize,
@@ -66,13 +76,20 @@ impl Watcher {
         stop: watch::Receiver<bool>,
         config: WatchConfig,
     ) -> Self {
+        let (page_tx, _) = broadcast::channel(config.broadcast_capacity);
         let (progress_target, _) = watch::channel(initial_head);
         Self {
             mvcc,
             commit_tracker,
             stop,
             config,
-            gate: PublishGate::new(initial_head, config.broadcast_capacity),
+            publish: Mutex::new(PublishState {
+                recent_start: initial_head + 1,
+                recent_bytes: 0,
+                recent: VecDeque::new(),
+                page_tx,
+            }),
+            head: AtomicI64::new(initial_head),
             progress_target,
             active_sessions: AtomicUsize::new(0),
             syncing_watchers: AtomicUsize::new(0),
@@ -123,11 +140,7 @@ impl Watcher {
     }
 
     pub(crate) fn head(&self) -> i64 {
-        self.gate.head()
-    }
-
-    pub(crate) fn needs_prev_kv(&self) -> bool {
-        self.commit_tracker.needs_prev_kv()
+        self.head.load(Ordering::Acquire)
     }
 
     pub(crate) fn has_progress_notify_watchers(&self) -> bool {
@@ -135,7 +148,43 @@ impl Watcher {
     }
 
     fn subscribe(&self) -> (broadcast::Receiver<Arc<ChangePage>>, i64) {
-        self.gate.subscribe()
+        let publish = self.publish.lock().expect("watcher publish state poisoned");
+        (publish.page_tx.subscribe(), self.head())
+    }
+
+    fn replay_recent(
+        &self,
+        start: i64,
+        end: i64,
+        cached_compact: i64,
+    ) -> Option<Result<Vec<Arc<ChangePage>>, i64>> {
+        if start < cached_compact {
+            return Some(Err(cached_compact));
+        }
+        let publish = self.publish.lock().expect("watcher publish state poisoned");
+        if end > self.head() || start < publish.recent_start {
+            return None;
+        }
+        let mut pages = Vec::new();
+        for entry in &publish.recent {
+            if entry.page.revision < start || entry.start_rev > end {
+                continue;
+            }
+            if entry.page.compacted && start < entry.page.compact_revision {
+                return Some(Err(entry.page.compact_revision));
+            }
+            pages.push(Arc::clone(&entry.page));
+        }
+        Some(Ok(pages))
+    }
+
+    fn recent_window(&self) -> Duration {
+        self.publish
+            .lock()
+            .expect("watcher publish state poisoned")
+            .recent
+            .front()
+            .map_or(Duration::ZERO, |page| page.published_at.elapsed())
     }
 
     fn enter_session(&self) {
@@ -146,16 +195,9 @@ impl Watcher {
         self.active_sessions.fetch_sub(1, Ordering::Relaxed);
     }
 
-    fn adjust_watchers(
-        &self,
-        syncing: isize,
-        synced: isize,
-        prev_kv: isize,
-        progress_notify: isize,
-    ) {
+    fn adjust_watchers(&self, syncing: isize, synced: isize, progress_notify: isize) {
         adjust_counter(&self.syncing_watchers, syncing, Ordering::Relaxed);
         adjust_counter(&self.synced_watchers, synced, Ordering::Relaxed);
-        self.commit_tracker.adjust_prev_kv_watchers(prev_kv);
         adjust_counter(
             &self.progress_notify_watchers,
             progress_notify,
@@ -173,13 +215,49 @@ impl Watcher {
             compact: self.mvcc.cached_compact_revision(),
             buffer_bytes,
             buffer_lag,
-            recent_window: self.gate.recent_window(),
+            recent_window: self.recent_window(),
         });
     }
 
     pub(crate) fn publish(&self, page: ChangePage) {
-        self.gate
-            .publish(page, self.config.recent_max_pages, self.config.recent_bytes);
+        let rev = page.revision;
+        let bytes = page
+            .events
+            .iter()
+            .map(event_bytes)
+            .sum::<usize>()
+            .saturating_add(ENTRY_OVERHEAD_BYTES);
+        let page = Arc::new(page);
+        let mut publish = self.publish.lock().expect("watcher publish state poisoned");
+        let _ = publish.page_tx.send(Arc::clone(&page));
+        let cur_head = self.head.load(Ordering::Relaxed);
+        if rev > cur_head {
+            let start_rev = cur_head + 1;
+            let recent_max_pages = self.config.recent_max_pages;
+            let recent_bytes = self.config.recent_bytes;
+            if recent_max_pages > 0 && recent_bytes > 0 {
+                publish.recent.push_back(RecentPage {
+                    start_rev,
+                    page,
+                    bytes,
+                    published_at: Instant::now(),
+                });
+                publish.recent_bytes += bytes;
+                while publish.recent.len() > recent_max_pages || publish.recent_bytes > recent_bytes
+                {
+                    let Some(old) = publish.recent.pop_front() else {
+                        break;
+                    };
+                    publish.recent_bytes -= old.bytes;
+                }
+                publish.recent_start = publish.recent.front().map_or(rev + 1, |p| p.start_rev);
+            } else {
+                publish.recent.clear();
+                publish.recent_bytes = 0;
+                publish.recent_start = rev + 1;
+            }
+            self.head.store(rev, Ordering::Release);
+        }
     }
 }
 
@@ -194,7 +272,25 @@ fn adjust_counter(counter: &AtomicUsize, delta: isize, order: Ordering) {
 #[cfg(all(test, feature = "fdb-tests"))]
 impl Watcher {
     pub(crate) async fn wait_head(&self, target: i64) {
-        self.gate.wait_head(target, self.stop.clone()).await;
+        let (mut rx, head) = self.subscribe();
+        let mut stop = self.subscribe_stop();
+        if head >= target || *stop.borrow() {
+            return;
+        }
+        loop {
+            if self.head() >= target || *stop.borrow() {
+                return;
+            }
+            tokio::select! {
+                biased;
+                _ = crate::util::wait_stop(&mut stop) => return,
+                res = rx.recv() => match res {
+                    Ok(page) if page.revision >= target => return,
+                    Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(broadcast::error::RecvError::Closed) => return,
+                },
+            }
+        }
     }
 
     pub(crate) fn active_sessions(&self) -> usize {
@@ -206,9 +302,5 @@ impl Watcher {
             self.syncing_watchers.load(Ordering::Relaxed),
             self.synced_watchers.load(Ordering::Relaxed),
         )
-    }
-
-    pub(crate) fn prev_kv_watchers(&self) -> usize {
-        self.commit_tracker.prev_kv_watchers()
     }
 }

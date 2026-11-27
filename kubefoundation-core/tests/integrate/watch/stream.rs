@@ -149,11 +149,29 @@ async fn test_watch_event_versions() {
 async fn test_watch_multi_cancel_future() {
     let server = Server::start().await;
     let (sender, mut output) = server.stream().await;
+    sender
+        .send(WatchRequest {
+            request_union: Some(RequestUnion::CancelRequest(WatchCancelRequest {
+                watch_id: 999,
+            })),
+        })
+        .await
+        .unwrap();
     sender.send(create(b"a", b"", 0)).await.unwrap();
-    let a = receive(&mut output).await.watch_id;
+    let first = receive(&mut output).await;
+    assert!(first.created && !first.canceled);
+    let a = first.watch_id;
     sender.send(create(b"b", b"\0", 0)).await.unwrap();
     let b = receive(&mut output).await.watch_id;
     assert_ne!(a, b);
+    sender
+        .send(WatchRequest {
+            request_union: Some(RequestUnion::CancelRequest(WatchCancelRequest {
+                watch_id: a,
+            })),
+        })
+        .await
+        .unwrap();
     sender
         .send(WatchRequest {
             request_union: Some(RequestUnion::CancelRequest(WatchCancelRequest {
@@ -360,7 +378,6 @@ async fn test_watch_need_prev_kv() {
         .change_page(r2, head, None, false, page_limit())
         .await
         .unwrap();
-    assert!(!no_prev.has_prev_kv);
     assert_eq!(no_prev.events.len(), 1);
     assert!(no_prev.events[0].prev_kv.is_none());
 
@@ -369,7 +386,6 @@ async fn test_watch_need_prev_kv() {
         .change_page(r2, head, None, true, page_limit())
         .await
         .unwrap();
-    assert!(with_prev.has_prev_kv);
     assert_eq!(
         with_prev.events[0].prev_kv.as_ref().unwrap().value.as_ref(),
         b"v1"

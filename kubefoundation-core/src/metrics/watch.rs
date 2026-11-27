@@ -17,7 +17,6 @@ const WATCH_COMMIT_TO_PUBLISH_SECONDS: &str = "kubefoundation_watch_commit_to_pu
 const WATCH_BARRIER_TOTAL: &str = "kubefoundation_watch_barrier_total";
 const WATCH_BUFFER_BYTES: &str = "kubefoundation_watch_buffer_bytes";
 const WATCH_BUFFER_LAG_SECONDS: &str = "kubefoundation_watch_buffer_lag_seconds";
-const WATCH_CACHE_LOOKUPS_TOTAL: &str = "kubefoundation_watch_cache_lookups_total";
 const WATCH_RECENT_LOOKUPS_TOTAL: &str = "kubefoundation_watch_recent_lookups_total";
 const WATCH_RECENT_WINDOW_SECONDS: &str = "kubefoundation_watch_recent_window_seconds";
 
@@ -81,11 +80,6 @@ pub(super) fn register_descriptions() {
         "Age of oldest buffered watch batch"
     );
     describe_counter!(
-        WATCH_CACHE_LOOKUPS_TOTAL,
-        Unit::Count,
-        "Total prev_kv cache lookups by result"
-    );
-    describe_counter!(
         WATCH_RECENT_LOOKUPS_TOTAL,
         Unit::Count,
         "Total watch recent page buffer lookups by result"
@@ -141,11 +135,6 @@ pub(crate) fn record_watch_commit_to_publish(duration: Duration) {
 
 pub(crate) fn record_watch_barrier(reason: DirtyReason) {
     counter!(WATCH_BARRIER_TOTAL, "reason" => reason.as_str()).increment(1);
-}
-
-pub(crate) fn record_watch_cache_lookup(hit: bool) {
-    let result = if hit { "hit" } else { "miss" };
-    counter!(WATCH_CACHE_LOOKUPS_TOTAL, "result" => result).increment(1);
 }
 
 pub(crate) fn record_watch_recent_lookup(hit: bool) {

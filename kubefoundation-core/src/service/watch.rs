@@ -12,7 +12,7 @@ use super::{HeaderCtx, into_proto_kv, into_status};
 use crate::Error;
 use crate::command::{Event, EventType, KeySpan, WatchCreate, WatchFilter};
 use crate::util::wait_stop;
-use crate::watcher::{StreamMsg, WatchStreamControl, Watcher};
+use crate::watcher::{SessionError, StreamCmd, StreamMsg, Watcher};
 
 pub struct WatchService {
     watcher: Arc<Watcher>,
@@ -47,33 +47,43 @@ impl Watch for WatchService {
         let watch_req_stream = request.into_inner();
 
         let output_stream = try_stream! {
-            let (control, mut events) = watcher.stream().split();
             let mut stop = watcher.subscribe_stop();
             if *stop.borrow() {
                 Err(stopped(require_leader))?;
             }
-            let inbound = read_requests(control, watch_req_stream);
-            tokio::pin!(inbound);
-            let mut reading = true;
+            let inbound = Box::pin(futures::stream::try_unfold(
+                watch_req_stream,
+                |mut watch_req_stream| async move {
+                    let Some(request) = watch_req_stream.message().await? else {
+                        return Ok(None);
+                    };
+                    let cmd = match request.request_union {
+                        Some(RequestUnion::CreateRequest(request)) => {
+                            StreamCmd::Create(to_watch(request).map_err(into_status)?)
+                        }
+                        Some(RequestUnion::CancelRequest(request)) => {
+                            StreamCmd::Cancel(request.watch_id)
+                        }
+                        Some(RequestUnion::ProgressRequest(_)) => StreamCmd::Progress,
+                        None => {
+                            return Err(into_status(Error::Invalid("watch request is empty")));
+                        }
+                    };
+                    Ok(Some((cmd, watch_req_stream)))
+                },
+            ));
+
+            let mut events = watcher.stream_with(inbound);
             loop {
-                let step = tokio::select! {
+                let msg = tokio::select! {
                     biased;
                     _ = wait_stop(&mut stop) => Err(stopped(require_leader)),
-                    result = &mut inbound, if reading => {
-                        reading = false;
-                        result.map(|()| StreamStep::Continue)
-                    }
-                    msg = events.recv() => match msg.map_err(into_status) {
-                        Ok(Some(msg)) => Ok(StreamStep::Yield(response(header, msg))),
-                        Ok(None) if *stop.borrow() => Err(stopped(require_leader)),
-                        Ok(None) => Ok(StreamStep::Done),
-                        Err(status) => Err(status),
-                    },
-                };
-                match step? {
-                    StreamStep::Yield(resp) => yield resp,
-                    StreamStep::Continue => {}
-                    StreamStep::Done => break,
+                    msg = events.recv() => msg.map_err(map_session_error),
+                }?;
+                match msg {
+                    Some(msg) => yield response(header, msg),
+                    None if *stop.borrow() => Err(stopped(require_leader))?,
+                    None => break,
                 }
             }
         };
@@ -81,10 +91,11 @@ impl Watch for WatchService {
     }
 }
 
-enum StreamStep {
-    Yield(WatchResponse),
-    Continue,
-    Done,
+fn map_session_error(error: SessionError<Status>) -> Status {
+    match error {
+        SessionError::Core(err) => into_status(err),
+        SessionError::Inbound(status) => status,
+    }
 }
 
 fn stopped(require_leader: bool) -> Status {
@@ -163,37 +174,5 @@ fn response(header: HeaderCtx, msg: StreamMsg) -> WatchResponse {
             compact_revision,
             ..Default::default()
         },
-    }
-}
-
-async fn read_requests(
-    control: WatchStreamControl,
-    mut watch_req_stream: Streaming<WatchRequest>,
-) -> Result<(), Status> {
-    loop {
-        let Some(request) = watch_req_stream.message().await? else {
-            return Ok(());
-        };
-        match request.request_union {
-            Some(RequestUnion::CreateRequest(request)) => {
-                let create = to_watch(request).map_err(into_status)?;
-                if !control.create(create).await.map_err(into_status)? {
-                    return Ok(());
-                }
-            }
-            Some(RequestUnion::CancelRequest(request)) => {
-                if !control.cancel(request.watch_id).await {
-                    return Ok(());
-                }
-            }
-            Some(RequestUnion::ProgressRequest(_)) => {
-                if !control.progress().await.map_err(into_status)? {
-                    return Ok(());
-                }
-            }
-            None => {
-                return Err(into_status(Error::Invalid("watch request is empty")));
-            }
-        }
     }
 }

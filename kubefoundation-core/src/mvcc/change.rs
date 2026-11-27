@@ -9,7 +9,7 @@ use super::{Mvcc, SCAN_TX_DURATION, SCAN_TX_ROUNDS};
 use crate::Error;
 use crate::command::{
     ChangePage, ChangePageLimit, Event, EventType, KV_OVERHEAD_BYTES, KeySpan, KeyValue,
-    PrevValueRef, event_bytes,
+    event_bytes,
 };
 use crate::fdb::{
     RangeOption, StampedWrite, StreamingMode, Tx, TxBudget, WritePolicy, WriteStep, timeout_opt,
@@ -107,59 +107,6 @@ impl Mvcc {
         }
     }
 
-    pub(crate) async fn resolve_watch_values(
-        &self,
-        missing: &[PrevValueRef],
-    ) -> Result<(i64, Vec<Option<KeyValue>>), Error> {
-        if missing.is_empty() {
-            return Ok((self.cached_compact_revision(), Vec::new()));
-        }
-        self.cluster
-            .db
-            .read(
-                TxOp::WatchHydrate,
-                TxBudget::batch_op(),
-                &(self, missing),
-                |tx, &(mvcc, missing)| Box::pin(mvcc.read_missing_watch_values(tx, missing)),
-            )
-            .await
-    }
-
-    async fn read_missing_watch_values(
-        &self,
-        tx: &Tx,
-        missing: &[PrevValueRef],
-    ) -> Result<(i64, Vec<Option<KeyValue>>), Error> {
-        let (compact_res, values) =
-            futures::join!(self.refresh_compact_revision(tx, true), async {
-                stream::iter(0..missing.len())
-                    .map(|idx| {
-                        let req = &missing[idx];
-                        let commit = self.cluster.codec.versionstamp(req.value_revision);
-                        read_version_value(
-                            tx,
-                            &self.cluster.layout,
-                            self.cluster.codec,
-                            &req.key,
-                            commit,
-                        )
-                    })
-                    .buffered(WATCH_EVENT_CONCURRENCY)
-                    .collect::<Vec<_>>()
-                    .await
-            });
-        let compact = compact_res?;
-        let mut out = Vec::with_capacity(values.len());
-        for (res, req) in values.into_iter().zip(missing.iter()) {
-            match res {
-                Ok(kv) => out.push(Some(kv)),
-                Err(Error::DataLoss(_)) if req.required_at_revision < compact => out.push(None),
-                Err(err) => return Err(err),
-            }
-        }
-        Ok((compact, out))
-    }
-
     pub(crate) async fn change_page(
         &self,
         start: i64,
@@ -229,7 +176,7 @@ impl Mvcc {
                 events: Vec::new(),
                 revision: cached_compact - 1,
                 compact_revision: cached_compact,
-                has_prev_kv: req.need_prev_kv,
+                compacted: true,
             });
         }
         let soft_deadline = TokioInstant::now() + req.budget.soft_duration;
@@ -242,7 +189,7 @@ impl Mvcc {
                 events: Vec::new(),
                 revision: compact - 1,
                 compact_revision: compact,
-                has_prev_kv: req.need_prev_kv,
+                compacted: true,
             });
         }
 
@@ -253,7 +200,7 @@ impl Mvcc {
                 events: Vec::new(),
                 revision: target,
                 compact_revision: compact,
-                has_prev_kv: req.need_prev_kv,
+                compacted: false,
             });
         }
 
@@ -267,7 +214,7 @@ impl Mvcc {
             events,
             revision,
             compact_revision: compact,
-            has_prev_kv: req.need_prev_kv,
+            compacted: false,
         })
     }
 
@@ -595,14 +542,6 @@ impl Mvcc {
 
 #[cfg(all(test, feature = "fdb-tests"))]
 impl Mvcc {
-    pub(crate) async fn read_missing_watch_values_for_test(
-        &self,
-        tx: &Tx,
-        missing: &[PrevValueRef],
-    ) -> Result<(i64, Vec<Option<KeyValue>>), Error> {
-        self.read_missing_watch_values(tx, missing).await
-    }
-
     pub(super) async fn change_page_with_budget_for_test(
         &self,
         range: (i64, i64),

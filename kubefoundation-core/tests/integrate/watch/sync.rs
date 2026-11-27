@@ -4,7 +4,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use kubefoundation_proto::etcdserverpb::watch_request::RequestUnion;
 use kubefoundation_proto::etcdserverpb::{WatchCancelRequest, WatchRequest};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::watch;
 use tonic::Code;
 
 use super::super::{fdb, leased_put, new_store, pods_query, put_txn, random_cluster};
@@ -12,7 +12,7 @@ use super::*;
 use crate::command::{ChangePageLimit, KeySpan, WatchCreate, WatchFilter};
 use crate::config::WatchConfig;
 use crate::mvcc::{ExpiredLease, RevokeStep};
-use crate::watcher::{StreamMsg, SyncMsg, sync_task};
+use crate::watcher::StreamMsg;
 
 #[tokio::test]
 async fn test_watch_list_handoff_progress() {
@@ -198,14 +198,12 @@ async fn test_watch_edge_transitions() {
     else {
         panic!("expected created")
     };
-    assert!(watcher.needs_prev_kv());
 
-    let no_prev_page = store
-        .change_page(base_head + 1, r2, None, false, page_limit())
+    let page = store
+        .change_page(base_head + 1, r2, None, true, page_limit())
         .await
         .unwrap();
-    assert!(!no_prev_page.has_prev_kv);
-    watcher.publish(no_prev_page);
+    watcher.publish(page);
 
     let StreamMsg::Event {
         watch_id: id,
@@ -217,7 +215,7 @@ async fn test_watch_edge_transitions() {
         .unwrap()
         .unwrap()
     else {
-        panic!("expected downgraded prev_kv event")
+        panic!("expected prev_kv event")
     };
     assert_eq!(id, prev_id);
     assert_eq!(events.len(), 1);
@@ -292,23 +290,42 @@ async fn test_watch_edge_transitions() {
     }
     assert_eq!(got, lagged_revs);
 
+    let mut prog_rx = watcher.subscribe_progress_target();
+    let mut published_up_to = prev_rev;
     control.progress().await.unwrap();
-    let progress_target = store.current_revision().await.unwrap();
-    let empty_page = store
-        .change_page(prev_rev + 1, progress_target, None, true, page_limit())
-        .await
-        .unwrap();
-    watcher.publish(empty_page);
     let StreamMsg::Progress {
         watch_id: id,
         revision,
-    } = tokio::time::timeout(Duration::from_secs(5), receiver.recv())
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap()
+    } = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            tokio::select! {
+                res = prog_rx.changed() => {
+                    res.unwrap();
+                    let target = *prog_rx.borrow_and_update();
+                    if target > published_up_to {
+                        let empty_page = store
+                            .change_page(published_up_to + 1, target, None, true, page_limit())
+                            .await
+                            .unwrap();
+                        watcher.publish(empty_page);
+                        published_up_to = target;
+                    }
+                }
+                msg = receiver.recv() => {
+                    match msg.unwrap().unwrap() {
+                        StreamMsg::Progress { watch_id, revision } => {
+                            return StreamMsg::Progress { watch_id, revision };
+                        }
+                        _ => panic!("expected per-watch progress excluding future watch"),
+                    }
+                }
+            }
+        }
+    })
+    .await
+    .unwrap()
     else {
-        panic!("expected per-watch progress excluding future watch")
+        unreachable!()
     };
     assert_eq!(id, prev_id);
     assert!(revision >= prev_rev);
@@ -325,14 +342,13 @@ async fn test_watch_edge_transitions() {
     };
     assert_eq!(id, prev_id);
     assert_ne!(future_id, prev_id);
-    assert!(watcher.needs_prev_kv());
     assert_eq!(watcher.watcher_counts(), (0, 1));
 
     drop(control);
     drop(receiver);
 
     tokio::time::timeout(Duration::from_secs(5), async {
-        while watcher.needs_prev_kv() || watcher.watcher_counts() != (0, 0) {
+        while watcher.watcher_counts() != (0, 0) {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
@@ -344,7 +360,17 @@ async fn test_watch_edge_transitions() {
 async fn test_watch_handoff_behind_local_head() {
     let store = Arc::new(new_store().await);
     let (_stop, stopped) = watch::channel(false);
-    let watcher = new_watcher(&store, stopped, WatchConfig::default()).await;
+    let watcher = new_watcher(
+        &store,
+        stopped,
+        WatchConfig {
+            page_bytes: 1,
+            recent_max_pages: 0,
+            recent_bytes: 0,
+            ..WatchConfig::default()
+        },
+    )
+    .await;
     let base_head = watcher.head();
     let key = b"/registry/pods/handoff-behind";
     let r1 = store
@@ -362,74 +388,6 @@ async fn test_watch_handoff_behind_local_head() {
         .await
         .unwrap()
         .revision;
-
-    let (sync_tx, mut sync_rx) = mpsc::channel(8);
-    let sync_handle = tokio::spawn(sync_task(
-        Arc::clone(&watcher),
-        7,
-        WatchFilter {
-            keys: KeySpan::Point(Bytes::from_static(key)),
-            prev_kv: true,
-        },
-        r1,
-        sync_tx,
-    ));
-
-    let SyncMsg::TryHandoff {
-        watch_id,
-        next_rev: next,
-        reply,
-        ..
-    } = tokio::time::timeout(Duration::from_secs(5), sync_rx.recv())
-        .await
-        .unwrap()
-        .unwrap()
-    else {
-        panic!("expected initial TryHandoff while watcher.head() < r1")
-    };
-    assert_eq!((watch_id, next), (7, r1));
-    assert!(watcher.head() < r1);
-    reply.send(Some(r3)).unwrap();
-
-    let mut synced_revs = Vec::new();
-    let final_reply = loop {
-        match tokio::time::timeout(Duration::from_secs(5), sync_rx.recv())
-            .await
-            .unwrap()
-            .unwrap()
-        {
-            SyncMsg::Page {
-                watch_id, events, ..
-            } => {
-                assert_eq!(watch_id, 7);
-                for event in events {
-                    if let Some(&prev) = synced_revs.last() {
-                        assert_eq!(event.prev_kv.as_ref().unwrap().mod_revision, prev);
-                    } else {
-                        assert!(event.prev_kv.is_none());
-                    }
-                    synced_revs.push(event.kv.mod_revision);
-                }
-            }
-            SyncMsg::TryHandoff {
-                watch_id,
-                next_rev: next,
-                reply,
-                ..
-            } => {
-                assert_eq!((watch_id, next), (7, r3 + 1));
-                break reply;
-            }
-            SyncMsg::Compacted { .. } => panic!("unexpected compacted"),
-        }
-    };
-    assert_eq!(synced_revs, vec![r1, r2, r3]);
-    final_reply.send(None).unwrap();
-    tokio::time::timeout(Duration::from_secs(5), sync_handle)
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
 
     let p1 = store
         .change_page(base_head + 1, r1, None, true, page_limit())
@@ -473,10 +431,67 @@ async fn test_watch_handoff_behind_local_head() {
         };
         assert_eq!(watch_id, id);
         for event in events {
-            seen.push(event.kv.mod_revision);
+            seen.push((
+                event.kv.mod_revision,
+                event.prev_kv.map(|prev| prev.mod_revision),
+            ));
         }
     }
-    assert_eq!(seen, vec![r1, r2, r3]);
+    assert_eq!(seen, vec![(r1, None), (r2, Some(r1)), (r3, Some(r2))]);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while watcher.watcher_counts() != (0, 1) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let (ahead_session, mut ahead_receiver) = watcher.stream_with_capacity(1).split();
+    ahead_session
+        .create(WatchCreate {
+            filter: WatchFilter {
+                keys: KeySpan::Point(Bytes::from_static(key)),
+                prev_kv: true,
+            },
+            start_revision: r1,
+            progress_notify: false,
+        })
+        .await
+        .unwrap();
+    let StreamMsg::Created {
+        watch_id: ahead_id, ..
+    } = ahead_receiver.recv().await.unwrap().unwrap()
+    else {
+        panic!("expected created for ahead handoff")
+    };
+    let mut ahead_seen = Vec::new();
+    while ahead_seen.len() < 3 {
+        let StreamMsg::Event {
+            watch_id, events, ..
+        } = tokio::time::timeout(Duration::from_secs(5), ahead_receiver.recv())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+        else {
+            continue;
+        };
+        assert_eq!(watch_id, ahead_id);
+        for event in events {
+            ahead_seen.push((
+                event.kv.mod_revision,
+                event.prev_kv.map(|prev| prev.mod_revision),
+            ));
+        }
+    }
+    assert_eq!(ahead_seen, vec![(r1, None), (r2, Some(r1)), (r3, Some(r2))]);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while watcher.watcher_counts() != (0, 2) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
 
     let r4 = store
         .cas_txn(put_txn(key, b"v4", r3))
@@ -488,18 +503,458 @@ async fn test_watch_handoff_behind_local_head() {
         .await
         .unwrap();
     watcher.publish(p4);
-    let StreamMsg::Event { events, .. } =
-        tokio::time::timeout(Duration::from_secs(5), receiver.recv())
+    for rx in [&mut receiver, &mut ahead_receiver] {
+        let StreamMsg::Event { events, .. } =
+            tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap()
+        else {
+            panic!("expected live r4 event")
+        };
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].kv.mod_revision, r4);
+        assert_eq!(events[0].prev_kv.as_ref().unwrap().value.as_ref(), b"v3");
+    }
+}
+
+#[tokio::test]
+async fn test_watch_sync_pool_bounded() {
+    let store = Arc::new(new_store().await);
+    let (_stop, stopped) = watch::channel(false);
+    let watcher = new_watcher(
+        &store,
+        stopped,
+        WatchConfig {
+            broadcast_capacity: 2,
+            page_bytes: 1,
+            sync_bucket_page: 1,
+            recent_max_pages: 0,
+            recent_bytes: 0,
+            ..WatchConfig::default()
+        },
+    )
+    .await;
+
+    let mut init_revs = Vec::new();
+    let mut upd_revs = Vec::new();
+    for i in 0..10usize {
+        let key = format!("/registry/pods/pool-{i:02}/item");
+        let r1 = store
+            .cas_txn(put_txn(key.as_bytes(), b"v1", 0))
+            .await
+            .unwrap()
+            .revision;
+        init_revs.push(r1);
+    }
+    let noise_key = keys_in_bucket("/registry/configmaps/pool-noise-", 0, 1)
+        .pop()
+        .unwrap();
+    let mut noise_rev = 0;
+    for _ in 0..20usize {
+        noise_rev = store
+            .cas_txn(put_txn(&noise_key, b"n", noise_rev))
+            .await
+            .unwrap()
+            .revision;
+    }
+    for (i, &rev) in init_revs.iter().enumerate() {
+        let key = format!("/registry/pods/pool-{i:02}/item");
+        let val = format!("v2-{i}");
+        let r2 = store
+            .cas_txn(put_txn(key.as_bytes(), val.as_bytes(), rev))
+            .await
+            .unwrap()
+            .revision;
+        upd_revs.push(r2);
+    }
+
+    let publisher = tokio::spawn(crate::watcher::run_publisher(Arc::clone(&watcher)));
+    tokio::time::timeout(Duration::from_secs(5), watcher.wait_head(upd_revs[9]))
+        .await
+        .unwrap();
+
+    let (session, mut receiver) = watcher.stream_with_capacity(1).split();
+    type WatchLog = Vec<(Vec<u8>, i64, Option<Vec<u8>>)>;
+    let mut per_watch: std::collections::HashMap<i64, WatchLog> = std::collections::HashMap::new();
+    let mut watch_ids = Vec::with_capacity(10);
+    let init_start = init_revs[0];
+    let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<(i64, i64)>();
+    let mut cancel_tx = Some(cancel_tx);
+    let feeder = tokio::spawn(async move {
+        for i in 0..10usize {
+            let start = format!("/registry/pods/pool-{i:02}/");
+            let end = format!("/registry/pods/pool-{i:02}0");
+            session
+                .create(WatchCreate {
+                    filter: WatchFilter {
+                        keys: KeySpan::Range {
+                            start: Bytes::from(start),
+                            end: Bytes::from(end),
+                        },
+                        prev_kv: true,
+                    },
+                    start_revision: init_start,
+                    progress_notify: false,
+                })
+                .await
+                .unwrap();
+        }
+        let (cancel_a, cancel_b) = cancel_rx.await.unwrap();
+        assert!(session.cancel(cancel_a).await);
+        assert!(session.cancel(cancel_b).await);
+        session
+    });
+
+    let mut canceled = std::collections::HashSet::new();
+    while cancel_tx.is_some()
+        || canceled.len() < 2
+        || (0..10usize)
+            .filter(|i| *i != 2 && *i != 9)
+            .any(|i| per_watch.get(&watch_ids[i]).map_or(0, Vec::len) < 2)
+    {
+        match tokio::time::timeout(Duration::from_secs(10), receiver.recv())
             .await
             .unwrap()
             .unwrap()
             .unwrap()
-    else {
-        panic!("expected live r4 event")
-    };
-    assert_eq!(events.len(), 1);
-    assert_eq!(events[0].kv.mod_revision, r4);
-    assert_eq!(events[0].prev_kv.as_ref().unwrap().value.as_ref(), b"v3");
+        {
+            StreamMsg::Created { watch_id, .. } => {
+                watch_ids.push(watch_id);
+                if watch_ids.len() == 10
+                    && let Some(tx) = cancel_tx.take()
+                {
+                    let _ = tx.send((watch_ids[2], watch_ids[9]));
+                }
+            }
+            StreamMsg::Event {
+                watch_id, events, ..
+            } => {
+                assert!(!canceled.contains(&watch_id));
+                let entry = per_watch.entry(watch_id).or_default();
+                for ev in events {
+                    entry.push((
+                        ev.kv.key.to_vec(),
+                        ev.kv.mod_revision,
+                        ev.prev_kv.map(|p| p.value.to_vec()),
+                    ));
+                }
+            }
+            StreamMsg::Canceled { watch_id, .. } => {
+                canceled.insert(watch_id);
+            }
+            StreamMsg::Progress { .. } => {}
+        }
+    }
+    let session = feeder.await.unwrap();
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while watcher.watcher_counts() != (0, 8) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let mut live_revs = Vec::with_capacity(10);
+    for (i, &rev) in upd_revs.iter().enumerate() {
+        let key = format!("/registry/pods/pool-{i:02}/item");
+        let val = format!("v3-{i}");
+        let r3 = store
+            .cas_txn(put_txn(key.as_bytes(), val.as_bytes(), rev))
+            .await
+            .unwrap()
+            .revision;
+        live_revs.push(r3);
+        tokio::time::timeout(Duration::from_secs(5), watcher.wait_head(r3))
+            .await
+            .unwrap();
+    }
+
+    let tail =
+        drain_watch_events_until_progress(&session, &mut receiver, live_revs[9], false).await;
+    publisher.abort();
+
+    for i in 0..10usize {
+        let id = watch_ids[i];
+        let key = format!("/registry/pods/pool-{i:02}/item").into_bytes();
+        if i == 2 || i == 9 {
+            assert!(
+                tail.iter()
+                    .all(|(wid, ev)| *wid != id && ev.kv.key.as_ref() != key.as_slice())
+            );
+            continue;
+        }
+        let seq = per_watch.get(&id).unwrap();
+        assert_eq!(
+            seq,
+            &vec![
+                (key.clone(), init_revs[i], None),
+                (key.clone(), upd_revs[i], Some(b"v1".to_vec())),
+            ]
+        );
+        let expected_prev = format!("v2-{i}").into_bytes();
+        let (_, live_ev) = tail
+            .iter()
+            .find(|(wid, ev)| *wid == id && ev.kv.key.as_ref() == key.as_slice())
+            .expect("missing post-lag live event");
+        assert_eq!(live_ev.kv.mod_revision, live_revs[i]);
+        assert_eq!(
+            live_ev.prev_kv.as_ref().unwrap().value.as_ref(),
+            expected_prev.as_slice()
+        );
+    }
+    assert_eq!(tail.len(), 8);
+}
+
+#[tokio::test]
+async fn test_watch_sync_pool_cancel_queued() {
+    let store = Arc::new(new_store().await);
+    let (_stop, stopped) = watch::channel(false);
+    let watcher = new_watcher(
+        &store,
+        stopped,
+        WatchConfig {
+            broadcast_capacity: 2,
+            page_bytes: 1,
+            sync_bucket_page: 1,
+            recent_max_pages: 0,
+            recent_bytes: 0,
+            ..WatchConfig::default()
+        },
+    )
+    .await;
+    let head_init = watcher.head();
+
+    let (session, mut receiver) = watcher.stream_with_capacity(1).split();
+    let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<(i64, i64)>();
+    let feeder = tokio::spawn(async move {
+        for i in 0..10usize {
+            let start = format!("/registry/pods/poolq-{i:02}/");
+            let end = format!("/registry/pods/poolq-{i:02}0");
+            session
+                .create(WatchCreate {
+                    filter: WatchFilter {
+                        keys: KeySpan::Range {
+                            start: Bytes::from(start),
+                            end: Bytes::from(end),
+                        },
+                        prev_kv: true,
+                    },
+                    start_revision: 0,
+                    progress_notify: false,
+                })
+                .await
+                .unwrap();
+        }
+        let (cancel_a, cancel_b) = cancel_rx.await.unwrap();
+        assert!(session.cancel(cancel_a).await);
+        assert!(session.cancel(cancel_b).await);
+        session
+    });
+
+    let mut watch_ids = Vec::with_capacity(10);
+    while watch_ids.len() < 10 {
+        let StreamMsg::Created { watch_id, .. } =
+            tokio::time::timeout(Duration::from_secs(5), receiver.recv())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap()
+        else {
+            panic!("expected Created for poolq watch");
+        };
+        watch_ids.push(watch_id);
+    }
+    assert_eq!(watcher.watcher_counts(), (0, 10));
+
+    let noise_key = keys_in_bucket("/registry/configmaps/poolq-noise-", 0, 1)
+        .pop()
+        .unwrap();
+    let mut noise_rev = 0;
+    let mut noise_revs = Vec::with_capacity(35);
+    for _ in 0..35usize {
+        noise_rev = store
+            .cas_txn(put_txn(&noise_key, b"n", noise_rev))
+            .await
+            .unwrap()
+            .revision;
+        noise_revs.push(noise_rev);
+    }
+    let mut item_revs = Vec::with_capacity(10);
+    for i in 0..10usize {
+        let key = format!("/registry/pods/poolq-{i:02}/item");
+        let rev = store
+            .cas_txn(put_txn(key.as_bytes(), b"v1", 0))
+            .await
+            .unwrap()
+            .revision;
+        item_revs.push(rev);
+    }
+
+    let p1 = store
+        .change_page(head_init + 1, noise_revs[11], None, true, page_limit())
+        .await
+        .unwrap();
+    let p2 = store
+        .change_page(noise_revs[11] + 1, noise_revs[23], None, true, page_limit())
+        .await
+        .unwrap();
+    let p3 = store
+        .change_page(noise_revs[23] + 1, noise_revs[34], None, true, page_limit())
+        .await
+        .unwrap();
+    let p4 = store
+        .change_page(noise_revs[34] + 1, item_revs[9], None, true, page_limit())
+        .await
+        .unwrap();
+    watcher.publish(p1);
+    watcher.publish(p2);
+    watcher.publish(p3);
+    watcher.publish(p4);
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let (syncing, _) = watcher.watcher_counts();
+            if syncing >= 9 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .unwrap();
+    cancel_tx.send((watch_ids[2], watch_ids[9])).unwrap();
+
+    type WatchLog = Vec<(Vec<u8>, i64, Option<Vec<u8>>)>;
+    let mut per_watch: std::collections::HashMap<i64, WatchLog> = std::collections::HashMap::new();
+    let mut canceled = std::collections::HashSet::new();
+    while canceled.len() < 2
+        || (0..10usize)
+            .filter(|i| *i != 2 && *i != 9)
+            .any(|i| per_watch.get(&watch_ids[i]).map_or(0, Vec::len) < 1)
+    {
+        match tokio::time::timeout(Duration::from_secs(10), receiver.recv())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+        {
+            StreamMsg::Event {
+                watch_id, events, ..
+            } => {
+                assert!(!canceled.contains(&watch_id));
+                let entry = per_watch.entry(watch_id).or_default();
+                for ev in events {
+                    entry.push((
+                        ev.kv.key.to_vec(),
+                        ev.kv.mod_revision,
+                        ev.prev_kv.map(|p| p.value.to_vec()),
+                    ));
+                }
+            }
+            StreamMsg::Canceled { watch_id, .. } => {
+                canceled.insert(watch_id);
+            }
+            StreamMsg::Created { .. } | StreamMsg::Progress { .. } => {}
+        }
+    }
+    let session = feeder.await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while watcher.watcher_counts() != (0, 8) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    store
+        .cas_txn(put_txn(
+            b"/registry/pods/poolq-02/item",
+            b"dead2",
+            item_revs[2],
+        ))
+        .await
+        .unwrap();
+    store
+        .cas_txn(put_txn(
+            b"/registry/pods/poolq-09/item",
+            b"dead9",
+            item_revs[9],
+        ))
+        .await
+        .unwrap();
+    let r_tail = store
+        .cas_txn(put_txn(
+            b"/registry/pods/poolq-00/item",
+            b"v2",
+            item_revs[0],
+        ))
+        .await
+        .unwrap()
+        .revision;
+    let p_tail = store
+        .change_page(item_revs[9] + 1, r_tail, None, true, page_limit())
+        .await
+        .unwrap();
+    watcher.publish(p_tail);
+
+    let mut prog_rx = watcher.subscribe_progress_target();
+    let mut published_up_to = r_tail;
+    session.progress().await.unwrap();
+    let mut tail_seen = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            tokio::select! {
+                res = prog_rx.changed() => {
+                    res.unwrap();
+                    let target = *prog_rx.borrow_and_update();
+                    if target > published_up_to {
+                        let empty_page = store
+                            .change_page(published_up_to + 1, target, None, true, page_limit())
+                            .await
+                            .unwrap();
+                        watcher.publish(empty_page);
+                        published_up_to = target;
+                    }
+                }
+                msg = receiver.recv() => {
+                    match msg.unwrap().unwrap() {
+                        StreamMsg::Event { watch_id, events, .. } => {
+                            for ev in events {
+                                tail_seen.push((watch_id, ev));
+                            }
+                        }
+                        StreamMsg::Progress { revision, .. } if revision >= r_tail => break,
+                        StreamMsg::Progress { .. } | StreamMsg::Created { .. } => {}
+                        StreamMsg::Canceled { .. } => panic!("unexpected Canceled in post-cancel tail"),
+                    }
+                }
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(tail_seen.len(), 1);
+    assert_eq!(tail_seen[0].0, watch_ids[0]);
+    assert_eq!(tail_seen[0].1.kv.mod_revision, r_tail);
+    assert_eq!(
+        tail_seen[0].1.prev_kv.as_ref().unwrap().value.as_ref(),
+        b"v1"
+    );
+
+    for (i, &id) in watch_ids.iter().enumerate() {
+        if i == 2 || i == 9 {
+            assert!(canceled.contains(&id));
+            continue;
+        }
+        let key = format!("/registry/pods/poolq-{i:02}/item").into_bytes();
+        assert_eq!(
+            per_watch.get(&id).unwrap(),
+            &vec![(key, item_revs[i], None)]
+        );
+    }
 }
 
 #[tokio::test]

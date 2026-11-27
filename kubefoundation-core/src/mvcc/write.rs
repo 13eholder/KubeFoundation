@@ -7,10 +7,8 @@ use tokio::time::Instant;
 use super::Mvcc;
 use super::counter::counter_add;
 use crate::Error;
-use crate::command::{
-    BATCH_OVERHEAD_BYTES, Event, EventType, KV_OVERHEAD_BYTES, KeyValue, PrevValueRef, event_bytes,
-};
-use crate::commit::{CommitBatch, CommitGuard, CommitTracker, PendingEvent};
+use crate::command::{BATCH_OVERHEAD_BYTES, Event, EventType, KeyValue, event_bytes};
+use crate::commit::{CommitBatch, CommitGuard, CommitTracker};
 use crate::fdb::{CommitHook, MutationType, StampedWrite, Tx, TxBudget, WritePolicy, WriteStep};
 use crate::layout::{
     CHUNK_SIZE, ChangeRecord, LatestRecord, Layout, OP_DELETE, OP_PUT, ValueHeader, change_bucket,
@@ -21,13 +19,11 @@ use crate::rev::{CommitVersion, RevisionCodec};
 struct DraftEvent {
     event: Event,
     create_self: bool,
-    prev_rev: Option<i64>,
 }
 
 struct PreparedWrite<T> {
     value: T,
     drafts: Vec<DraftEvent>,
-    prev_bytes: usize,
     raw_min_rev: Option<i64>,
 }
 
@@ -50,7 +46,7 @@ impl<T> CommitHook<PreparedWrite<T>> for EventCommitHook<'_> {
     }
 }
 
-fn finalize_events(rev: i64, drafts: Vec<DraftEvent>) -> (Vec<PendingEvent>, usize) {
+fn finalize_events(rev: i64, drafts: Vec<DraftEvent>) -> (Vec<Event>, usize) {
     let mut events = Vec::with_capacity(drafts.len());
     let mut buf_bytes = BATCH_OVERHEAD_BYTES;
     for mut draft in drafts {
@@ -59,15 +55,7 @@ fn finalize_events(rev: i64, drafts: Vec<DraftEvent>) -> (Vec<PendingEvent>, usi
             draft.event.kv.create_revision = rev;
         }
         buf_bytes = buf_bytes.saturating_add(event_bytes(&draft.event));
-        let prev = draft.prev_rev.map(|value_revision| PrevValueRef {
-            key: draft.event.kv.key.clone(),
-            value_revision,
-            required_at_revision: rev,
-        });
-        events.push(PendingEvent {
-            event: draft.event,
-            prev,
-        });
+        events.push(draft.event);
     }
     (events, buf_bytes)
 }
@@ -77,7 +65,6 @@ pub(crate) struct MvccTxn<'a> {
     layout: &'a Layout,
     codec: RevisionCodec,
     rv: Option<i64>,
-    prev_bytes: usize,
     events: Vec<DraftEvent>,
 }
 
@@ -88,7 +75,6 @@ impl<'a> MvccTxn<'a> {
             layout,
             codec,
             rv: None,
-            prev_bytes: 0,
             events: Vec::new(),
         }
     }
@@ -106,18 +92,7 @@ impl<'a> MvccTxn<'a> {
             .map_err(|_| Error::Invalid("too many events in one transaction"))
     }
 
-    #[cfg(all(test, feature = "fdb-tests"))]
     pub(super) fn put(
-        &mut self,
-        key: &Bytes,
-        value: &Bytes,
-        lease: i64,
-        old: Option<&LatestRecord>,
-    ) -> Result<(), Error> {
-        self.put_with_prev(key, value, lease, old, None)
-    }
-
-    pub(super) fn put_with_prev(
         &mut self,
         key: &Bytes,
         value: &Bytes,
@@ -125,20 +100,24 @@ impl<'a> MvccTxn<'a> {
         old: Option<&LatestRecord>,
         prev_kv: Option<KeyValue>,
     ) -> Result<(), Error> {
-        let create = old.is_none_or(LatestRecord::is_tombstone);
-        let version = match old {
-            Some(prev) if !prev.is_tombstone() => prev.header.version + 1,
-            _ => 1,
-        };
-        let create_rev = match old {
-            Some(prev) if !prev.is_tombstone() => {
+        let prev_live = old.filter(|prev| !prev.is_tombstone());
+        if prev_kv.is_some() != prev_live.is_some() {
+            return Err(Error::Internal(
+                "put prev_kv mismatch with old state".into(),
+            ));
+        }
+        let create = prev_live.is_none();
+        let (version, create_rev, old_lease) = match prev_live {
+            Some(prev) => (
+                prev.header.version + 1,
                 if prev.header.create_self {
                     self.codec.to_revision(prev.mod_commit)
                 } else {
                     prev.header.create_rev
-                }
-            }
-            _ => 0,
+                },
+                prev.header.lease,
+            ),
+            None => (1, 0, 0),
         };
         let chunks = u16::try_from(value.len().div_ceil(CHUNK_SIZE))
             .map_err(|_| Error::Invalid("value exceeds maximum chunk count"))?;
@@ -168,9 +147,6 @@ impl<'a> MvccTxn<'a> {
         };
         self.write_records(key, &record, &change)?;
 
-        let old_lease = old
-            .filter(|prev| !prev.is_tombstone())
-            .map_or(0, |prev| prev.header.lease);
         if old_lease != lease {
             if old_lease != 0 {
                 self.detach(old_lease, key);
@@ -181,21 +157,6 @@ impl<'a> MvccTxn<'a> {
         }
         if create {
             counter_add(self.tx, self.layout, key, 1);
-        }
-        let prev_live = old.filter(|prev| !prev.is_tombstone());
-        let prev_rev = if prev_kv.is_some() {
-            None
-        } else {
-            prev_live.map(|prev| self.codec.to_revision(prev.mod_commit))
-        };
-        if prev_kv.is_none()
-            && let Some(prev) = prev_live
-        {
-            self.prev_bytes = self.prev_bytes.saturating_add(
-                key.len()
-                    .saturating_add(prev.header.raw_len as usize)
-                    .saturating_add(KV_OVERHEAD_BYTES),
-            );
         }
         self.events.push(DraftEvent {
             event: Event {
@@ -211,21 +172,19 @@ impl<'a> MvccTxn<'a> {
                 prev_kv,
             },
             create_self: create,
-            prev_rev,
         });
         Ok(())
     }
 
-    pub(super) fn delete(&mut self, key: &Bytes, old: &LatestRecord) -> Result<(), Error> {
-        self.delete_with_prev(key, old, None)
-    }
-
-    pub(super) fn delete_with_prev(
+    pub(super) fn delete(
         &mut self,
         key: &Bytes,
         old: &LatestRecord,
-        prev_kv: Option<KeyValue>,
+        prev_kv: KeyValue,
     ) -> Result<(), Error> {
+        if old.is_tombstone() {
+            return Err(Error::Internal("delete requires live old record".into()));
+        }
         let header = ValueHeader::tombstone();
         self.write_chunks(key, &[], &header);
         let record = LatestRecord {
@@ -243,16 +202,6 @@ impl<'a> MvccTxn<'a> {
             self.detach(old.header.lease, key);
         }
         counter_add(self.tx, self.layout, key, -1);
-        let prev_rev = if prev_kv.is_some() {
-            None
-        } else {
-            self.prev_bytes = self.prev_bytes.saturating_add(
-                key.len()
-                    .saturating_add(old.header.raw_len as usize)
-                    .saturating_add(KV_OVERHEAD_BYTES),
-            );
-            Some(self.codec.to_revision(old.mod_commit))
-        };
         self.events.push(DraftEvent {
             event: Event {
                 kind: EventType::Delete,
@@ -264,10 +213,9 @@ impl<'a> MvccTxn<'a> {
                     value: Bytes::new(),
                     lease: 0,
                 },
-                prev_kv,
+                prev_kv: Some(prev_kv),
             },
             create_self: false,
-            prev_rev,
         });
         Ok(())
     }
@@ -374,7 +322,6 @@ impl Mvcc {
                             WriteStep::Done(value) => Ok(WriteStep::Done(PreparedWrite {
                                 value,
                                 drafts: Vec::new(),
-                                prev_bytes: 0,
                                 raw_min_rev: None,
                             })),
                             WriteStep::Commit(value) => {
@@ -387,7 +334,6 @@ impl Mvcc {
                                 Ok(WriteStep::Commit(PreparedWrite {
                                     value,
                                     drafts: txn.events,
-                                    prev_bytes: txn.prev_bytes,
                                     raw_min_rev,
                                 }))
                             }
@@ -409,12 +355,7 @@ impl Mvcc {
                     let (events, buf_bytes) = finalize_events(rev, prepared.drafts);
                     guard.complete(
                         rev,
-                        CommitBatch::new(
-                            rev,
-                            Instant::now(),
-                            buf_bytes.saturating_add(prepared.prev_bytes),
-                            events,
-                        ),
+                        CommitBatch::new(rev, Instant::now(), buf_bytes, events),
                     );
                     Some(rev)
                 } else {

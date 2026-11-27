@@ -27,7 +27,6 @@ const DEFAULT_WATCH_SYNC_BUCKET_PAGE: usize = 128;
 const DEFAULT_WATCH_METRICS_INTERVAL_MS: u64 = 1000;
 const DEFAULT_WATCH_PROGRESS_INTERVAL_MS: u64 = 10_000;
 const DEFAULT_WATCH_EVENT_QUEUE: usize = 1024;
-const DEFAULT_WATCH_PREV_KV_CACHE_BYTES: usize = 512 * 1024 * 1024;
 const DEFAULT_WATCH_PUBLISH_BUFFER_BYTES: usize = 128 * 1024 * 1024;
 const DEFAULT_WATCH_RECENT_BYTES: usize = 32 * 1024 * 1024;
 const DEFAULT_WATCH_RECENT_MAX_PAGES: usize = 256;
@@ -174,7 +173,6 @@ pub struct WatchConfig {
     pub metrics_interval_ms: u64,
     pub progress_interval_ms: u64,
     pub event_queue: usize,
-    pub prev_kv_cache_bytes: usize,
     pub publish_buffer_bytes: usize,
     pub recent_bytes: usize,
     pub recent_max_pages: usize,
@@ -192,7 +190,6 @@ impl Default for WatchConfig {
             metrics_interval_ms: DEFAULT_WATCH_METRICS_INTERVAL_MS,
             progress_interval_ms: DEFAULT_WATCH_PROGRESS_INTERVAL_MS,
             event_queue: DEFAULT_WATCH_EVENT_QUEUE,
-            prev_kv_cache_bytes: DEFAULT_WATCH_PREV_KV_CACHE_BYTES,
             publish_buffer_bytes: DEFAULT_WATCH_PUBLISH_BUFFER_BYTES,
             recent_bytes: DEFAULT_WATCH_RECENT_BYTES,
             recent_max_pages: DEFAULT_WATCH_RECENT_MAX_PAGES,
