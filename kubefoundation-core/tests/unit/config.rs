@@ -38,7 +38,7 @@ fn test_config_load() {
     assert_eq!(cfg.watch.recent_bytes, 32 * 1024 * 1024);
     assert_eq!(cfg.watch.recent_max_pages, 256);
     assert_eq!(cfg.watch.publish_batch_ms, 3);
-    assert_eq!(cfg.watch.publish_stall_ms, 50);
+    assert_eq!(cfg.watch.publish_stall_ms, 1000);
     assert_eq!(cfg.server.loss_drain_timeout_ms, 250);
     assert_eq!(cfg.server.graceful_drain_timeout_ms, 5000);
 

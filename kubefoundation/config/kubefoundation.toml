@@ -40,7 +40,7 @@ publish_buffer_bytes = 134217728
 recent_bytes = 33554432
 recent_max_pages = 256
 publish_batch_ms = 3
-publish_stall_ms = 50
+publish_stall_ms = 1000
 
 [server]
 loss_drain_timeout_ms = 250
