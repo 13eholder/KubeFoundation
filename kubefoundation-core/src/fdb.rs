@@ -309,6 +309,7 @@ impl Fdb {
         F: for<'a> FnMut(&'a Tx, &'a C) -> BoxFuture<'a, Result<WriteStep<T>, Error>>,
     {
         let (mut tx, mut guard, deadline) = self.init_tx(spec.op, spec.budget)?;
+
         loop {
             let value = match run_at(deadline, f(&tx, ctx)).await {
                 Ok(WriteStep::Done(value)) => {

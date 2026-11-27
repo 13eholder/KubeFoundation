@@ -55,7 +55,6 @@ pub(crate) struct Watcher {
     active_sessions: AtomicUsize,
     syncing_watchers: AtomicUsize,
     synced_watchers: AtomicUsize,
-    prev_kv_watchers: AtomicUsize,
     progress_notify_watchers: AtomicUsize,
 }
 
@@ -78,7 +77,6 @@ impl Watcher {
             active_sessions: AtomicUsize::new(0),
             syncing_watchers: AtomicUsize::new(0),
             synced_watchers: AtomicUsize::new(0),
-            prev_kv_watchers: AtomicUsize::new(0),
             progress_notify_watchers: AtomicUsize::new(0),
         }
     }
@@ -129,7 +127,7 @@ impl Watcher {
     }
 
     pub(crate) fn needs_prev_kv(&self) -> bool {
-        self.prev_kv_watchers.load(Ordering::Acquire) > 0
+        self.commit_tracker.needs_prev_kv()
     }
 
     pub(crate) fn has_progress_notify_watchers(&self) -> bool {
@@ -157,7 +155,7 @@ impl Watcher {
     ) {
         adjust_counter(&self.syncing_watchers, syncing, Ordering::Relaxed);
         adjust_counter(&self.synced_watchers, synced, Ordering::Relaxed);
-        adjust_counter(&self.prev_kv_watchers, prev_kv, Ordering::Release);
+        self.commit_tracker.adjust_prev_kv_watchers(prev_kv);
         adjust_counter(
             &self.progress_notify_watchers,
             progress_notify,
@@ -211,6 +209,6 @@ impl Watcher {
     }
 
     pub(crate) fn prev_kv_watchers(&self) -> usize {
-        self.prev_kv_watchers.load(Ordering::Acquire)
+        self.commit_tracker.prev_kv_watchers()
     }
 }

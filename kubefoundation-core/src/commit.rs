@@ -1,5 +1,5 @@
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -326,6 +326,7 @@ pub(crate) enum CommitAction {
 pub(crate) struct CommitTracker {
     inner: Mutex<Inner>,
     local_committed_max: AtomicI64,
+    prev_kv_watchers: AtomicUsize,
     notify: Notify,
 }
 
@@ -334,8 +335,28 @@ impl CommitTracker {
         Self {
             inner: Mutex::new(Inner::new(initial_head, max_buffered_bytes)),
             local_committed_max: AtomicI64::new(initial_head),
+            prev_kv_watchers: AtomicUsize::new(0),
             notify: Notify::new(),
         }
+    }
+
+    pub(crate) fn adjust_prev_kv_watchers(&self, delta: isize) {
+        if delta > 0 {
+            self.prev_kv_watchers
+                .fetch_add(delta as usize, Ordering::Release);
+        } else if delta < 0 {
+            self.prev_kv_watchers
+                .fetch_sub(delta.unsigned_abs(), Ordering::Release);
+        }
+    }
+
+    pub(crate) fn needs_prev_kv(&self) -> bool {
+        self.prev_kv_watchers.load(Ordering::Acquire) > 0
+    }
+
+    #[cfg(all(test, feature = "fdb-tests"))]
+    pub(crate) fn prev_kv_watchers(&self) -> usize {
+        self.prev_kv_watchers.load(Ordering::Acquire)
     }
 
     pub(crate) fn notify(&self) -> &Notify {

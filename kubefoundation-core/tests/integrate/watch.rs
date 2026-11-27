@@ -2810,9 +2810,10 @@ fn test_decoupled_snapshot_loop_draining_lag_and_zero_after_drain() {
                 "expected multiple positive lags during draining hydration: {lags:?}"
             );
             assert!(zero_seen, "expected zero buffer lag after drain: {lags:?}");
-            assert!(
-                state.hydrate_ops.load(std::sync::atomic::Ordering::Relaxed) > 0,
-                "expected watch_hydrate ops > 0"
+            assert_eq!(
+                state.hydrate_ops.load(std::sync::atomic::Ordering::Relaxed),
+                0,
+                "expected cas_txn inline prev_kv to avoid watch_hydrate ops"
             );
         });
     });

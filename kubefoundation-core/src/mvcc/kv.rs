@@ -2,8 +2,8 @@ use super::Mvcc;
 use super::value::read_kv;
 use super::write::MvccTxn;
 use crate::Error;
-use crate::command::{CasTxn, Compare, Mutation, TxnOutcome};
-use crate::fdb::{TxBudget, WriteStep};
+use crate::command::{CasTxn, Compare, KeyValue, Mutation, TxnOutcome};
+use crate::fdb::{Tx, TxBudget, WriteStep};
 use crate::layout::{LatestRecord, LeaseRecord};
 use crate::metrics::TxOp;
 
@@ -34,6 +34,7 @@ impl Mvcc {
             ),
             _ => None,
         };
+
         let (rv, (), latest_raw, lease_raw) = futures::try_join!(
             async { tx.get_read_version().await.map_err(Error::from) },
             self.fence_leader(tx),
@@ -49,6 +50,7 @@ impl Mvcc {
                 }
             },
         )?;
+
         let latest = latest_raw
             .as_deref()
             .map(|raw| LatestRecord::decode(raw, &cas.key))
@@ -91,7 +93,12 @@ impl Mvcc {
                 let Some(record) = live else {
                     return Ok(WriteStep::Done(outcome));
                 };
-                txn.delete(&cas.key, record)?;
+                let prev_kv = if self.commit_tracker.needs_prev_kv() {
+                    Some(self.read_prev_kv(txn.tx(), &cas.key, record).await?)
+                } else {
+                    None
+                };
+                txn.delete_with_prev(&cas.key, record, prev_kv)?;
                 outcome.deleted = 1;
             }
             Mutation::Put { value, lease } => {
@@ -105,9 +112,28 @@ impl Mvcc {
                         return Err(Error::LeaseNotFound);
                     }
                 }
-                txn.put(&cas.key, value, *lease, latest.as_ref())?;
+                let prev_kv = match live {
+                    Some(record) if self.commit_tracker.needs_prev_kv() => {
+                        Some(self.read_prev_kv(txn.tx(), &cas.key, record).await?)
+                    }
+                    _ => None,
+                };
+                txn.put_with_prev(&cas.key, value, *lease, latest.as_ref(), prev_kv)?;
             }
         }
         Ok(WriteStep::Commit(outcome))
+    }
+
+    async fn read_prev_kv(
+        &self,
+        tx: &Tx,
+        key: &bytes::Bytes,
+        record: &LatestRecord,
+    ) -> Result<KeyValue, Error> {
+        let mod_rev = self.cluster.codec.to_revision(record.mod_commit);
+        let visible = record
+            .view(mod_rev)
+            .ok_or_else(|| Error::data_loss("live record without view", key))?;
+        read_kv(tx, &self.cluster.layout, key, &visible, true).await
     }
 }

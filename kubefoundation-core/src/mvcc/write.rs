@@ -106,12 +106,24 @@ impl<'a> MvccTxn<'a> {
             .map_err(|_| Error::Invalid("too many events in one transaction"))
     }
 
+    #[cfg(all(test, feature = "fdb-tests"))]
     pub(super) fn put(
         &mut self,
         key: &Bytes,
         value: &Bytes,
         lease: i64,
         old: Option<&LatestRecord>,
+    ) -> Result<(), Error> {
+        self.put_with_prev(key, value, lease, old, None)
+    }
+
+    pub(super) fn put_with_prev(
+        &mut self,
+        key: &Bytes,
+        value: &Bytes,
+        lease: i64,
+        old: Option<&LatestRecord>,
+        prev_kv: Option<KeyValue>,
     ) -> Result<(), Error> {
         let create = old.is_none_or(LatestRecord::is_tombstone);
         let version = match old {
@@ -171,8 +183,14 @@ impl<'a> MvccTxn<'a> {
             counter_add(self.tx, self.layout, key, 1);
         }
         let prev_live = old.filter(|prev| !prev.is_tombstone());
-        let prev_rev = prev_live.map(|prev| self.codec.to_revision(prev.mod_commit));
-        if let Some(prev) = prev_live {
+        let prev_rev = if prev_kv.is_some() {
+            None
+        } else {
+            prev_live.map(|prev| self.codec.to_revision(prev.mod_commit))
+        };
+        if prev_kv.is_none()
+            && let Some(prev) = prev_live
+        {
             self.prev_bytes = self.prev_bytes.saturating_add(
                 key.len()
                     .saturating_add(prev.header.raw_len as usize)
@@ -190,7 +208,7 @@ impl<'a> MvccTxn<'a> {
                     value: value.clone(),
                     lease,
                 },
-                prev_kv: None,
+                prev_kv,
             },
             create_self: create,
             prev_rev,
@@ -199,6 +217,15 @@ impl<'a> MvccTxn<'a> {
     }
 
     pub(super) fn delete(&mut self, key: &Bytes, old: &LatestRecord) -> Result<(), Error> {
+        self.delete_with_prev(key, old, None)
+    }
+
+    pub(super) fn delete_with_prev(
+        &mut self,
+        key: &Bytes,
+        old: &LatestRecord,
+        prev_kv: Option<KeyValue>,
+    ) -> Result<(), Error> {
         let header = ValueHeader::tombstone();
         self.write_chunks(key, &[], &header);
         let record = LatestRecord {
@@ -216,12 +243,16 @@ impl<'a> MvccTxn<'a> {
             self.detach(old.header.lease, key);
         }
         counter_add(self.tx, self.layout, key, -1);
-        self.prev_bytes = self.prev_bytes.saturating_add(
-            key.len()
-                .saturating_add(old.header.raw_len as usize)
-                .saturating_add(KV_OVERHEAD_BYTES),
-        );
-        let prev_rev = self.codec.to_revision(old.mod_commit);
+        let prev_rev = if prev_kv.is_some() {
+            None
+        } else {
+            self.prev_bytes = self.prev_bytes.saturating_add(
+                key.len()
+                    .saturating_add(old.header.raw_len as usize)
+                    .saturating_add(KV_OVERHEAD_BYTES),
+            );
+            Some(self.codec.to_revision(old.mod_commit))
+        };
         self.events.push(DraftEvent {
             event: Event {
                 kind: EventType::Delete,
@@ -233,10 +264,10 @@ impl<'a> MvccTxn<'a> {
                     value: Bytes::new(),
                     lease: 0,
                 },
-                prev_kv: None,
+                prev_kv,
             },
             create_self: false,
-            prev_rev: Some(prev_rev),
+            prev_rev,
         });
         Ok(())
     }
