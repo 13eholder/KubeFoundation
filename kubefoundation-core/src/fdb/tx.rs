@@ -10,7 +10,7 @@ use tokio::time::Instant as TokioInstant;
 
 use super::error::outcome_from_error;
 use crate::Error;
-use crate::metrics::{TxCounters, TxOp, TxOutcome, record_tx_finish};
+use crate::metrics::{TxCounters, TxOp, TxOutcome, record_fdb_grv, record_tx_finish};
 use crate::util::continue_key;
 
 pub(super) struct TxState {
@@ -46,6 +46,7 @@ impl TxState {
         let counters = TxCounters {
             bytes_read: total.bytes_read,
             bytes_written: total.bytes_written,
+            keys_values_fetched: total.keys_values_fetched,
             call_get: total.call_get,
             call_set: total.call_set,
             call_clear: total.call_clear,
@@ -136,6 +137,13 @@ impl Deref for Tx {
 }
 
 impl Tx {
+    pub(crate) async fn get_read_version(&self) -> Result<i64, FdbError> {
+        let started = Instant::now();
+        let res = self.inner.get_read_version().await;
+        record_fdb_grv(started.elapsed());
+        res
+    }
+
     pub(crate) fn add_write_conflict(&self, key: &[u8]) -> Result<(), Error> {
         self.inner
             .add_conflict_range(key, &continue_key(key), ConflictRangeType::Write)

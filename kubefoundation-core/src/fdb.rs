@@ -3,7 +3,7 @@ mod tx;
 
 use std::future::Future;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use error::retry_reason_from_fdb;
 use foundationdb::api::NetworkAutoStop;
@@ -16,7 +16,7 @@ pub(crate) use tx::Tx;
 use tx::{TxGuard, apply_tx_timeout};
 
 use crate::Error;
-use crate::metrics::{RetryReason, TxOp, record_tx_retry};
+use crate::metrics::{RetryReason, TxOp, record_tx_phase, record_tx_retry};
 use crate::rev::CommitVersion;
 
 pub(crate) const SINGLE_OP_TIMEOUT: Duration = Duration::from_secs(5);
@@ -202,7 +202,10 @@ impl Fdb {
     {
         let (mut tx, mut guard, deadline) = self.init_tx(op, budget)?;
         loop {
-            match run_at(deadline, f(&tx, ctx)).await {
+            let exec_started = Instant::now();
+            let res = run_at(deadline, f(&tx, ctx)).await;
+            record_tx_phase(op, "exec", exec_started.elapsed());
+            match res {
                 Ok(value) => {
                     guard.ok();
                     return Ok(value);
@@ -311,7 +314,10 @@ impl Fdb {
         let (mut tx, mut guard, deadline) = self.init_tx(spec.op, spec.budget)?;
 
         loop {
-            let value = match run_at(deadline, f(&tx, ctx)).await {
+            let exec_started = Instant::now();
+            let step_res = run_at(deadline, f(&tx, ctx)).await;
+            record_tx_phase(spec.op, "exec", exec_started.elapsed());
+            let value = match step_res {
                 Ok(WriteStep::Done(value)) => {
                     guard.ok();
                     return Ok(StampedWrite::Done(value));
@@ -338,7 +344,9 @@ impl Fdb {
                 let versionstamp =
                     matches!(spec.mode, CommitMode::Stamped).then(|| tx.get_versionstamp());
                 hook.on_before_commit(&value);
+                let commit_started = Instant::now();
                 let commit_res = tx.commit().await;
+                record_tx_phase(spec.op, "commit", commit_started.elapsed());
                 (commit_res, versionstamp)
             })
             .await

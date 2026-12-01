@@ -4,6 +4,7 @@ use crate::Error;
 use crate::command::KeyValue;
 use crate::fdb::{RangeOption, StreamingMode, Tx};
 use crate::layout::{KeyValueMeta, Layout, ValueHeader};
+use crate::metrics::record_range_get_range;
 use crate::rev::{CommitVersion, RevisionCodec};
 use crate::util::continue_key;
 
@@ -132,6 +133,7 @@ async fn read_chunks(
 
     loop {
         let limit = initial_limit.map(|_| expected.map_or(0, |(c, _)| c) - received_chunks);
+        record_range_get_range();
         let batch = tx
             .get_range(
                 &RangeOption {

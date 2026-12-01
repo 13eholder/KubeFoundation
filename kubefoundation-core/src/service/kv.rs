@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::time::Instant;
 
 use kubefoundation_proto::etcdserverpb::compare::{CompareResult, CompareTarget, TargetUnion};
 use kubefoundation_proto::etcdserverpb::kv_server::Kv;
@@ -16,6 +17,7 @@ use super::{HeaderCtx, into_proto_kv, into_status};
 use crate::Error;
 use crate::command::{CasTxn, Compare, KeySpan, Mutation, RangeQuery};
 use crate::compactor::Compactor;
+use crate::metrics::{record_grpc_request, record_txn_cas};
 use crate::mvcc::Mvcc;
 
 pub struct KvService {
@@ -203,16 +205,14 @@ impl Kv for KvService {
         &self,
         request: Request<RangeRequest>,
     ) -> Result<Response<RangeResponse>, Status> {
-        let inner = request.into_inner();
-        let query = to_query(&inner).map_err(into_status)?;
-        let result = self.mvcc.range(query).await.map_err(into_status)?;
-        let header = self.header.header(result.revision);
-        Ok(Response::new(RangeResponse {
-            header: Some(header),
-            kvs: result.kvs.into_iter().map(into_proto_kv).collect(),
-            more: result.more,
-            count: result.count,
-        }))
+        let started = Instant::now();
+        let res = self.range_inner(request.into_inner()).await;
+        let code = match &res {
+            Ok(_) => "ok",
+            Err(status) => status.code().description(),
+        };
+        record_grpc_request("range", code, started.elapsed());
+        res.map(Response::new)
     }
 
     async fn put(&self, _request: Request<PutRequest>) -> Result<Response<PutResponse>, Status> {
@@ -231,11 +231,58 @@ impl Kv for KvService {
     }
 
     async fn txn(&self, request: Request<TxnRequest>) -> Result<Response<TxnResponse>, Status> {
-        let inner = request.into_inner();
+        let started = Instant::now();
+        let res = self.txn_inner(request.into_inner()).await;
+        let code = match &res {
+            Ok(_) => "ok",
+            Err(status) => status.code().description(),
+        };
+        record_grpc_request("txn", code, started.elapsed());
+        res.map(Response::new)
+    }
+
+    async fn compact(
+        &self,
+        request: Request<CompactionRequest>,
+    ) -> Result<Response<CompactionResponse>, Status> {
+        let started = Instant::now();
+        let req = request.into_inner();
+        let res = self
+            .compactor
+            .compact(req.revision, req.physical)
+            .await
+            .map(|revision| CompactionResponse {
+                header: Some(self.header.header(revision)),
+            })
+            .map_err(into_status);
+        let code = match &res {
+            Ok(_) => "ok",
+            Err(status) => status.code().description(),
+        };
+        record_grpc_request("compact", code, started.elapsed());
+        res.map(Response::new)
+    }
+}
+
+impl KvService {
+    async fn range_inner(&self, inner: RangeRequest) -> Result<RangeResponse, Status> {
+        let query = to_query(&inner).map_err(into_status)?;
+        let result = self.mvcc.range(query).await.map_err(into_status)?;
+        let header = self.header.header(result.revision);
+        Ok(RangeResponse {
+            header: Some(header),
+            kvs: result.kvs.into_iter().map(into_proto_kv).collect(),
+            more: result.more,
+            count: result.count,
+        })
+    }
+
+    async fn txn_inner(&self, inner: TxnRequest) -> Result<TxnResponse, Status> {
         let cas = to_cas(&inner).map_err(into_status)?;
         let get_on_failure = cas.get_on_failure;
         let is_put = matches!(cas.then, Mutation::Put { .. });
         let outcome = self.mvcc.cas_txn(cas).await.map_err(into_status)?;
+        record_txn_cas(is_put, outcome.succeeded);
         let header = self.header.header(outcome.revision);
         let responses = if outcome.succeeded {
             if is_put {
@@ -271,25 +318,10 @@ impl Kv for KvService {
         } else {
             vec![]
         };
-        Ok(Response::new(TxnResponse {
+        Ok(TxnResponse {
             header: Some(header),
             succeeded: outcome.succeeded,
             responses,
-        }))
-    }
-
-    async fn compact(
-        &self,
-        request: Request<CompactionRequest>,
-    ) -> Result<Response<CompactionResponse>, Status> {
-        let req = request.into_inner();
-        let revision = self
-            .compactor
-            .compact(req.revision, req.physical)
-            .await
-            .map_err(into_status)?;
-        Ok(Response::new(CompactionResponse {
-            header: Some(self.header.header(revision)),
-        }))
+        })
     }
 }

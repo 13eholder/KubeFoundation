@@ -7,6 +7,7 @@ use metrics::{
 pub(crate) struct TxCounters {
     pub(crate) bytes_read: u64,
     pub(crate) bytes_written: u64,
+    pub(crate) keys_values_fetched: u64,
     pub(crate) call_get: u64,
     pub(crate) call_set: u64,
     pub(crate) call_clear: u64,
@@ -15,10 +16,13 @@ pub(crate) struct TxCounters {
 }
 
 const TX_DURATION_SECONDS: &str = "kubefoundation_tx_duration_seconds";
+const TX_PHASE_DURATION_SECONDS: &str = "kubefoundation_tx_phase_duration_seconds";
+const FDB_GRV_DURATION_SECONDS: &str = "kubefoundation_fdb_grv_duration_seconds";
 const TX_ATTEMPTS: &str = "kubefoundation_tx_attempts";
 const TX_RETRIES_TOTAL: &str = "kubefoundation_tx_retries_total";
 const TX_BYTES_READ: &str = "kubefoundation_tx_bytes_read";
 const TX_BYTES_WRITTEN: &str = "kubefoundation_tx_bytes_written";
+const TX_KEYS_FETCHED_TOTAL: &str = "kubefoundation_tx_keys_fetched_total";
 const TX_APPROX_SIZE_BYTES: &str = "kubefoundation_tx_approx_size_bytes";
 const TX_FDB_OPS_TOTAL: &str = "kubefoundation_tx_fdb_ops_total";
 const FDB_CLIENT_MAIN_THREAD_BUSYNESS: &str = "kubefoundation_fdb_client_main_thread_busyness";
@@ -130,6 +134,21 @@ pub(super) fn register_descriptions() {
         "End-to-end duration of a logical FDB transaction operation including retries"
     );
     describe_histogram!(
+        TX_PHASE_DURATION_SECONDS,
+        Unit::Seconds,
+        "Duration of FDB transaction phases by op and phase"
+    );
+    describe_histogram!(
+        FDB_GRV_DURATION_SECONDS,
+        Unit::Seconds,
+        "Duration of FDB get_read_version calls"
+    );
+    describe_counter!(
+        TX_KEYS_FETCHED_TOTAL,
+        Unit::Count,
+        "Total key-value pairs fetched across all attempts of a logical transaction operation"
+    );
+    describe_histogram!(
         TX_ATTEMPTS,
         Unit::Count,
         "Number of FDB attempts taken by a logical transaction operation"
@@ -187,11 +206,23 @@ pub(crate) fn record_tx_finish(
     if let Some(size) = approx_size_bytes.filter(|&s| s >= 0) {
         histogram!(TX_APPROX_SIZE_BYTES, "op" => op_str).record(size as f64);
     }
+    if totals.keys_values_fetched > 0 {
+        counter!(TX_KEYS_FETCHED_TOTAL, "op" => op_str).increment(totals.keys_values_fetched);
+    }
     record_cmd(op_str, "get", totals.call_get);
     record_cmd(op_str, "set", totals.call_set);
     record_cmd(op_str, "clear", totals.call_clear);
     record_cmd(op_str, "clear_range", totals.call_clear_range);
     record_cmd(op_str, "atomic", totals.call_atomic_op);
+}
+
+pub(crate) fn record_tx_phase(op: TxOp, phase: &'static str, duration: Duration) {
+    histogram!(TX_PHASE_DURATION_SECONDS, "op" => op.as_str(), "phase" => phase)
+        .record(duration.as_secs_f64());
+}
+
+pub(crate) fn record_fdb_grv(duration: Duration) {
+    histogram!(FDB_GRV_DURATION_SECONDS).record(duration.as_secs_f64());
 }
 
 fn record_cmd(op: &'static str, cmd: &'static str, count: u64) {

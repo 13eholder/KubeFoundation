@@ -1,0 +1,86 @@
+use std::time::Duration;
+
+use metrics::{Unit, counter, describe_counter, describe_histogram, histogram};
+
+const RANGE_PAGE_COUNT_CACHE_LOOKUPS_TOTAL: &str =
+    "kubefoundation_range_page_count_cache_lookups_total";
+const RANGE_SCANS_TOTAL: &str = "kubefoundation_range_scans_total";
+const RANGE_SCAN_DURATION_SECONDS: &str = "kubefoundation_range_scan_duration_seconds";
+const RANGE_HISTORICAL_READS_TOTAL: &str = "kubefoundation_range_historical_reads_total";
+const RANGE_TOMBSTONES_TOTAL: &str = "kubefoundation_range_tombstones_total";
+const RANGE_GET_RANGE_CALLS_TOTAL: &str = "kubefoundation_range_get_range_calls_total";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RangeScanMode {
+    Point,
+    FastCount,
+    Bounded,
+    Unbounded,
+}
+
+impl RangeScanMode {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            RangeScanMode::Point => "point",
+            RangeScanMode::FastCount => "fast_count",
+            RangeScanMode::Bounded => "bounded",
+            RangeScanMode::Unbounded => "unbounded",
+        }
+    }
+}
+
+pub(super) fn register_descriptions() {
+    describe_counter!(
+        RANGE_PAGE_COUNT_CACHE_LOOKUPS_TOTAL,
+        Unit::Count,
+        "Total page count cache lookups by result"
+    );
+    describe_counter!(
+        RANGE_SCANS_TOTAL,
+        Unit::Count,
+        "Total range operations by scan mode"
+    );
+    describe_histogram!(
+        RANGE_SCAN_DURATION_SECONDS,
+        Unit::Seconds,
+        "End-to-end range operation duration by scan mode"
+    );
+    describe_counter!(
+        RANGE_HISTORICAL_READS_TOTAL,
+        Unit::Count,
+        "Total historical version lookups during range operations"
+    );
+    describe_counter!(
+        RANGE_TOMBSTONES_TOTAL,
+        Unit::Count,
+        "Total tombstones encountered during range scans"
+    );
+    describe_counter!(
+        RANGE_GET_RANGE_CALLS_TOTAL,
+        Unit::Count,
+        "Total FDB get_range calls executed during range operations"
+    );
+}
+
+pub(crate) fn record_page_count_lookup(hit: bool) {
+    let result = if hit { "hit" } else { "miss" };
+    counter!(RANGE_PAGE_COUNT_CACHE_LOOKUPS_TOTAL, "result" => result).increment(1);
+}
+
+pub(crate) fn record_range_scan(mode: RangeScanMode, duration: Duration) {
+    let mode_str = mode.as_str();
+    counter!(RANGE_SCANS_TOTAL, "mode" => mode_str).increment(1);
+    histogram!(RANGE_SCAN_DURATION_SECONDS, "mode" => mode_str).record(duration.as_secs_f64());
+}
+
+pub(crate) fn record_range_historical_read() {
+    counter!(RANGE_HISTORICAL_READS_TOTAL).increment(1);
+}
+
+pub(crate) fn record_range_tombstone() {
+    counter!(RANGE_TOMBSTONES_TOTAL).increment(1);
+}
+
+pub(crate) fn record_range_get_range() {
+    counter!(RANGE_GET_RANGE_CALLS_TOTAL).increment(1);
+}

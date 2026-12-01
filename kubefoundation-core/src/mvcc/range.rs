@@ -1,3 +1,5 @@
+use std::time::Instant;
+
 use bytes::Bytes;
 use futures::{StreamExt, TryStreamExt, stream};
 use tokio::time::{Instant as TokioInstant, timeout_at};
@@ -10,7 +12,10 @@ use crate::Error;
 use crate::command::{KeySpan, KeyValue, RangeQuery, RangeResult};
 use crate::fdb::{KeySelector, RangeOption, StreamingMode, Tx, TxBudget};
 use crate::layout::{KeyValueMeta, LatestRecord, Layout, ValueHeader};
-use crate::metrics::TxOp;
+use crate::metrics::{
+    RangeScanMode, TxOp, record_page_count_lookup, record_range_get_range,
+    record_range_historical_read, record_range_scan, record_range_tombstone,
+};
 use crate::rev::RevisionCodec;
 use crate::util::continue_key;
 
@@ -42,6 +47,7 @@ async fn historical_visible_at(
     key: &Bytes,
     revision: i64,
 ) -> Result<Option<KeyValueMeta>, Error> {
+    record_range_historical_read();
     let (begin, _) = layout.value_range(key);
     let (_, end) = layout.value_version_range(key, codec.versionstamp(revision));
 
@@ -158,6 +164,7 @@ impl<'a> RangeScan<'a> {
     }
 
     async fn run(&self) -> Result<RangeResult, Error> {
+        let started = Instant::now();
         let cached_count =
             if self.query.revision > 0 && !self.query.count_only && self.query.limit > 0 {
                 let key = PageCountKey {
@@ -165,11 +172,14 @@ impl<'a> RangeScan<'a> {
                     end: self.query.span.end(),
                     revision: self.query.revision,
                 };
-                self.mvcc
+                let hit = self
+                    .mvcc
                     .page_counts
                     .lock()
                     .expect("page count cache poisoned")
-                    .get(&key)
+                    .get(&key);
+                record_page_count_lookup(hit.is_some());
+                hit
             } else {
                 None
             };
@@ -226,6 +236,13 @@ impl<'a> RangeScan<'a> {
                 count - state.kvs.len() as i64,
             );
         }
+        let mode = if !self.query.count_only && self.query.limit > 0 && state.known_total.is_some()
+        {
+            RangeScanMode::Bounded
+        } else {
+            RangeScanMode::Unbounded
+        };
+        record_range_scan(mode, started.elapsed());
         Ok(RangeResult {
             kvs: state.kvs,
             more,
@@ -418,10 +435,20 @@ impl Mvcc {
         if query.count_only
             && let Some(target) = counter_target(&query)
         {
-            return self.range_fast_count(target).await;
+            let started = Instant::now();
+            let res = self.range_fast_count(target).await;
+            if res.is_ok() {
+                record_range_scan(RangeScanMode::FastCount, started.elapsed());
+            }
+            return res;
         }
         if let KeySpan::Point(key) = &query.span {
-            return self.range_point(key, &query).await;
+            let started = Instant::now();
+            let res = self.range_point(key, &query).await;
+            if res.is_ok() {
+                record_range_scan(RangeScanMode::Point, started.elapsed());
+            }
+            return res;
         }
         RangeScan::new(self, &query).run().await
     }
@@ -568,6 +595,7 @@ impl Mvcc {
 
         let (batch, compact) = futures::try_join!(
             async {
+                record_range_get_range();
                 tx.get_range(
                     &RangeOption {
                         limit: Some(self.config.scan_batch),
@@ -599,6 +627,9 @@ impl Mvcc {
                 async move {
                     let key = self.cluster.layout.unpack_latest_key(batch[index].key())?;
                     let latest = LatestRecord::decode(batch[index].value(), &key)?;
+                    if latest.is_tombstone() {
+                        record_range_tombstone();
+                    }
                     let visible = visible_at(
                         tx,
                         &self.cluster.layout,
