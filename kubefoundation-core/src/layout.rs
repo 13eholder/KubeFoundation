@@ -7,9 +7,9 @@ mod value;
 
 pub(crate) use change::{CHANGE_BUCKETS, ChangeRecord, OP_DELETE, OP_PUT, change_bucket};
 use foundationdb::tuple::{Subspace, Versionstamp};
-#[cfg(test)]
-pub(crate) use latest::LATEST_RECORD_LEN;
 pub(crate) use latest::LatestRecord;
+#[cfg(test)]
+pub(crate) use latest::{LATEST_HEADER_LEN, LATEST_INLINE_MAX_BYTES, LATEST_MAX_BYTES};
 #[cfg(test)]
 pub(crate) use lease::LEASE_RECORD_LEN;
 pub(crate) use lease::{LEASE_REVOKING_EXPIRY_MS, LeaseRecord};
@@ -21,9 +21,7 @@ pub(crate) use meta::{
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
-#[cfg(test)]
-pub(crate) use value::VALUE_HEADER_LEN;
-pub(crate) use value::{CHUNK_SIZE, ValueHeader};
+pub(crate) use value::{CHUNK_SIZE, VALUE_HEADER_LEN, ValueHeader};
 
 use crate::Error;
 use crate::rev::CommitVersion;

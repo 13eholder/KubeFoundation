@@ -11,7 +11,7 @@ use super::{Mvcc, SCAN_TX_DURATION, SCAN_TX_ROUNDS};
 use crate::Error;
 use crate::command::{KeySpan, KeyValue, RangeQuery, RangeResult};
 use crate::fdb::{KeySelector, RangeOption, StreamingMode, Tx, TxBudget};
-use crate::layout::{KeyValueMeta, LatestRecord, Layout, ValueHeader};
+use crate::layout::{KeyValueMeta, LatestRecord, Layout, VALUE_HEADER_LEN, ValueHeader};
 use crate::metrics::{
     RangeScanMode, TxOp, record_page_count_lookup, record_range_get_range,
     record_range_historical_read, record_range_scan, record_range_tombstone,
@@ -46,7 +46,7 @@ async fn historical_visible_at(
     codec: RevisionCodec,
     key: &Bytes,
     revision: i64,
-) -> Result<Option<KeyValueMeta>, Error> {
+) -> Result<Option<(KeyValueMeta, Option<Bytes>)>, Error> {
     record_range_historical_read();
     let (begin, _) = layout.value_range(key);
     let (_, end) = layout.value_version_range(key, codec.versionstamp(revision));
@@ -62,7 +62,18 @@ async fn historical_visible_at(
         .await?
         .ok_or_else(|| Error::data_loss("missing chunk0", key))?;
 
-    Ok(ValueHeader::decode(&raw, key)?.view(commit, codec.to_revision(commit)))
+    let (header, _) = ValueHeader::decode_chunk0(&raw, key)?;
+    let Some(meta) = header.view(commit, codec.to_revision(commit)) else {
+        return Ok(None);
+    };
+    let inline = if meta.chunks == 0 {
+        Some(Bytes::new())
+    } else if meta.chunks == 1 {
+        Some(Bytes::from_owner(raw).slice(VALUE_HEADER_LEN..))
+    } else {
+        None
+    };
+    Ok(Some((meta, inline)))
 }
 
 async fn visible_at(
@@ -72,10 +83,12 @@ async fn visible_at(
     key: &Bytes,
     latest: &LatestRecord,
     revision: i64,
-) -> Result<Option<KeyValueMeta>, Error> {
+) -> Result<Option<(KeyValueMeta, Option<Bytes>)>, Error> {
     let latest_rev = codec.to_revision(latest.mod_commit);
     if latest_rev <= revision {
-        Ok(latest.view(latest_rev))
+        Ok(latest
+            .view(latest_rev)
+            .map(|meta| (meta, latest.inline_value.clone())))
     } else {
         historical_visible_at(tx, layout, codec, key, revision).await
     }
@@ -506,9 +519,19 @@ impl Mvcc {
         };
         let count = i64::from(visible.is_some());
         let kvs = if !query.count_only
-            && let Some(meta) = visible
+            && let Some((meta, inline)) = visible
         {
-            vec![read_kv(tx, &self.cluster.layout, key, &meta, !query.keys_only).await?]
+            vec![
+                read_kv(
+                    tx,
+                    &self.cluster.layout,
+                    key,
+                    &meta,
+                    inline.as_ref(),
+                    !query.keys_only,
+                )
+                .await?,
+            ]
         } else {
             Vec::new()
         };
@@ -639,7 +662,7 @@ impl Mvcc {
                         read_revision,
                     )
                     .await?;
-                    Ok::<_, Error>(visible.map(|visible| (key, visible)))
+                    Ok::<_, Error>(visible.map(|(meta, inline)| (key, meta, inline)))
                 }
             })
             .buffered(self.config.scan_concurrency)
@@ -658,11 +681,19 @@ impl Mvcc {
             let rows = visible
                 .enumerate()
                 .map(|(index, result)| async move {
-                    let (key, visible) = result?;
+                    let (key, meta, inline) = result?;
                     if index as i64 >= remaining {
                         return Ok::<_, Error>(None);
                     }
-                    let kv = read_kv(tx, &self.cluster.layout, &key, &visible, fetch_value).await?;
+                    let kv = read_kv(
+                        tx,
+                        &self.cluster.layout,
+                        &key,
+                        &meta,
+                        inline.as_ref(),
+                        fetch_value,
+                    )
+                    .await?;
                     Ok(Some(kv))
                 })
                 .buffered(self.config.scan_concurrency);

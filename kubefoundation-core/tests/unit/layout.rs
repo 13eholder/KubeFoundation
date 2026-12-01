@@ -2,10 +2,10 @@ use bytes::Bytes;
 use foundationdb::tuple::Versionstamp;
 
 use super::{
-    ChangeRecord, LATEST_RECORD_LEN, LEADER_EPOCH_RECORD_LEN, LEADER_HEARTBEAT_RECORD_LEN,
-    LEADER_STATE_ACTIVE, LEADER_STATE_VACANT, LEASE_RECORD_LEN, LatestRecord, Layout,
-    LeaderEpochRecord, LeaderHeartbeatRecord, LeaseRecord, Meta, OP_DELETE, OP_PUT,
-    VALUE_HEADER_LEN, ValueHeader,
+    ChangeRecord, LATEST_HEADER_LEN, LATEST_INLINE_MAX_BYTES, LATEST_MAX_BYTES,
+    LEADER_EPOCH_RECORD_LEN, LEADER_HEARTBEAT_RECORD_LEN, LEADER_STATE_ACTIVE, LEADER_STATE_VACANT,
+    LEASE_RECORD_LEN, LatestRecord, Layout, LeaderEpochRecord, LeaderHeartbeatRecord, LeaseRecord,
+    Meta, OP_DELETE, OP_PUT, VALUE_HEADER_LEN, ValueHeader,
 };
 use crate::Error;
 use crate::rev::{CommitVersion, RevisionCodec};
@@ -147,8 +147,8 @@ fn test_change_value_and_latest_codec() {
     ));
 
     let header = ValueHeader {
-        chunks: 2,
-        raw_len: 5000,
+        chunks: 1,
+        raw_len: 5,
         create_self: false,
         create_rev: 100,
         version: 3,
@@ -162,23 +162,78 @@ fn test_change_value_and_latest_codec() {
         Err(Error::DataLoss(_))
     ));
 
+    let chunk0 = header.encode_chunk0(b"hello");
+    assert_eq!(chunk0.len(), VALUE_HEADER_LEN + 5);
+    let (decoded_hdr, payload) = ValueHeader::decode_chunk0(&chunk0, b"vh").unwrap();
+    assert_eq!(decoded_hdr, header);
+    assert_eq!(payload, b"hello");
+    assert!(matches!(
+        ValueHeader::decode_chunk0(&chunk0[..VALUE_HEADER_LEN - 1], b"vh"),
+        Err(Error::DataLoss(_))
+    ));
+    assert!(matches!(
+        ValueHeader::decode_chunk0(&chunk0[..VALUE_HEADER_LEN + 4], b"vh"),
+        Err(Error::DataLoss(_))
+    ));
+    let bad_tombstone = ValueHeader::tombstone().encode_chunk0(b"x");
+    assert!(matches!(
+        ValueHeader::decode_chunk0(&bad_tombstone, b"vh"),
+        Err(Error::DataLoss(_))
+    ));
+    let bad_chunks = ValueHeader {
+        chunks: 2,
+        raw_len: 5,
+        ..header.clone()
+    }
+    .encode_chunk0(b"hello");
+    assert!(matches!(
+        ValueHeader::decode_chunk0(&bad_chunks, b"vh"),
+        Err(Error::DataLoss(_))
+    ));
+
     let latest = LatestRecord {
         mod_commit: commit,
-        header,
+        header: header.clone(),
+        inline_value: None,
     };
     let encoded_latest = latest.encode();
-    assert_eq!(encoded_latest.len(), LATEST_RECORD_LEN);
+    assert_eq!(encoded_latest.len(), LATEST_HEADER_LEN);
     assert_eq!(
         LatestRecord::decode(&encoded_latest, b"lat").unwrap(),
         latest
     );
     let versionstamped = latest.encode_versionstamped();
-    assert_eq!(versionstamped.len(), LATEST_RECORD_LEN + 4);
+    assert_eq!(versionstamped.len(), LATEST_HEADER_LEN + 4);
     assert_eq!(&versionstamped[..10], CommitVersion::PLACEHOLDER.as_vs10());
-    assert_eq!(&versionstamped[10..LATEST_RECORD_LEN], &encoded_header);
-    assert_eq!(&versionstamped[LATEST_RECORD_LEN..], &0u32.to_le_bytes());
+    assert_eq!(&versionstamped[10..41], &encoded_header);
+    assert_eq!(&versionstamped[LATEST_HEADER_LEN..], &0u32.to_le_bytes());
     assert!(matches!(
-        LatestRecord::decode(&encoded_latest[..LATEST_RECORD_LEN - 1], b"lat"),
+        LatestRecord::decode(&encoded_latest[..LATEST_HEADER_LEN - 1], b"lat"),
+        Err(Error::DataLoss(_))
+    ));
+
+    let inline_bytes = Bytes::from(vec![0xAB; LATEST_INLINE_MAX_BYTES]);
+    let inline_header = ValueHeader {
+        chunks: 1,
+        raw_len: LATEST_INLINE_MAX_BYTES as u32,
+        create_self: true,
+        create_rev: 0,
+        version: 1,
+        lease: 0,
+    };
+    let inline_latest = LatestRecord {
+        mod_commit: commit,
+        header: inline_header,
+        inline_value: Some(inline_bytes),
+    };
+    let encoded_inline = inline_latest.encode();
+    assert_eq!(encoded_inline.len(), LATEST_MAX_BYTES);
+    assert_eq!(
+        LatestRecord::decode(&encoded_inline, b"lat").unwrap(),
+        inline_latest
+    );
+    assert!(matches!(
+        LatestRecord::decode(&encoded_inline[..LATEST_MAX_BYTES - 1], b"lat"),
         Err(Error::DataLoss(_))
     ));
 }

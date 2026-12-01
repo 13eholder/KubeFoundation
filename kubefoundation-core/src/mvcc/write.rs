@@ -133,10 +133,7 @@ impl<'a> MvccTxn<'a> {
         };
         self.write_chunks(key, value, &header);
 
-        let record = LatestRecord {
-            mod_commit: CommitVersion::PLACEHOLDER,
-            header,
-        };
+        let record = LatestRecord::from_write(header, Some(value));
         let change = ChangeRecord {
             op: OP_PUT,
             prev_tombstone: old.is_some_and(LatestRecord::is_tombstone),
@@ -187,10 +184,7 @@ impl<'a> MvccTxn<'a> {
         }
         let header = ValueHeader::tombstone();
         self.write_chunks(key, &[], &header);
-        let record = LatestRecord {
-            mod_commit: CommitVersion::PLACEHOLDER,
-            header,
-        };
+        let record = LatestRecord::from_write(header, None);
         let change = ChangeRecord {
             op: OP_DELETE,
             prev_tombstone: false,
@@ -262,15 +256,15 @@ impl<'a> MvccTxn<'a> {
     }
 
     fn write_chunks(&self, key: &[u8], value: &[u8], header: &ValueHeader) {
-        let param = self.layout.pack_value_versionstamped_key(key, 0);
+        let first_end = value.len().min(CHUNK_SIZE);
+        let chunk0 = header.encode_chunk0(&value[..first_end]);
+        let param0 = self.layout.pack_value_versionstamped_key(key, 0);
         self.tx
-            .atomic_op(&param, &header.encode(), MutationType::SetVersionstampedKey);
-        for chunk in 0..value.len().div_ceil(CHUNK_SIZE) {
+            .atomic_op(&param0, &chunk0, MutationType::SetVersionstampedKey);
+        for chunk in 1..value.len().div_ceil(CHUNK_SIZE) {
             let start = chunk * CHUNK_SIZE;
             let end = (start + CHUNK_SIZE).min(value.len());
-            let param = self
-                .layout
-                .pack_value_versionstamped_key(key, chunk as i64 + 1);
+            let param = self.layout.pack_value_versionstamped_key(key, chunk as i64);
             self.tx.atomic_op(
                 &param,
                 &value[start..end],

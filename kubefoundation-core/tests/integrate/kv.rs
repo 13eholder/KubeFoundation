@@ -9,7 +9,10 @@ use crate::cluster_meta::{self, ClusterDb};
 use crate::command::{ChangePageLimit, RangeQuery};
 use crate::config::{ElectionConfig, MvccConfig, WatchConfig};
 use crate::fdb::{RangeOption, StreamingMode};
-use crate::layout::{CHUNK_SIZE, ChangeRecord, Layout, Meta, OP_DELETE, OP_PUT, VALUE_HEADER_LEN};
+use crate::layout::{
+    CHUNK_SIZE, ChangeRecord, LATEST_HEADER_LEN, LATEST_INLINE_MAX_BYTES, LATEST_MAX_BYTES,
+    LatestRecord, Layout, Meta, OP_DELETE, OP_PUT, VALUE_HEADER_LEN,
+};
 use crate::metrics::TxOp;
 use crate::rev::CommitVersion;
 use crate::{Error, election};
@@ -347,12 +350,12 @@ async fn test_value_chunking() {
 
     let cv = store.cluster.codec.versionstamp(out.revision);
     let tx = store.cluster.db.tx(TxOp::TxnCas).expect("transaction");
-    let header = tx
+    let chunk0 = tx
         .get(&store.cluster.layout.pack_value_key(key, cv, 0), false)
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(header.len(), VALUE_HEADER_LEN);
+    assert_eq!(chunk0.len(), VALUE_HEADER_LEN + CHUNK_SIZE);
     let first = tx
         .get(&store.cluster.layout.pack_value_key(key, cv, 1), false)
         .await
@@ -360,13 +363,13 @@ async fn test_value_chunking() {
         .unwrap();
     assert_eq!(first.len(), CHUNK_SIZE);
     let last = tx
-        .get(&store.cluster.layout.pack_value_key(key, cv, 9), false)
+        .get(&store.cluster.layout.pack_value_key(key, cv, 8), false)
         .await
         .unwrap()
         .unwrap();
     assert_eq!(last.len(), 3);
     assert!(
-        tx.get(&store.cluster.layout.pack_value_key(key, cv, 10), false)
+        tx.get(&store.cluster.layout.pack_value_key(key, cv, 9), false)
             .await
             .unwrap()
             .is_none()
@@ -397,6 +400,157 @@ async fn test_value_chunking() {
         .unwrap()
         .is_none()
     );
+}
+
+#[tokio::test]
+async fn test_latest_inline_bounds() {
+    let store = new_store().await;
+    let k_inline = b"/registry/pods/a-inline-max";
+    let k_non_inline = b"/registry/pods/b-non-inline-min";
+    let k_single = b"/registry/pods/c-non-inline-single";
+    let k_multi = b"/registry/pods/d-non-inline-multi";
+
+    let v_inline = vec![0x11u8; LATEST_INLINE_MAX_BYTES];
+    let v_non_inline = vec![0x19u8; LATEST_INLINE_MAX_BYTES + 1];
+    let v_single = vec![0x22u8; CHUNK_SIZE];
+    let v_multi = vec![0x33u8; CHUNK_SIZE + 1];
+
+    let r1 = store
+        .cas_txn(put_txn(k_inline, &v_inline, 0))
+        .await
+        .unwrap()
+        .revision;
+    let _ = store
+        .cas_txn(put_txn(k_non_inline, &v_non_inline, 0))
+        .await
+        .unwrap();
+    let _ = store
+        .cas_txn(put_txn(k_single, &v_single, 0))
+        .await
+        .unwrap();
+    let _ = store.cas_txn(put_txn(k_multi, &v_multi, 0)).await.unwrap();
+
+    let tx = store.cluster.db.tx(TxOp::Range).expect("transaction");
+    let raw_inline = tx
+        .get(&store.cluster.layout.pack_latest_key(k_inline), false)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(raw_inline.len(), LATEST_MAX_BYTES);
+    assert!(
+        LatestRecord::decode(&raw_inline, k_inline)
+            .unwrap()
+            .inline_value
+            .is_some()
+    );
+
+    let raw_non_inline = tx
+        .get(&store.cluster.layout.pack_latest_key(k_non_inline), false)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(raw_non_inline.len(), LATEST_HEADER_LEN);
+    assert!(
+        LatestRecord::decode(&raw_non_inline, k_non_inline)
+            .unwrap()
+            .inline_value
+            .is_none()
+    );
+
+    let raw_single = tx
+        .get(&store.cluster.layout.pack_latest_key(k_single), false)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(raw_single.len(), LATEST_HEADER_LEN);
+    assert!(
+        LatestRecord::decode(&raw_single, k_single)
+            .unwrap()
+            .inline_value
+            .is_none()
+    );
+
+    assert_eq!(
+        store.range(point_query(k_inline)).await.unwrap().kvs[0]
+            .value
+            .as_ref(),
+        v_inline.as_slice()
+    );
+    assert_eq!(
+        store.range(point_query(k_non_inline)).await.unwrap().kvs[0]
+            .value
+            .as_ref(),
+        v_non_inline.as_slice()
+    );
+    assert_eq!(
+        store.range(point_query(k_single)).await.unwrap().kvs[0]
+            .value
+            .as_ref(),
+        v_single.as_slice()
+    );
+    assert_eq!(
+        store.range(point_query(k_multi)).await.unwrap().kvs[0]
+            .value
+            .as_ref(),
+        v_multi.as_slice()
+    );
+
+    let prefix = store
+        .range(RangeQuery {
+            span: KeySpan::Range {
+                start: Bytes::from_static(b"/registry/pods/"),
+                end: Bytes::from_static(b"/registry/pods0"),
+            },
+            revision: 0,
+            limit: 0,
+            keys_only: false,
+            count_only: false,
+        })
+        .await
+        .unwrap();
+    assert_eq!(prefix.kvs.len(), 4);
+    assert_eq!(prefix.kvs[0].key.as_ref(), k_inline);
+    assert_eq!(prefix.kvs[0].value.as_ref(), v_inline.as_slice());
+    assert_eq!(prefix.kvs[1].key.as_ref(), k_non_inline);
+    assert_eq!(prefix.kvs[1].value.as_ref(), v_non_inline.as_slice());
+    assert_eq!(prefix.kvs[2].key.as_ref(), k_single);
+    assert_eq!(prefix.kvs[2].value.as_ref(), v_single.as_slice());
+    assert_eq!(prefix.kvs[3].key.as_ref(), k_multi);
+    assert_eq!(prefix.kvs[3].value.as_ref(), v_multi.as_slice());
+
+    let overwrite = store
+        .cas_txn(CasTxn {
+            key: Bytes::from_static(k_inline),
+            compare: Compare::Mod(r1),
+            then: Mutation::Put {
+                value: Bytes::from(v_multi.clone()),
+                lease: 0,
+            },
+            get_on_failure: false,
+        })
+        .await
+        .unwrap();
+    assert!(overwrite.succeeded);
+    assert!(overwrite.revision > r1);
+    assert_eq!(
+        store.range(point_query(k_inline)).await.unwrap().kvs[0]
+            .value
+            .as_ref(),
+        v_multi.as_slice()
+    );
+
+    let hist = store
+        .range(RangeQuery {
+            span: KeySpan::Point(Bytes::from_static(k_inline)),
+            revision: r1,
+            limit: 0,
+            keys_only: false,
+            count_only: false,
+        })
+        .await
+        .unwrap();
+    assert_eq!(hist.kvs[0].mod_revision, r1);
+    assert_eq!(hist.kvs[0].value.as_ref(), v_inline.as_slice());
 }
 
 #[tokio::test]

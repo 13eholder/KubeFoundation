@@ -9,7 +9,7 @@ use crate::Error;
 use crate::rev::CommitVersion;
 
 pub(crate) const VALUE_HEADER_LEN: usize = 31;
-pub(crate) const CHUNK_SIZE: usize = 4096;
+pub(crate) const CHUNK_SIZE: usize = 8192;
 
 impl Layout {
     pub(crate) fn pack_value_versionstamped_key(&self, key: &[u8], chunk: i64) -> Vec<u8> {
@@ -90,6 +90,50 @@ impl ValueHeader {
 
     pub(crate) fn decode(bytes: &[u8], key: &[u8]) -> Result<Self, Error> {
         decode_fixed::<Self, VALUE_HEADER_LEN>(bytes, key, "bad value header")
+    }
+
+    pub(crate) fn encode_chunk0(&self, first_chunk: &[u8]) -> Vec<u8> {
+        let mut buf = Vec::with_capacity(VALUE_HEADER_LEN + first_chunk.len());
+        buf.extend_from_slice(&self.encode());
+        buf.extend_from_slice(first_chunk);
+        buf
+    }
+
+    pub(crate) fn decode_chunk0<'a>(
+        bytes: &'a [u8],
+        key: &[u8],
+    ) -> Result<(Self, &'a [u8]), Error> {
+        if bytes.len() < VALUE_HEADER_LEN {
+            return Err(Error::data_loss("bad value header", key));
+        }
+        let header = Self::decode(&bytes[..VALUE_HEADER_LEN], key)?;
+        let payload = &bytes[VALUE_HEADER_LEN..];
+        header.validate_chunk0(payload.len(), key)?;
+        Ok((header, payload))
+    }
+
+    pub(crate) fn validate_chunk0(&self, payload_len: usize, key: &[u8]) -> Result<(), Error> {
+        if self.version == 0 {
+            if self.chunks != 0 || self.raw_len != 0 || payload_len != 0 {
+                return Err(Error::data_loss("bad tombstone value header", key));
+            }
+            return Ok(());
+        }
+        let raw_len = self.raw_len as usize;
+        if self.chunks == 0 {
+            if raw_len != 0 || payload_len != 0 {
+                return Err(Error::data_loss("unexpected chunk payload", key));
+            }
+            return Ok(());
+        }
+        if raw_len == 0 || (self.chunks as usize) != raw_len.div_ceil(CHUNK_SIZE) {
+            return Err(Error::data_loss("bad value chunk count", key));
+        }
+        let expected_first = raw_len.min(CHUNK_SIZE);
+        if payload_len != expected_first {
+            return Err(Error::data_loss("invalid chunk length", key));
+        }
+        Ok(())
     }
 
     pub(crate) fn tombstone() -> Self {
