@@ -86,9 +86,7 @@ async fn visible_at(
 ) -> Result<Option<(KeyValueMeta, Option<Bytes>)>, Error> {
     let latest_rev = codec.to_revision(latest.mod_commit);
     if latest_rev <= revision {
-        Ok(latest
-            .view(latest_rev)
-            .map(|meta| (meta, latest.inline_value.clone())))
+        Ok(latest.view(latest_rev).map(|meta| (meta, None)))
     } else {
         historical_visible_at(tx, layout, codec, key, revision).await
     }

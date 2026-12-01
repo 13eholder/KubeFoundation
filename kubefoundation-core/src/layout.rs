@@ -7,9 +7,9 @@ mod value;
 
 pub(crate) use change::{CHANGE_BUCKETS, ChangeRecord, OP_DELETE, OP_PUT, change_bucket};
 use foundationdb::tuple::{Subspace, Versionstamp};
-pub(crate) use latest::LatestRecord;
 #[cfg(test)]
-pub(crate) use latest::{LATEST_HEADER_LEN, LATEST_INLINE_MAX_BYTES, LATEST_MAX_BYTES};
+pub(crate) use latest::LATEST_RECORD_LEN;
+pub(crate) use latest::LatestRecord;
 #[cfg(test)]
 pub(crate) use lease::LEASE_RECORD_LEN;
 pub(crate) use lease::{LEASE_REVOKING_EXPIRY_MS, LeaseRecord};

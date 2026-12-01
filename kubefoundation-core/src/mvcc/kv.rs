@@ -81,17 +81,8 @@ impl Mvcc {
                 let visible = record
                     .view(mod_rev)
                     .ok_or_else(|| Error::data_loss("live record without view", &cas.key))?;
-                outcome.kv = Some(
-                    read_kv(
-                        tx,
-                        &self.cluster.layout,
-                        &cas.key,
-                        &visible,
-                        record.inline_value.as_ref(),
-                        true,
-                    )
-                    .await?,
-                );
+                outcome.kv =
+                    Some(read_kv(tx, &self.cluster.layout, &cas.key, &visible, None, true).await?);
             }
             return Ok(WriteStep::Done(outcome));
         }
@@ -137,14 +128,6 @@ impl Mvcc {
         let visible = record
             .view(mod_rev)
             .ok_or_else(|| Error::data_loss("live record without view", key))?;
-        read_kv(
-            tx,
-            &self.cluster.layout,
-            key,
-            &visible,
-            record.inline_value.as_ref(),
-            true,
-        )
-        .await
+        read_kv(tx, &self.cluster.layout, key, &visible, None, true).await
     }
 }

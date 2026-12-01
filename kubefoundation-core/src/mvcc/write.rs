@@ -133,7 +133,10 @@ impl<'a> MvccTxn<'a> {
         };
         self.write_chunks(key, value, &header);
 
-        let record = LatestRecord::from_write(header, Some(value));
+        let record = LatestRecord {
+            mod_commit: CommitVersion::PLACEHOLDER,
+            header,
+        };
         let change = ChangeRecord {
             op: OP_PUT,
             prev_tombstone: old.is_some_and(LatestRecord::is_tombstone),
@@ -184,7 +187,10 @@ impl<'a> MvccTxn<'a> {
         }
         let header = ValueHeader::tombstone();
         self.write_chunks(key, &[], &header);
-        let record = LatestRecord::from_write(header, None);
+        let record = LatestRecord {
+            mod_commit: CommitVersion::PLACEHOLDER,
+            header,
+        };
         let change = ChangeRecord {
             op: OP_DELETE,
             prev_tombstone: false,
