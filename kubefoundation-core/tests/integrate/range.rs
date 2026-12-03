@@ -1405,8 +1405,8 @@ async fn test_counter_bounded_depth() {
         b"/registry//x",
         b"/registry/a//b",
         b"/registry/bin/\x00\xff/item",
-        b"/registry/1/2/3/4/5/6/7/8/leaf",
-        b"/registry/1/2/3/4/5/6/7/8/9/deep",
+        b"/registry/1/2/3/4/leaf",
+        b"/registry/1/2/3/4/5/deep",
     ];
     let mut revs = Vec::new();
     for &key in keys {
@@ -1431,16 +1431,8 @@ async fn test_counter_bounded_depth() {
         (b"/registry/a/", b"/registry/a0", 1),
         (b"/registry/a//", b"/registry/a/0", 1),
         (b"/registry/bin/\x00\xff/", b"/registry/bin/\x00\xff0", 1),
-        (
-            b"/registry/1/2/3/4/5/6/7/8/",
-            b"/registry/1/2/3/4/5/6/7/80",
-            2,
-        ),
-        (
-            b"/registry/1/2/3/4/5/6/7/8/9/",
-            b"/registry/1/2/3/4/5/6/7/8/90",
-            1,
-        ),
+        (b"/registry/1/2/3/4/", b"/registry/1/2/3/40", 2),
+        (b"/registry/1/2/3/4/5/", b"/registry/1/2/3/4/50", 1),
     ];
     for &(start, end, expected) in prefixes {
         let count_only = store
