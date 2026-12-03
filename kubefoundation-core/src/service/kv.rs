@@ -36,7 +36,7 @@ impl KvService {
     }
 }
 
-pub(super) fn to_query(req: &RangeRequest) -> Result<RangeQuery, Error> {
+fn check_read_options(req: &RangeRequest, allow_sort_ascend: bool) -> Result<(), Error> {
     if req.key.is_empty() {
         return Err(Error::Invalid("key is not provided"));
     }
@@ -49,10 +49,9 @@ pub(super) fn to_query(req: &RangeRequest) -> Result<RangeQuery, Error> {
     if req.revision < 0 {
         return Err(Error::Invalid("revision must not be negative"));
     }
-    if req.sort_order != SortOrder::None as i32
-        && !(req.sort_order == SortOrder::Ascend as i32
-            && req.sort_target == SortTarget::Key as i32)
-    {
+    let valid_sort = req.sort_order == SortOrder::None as i32
+        || (allow_sort_ascend && req.sort_order == SortOrder::Ascend as i32);
+    if !valid_sort {
         return Err(Error::Unsupported("only ascending key order is supported"));
     }
     if req.sort_target != SortTarget::Key as i32 {
@@ -61,12 +60,43 @@ pub(super) fn to_query(req: &RangeRequest) -> Result<RangeQuery, Error> {
     if has_revision_filters(req) {
         return Err(Error::Unsupported("revision filters are not supported"));
     }
-    Ok(RangeQuery {
-        span: KeySpan::from_bounds(req.key.clone(), req.range_end.clone()),
+    Ok(())
+}
+
+pub(super) fn to_query(req: &RangeRequest) -> Result<RangeQuery, Error> {
+    check_read_options(req, true)?;
+    if req.range_end.is_empty() {
+        if req.count_only || req.keys_only {
+            return Err(Error::Unsupported(
+                "point range does not support count_only or keys_only",
+            ));
+        }
+        if req.limit > 1 {
+            return Err(Error::Unsupported("point range limit must be 0 or 1"));
+        }
+        return Ok(RangeQuery::Point {
+            key: req.key.clone(),
+            revision: req.revision,
+        });
+    }
+    let span = KeySpan::from_bounds(req.key.clone(), req.range_end.clone());
+    if req.count_only {
+        if req.keys_only {
+            return Err(Error::Unsupported("count_only does not support keys_only"));
+        }
+        if req.limit != 0 {
+            return Err(Error::Unsupported("count_only does not support limit"));
+        }
+        return Ok(RangeQuery::Count {
+            span,
+            revision: req.revision,
+        });
+    }
+    Ok(RangeQuery::List {
+        span,
         revision: req.revision,
         limit: req.limit,
         keys_only: req.keys_only,
-        count_only: req.count_only,
     })
 }
 
@@ -129,33 +159,7 @@ pub(super) fn to_cas(req: &TxnRequest) -> Result<CasTxn, Error> {
     if let Some(op) = req.failure.first() {
         match op.request.as_ref() {
             Some(OpRequest::RequestRange(range)) => {
-                if range.revision != 0 {
-                    return Err(Error::Unsupported(
-                        "else get at explicit revision is not supported",
-                    ));
-                }
-                if range.serializable {
-                    return Err(Error::Invalid("serializable reads are not supported"));
-                }
-                if range.sort_order != SortOrder::None as i32 {
-                    return Err(Error::Unsupported("else get sorting is not supported"));
-                }
-                if range.keys_only || range.count_only {
-                    return Err(Error::Unsupported(
-                        "else get keys_only/count_only is not supported",
-                    ));
-                }
-                if range.limit != 0 && range.limit != 1 {
-                    return Err(Error::Unsupported("else get limit must be 0 or 1"));
-                }
-                if has_revision_filters(range) {
-                    return Err(Error::Unsupported("revision filters are not supported"));
-                }
-                if range.key != cmp.key || !range.range_end.is_empty() {
-                    return Err(Error::Unsupported(
-                        "else get must be a point read of the compare key",
-                    ));
-                }
+                check_else_get(range, &cmp.key)?;
                 get_on_failure = true;
             }
             _ => return Err(Error::Unsupported("failure op must be a single point get")),
@@ -167,6 +171,21 @@ pub(super) fn to_cas(req: &TxnRequest) -> Result<CasTxn, Error> {
         then,
         get_on_failure,
     })
+}
+
+fn check_else_get(range: &RangeRequest, expected_key: &[u8]) -> Result<(), Error> {
+    check_read_options(range, false)?;
+    if range.key != expected_key || !range.range_end.is_empty() {
+        return Err(Error::Unsupported(
+            "else get must be a point read of the compare key",
+        ));
+    }
+    if range.revision != 0 || range.limit > 1 || range.keys_only || range.count_only {
+        return Err(Error::Unsupported(
+            "else get only supports current full point read",
+        ));
+    }
+    Ok(())
 }
 
 fn has_revision_filters(req: &RangeRequest) -> bool {

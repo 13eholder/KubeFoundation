@@ -69,12 +69,21 @@ pub(crate) struct KeyValue {
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct RangeQuery {
-    pub(crate) span: KeySpan,
-    pub(crate) revision: i64,
-    pub(crate) limit: i64,
-    pub(crate) keys_only: bool,
-    pub(crate) count_only: bool,
+pub(crate) enum RangeQuery {
+    Point {
+        key: Bytes,
+        revision: i64,
+    },
+    List {
+        span: KeySpan,
+        revision: i64,
+        limit: i64,
+        keys_only: bool,
+    },
+    Count {
+        span: KeySpan,
+        revision: i64,
+    },
 }
 
 #[derive(Debug, Clone)]

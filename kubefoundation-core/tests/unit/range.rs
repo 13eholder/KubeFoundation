@@ -1,23 +1,16 @@
 use bytes::Bytes;
 
 use super::counter::counter_target;
-use crate::command::{KeySpan, RangeQuery};
+use crate::command::KeySpan;
 
-fn query(start: &[u8], end: Option<&[u8]>) -> RangeQuery {
+fn span(start: &[u8], end: Option<&[u8]>) -> KeySpan {
     let start = Bytes::copy_from_slice(start);
-    let span = match end {
+    match end {
         Some(end) => KeySpan::Range {
             start,
             end: Bytes::copy_from_slice(end),
         },
         None => KeySpan::From(start),
-    };
-    RangeQuery {
-        span,
-        revision: 0,
-        count_only: true,
-        limit: 0,
-        keys_only: false,
     }
 }
 
@@ -97,37 +90,21 @@ fn test_fast_path() {
         (b"/other/pods/", Some(b"/other/pods0"), None),
     ];
     for &(start, end, expected) in cases {
-        let q = query(start, end);
-        assert_eq!(counter_target(&q), expected);
+        let s = span(start, end);
+        assert_eq!(counter_target(&s, 0), expected);
     }
 
-    let mut base = RangeQuery {
-        span: KeySpan::Range {
-            start: Bytes::from_static(b"/registry/pods/"),
-            end: Bytes::from_static(b"/registry/pods0"),
-        },
-        revision: 1,
-        count_only: true,
-        limit: 0,
-        keys_only: false,
-    };
-    assert!(counter_target(&base).is_none());
-
-    base.revision = 0;
-    base.count_only = false;
-    assert_eq!(counter_target(&base), Some(b"/pods/".as_slice()));
-
-    base.span = KeySpan::Range {
-        start: Bytes::from_static(b"/registry/"),
-        end: Bytes::from_static(b"/registry0"),
-    };
-    assert_eq!(counter_target(&base), Some(b"/".as_slice()));
-
-    base.span = KeySpan::Range {
+    let pods = KeySpan::Range {
         start: Bytes::from_static(b"/registry/pods/"),
         end: Bytes::from_static(b"/registry/pods0"),
     };
-    base.count_only = true;
-    base.limit = 10;
-    assert_eq!(counter_target(&base), Some(b"/pods/".as_slice()));
+    assert!(counter_target(&pods, 1).is_none());
+    assert_eq!(counter_target(&pods, 0), Some(b"/pods/".as_slice()));
+
+    let root = KeySpan::Range {
+        start: Bytes::from_static(b"/registry/"),
+        end: Bytes::from_static(b"/registry0"),
+    };
+    assert_eq!(counter_target(&root, 0), Some(b"/".as_slice()));
+    assert!(counter_target(&KeySpan::Point(Bytes::from_static(b"/registry/pods/a")), 0).is_none());
 }

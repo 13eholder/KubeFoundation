@@ -7,7 +7,7 @@ use tokio::join;
 use tonic::{Code, Request};
 
 use super::*;
-use crate::command::{CasTxn, RangeQuery};
+use crate::command::CasTxn;
 use crate::config::LeaseConfig;
 use crate::error::NOT_COMMITTED;
 use crate::fdb::{RangeOption, StreamingMode, WriteStep};
@@ -55,7 +55,7 @@ async fn test_lease_grant() {
             record.expire_at_ms,
         )])
     );
-    assert_eq!(store.range(pods_query(true, 1)).await.unwrap().count, 0);
+    assert_eq!(store.range(pods_query(true, 0)).await.unwrap().count, 0);
     let tx = store.cluster.db.tx(TxOp::TxnCas).unwrap();
     assert!(
         tx.get_range(
@@ -137,15 +137,11 @@ async fn test_lease_attachment() {
     let current = store.range(point_query(key)).await.unwrap();
     assert_eq!(current.kvs[0].lease, b);
     let historical = store
-        .range(RangeQuery {
-            revision: first.revision,
-            keys_only: true,
-            ..point_query(key)
-        })
+        .range(point_query_at(key, first.revision))
         .await
         .unwrap();
     assert_eq!(historical.kvs[0].lease, a);
-    assert!(historical.kvs[0].value.is_empty());
+    assert_eq!(historical.kvs[0].value.as_ref(), b"v1");
     let detached = store
         .cas_txn(leased_put(key, b"v4", third.revision, 0))
         .await
@@ -231,13 +227,7 @@ async fn test_lease_expiry_conflicts() {
     );
     assert_eq!(store.range(point_query(c)).await.unwrap().count, 0);
     assert_eq!(store.range(pods_query(true, 0)).await.unwrap().count, 2);
-    let history = store
-        .range(RangeQuery {
-            revision: rc.revision,
-            ..point_query(c)
-        })
-        .await
-        .unwrap();
+    let history = store.range(point_query_at(c, rc.revision)).await.unwrap();
     assert_eq!(history.kvs[0].lease, id);
     assert_eq!(history.kvs[0].value.as_ref(), b"old-c");
 }
@@ -284,7 +274,7 @@ async fn test_lessor_shared_lease() {
     .await
     .unwrap();
     eprintln!("1000-key shared lease reclaimed in {:?}", started.elapsed());
-    assert_eq!(store.range(pods_query(true, 1)).await.unwrap().count, 0);
+    assert_eq!(store.range(pods_query(true, 0)).await.unwrap().count, 0);
     let tx = store.cluster.db.tx(TxOp::TxnCas).unwrap();
     assert!(
         tx.get_range(
@@ -346,10 +336,10 @@ async fn test_lessor_shared_lease() {
     for (key, previous) in deletes {
         assert!(puts.contains_key(&key));
         let value = store
-            .range(RangeQuery {
-                revision: store.cluster.codec.to_revision(previous),
-                ..point_query(&key)
-            })
+            .range(point_query_at(
+                &key,
+                store.cluster.codec.to_revision(previous),
+            ))
             .await
             .unwrap();
         assert_eq!(value.kvs[0].value.as_ref(), b"v");
@@ -719,7 +709,7 @@ async fn test_revoke_page_batch() {
         }
     }
     assert_eq!(steps, 3);
-    assert_eq!(store.range(pods_query(true, 1)).await.unwrap().count, 0);
+    assert_eq!(store.range(pods_query(true, 0)).await.unwrap().count, 0);
     assert!(lease_record(&store, id).await.is_none());
 
     let commit = store.cluster.codec.versionstamp(id);

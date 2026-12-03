@@ -154,9 +154,10 @@ async fn test_tombstone_recreate() {
     assert_eq!(kv.version, 1);
     assert_eq!(kv.create_revision, out.revision);
     assert!(kv.mod_revision > r1);
-    let mut query = point_query(key);
-    query.revision = deleted.revision;
-    let historical = store.range(query).await.unwrap();
+    let historical = store
+        .range(point_query_at(key, deleted.revision))
+        .await
+        .unwrap();
     assert_eq!(historical.count, 0);
     assert!(historical.kvs.is_empty());
 }
@@ -222,9 +223,16 @@ async fn test_large_value() {
         .await
         .unwrap();
     assert!(out.succeeded);
-    let mut q = point_query(key);
-    q.revision = out.revision;
-    assert_eq!(store.range(q).await.unwrap().kvs[0].value.to_vec(), smaller);
+    assert_eq!(
+        store
+            .range(point_query_at(key, out.revision))
+            .await
+            .unwrap()
+            .kvs[0]
+            .value
+            .to_vec(),
+        smaller
+    );
 }
 
 #[tokio::test]
@@ -241,16 +249,11 @@ async fn test_deep_history() {
         revs.push((last_rev, value));
     }
     for (rev, value) in revs {
-        let mut q = point_query(key);
-        q.revision = rev;
-        let res = store.range(q).await.unwrap();
+        let res = store.range(point_query_at(key, rev)).await.unwrap();
         assert_eq!(res.count, 1, "at revision {rev}");
         assert_eq!(res.kvs[0].value.to_vec(), value, "at revision {rev}");
         assert!(res.revision >= rev);
     }
-    let mut q = point_query(key);
-    q.count_only = true;
-    assert_eq!(store.range(q).await.unwrap().count, 1);
 }
 
 #[tokio::test]
@@ -264,9 +267,7 @@ async fn test_historical_read() {
         .revision;
     store.cas_txn(put_txn(key, b"second", rev1)).await.unwrap();
 
-    let mut q = point_query(key);
-    q.revision = rev1;
-    let res = store.range(q).await.unwrap();
+    let res = store.range(point_query_at(key, rev1)).await.unwrap();
     assert_eq!(res.count, 1);
     assert_eq!(res.kvs[0].value, Bytes::from_static(b"first"));
     assert_eq!(res.kvs[0].mod_revision, rev1);
@@ -275,13 +276,12 @@ async fn test_historical_read() {
     let rev2 = head.kvs[0].mod_revision;
     store.cas_txn(delete_txn(key, rev2)).await.unwrap();
 
-    let mut q = point_query(key);
-    q.revision = rev1;
-    assert_eq!(store.range(q).await.unwrap().count, 1);
+    assert_eq!(
+        store.range(point_query_at(key, rev1)).await.unwrap().count,
+        1
+    );
 
-    let mut q = point_query(key);
-    q.revision = 0;
-    assert_eq!(store.range(q).await.unwrap().count, 0);
+    assert_eq!(store.range(point_query(key)).await.unwrap().count, 0);
 }
 
 #[tokio::test]
@@ -299,10 +299,11 @@ async fn test_compact() {
         .unwrap()
         .revision;
     assert!(current >= rev1);
-    let mut future = point_query(b"/registry/pods/x");
-    future.revision = i64::MAX;
     assert!(matches!(
-        store.range(future).await.unwrap_err(),
+        store
+            .range(point_query_at(b"/registry/pods/x", i64::MAX))
+            .await
+            .unwrap_err(),
         Error::FutureRevision
     ));
     assert!(matches!(
@@ -322,14 +323,20 @@ async fn test_compact() {
         Error::Compacted
     ));
 
-    let mut q = point_query(b"/registry/pods/x");
-    q.revision = rev1;
-    assert_eq!(store.range(q).await.unwrap().count, 1);
+    assert_eq!(
+        store
+            .range(point_query_at(b"/registry/pods/x", rev1))
+            .await
+            .unwrap()
+            .count,
+        1
+    );
 
-    let mut q = point_query(b"/registry/pods/x");
-    q.revision = rev1 - 1;
     assert!(matches!(
-        store.range(q).await.unwrap_err(),
+        store
+            .range(point_query_at(b"/registry/pods/x", rev1 - 1))
+            .await
+            .unwrap_err(),
         Error::Compacted
     ));
 }
@@ -453,7 +460,7 @@ async fn test_latest_chunk_bounds() {
     );
 
     let prefix = store
-        .range(RangeQuery {
+        .range(RangeQuery::List {
             span: KeySpan::Range {
                 start: Bytes::from_static(b"/registry/pods/"),
                 end: Bytes::from_static(b"/registry/pods0"),
@@ -461,7 +468,6 @@ async fn test_latest_chunk_bounds() {
             revision: 0,
             limit: 0,
             keys_only: false,
-            count_only: false,
         })
         .await
         .unwrap();
@@ -494,16 +500,7 @@ async fn test_latest_chunk_bounds() {
         v_multi.as_slice()
     );
 
-    let hist = store
-        .range(RangeQuery {
-            span: KeySpan::Point(Bytes::from_static(k_sub)),
-            revision: r1,
-            limit: 0,
-            keys_only: false,
-            count_only: false,
-        })
-        .await
-        .unwrap();
+    let hist = store.range(point_query_at(k_sub, r1)).await.unwrap();
     assert_eq!(hist.kvs[0].mod_revision, r1);
     assert_eq!(hist.kvs[0].value.as_ref(), v_sub.as_slice());
 }
@@ -620,10 +617,7 @@ async fn test_stale_leader_historical_read() {
     assert!(!old_watch_store.fence.is_lost());
 
     let range_err = old_range_store
-        .range(RangeQuery {
-            revision: r1,
-            ..point_query(key)
-        })
+        .range(point_query_at(key, r1))
         .await
         .unwrap_err();
     assert!(matches!(range_err, Error::Compacted));
@@ -659,12 +653,15 @@ async fn test_stale_leader_historical_read() {
     assert!(r4 > first_rev);
     new_store.compact(r4).await.unwrap();
     let (begin, end) = new_store.cluster.layout.latest_range(key, None);
-    let query = point_query(key);
+    let span = KeySpan::Point(Bytes::from_static(key));
     let current_page = new_store
         .read_tx_for_test(
             &live_tx,
             AttemptInput {
-                query: &query,
+                span: &span,
+                revision: 0,
+                limit: 0,
+                keys_only: false,
                 bounds: (&begin, &end),
                 snapshot_on_entry: None,
                 known_total_on_entry: None,

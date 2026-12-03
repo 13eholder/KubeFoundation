@@ -116,9 +116,11 @@ async fn test_physical_compact() {
     assert!(value_version_exists(&store, k_bdel, r_bd1).await);
 
     let at_boundary = store
-        .range(RangeQuery {
+        .range(RangeQuery::List {
+            span: pods_span(),
             revision: r_b2,
-            ..pods_query(false, 0)
+            limit: 0,
+            keys_only: false,
         })
         .await
         .unwrap();
@@ -144,10 +146,7 @@ async fn test_physical_compact() {
     );
     assert!(matches!(
         store
-            .range(RangeQuery {
-                revision: r_b2 - 1,
-                ..point_query(k_multi)
-            })
+            .range(point_query_at(k_multi, r_b2 - 1))
             .await
             .unwrap_err(),
         Error::Compacted
@@ -345,12 +344,15 @@ async fn test_physical_compact_mid_range() {
         .layout
         .latest_range(b"/registry/pods/", Some(b"/registry/pods0"));
     let tx = store.cluster.db.tx(TxOp::TxnCas).unwrap();
-    let query = pods_query(false, 2);
+    let span = pods_span();
     let page = store
         .read_tx_for_test(
             &tx,
             AttemptInput {
-                query: &query,
+                span: &span,
+                revision: 0,
+                limit: 2,
+                keys_only: false,
                 bounds: (begin.as_slice(), end.as_slice()),
                 snapshot_on_entry: None,
                 known_total_on_entry: None,
@@ -387,7 +389,10 @@ async fn test_physical_compact_mid_range() {
         .read_tx_for_test(
             &tx2,
             AttemptInput {
-                query: &query,
+                span: &span,
+                revision: 0,
+                limit: 2,
+                keys_only: false,
                 bounds: (begin.as_slice(), end.as_slice()),
                 snapshot_on_entry: Some(page.snapshot),
                 known_total_on_entry: None,

@@ -159,25 +159,36 @@ pub(super) fn version_txn(key: &[u8], value: &[u8], version: i64) -> CasTxn {
 }
 
 pub(super) fn point_query(key: &[u8]) -> RangeQuery {
-    RangeQuery {
-        span: KeySpan::Point(Bytes::copy_from_slice(key)),
-        revision: 0,
-        limit: 0,
-        keys_only: false,
-        count_only: false,
+    point_query_at(key, 0)
+}
+
+pub(super) fn point_query_at(key: &[u8], revision: i64) -> RangeQuery {
+    RangeQuery::Point {
+        key: Bytes::copy_from_slice(key),
+        revision,
+    }
+}
+
+pub(super) fn pods_span() -> KeySpan {
+    KeySpan::Range {
+        start: Bytes::from_static(b"/registry/pods/"),
+        end: Bytes::from_static(b"/registry/pods0"),
     }
 }
 
 pub(super) fn pods_query(count_only: bool, limit: i64) -> RangeQuery {
-    RangeQuery {
-        span: KeySpan::Range {
-            start: Bytes::from_static(b"/registry/pods/"),
-            end: Bytes::from_static(b"/registry/pods0"),
-        },
-        revision: 0,
-        limit,
-        keys_only: false,
-        count_only,
+    if count_only {
+        RangeQuery::Count {
+            span: pods_span(),
+            revision: 0,
+        }
+    } else {
+        RangeQuery::List {
+            span: pods_span(),
+            revision: 0,
+            limit,
+            keys_only: false,
+        }
     }
 }
 
@@ -186,15 +197,12 @@ pub(super) fn count_prefix_query(
     end: &'static [u8],
     revision: i64,
 ) -> RangeQuery {
-    RangeQuery {
+    RangeQuery::Count {
         span: KeySpan::Range {
             start: Bytes::from_static(prefix),
             end: Bytes::from_static(end),
         },
         revision,
-        limit: 0,
-        keys_only: false,
-        count_only: true,
     }
 }
 

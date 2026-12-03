@@ -375,8 +375,7 @@ async fn test_range_limit_tombstones() {
             expected.push((Bytes::from(key), Bytes::from(value), written.revision));
         }
     }
-    let mut query = pods_query(false, 7);
-    let current = store.range(query.clone()).await.unwrap();
+    let current = store.range(pods_query(false, 7)).await.unwrap();
     assert_eq!(current.count, expected.len() as i64);
     assert!(current.more);
     assert_eq!(current.kvs.len(), 7);
@@ -390,13 +389,27 @@ async fn test_range_limit_tombstones() {
         store.cas_txn(delete_txn(key, *revision)).await.unwrap();
         store.cas_txn(put_txn(key, b"new", 0)).await.unwrap();
     }
-    query.revision = current.revision;
-    let historical = store.range(query.clone()).await.unwrap();
+    let historical = store
+        .range(RangeQuery::List {
+            span: pods_span(),
+            revision: current.revision,
+            limit: 7,
+            keys_only: false,
+        })
+        .await
+        .unwrap();
     assert_eq!(historical.count, current.count);
     assert!(historical.more);
     assert_eq!(historical.kvs, current.kvs);
-    query.keys_only = true;
-    let keys = store.range(query).await.unwrap();
+    let keys = store
+        .range(RangeQuery::List {
+            span: pods_span(),
+            revision: current.revision,
+            limit: 7,
+            keys_only: true,
+        })
+        .await
+        .unwrap();
     assert_eq!(keys.count, current.count);
     assert!(keys.more);
     assert_eq!(keys.kvs.len(), current.kvs.len());
@@ -420,9 +433,15 @@ async fn test_pagination() {
             .unwrap();
         expected.push((Bytes::from(key), Bytes::from(value), out.revision));
     }
-    let mut keys_query = pods_query(false, 0);
-    keys_query.keys_only = true;
-    let keys = store.range(keys_query).await.unwrap();
+    let keys = store
+        .range(RangeQuery::List {
+            span: pods_span(),
+            revision: 0,
+            limit: 0,
+            keys_only: true,
+        })
+        .await
+        .unwrap();
     assert_eq!(keys.count, expected.len() as i64);
     assert_eq!(keys.kvs.len(), expected.len());
     assert!(!keys.more);
@@ -430,7 +449,7 @@ async fn test_pagination() {
         assert_eq!(&kv.key, key);
         assert!(kv.value.is_empty());
     }
-    let count = store.range(pods_query(true, 1)).await.unwrap();
+    let count = store.range(pods_query(true, 0)).await.unwrap();
     assert_eq!(count.count, expected.len() as i64);
     assert!(count.kvs.is_empty());
     assert!(!count.more);
@@ -439,12 +458,15 @@ async fn test_pagination() {
     let mut remaining = 1001i64;
     let mut cursor = Bytes::from_static(b"/registry/pods/");
     loop {
-        let mut page = pods_query(false, 500);
-        page.span = KeySpan::Range {
-            start: cursor,
-            end: Bytes::from_static(b"/registry/pods0"),
+        let page = RangeQuery::List {
+            span: KeySpan::Range {
+                start: cursor,
+                end: Bytes::from_static(b"/registry/pods0"),
+            },
+            revision,
+            limit: 500,
+            keys_only: false,
         };
-        page.revision = revision;
         let res = store.range(page).await.unwrap();
         assert_eq!(res.count, remaining);
         assert_eq!(res.kvs.len() as i64, remaining.min(500));
@@ -519,12 +541,15 @@ async fn test_pagination_cache() {
         .await
         .unwrap();
 
-    let mut exact = pods_query(false, 300);
-    exact.span = KeySpan::Range {
-        start: next_cursor.clone(),
-        end: Bytes::from_static(b"/registry/pods0"),
+    let exact = RangeQuery::List {
+        span: KeySpan::Range {
+            start: next_cursor.clone(),
+            end: Bytes::from_static(b"/registry/pods0"),
+        },
+        revision: rev,
+        limit: 300,
+        keys_only: false,
     };
-    exact.revision = rev;
     let exact_res = store.range(exact.clone()).await.unwrap();
     assert_eq!(exact_res.count, 300);
     assert_eq!(exact_res.kvs.len(), 300);
@@ -535,25 +560,32 @@ async fn test_pagination_cache() {
     assert_eq!(retry_res.kvs.len(), 300);
     assert!(!retry_res.more);
 
-    let mut smaller = pods_query(false, 200);
-    smaller.span = KeySpan::Range {
-        start: next_cursor,
-        end: Bytes::from_static(b"/registry/pods0"),
-    };
-    smaller.revision = rev;
-    smaller.keys_only = true;
-    let mid = store.range(smaller).await.unwrap();
+    let mid = store
+        .range(RangeQuery::List {
+            span: KeySpan::Range {
+                start: next_cursor,
+                end: Bytes::from_static(b"/registry/pods0"),
+            },
+            revision: rev,
+            limit: 200,
+            keys_only: true,
+        })
+        .await
+        .unwrap();
     assert_eq!(mid.count, 300);
     assert_eq!(mid.kvs.len(), 200);
     assert!(mid.more);
     assert!(mid.kvs.iter().all(|kv| kv.value.is_empty()));
 
-    let mut tail = pods_query(false, 200);
-    tail.span = KeySpan::Range {
-        start: continue_key(&mid.kvs.last().unwrap().key),
-        end: Bytes::from_static(b"/registry/pods0"),
+    let tail = RangeQuery::List {
+        span: KeySpan::Range {
+            start: continue_key(&mid.kvs.last().unwrap().key),
+            end: Bytes::from_static(b"/registry/pods0"),
+        },
+        revision: rev,
+        limit: 200,
+        keys_only: false,
     };
-    tail.revision = rev;
     let tail_res = store.range(tail.clone()).await.unwrap();
     assert_eq!(tail_res.count, 100);
     assert_eq!(tail_res.kvs.len(), 100);
@@ -568,17 +600,14 @@ async fn test_pagination_cache() {
 #[tokio::test]
 async fn test_counter_root() {
     let store = new_store().await;
-    let root_count = || RangeQuery {
+    let root_count = || RangeQuery::Count {
         span: KeySpan::Range {
             start: Bytes::from_static(b"/registry/"),
             end: Bytes::from_static(b"/registry0"),
         },
         revision: 0,
-        limit: 0,
-        keys_only: false,
-        count_only: true,
     };
-    let root_list = |limit: i64| RangeQuery {
+    let root_list = |limit: i64| RangeQuery::List {
         span: KeySpan::Range {
             start: Bytes::from_static(b"/registry/"),
             end: Bytes::from_static(b"/registry0"),
@@ -586,7 +615,6 @@ async fn test_counter_root() {
         revision: 0,
         limit,
         keys_only: false,
-        count_only: false,
     };
 
     let empty = store.range(root_count()).await.unwrap();
@@ -718,15 +746,12 @@ async fn test_counter_data_loss() {
         store.range(pods_query(false, 10)).await,
         Err(Error::DataLoss(_))
     ));
-    let root_count = RangeQuery {
+    let root_count = RangeQuery::Count {
         span: KeySpan::Range {
             start: Bytes::from_static(b"/registry/"),
             end: Bytes::from_static(b"/registry0"),
         },
         revision: 0,
-        limit: 0,
-        keys_only: false,
-        count_only: true,
     };
     assert!(matches!(
         store.range(root_count).await,
@@ -760,7 +785,7 @@ async fn test_range_counter_pagination() {
     }
 
     let first = store
-        .range(RangeQuery {
+        .range(RangeQuery::List {
             span: KeySpan::Range {
                 start: Bytes::from_static(b"/registry/pods/ns/"),
                 end: Bytes::from_static(b"/registry/pods/ns0"),
@@ -768,7 +793,6 @@ async fn test_range_counter_pagination() {
             revision: 0,
             limit: 5,
             keys_only: false,
-            count_only: false,
         })
         .await
         .unwrap();
@@ -786,7 +810,7 @@ async fn test_range_counter_pagination() {
         .unwrap();
 
     let second = store
-        .range(RangeQuery {
+        .range(RangeQuery::List {
             span: KeySpan::Range {
                 start: continue_key(&first.kvs.last().unwrap().key),
                 end: Bytes::from_static(b"/registry/pods/ns0"),
@@ -794,7 +818,6 @@ async fn test_range_counter_pagination() {
             revision: first.revision,
             limit: 5,
             keys_only: false,
-            count_only: false,
         })
         .await
         .unwrap();
@@ -803,7 +826,7 @@ async fn test_range_counter_pagination() {
     assert_eq!(second.kvs.len(), 5);
 
     let third = store
-        .range(RangeQuery {
+        .range(RangeQuery::List {
             span: KeySpan::Range {
                 start: continue_key(&second.kvs.last().unwrap().key),
                 end: Bytes::from_static(b"/registry/pods/ns0"),
@@ -811,7 +834,6 @@ async fn test_range_counter_pagination() {
             revision: first.revision,
             limit: 5,
             keys_only: false,
-            count_only: false,
         })
         .await
         .unwrap();
@@ -820,15 +842,12 @@ async fn test_range_counter_pagination() {
     assert_eq!(third.kvs.len(), 2);
 
     let hist_count = store
-        .range(RangeQuery {
+        .range(RangeQuery::Count {
             span: KeySpan::Range {
                 start: Bytes::from_static(b"/registry/pods/ns/"),
                 end: Bytes::from_static(b"/registry/pods/ns0"),
             },
             revision: first.revision,
-            limit: 0,
-            keys_only: false,
-            count_only: true,
         })
         .await
         .unwrap();
@@ -837,15 +856,12 @@ async fn test_range_counter_pagination() {
     assert!(!hist_count.more);
 
     let non_dir_count = store
-        .range(RangeQuery {
+        .range(RangeQuery::Count {
             span: KeySpan::Range {
                 start: Bytes::from_static(b"/registry/pods/ns/k02"),
                 end: Bytes::from_static(b"/registry/pods/ns/k10"),
             },
             revision: 0,
-            limit: 0,
-            keys_only: false,
-            count_only: true,
         })
         .await
         .unwrap();
@@ -854,7 +870,7 @@ async fn test_range_counter_pagination() {
     assert!(!non_dir_count.more);
 
     let non_dir_page = store
-        .range(RangeQuery {
+        .range(RangeQuery::List {
             span: KeySpan::Range {
                 start: Bytes::from_static(b"/registry/pods/ns/k02"),
                 end: Bytes::from_static(b"/registry/pods/ns/k10"),
@@ -862,7 +878,6 @@ async fn test_range_counter_pagination() {
             revision: 0,
             limit: 3,
             keys_only: false,
-            count_only: false,
         })
         .await
         .unwrap();
@@ -871,7 +886,7 @@ async fn test_range_counter_pagination() {
     assert_eq!(non_dir_page.kvs.len(), 3);
 
     let full_hist = store
-        .range(RangeQuery {
+        .range(RangeQuery::List {
             span: KeySpan::Range {
                 start: Bytes::from_static(b"/registry/pods/ns/"),
                 end: Bytes::from_static(b"/registry/pods/ns0"),
@@ -879,7 +894,6 @@ async fn test_range_counter_pagination() {
             revision: first.revision,
             limit: 0,
             keys_only: false,
-            count_only: false,
         })
         .await
         .unwrap();
@@ -888,7 +902,7 @@ async fn test_range_counter_pagination() {
     assert!(!full_hist.more);
 
     let full_cur = store
-        .range(RangeQuery {
+        .range(RangeQuery::List {
             span: KeySpan::Range {
                 start: Bytes::from_static(b"/registry/pods/ns/"),
                 end: Bytes::from_static(b"/registry/pods/ns0"),
@@ -896,7 +910,6 @@ async fn test_range_counter_pagination() {
             revision: 0,
             limit: 0,
             keys_only: false,
-            count_only: false,
         })
         .await
         .unwrap();
@@ -922,7 +935,7 @@ async fn test_range_empty_tombstones() {
     }
     for limit in [0, 5] {
         let res = store
-            .range(RangeQuery {
+            .range(RangeQuery::List {
                 span: KeySpan::Range {
                     start: Bytes::from_static(b"/registry/pods/empty-ns/"),
                     end: Bytes::from_static(b"/registry/pods/empty-ns0"),
@@ -930,7 +943,6 @@ async fn test_range_empty_tombstones() {
                 revision: 0,
                 limit,
                 keys_only: false,
-                count_only: false,
             })
             .await
             .unwrap();
@@ -966,7 +978,7 @@ async fn test_range_final_batch_truncate() {
     assert_eq!(first.kvs.len(), 5);
 
     let second = store
-        .range(RangeQuery {
+        .range(RangeQuery::List {
             span: KeySpan::Range {
                 start: continue_key(&first.kvs.last().unwrap().key),
                 end: Bytes::from_static(b"/registry/pods0"),
@@ -974,7 +986,6 @@ async fn test_range_final_batch_truncate() {
             revision: first.revision,
             limit: 5,
             keys_only: false,
-            count_only: false,
         })
         .await
         .unwrap();
@@ -1041,7 +1052,7 @@ async fn test_range_multi_tx_handoff() {
     compactor.compact(compact_rev).await.unwrap();
 
     let cache_hit_compacted = store
-        .range(RangeQuery {
+        .range(RangeQuery::List {
             span: KeySpan::Range {
                 start: continue_key(&first.kvs.last().unwrap().key),
                 end: Bytes::from_static(b"/registry/pods0"),
@@ -1049,14 +1060,13 @@ async fn test_range_multi_tx_handoff() {
             revision: first.revision,
             limit: 10,
             keys_only: false,
-            count_only: false,
         })
         .await
         .unwrap_err();
     assert!(matches!(cache_hit_compacted, Error::Compacted));
 
     let cache_miss_compacted = store
-        .range(RangeQuery {
+        .range(RangeQuery::List {
             span: KeySpan::Range {
                 start: Bytes::from_static(b"/registry/pods/h01"),
                 end: Bytes::from_static(b"/registry/pods0"),
@@ -1064,7 +1074,6 @@ async fn test_range_multi_tx_handoff() {
             revision: write_rev,
             limit: 5,
             keys_only: false,
-            count_only: false,
         })
         .await
         .unwrap_err();
@@ -1122,12 +1131,12 @@ async fn test_range_budget_timeout() {
         .expect_err("expired read must timeout");
     assert!(matches!(count_err, Error::Timeout));
 
-    let query = pods_query(false, 0);
-    let end_bound = query.span.end();
+    let span = pods_span();
+    let end_bound = span.end();
     let (begin, end) = store
         .cluster
         .layout
-        .latest_range(query.span.start(), end_bound.as_deref());
+        .latest_range(span.start(), end_bound.as_deref());
 
     let fixed_snapshot = ReadSnapshot {
         read_revision: read_rev,
@@ -1139,7 +1148,10 @@ async fn test_range_budget_timeout() {
         .read_tx_for_test(
             &tx_init,
             AttemptInput {
-                query: &query,
+                span: &span,
+                revision: 0,
+                limit: 0,
+                keys_only: false,
                 bounds: (&begin, &end),
                 snapshot_on_entry: None,
                 known_total_on_entry: None,
@@ -1159,7 +1171,10 @@ async fn test_range_budget_timeout() {
         .read_tx_for_test(
             &tx_b0,
             AttemptInput {
-                query: &query,
+                span: &span,
+                revision: 0,
+                limit: 0,
+                keys_only: false,
                 bounds: (&begin, &end),
                 snapshot_on_entry: Some(fixed_snapshot),
                 known_total_on_entry: Some(100),
@@ -1179,7 +1194,10 @@ async fn test_range_budget_timeout() {
         .read_tx_for_test(
             &tx_first,
             AttemptInput {
-                query: &query,
+                span: &span,
+                revision: 0,
+                limit: 0,
+                keys_only: false,
                 bounds: (&begin, &end),
                 snapshot_on_entry: Some(fixed_snapshot),
                 known_total_on_entry: Some(100),
@@ -1201,7 +1219,10 @@ async fn test_range_budget_timeout() {
         .read_tx_for_test(
             &tx_rest,
             AttemptInput {
-                query: &query,
+                span: &span,
+                revision: 0,
+                limit: 0,
+                keys_only: false,
                 bounds: (&next_cursor, &end),
                 snapshot_on_entry: Some(first_part.snapshot),
                 known_total_on_entry: Some(100),
@@ -1243,10 +1264,7 @@ async fn test_range_point_matrix() {
     assert!(!empty.more);
 
     let future_missing = store
-        .range(RangeQuery {
-            revision: empty.revision + 10_000_000_000,
-            ..point_query(missing)
-        })
+        .range(point_query_at(missing, empty.revision + 10_000_000_000))
         .await
         .expect_err("future missing point query must fail");
     assert!(matches!(future_missing, Error::FutureRevision));
@@ -1269,13 +1287,7 @@ async fn test_range_point_matrix() {
         .unwrap()
         .revision;
 
-    let hist = store
-        .range(RangeQuery {
-            revision: r2,
-            ..point_query(key)
-        })
-        .await
-        .unwrap();
+    let hist = store.range(point_query_at(key, r2)).await.unwrap();
     assert_eq!(hist.count, 1);
     assert!(!hist.more);
     assert!(hist.revision >= r4 && hist.revision > r2);
@@ -1286,75 +1298,17 @@ async fn test_range_point_matrix() {
     assert_eq!(hist.kvs[0].mod_revision, r2);
     assert_eq!(hist.kvs[0].version, 2);
 
-    let hist_keys_only = store
-        .range(RangeQuery {
-            revision: r2,
-            keys_only: true,
-            ..point_query(key)
-        })
-        .await
-        .unwrap();
-    assert_eq!(hist_keys_only.count, 1);
-    assert!(!hist_keys_only.more);
-    assert!(hist_keys_only.revision >= r4);
-    assert_eq!(hist_keys_only.kvs.len(), 1);
-    assert!(hist_keys_only.kvs[0].value.is_empty());
-    assert_eq!(hist_keys_only.kvs[0].mod_revision, r2);
-
-    let hist_count_only = store
-        .range(RangeQuery {
-            revision: r2,
-            count_only: true,
-            ..point_query(key)
-        })
-        .await
-        .unwrap();
-    assert_eq!(hist_count_only.count, 1);
-    assert!(!hist_count_only.more);
-    assert!(hist_count_only.kvs.is_empty());
-    assert!(hist_count_only.revision >= r4);
-
-    let deleted_at = store
-        .range(RangeQuery {
-            revision: r3,
-            ..point_query(key)
-        })
-        .await
-        .unwrap();
+    let deleted_at = store.range(point_query_at(key, r3)).await.unwrap();
     assert_eq!(deleted_at.count, 0);
     assert!(deleted_at.kvs.is_empty());
     assert!(!deleted_at.more);
     assert!(deleted_at.revision >= r4);
 
     let future_live = store
-        .range(RangeQuery {
-            revision: deleted_at.revision + 10_000_000_000,
-            ..point_query(other)
-        })
+        .range(point_query_at(other, deleted_at.revision + 10_000_000_000))
         .await
         .expect_err("future live point query must fail");
     assert!(matches!(future_live, Error::FutureRevision));
-
-    let live_count = store
-        .range(RangeQuery {
-            count_only: true,
-            ..point_query(other)
-        })
-        .await
-        .unwrap();
-    assert_eq!(live_count.count, 1);
-    assert!(live_count.kvs.is_empty());
-
-    let live_keys = store
-        .range(RangeQuery {
-            keys_only: true,
-            ..point_query(other)
-        })
-        .await
-        .unwrap();
-    assert_eq!(live_keys.count, 1);
-    assert_eq!(live_keys.kvs.len(), 1);
-    assert!(live_keys.kvs[0].value.is_empty());
 
     let compacted_reader = open_mvcc_leader(
         ClusterDb::open(fdb(), cluster_id).await.unwrap(),
@@ -1367,29 +1321,23 @@ async fn test_range_point_matrix() {
     assert_eq!(compacted_reader.cached_compact_revision(), 0);
 
     let compacted_missing = compacted_reader
-        .range(RangeQuery {
-            revision: r1,
-            ..point_query(missing)
-        })
+        .range(point_query_at(missing, r1))
         .await
         .expect_err("compacted missing point query must fail");
     assert!(matches!(compacted_missing, Error::Compacted));
     assert_eq!(compacted_reader.cached_compact_revision(), r2);
 
     let compacted_existing = compacted_reader
-        .range(RangeQuery {
-            revision: r1,
-            ..point_query(key)
-        })
+        .range(point_query_at(key, r1))
         .await
         .expect_err("compacted existing point query must fail");
     assert!(matches!(compacted_existing, Error::Compacted));
 
     let future_after_compact = compacted_reader
-        .range(RangeQuery {
-            revision: deleted_at.revision + 10_000_000_000,
-            ..point_query(missing)
-        })
+        .range(point_query_at(
+            missing,
+            deleted_at.revision + 10_000_000_000,
+        ))
         .await
         .expect_err("future missing point query after compact must fail");
     assert!(matches!(future_after_compact, Error::FutureRevision));
@@ -1441,7 +1389,7 @@ async fn test_counter_bounded_depth() {
             .unwrap();
         assert_eq!(count_only.count, expected);
         let full = store
-            .range(RangeQuery {
+            .range(RangeQuery::List {
                 span: KeySpan::Range {
                     start: Bytes::from_static(start),
                     end: Bytes::from_static(end),
@@ -1449,7 +1397,6 @@ async fn test_counter_bounded_depth() {
                 revision: 0,
                 limit: 0,
                 keys_only: false,
-                count_only: false,
             })
             .await
             .unwrap();

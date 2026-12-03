@@ -1,5 +1,5 @@
 use crate::Error;
-use crate::command::{KeySpan, RangeQuery};
+use crate::command::KeySpan;
 use crate::fdb::{MutationType, Tx};
 use crate::layout::{Layout, decode_i64, encode_i64};
 
@@ -13,11 +13,11 @@ const REGISTRY_PREFIX: &[u8] = b"/registry/";
 // 设到 4 级子目录即留 1 级余量并封顶写放大，更深前缀自动回退常规 RangeScan。
 const MAX_COUNTER_DEPTH: usize = 4;
 
-pub(crate) fn counter_target(query: &RangeQuery) -> Option<&[u8]> {
-    if query.revision != 0 {
+pub(crate) fn counter_target(span: &KeySpan, revision: i64) -> Option<&[u8]> {
+    if revision != 0 {
         return None;
     }
-    let KeySpan::Range { start, end } = &query.span else {
+    let KeySpan::Range { start, end } = span else {
         return None;
     };
     let start = start.as_ref();

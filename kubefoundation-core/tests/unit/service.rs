@@ -8,7 +8,7 @@ use kubefoundation_proto::etcdserverpb::{
 
 use super::kv::{to_cas, to_query};
 use crate::Error;
-use crate::command::{Compare, KeySpan, Mutation};
+use crate::command::{Compare, KeySpan, Mutation, RangeQuery};
 
 fn range(key: &[u8], end: &[u8]) -> RangeRequest {
     RangeRequest {
@@ -66,28 +66,37 @@ fn cas_request(key: &[u8], rev: i64) -> TxnRequest {
 #[test]
 fn test_range_conversion() {
     let q = to_query(&range(b"\x00", b"\x00")).unwrap();
-    assert_eq!(q.span, KeySpan::From(Bytes::new()));
-    assert_eq!(q.span.start(), b"");
-    assert_eq!(q.span.end(), None);
+    assert!(matches!(
+        &q,
+        RangeQuery::List { span, revision: 0, limit: 0, keys_only: false }
+            if span == &KeySpan::From(Bytes::new()) && span.start() == b"" && span.end().is_none()
+    ));
 
     let q = to_query(&range(b"a", b"\x00")).unwrap();
-    assert_eq!(q.span, KeySpan::From(Bytes::from_static(b"a")));
-    assert_eq!(q.span.start(), b"a");
-    assert_eq!(q.span.end(), None);
+    assert!(matches!(
+        &q,
+        RangeQuery::List { span, .. }
+            if span == &KeySpan::From(Bytes::from_static(b"a")) && span.start() == b"a" && span.end().is_none()
+    ));
 
-    let q = to_query(&range(b"a", b"")).unwrap();
-    assert_eq!(q.span, KeySpan::Point(Bytes::from_static(b"a")));
-    assert_eq!(q.span.end(), Some(Bytes::from_static(b"a\x00")));
+    let mut point_req = range(b"a", b"");
+    point_req.limit = 1;
+    point_req.revision = 5;
+    let q = to_query(&point_req).unwrap();
+    assert!(matches!(
+        &q,
+        RangeQuery::Point { key, revision: 5 } if key == &Bytes::from_static(b"a")
+    ));
 
     let q = to_query(&range(b"a", b"a")).unwrap();
-    assert_eq!(
-        q.span,
-        KeySpan::Range {
-            start: Bytes::from_static(b"a"),
-            end: Bytes::from_static(b"a"),
-        }
-    );
-    assert_eq!(q.span.end(), Some(Bytes::from_static(b"a")));
+    assert!(matches!(
+        &q,
+        RangeQuery::List { span, .. }
+            if span == &KeySpan::Range {
+                start: Bytes::from_static(b"a"),
+                end: Bytes::from_static(b"a"),
+            } && span.end() == Some(Bytes::from_static(b"a"))
+    ));
 
     let mut req = range(b"a", b"b");
     req.sort_order = range_request::SortOrder::Ascend as i32;
@@ -96,14 +105,24 @@ fn test_range_conversion() {
 
     let mut req = range(b"a", b"b");
     req.keys_only = true;
-    req.count_only = true;
     req.limit = 3;
     req.revision = 7;
     let q = to_query(&req).unwrap();
-    assert!(q.keys_only);
-    assert!(q.count_only);
-    assert_eq!(q.limit, 3);
-    assert_eq!(q.revision, 7);
+    assert!(matches!(
+        q,
+        RangeQuery::List {
+            revision: 7,
+            limit: 3,
+            keys_only: true,
+            ..
+        }
+    ));
+
+    let mut req = range(b"a", b"b");
+    req.count_only = true;
+    req.revision = 7;
+    let q = to_query(&req).unwrap();
+    assert!(matches!(q, RangeQuery::Count { revision: 7, .. }));
 }
 
 #[test]
@@ -143,6 +162,34 @@ fn test_range_unsupported() {
     for filter in filters {
         let mut req = range(b"a", b"b");
         filter(&mut req);
+        assert!(matches!(to_query(&req).unwrap_err(), Error::Unsupported(_)));
+    }
+
+    let invalid_combos: [fn(&mut RangeRequest); 5] = [
+        |r| {
+            r.range_end.clear();
+            r.count_only = true;
+        },
+        |r| {
+            r.range_end.clear();
+            r.keys_only = true;
+        },
+        |r| {
+            r.range_end.clear();
+            r.limit = 2;
+        },
+        |r| {
+            r.count_only = true;
+            r.keys_only = true;
+        },
+        |r| {
+            r.count_only = true;
+            r.limit = 1;
+        },
+    ];
+    for combo in invalid_combos {
+        let mut req = range(b"a", b"b");
+        combo(&mut req);
         assert!(matches!(to_query(&req).unwrap_err(), Error::Unsupported(_)));
     }
 }

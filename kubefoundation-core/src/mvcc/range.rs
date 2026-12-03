@@ -176,25 +176,57 @@ impl ScanState {
     }
 }
 
+#[derive(Clone, Copy)]
+enum ScanKind {
+    List { limit: i64, keys_only: bool },
+    Count,
+}
+
+impl ScanKind {
+    fn list_limit(self) -> Option<i64> {
+        match self {
+            Self::List { limit, .. } if limit > 0 => Some(limit),
+            Self::List { .. } | Self::Count => None,
+        }
+    }
+
+    fn fetch_value(self) -> bool {
+        matches!(
+            self,
+            Self::List {
+                keys_only: false,
+                ..
+            }
+        )
+    }
+}
+
 struct RangeScan<'a> {
     mvcc: &'a Mvcc,
-    query: &'a RangeQuery,
+    span: &'a KeySpan,
+    revision: i64,
+    kind: ScanKind,
     counter_target: Option<&'a [u8]>,
     initial_cursor: Vec<u8>,
     stop: Vec<u8>,
 }
 
 impl<'a> RangeScan<'a> {
-    fn new(mvcc: &'a Mvcc, query: &'a RangeQuery) -> Self {
-        let counter_target = (!query.count_only).then(|| counter_target(query)).flatten();
-        let end = query.span.end();
+    fn new(mvcc: &'a Mvcc, span: &'a KeySpan, revision: i64, kind: ScanKind) -> Self {
+        let counter_target = match kind {
+            ScanKind::List { .. } => counter_target(span, revision),
+            ScanKind::Count => None,
+        };
+        let end = span.end();
         let (initial_cursor, stop) = mvcc
             .cluster
             .layout
-            .latest_range(query.span.start(), end.as_deref());
+            .latest_range(span.start(), end.as_deref());
         Self {
             mvcc,
-            query,
+            span,
+            revision,
+            kind,
             counter_target,
             initial_cursor,
             stop,
@@ -203,24 +235,23 @@ impl<'a> RangeScan<'a> {
 
     async fn run(&self) -> Result<RangeResult, Error> {
         let started = Instant::now();
-        let cached_count =
-            if self.query.revision > 0 && !self.query.count_only && self.query.limit > 0 {
-                let key = PageCountKey {
-                    start: Bytes::copy_from_slice(self.query.span.start()),
-                    end: self.query.span.end(),
-                    revision: self.query.revision,
-                };
-                let hit = self
-                    .mvcc
-                    .page_counts
-                    .lock()
-                    .expect("page count cache poisoned")
-                    .get(&key);
-                record_page_count_lookup(hit.is_some());
-                hit
-            } else {
-                None
+        let cached_count = if self.revision > 0 && self.kind.list_limit().is_some() {
+            let key = PageCountKey {
+                start: Bytes::copy_from_slice(self.span.start()),
+                end: self.span.end(),
+                revision: self.revision,
             };
+            let hit = self
+                .mvcc
+                .page_counts
+                .lock()
+                .expect("page count cache poisoned")
+                .get(&key);
+            record_page_count_lookup(hit.is_some());
+            hit
+        } else {
+            None
+        };
 
         let mut state = ScanState::new(self.initial_cursor.clone(), cached_count);
 
@@ -253,7 +284,7 @@ impl<'a> RangeScan<'a> {
                     {
                         return Err(Error::data_loss(
                             "range counter mismatch",
-                            self.query.span.start(),
+                            self.span.start(),
                         ));
                     }
                     break;
@@ -265,17 +296,16 @@ impl<'a> RangeScan<'a> {
             .snapshot
             .expect("range_scan completes at least one attempt");
         let count = state.known_total.unwrap_or(state.live_count);
-        let more = !self.query.count_only && self.query.limit > 0 && count > state.kvs.len() as i64;
+        let more = self.kind.list_limit().is_some() && count > state.kvs.len() as i64;
         if more && let Some(last) = state.kvs.last() {
             self.mvcc.record_page_count(
                 continue_key(&last.key),
-                self.query.span.end(),
+                self.span.end(),
                 snapshot.read_revision,
                 count - state.kvs.len() as i64,
             );
         }
-        let mode = if !self.query.count_only && self.query.limit > 0 && state.known_total.is_some()
-        {
+        let mode = if self.kind.list_limit().is_some() && state.known_total.is_some() {
             RangeScanMode::Bounded
         } else {
             RangeScanMode::Unbounded
@@ -296,7 +326,6 @@ impl<'a> RangeScan<'a> {
         deadline: TokioInstant,
         max_batches: usize,
     ) -> Result<AttemptDelta, Error> {
-        let query = self.query;
         let bounds = (state.cursor.as_slice(), self.stop.as_slice());
         let snapshot_on_entry = state.snapshot;
         let known_total_on_entry = state.known_total;
@@ -321,7 +350,7 @@ impl<'a> RangeScan<'a> {
                         ))
                     }
                     None => {
-                        let resolved = self.mvcc.resolve_snapshot(tx, query.revision).await?;
+                        let resolved = self.mvcc.resolve_snapshot(tx, self.revision).await?;
                         Ok((resolved, known_total_on_entry))
                     }
                 },
@@ -331,21 +360,16 @@ impl<'a> RangeScan<'a> {
         .map_err(|_| Error::Timeout)??;
 
         let read_revision = snapshot.read_revision;
-        let need_compact = query.revision > 0 || snapshot_on_entry.is_some();
+        let need_compact = self.revision > 0 || snapshot_on_entry.is_some();
         if need_compact && read_revision < self.mvcc.cached_compact_revision() {
             return Err(Error::Compacted);
         }
 
-        let target_live = if query.count_only {
-            None
-        } else {
-            known_total.map(|total| {
-                if query.limit > 0 {
-                    query.limit.min(total)
-                } else {
-                    total
-                }
-            })
+        let target_live = match self.kind {
+            ScanKind::Count => None,
+            ScanKind::List { limit, .. } => {
+                known_total.map(|total| if limit > 0 { limit.min(total) } else { total })
+            }
         };
 
         if target_live == Some(0) {
@@ -393,14 +417,17 @@ impl<'a> RangeScan<'a> {
             }
 
             let collected_kvs = outer_kvs_len + local_kvs.len() as i64;
-            let batch_remaining = if query.count_only {
-                0
-            } else if let Some(target) = target_live {
-                target.saturating_sub(collected_kvs)
-            } else if query.limit > 0 {
-                (query.limit - collected_kvs).max(0)
-            } else {
-                i64::MAX
+            let batch_remaining = match self.kind {
+                ScanKind::Count => 0,
+                ScanKind::List { .. } => {
+                    if let Some(target) = target_live {
+                        target.saturating_sub(collected_kvs)
+                    } else if let Some(limit) = self.kind.list_limit() {
+                        (limit - collected_kvs).max(0)
+                    } else {
+                        i64::MAX
+                    }
+                }
             };
 
             let page = match timeout_at(
@@ -414,7 +441,7 @@ impl<'a> RangeScan<'a> {
                         remaining: batch_remaining,
                         stop_at_limit: target_live.is_some(),
                     },
-                    !query.keys_only,
+                    self.kind.fetch_value(),
                 ),
             )
             .await
@@ -470,29 +497,43 @@ impl<'a> RangeScan<'a> {
 
 impl Mvcc {
     pub(crate) async fn range(&self, query: RangeQuery) -> Result<RangeResult, Error> {
-        if query.count_only
-            && let Some(target) = counter_target(&query)
-        {
-            let started = Instant::now();
-            let res = self.range_fast_count(target).await;
-            if res.is_ok() {
-                record_range_scan(RangeScanMode::FastCount, started.elapsed());
+        match query {
+            RangeQuery::Point { key, revision } => {
+                let started = Instant::now();
+                let res = self.range_point(&key, revision).await;
+                if res.is_ok() {
+                    record_range_scan(RangeScanMode::Point, started.elapsed());
+                }
+                res
             }
-            return res;
-        }
-        if let KeySpan::Point(key) = &query.span {
-            let started = Instant::now();
-            let res = self.range_point(key, &query).await;
-            if res.is_ok() {
-                record_range_scan(RangeScanMode::Point, started.elapsed());
+            RangeQuery::Count { span, revision } => {
+                if let Some(target) = counter_target(&span, revision) {
+                    let started = Instant::now();
+                    let res = self.range_fast_count(target).await;
+                    if res.is_ok() {
+                        record_range_scan(RangeScanMode::FastCount, started.elapsed());
+                    }
+                    return res;
+                }
+                RangeScan::new(self, &span, revision, ScanKind::Count)
+                    .run()
+                    .await
             }
-            return res;
+            RangeQuery::List {
+                span,
+                revision,
+                limit,
+                keys_only,
+            } => {
+                RangeScan::new(self, &span, revision, ScanKind::List { limit, keys_only })
+                    .run()
+                    .await
+            }
         }
-        RangeScan::new(self, &query).run().await
     }
 
-    async fn range_point(&self, key: &Bytes, query: &RangeQuery) -> Result<RangeResult, Error> {
-        if query.revision > 0 && query.revision < self.cached_compact_revision() {
+    async fn range_point(&self, key: &Bytes, revision: i64) -> Result<RangeResult, Error> {
+        if revision > 0 && revision < self.cached_compact_revision() {
             return Err(Error::Compacted);
         }
         self.cluster
@@ -500,19 +541,14 @@ impl Mvcc {
             .read(
                 TxOp::Range,
                 TxBudget::Op,
-                &(self, key, query),
-                |tx, &(mvcc, key, query)| Box::pin(mvcc.read_point(tx, key, query)),
+                &(self, key, revision),
+                |tx, &(mvcc, key, revision)| Box::pin(mvcc.read_point(tx, key, revision)),
             )
             .await
     }
 
-    async fn read_point(
-        &self,
-        tx: &Tx,
-        key: &Bytes,
-        query: &RangeQuery,
-    ) -> Result<RangeResult, Error> {
-        let need_compact = query.revision > 0;
+    async fn read_point(&self, tx: &Tx, key: &Bytes, revision: i64) -> Result<RangeResult, Error> {
+        let need_compact = revision > 0;
         let latest_key = self.cluster.layout.pack_latest_key(key);
         let (rv, latest_raw, compact) = futures::try_join!(
             async { tx.get_read_version().await.map_err(Error::from) },
@@ -526,8 +562,7 @@ impl Mvcc {
             },
         )?;
         let current = self.cluster.codec.max_revision(rv);
-        let read_revision = resolve_read_revision(query.revision, current, compact)?;
-        let fetch_value = !query.count_only && !query.keys_only;
+        let read_revision = resolve_read_revision(revision, current, compact)?;
         let visible = match latest_raw {
             Some(raw) => {
                 let latest = LatestRecord::decode(&raw, key)?;
@@ -538,27 +573,22 @@ impl Mvcc {
                     key,
                     &latest,
                     read_revision,
-                    fetch_value,
+                    true,
                 )
                 .await?
             }
             None => None,
         };
-        let count = i64::from(visible.is_some());
-        let kvs = if !query.count_only
-            && let Some(visible) = visible
-        {
-            vec![
-                materialize_visible(tx, &self.cluster.layout, key, visible, !query.keys_only)
-                    .await?,
-            ]
-        } else {
-            Vec::new()
+        let kvs = match visible {
+            Some(visible) => {
+                vec![materialize_visible(tx, &self.cluster.layout, key, visible, true).await?]
+            }
+            None => Vec::new(),
         };
         Ok(RangeResult {
+            count: i64::from(!kvs.is_empty()),
             kvs,
             more: false,
-            count,
             revision: current,
         })
     }
@@ -748,7 +778,10 @@ impl Mvcc {
 
 #[cfg(all(test, feature = "fdb-tests"))]
 pub(super) struct AttemptInput<'a> {
-    pub(super) query: &'a RangeQuery,
+    pub(super) span: &'a KeySpan,
+    pub(super) revision: i64,
+    pub(super) limit: i64,
+    pub(super) keys_only: bool,
     pub(super) bounds: (&'a [u8], &'a [u8]),
     pub(super) snapshot_on_entry: Option<ReadSnapshot>,
     pub(super) known_total_on_entry: Option<i64>,
@@ -767,7 +800,12 @@ impl Mvcc {
     ) -> Result<AttemptDelta, Error> {
         let scan = RangeScan {
             mvcc: self,
-            query: input.query,
+            span: input.span,
+            revision: input.revision,
+            kind: ScanKind::List {
+                limit: input.limit,
+                keys_only: input.keys_only,
+            },
             counter_target: input.counter_target,
             initial_cursor: input.bounds.0.to_vec(),
             stop: input.bounds.1.to_vec(),
