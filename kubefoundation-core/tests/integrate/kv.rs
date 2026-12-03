@@ -466,7 +466,6 @@ async fn test_latest_chunk_bounds() {
                 end: Bytes::from_static(b"/registry/pods0"),
             },
             revision: 0,
-            limit: 0,
             keys_only: false,
         })
         .await
@@ -653,20 +652,14 @@ async fn test_stale_leader_historical_read() {
     assert!(r4 > first_rev);
     new_store.compact(r4).await.unwrap();
     let (begin, end) = new_store.cluster.layout.latest_range(key, None);
-    let span = KeySpan::Point(Bytes::from_static(key));
     let current_page = new_store
-        .read_tx_for_test(
+        .collect_tx_for_test(
             &live_tx,
-            AttemptInput {
-                span: &span,
-                revision: 0,
-                limit: 0,
-                keys_only: false,
+            CollectWindowInput {
                 bounds: (&begin, &end),
-                snapshot_on_entry: None,
-                known_total_on_entry: None,
-                counter_target: None,
-                outer_kvs_len: 0,
+                snapshot: SnapshotSource::Latest,
+                limit: None,
+                fetch_value: true,
                 deadline: tokio::time::Instant::now() + Duration::from_secs(2),
                 max_batches: 16,
             },
@@ -674,6 +667,6 @@ async fn test_stale_leader_historical_read() {
         .await
         .unwrap();
     assert_eq!(current_page.snapshot.read_revision, first_rev);
-    assert_eq!(current_page.values.len(), 1);
-    assert_eq!(current_page.values[0].value.as_ref(), b"v3");
+    assert_eq!(current_page.kvs.len(), 1);
+    assert_eq!(current_page.kvs[0].value.as_ref(), b"v3");
 }

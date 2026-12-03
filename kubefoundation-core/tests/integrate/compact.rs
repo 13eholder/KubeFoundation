@@ -119,7 +119,6 @@ async fn test_physical_compact() {
         .range(RangeQuery::List {
             span: pods_span(),
             revision: r_b2,
-            limit: 0,
             keys_only: false,
         })
         .await
@@ -344,20 +343,14 @@ async fn test_physical_compact_mid_range() {
         .layout
         .latest_range(b"/registry/pods/", Some(b"/registry/pods0"));
     let tx = store.cluster.db.tx(TxOp::TxnCas).unwrap();
-    let span = pods_span();
     let page = store
-        .read_tx_for_test(
+        .collect_tx_for_test(
             &tx,
-            AttemptInput {
-                span: &span,
-                revision: 0,
-                limit: 2,
-                keys_only: false,
+            CollectWindowInput {
                 bounds: (begin.as_slice(), end.as_slice()),
-                snapshot_on_entry: None,
-                known_total_on_entry: None,
-                counter_target: None,
-                outer_kvs_len: 0,
+                snapshot: SnapshotSource::Latest,
+                limit: Some(2),
+                fetch_value: true,
                 deadline: tokio::time::Instant::now() + Duration::from_secs(2),
                 max_batches: 1,
             },
@@ -386,18 +379,13 @@ async fn test_physical_compact_mid_range() {
     await_reclaimed(&store, r2).await;
     let tx2 = store.cluster.db.tx(TxOp::TxnCas).unwrap();
     let err = store
-        .read_tx_for_test(
+        .collect_tx_for_test(
             &tx2,
-            AttemptInput {
-                span: &span,
-                revision: 0,
-                limit: 2,
-                keys_only: false,
+            CollectWindowInput {
                 bounds: (begin.as_slice(), end.as_slice()),
-                snapshot_on_entry: Some(page.snapshot),
-                known_total_on_entry: None,
-                counter_target: None,
-                outer_kvs_len: 0,
+                snapshot: SnapshotSource::Fixed(page.snapshot),
+                limit: Some(2),
+                fetch_value: true,
                 deadline: tokio::time::Instant::now() + Duration::from_secs(2),
                 max_batches: 1,
             },

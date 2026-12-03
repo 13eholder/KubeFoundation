@@ -5,7 +5,7 @@ use bytes::Bytes;
 use foundationdb::Database;
 use foundationdb::api::NetworkAutoStop;
 
-pub(super) use super::range::{AttemptInput, ReadSnapshot, TxAttemptStatus};
+pub(super) use super::range::{CollectWindowInput, ReadSnapshot, SnapshotSource, WindowStatus};
 pub(super) use super::value::read_value;
 use crate::backend::BackendConfig;
 use crate::cluster_meta::ClusterDb;
@@ -182,8 +182,14 @@ pub(super) fn pods_query(count_only: bool, limit: i64) -> RangeQuery {
             span: pods_span(),
             revision: 0,
         }
-    } else {
+    } else if limit == 0 {
         RangeQuery::List {
+            span: pods_span(),
+            revision: 0,
+            keys_only: false,
+        }
+    } else {
+        RangeQuery::Page {
             span: pods_span(),
             revision: 0,
             limit,

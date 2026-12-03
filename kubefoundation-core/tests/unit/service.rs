@@ -68,7 +68,7 @@ fn test_range_conversion() {
     let q = to_query(&range(b"\x00", b"\x00")).unwrap();
     assert!(matches!(
         &q,
-        RangeQuery::List { span, revision: 0, limit: 0, keys_only: false }
+        RangeQuery::List { span, revision: 0, keys_only: false }
             if span == &KeySpan::From(Bytes::new()) && span.start() == b"" && span.end().is_none()
     ));
 
@@ -110,7 +110,7 @@ fn test_range_conversion() {
     let q = to_query(&req).unwrap();
     assert!(matches!(
         q,
-        RangeQuery::List {
+        RangeQuery::Page {
             revision: 7,
             limit: 3,
             keys_only: true,

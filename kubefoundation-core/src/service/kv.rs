@@ -92,12 +92,20 @@ pub(super) fn to_query(req: &RangeRequest) -> Result<RangeQuery, Error> {
             revision: req.revision,
         });
     }
-    Ok(RangeQuery::List {
-        span,
-        revision: req.revision,
-        limit: req.limit,
-        keys_only: req.keys_only,
-    })
+    if req.limit == 0 {
+        Ok(RangeQuery::List {
+            span,
+            revision: req.revision,
+            keys_only: req.keys_only,
+        })
+    } else {
+        Ok(RangeQuery::Page {
+            span,
+            revision: req.revision,
+            limit: req.limit,
+            keys_only: req.keys_only,
+        })
+    }
 }
 
 pub(super) fn to_cas(req: &TxnRequest) -> Result<CasTxn, Error> {

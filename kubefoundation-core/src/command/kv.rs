@@ -77,6 +77,11 @@ pub(crate) enum RangeQuery {
     List {
         span: KeySpan,
         revision: i64,
+        keys_only: bool,
+    },
+    Page {
+        span: KeySpan,
+        revision: i64,
         limit: i64,
         keys_only: bool,
     },
