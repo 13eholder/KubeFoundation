@@ -131,7 +131,6 @@ async fn serve(config: Config, metrics_handle: PrometheusHandle) -> Result<(), S
     let sampler_task = tokio::spawn(admin::run_sampler(
         metrics_handle,
         probe,
-        Arc::clone(&ready),
         shutdown_rx.clone(),
     ));
 

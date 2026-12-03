@@ -42,10 +42,6 @@ impl AdminProbe {
             record_main_thread_busyness(busyness);
         }
     }
-
-    pub async fn sample_storage_metrics(&self) {
-        let _ = self.storage.status().await;
-    }
 }
 
 pub struct ClusterSession {

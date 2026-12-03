@@ -33,13 +33,8 @@ impl Watch for WatchService {
         &self,
         request: Request<Streaming<WatchRequest>>,
     ) -> Result<Response<Self::WatchStream>, Status> {
-        let require_leader = request
-            .metadata()
-            .get("hasleader")
-            .is_some_and(|v| v == "true");
-
         if self.watcher.is_stopped() {
-            return Err(stopped(require_leader));
+            return Err(stopped());
         }
 
         let watcher = Arc::clone(&self.watcher);
@@ -49,7 +44,7 @@ impl Watch for WatchService {
         let output_stream = try_stream! {
             let mut stop = watcher.subscribe_stop();
             if *stop.borrow() {
-                Err(stopped(require_leader))?;
+                Err(stopped())?;
             }
             let inbound = Box::pin(futures::stream::try_unfold(
                 watch_req_stream,
@@ -77,12 +72,12 @@ impl Watch for WatchService {
             loop {
                 let msg = tokio::select! {
                     biased;
-                    _ = wait_stop(&mut stop) => Err(stopped(require_leader)),
+                    _ = wait_stop(&mut stop) => Err(stopped()),
                     msg = events.recv() => msg.map_err(map_session_error),
                 }?;
                 match msg {
                     Some(msg) => yield response(header, msg),
-                    None if *stop.borrow() => Err(stopped(require_leader))?,
+                    None if *stop.borrow() => Err(stopped())?,
                     None => break,
                 }
             }
@@ -98,12 +93,8 @@ fn map_session_error(error: SessionError<Status>) -> Status {
     }
 }
 
-fn stopped(require_leader: bool) -> Status {
-    if require_leader {
-        Status::unavailable("etcdserver: no leader")
-    } else {
-        Status::unavailable("watch backend stopped")
-    }
+fn stopped() -> Status {
+    Status::unavailable("etcdserver: no leader")
 }
 
 pub(super) fn to_watch(request: WatchCreateRequest) -> Result<WatchCreate, Error> {

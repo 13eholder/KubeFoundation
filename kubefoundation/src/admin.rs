@@ -35,8 +35,6 @@ const ATTEMPT_BUCKETS: &[f64] = &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0];
 
 const HEALTH_TIMEOUT: Duration = Duration::from_secs(1);
 const SAMPLE_INTERVAL: Duration = Duration::from_secs(2);
-const STORAGE_SAMPLE_TIMEOUT: Duration = Duration::from_secs(2);
-const STORAGE_SAMPLE_EVERY: u64 = 8;
 const PROM_CONTENT_TYPE: &str = "text/plain; version=0.0.4; charset=utf-8";
 
 pub(crate) fn init_metrics() -> Result<PrometheusHandle, String> {
@@ -99,12 +97,10 @@ pub(crate) async fn serve(
 pub(crate) async fn run_sampler(
     handle: PrometheusHandle,
     probe: AdminProbe,
-    ready: Arc<AtomicBool>,
     mut stop: watch::Receiver<bool>,
 ) {
     let mut ticks = tokio::time::interval(SAMPLE_INTERVAL);
     ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let mut round: u64 = 0;
     loop {
         tokio::select! {
             biased;
@@ -117,14 +113,6 @@ pub(crate) async fn run_sampler(
             _ = probe.sample_client_metrics() => {}
         }
         handle.run_upkeep();
-        round = round.wrapping_add(1);
-        if round.is_multiple_of(STORAGE_SAMPLE_EVERY) && ready.load(Ordering::Acquire) {
-            tokio::select! {
-                biased;
-                _ = wait_stop(&mut stop) => return,
-                _ = tokio::time::timeout(STORAGE_SAMPLE_TIMEOUT, probe.sample_storage_metrics()) => {}
-            }
-        }
     }
 }
 

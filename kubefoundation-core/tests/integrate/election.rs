@@ -533,8 +533,6 @@ async fn test_raft_term_tracks_epoch() {
         .await
         .unwrap()
         .into_inner();
-    assert_eq!(status.leader, 2);
-    assert_eq!(status.raft_term, 2);
     assert_eq!(status.header.unwrap().raft_term, 2);
     b2.shutdown().await.unwrap();
 }

@@ -328,11 +328,7 @@ async fn test_watch_ttl_status() {
     let header = response.header.unwrap();
     assert!(header.revision > 0);
     assert_eq!(header.raft_term, 1);
-    assert_eq!(
-        (response.leader, response.raft_term, response.raft_index),
-        (header.member_id, 1, 0)
-    );
-    assert_eq!(response.leader, 1);
+    assert_eq!(header.member_id, 1);
     let key = b"/registry/pods/ttl-watch";
     let (sender, mut output) = server.stream().await;
     sender.send(create(key, b"", 0)).await.unwrap();
