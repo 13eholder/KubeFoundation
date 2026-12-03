@@ -4,19 +4,25 @@
 
 ## 1. 键空间布局与命名特征
 
-- 所有 Kubernetes 资源对象默认位于统一前缀 **`/registry/`** 下，典型路径形如：
-  - 集群级资源：`/registry/<resource>/<name>`（如 `/registry/nodes/node-1`）
+- 所有 Kubernetes 业务资源对象默认位于统一前缀 **`/registry/`** 下，典型路径形如：
+  - 集群级资源：`/registry/<resource>/<name>`（如 `/registry/nodes/node-1`、`/registry/minions/<name>`）
   - 命名空间级资源：`/registry/<resource>/<namespace>/<name>`（如 `/registry/pods/default/nginx`）
-  - 内部压缩协调键：`/registry/compact_rev_key` 等
-- 前缀查询固定以 `/` 结尾，并用前缀上界（末字符 `/` 变为 `0`，即 `[/registry/<prefix>/, /registry/<prefix>0)`）限定目录边界。
-- 正常 Kubernetes 对象键均为 ASCII 路径，无空路径段且不以 `/` 结尾。
+  - 内部状态与协调键：`/registry/masterleases/<ip>`、`/registry/peerserverleases/<id>`、`/registry/ranges/servicenodeports` 等内部键，以及**不带 `/registry/` 前缀的根级压缩协调键 `compact_rev_key`** 和恒不存在的存活探针键 **`/registry/health`**（`/healthz/etcd` 约 1.3/s 探测，必须走完整线性读并返回空 `kvs`）。
+- 范围扫描仅发生在“单种资源全量”或“单资源单命名空间”内部，不存在跨资源扫描（`kube-apiserver` 按 `GroupResource` 通过 `--etcd-servers-overrides` 构建独立存储与客户端连接，天然无跨资源事务或跨资源版本比较）；单命名空间扫描强制补齐尾部 `/`，即 `[/registry/<prefix>/, /registry/<prefix>0)`（`/` 为 `0x2f`、`'0'` 为 `0x30`），全资源无 `/` 区间为 `[/registry/pods, /registry/podt)`。
+- **Revision 单调性与非连续契约**：K8s 将 `mod_revision` 映射为 `metadata.resourceVersion`，仅要求同一后端域内为正 `int64` 且严格单调递增，**不要求连续 `+1`**（可直接由 FDB Versionstamp 映射）。
+- **字段消费边界**：
+  - `ResponseHeader`：仅读取 `revision`（`cluster_id`、`member_id`、`raft_term` 未消费）。
+  - `KeyValue`：业务对象仅读取 `key`、`value`、`mod_revision`；`version` 仅用于 `compact_rev_key` 的 CAS；`create_revision` 与读侧 `lease` 未读取。
+  - `StatusResponse`：仅读取 `version`（`feature_support_checker.go` 校验是否启用 `RequestWatchProgress`）、`db_size`（每 30s `--etcd-db-metric-poll-interval`）与 `errors`。
+- **负载分布与热点写放大特征**（基于 KWOK Density 2,000 节点 / 40,000 Pod 实测）：
+  - 核心压力源于**少数控制面热点键百倍至千倍原地 CAS 覆写 + 16~32KB 大对象全量序列化追加 + 多路前缀 Watch**：Pods 呈双峰分布（69% 为 2~4KB 状态更新、31% 为 16~32KB 完整对象，写放大约 10.9×）；Deployment / ReplicaSet 均值 ~22.8KB（写放大 ~170×）；单个系统 DaemonSet 写放大可达 ~2400×；`/registry/leases/*`（约 466B，写放大 ~534×）；Events 约 680B、一次性写入（1.0×）并挂载 3660s 租约。
 
 ## 2. KV 读写与分页 LIST 模式
 
 ### 2.1 一致性读取
 
 - `kube-apiserver` 经 `etcd/client/v3/kubernetes` 客户端与 `etcd3/store.go` 发起的 `Get`、`List`、`Count` 均采用**线性一致读**（`serializable = false`），不依赖串行滞后读。
-- 点查单键使用空 `range_end`；前缀统计使用 `count_only = true`、`revision = 0`。
+- 点查单键使用空 `range_end`：独立 `Get`（含 `/registry/health`）固定传 `limit = 1`、`Txn.Else` 回读传 `limit = 0`（或 `1`），不携带 `count_only` / `keys_only`；前缀统计使用 `count_only = true`、`revision = 0`、`limit = 0`（配合 `--etcd-count-metric-poll-period` 默认 1m 轮询）；`getKeys` 在 `SizeBasedListCostEstimate` 下使用 `keys_only = true`。
 
 ### 2.2 分页 LIST（Chunking）契约
 
@@ -24,9 +30,9 @@
 
 1. **首页**：`Range(key = prefix, range_end = prefix_end, limit = N, revision = 0)`，记录响应中的 `header.revision` 作为整次分页快照版本 `R`。
 2. **后续页**：`Range(key = last_key + "\x00", range_end = prefix_end, limit = N, revision = R)`。
-3. **终止条件与剩余计数**：
-   - 使用 `more` 以及 `len(kvs) < count` 判断是否继续翻页与生成 `continue` token。
-   - 当无服务端选择器过滤（`pred.Empty()`）时，使用 `remainingItemCount = count - len(kvs)` 返回给客户端。
+3. **终止条件、剩余计数与自适应 limit**：
+   - 使用 `len(kvs) < count`（而非依赖 `more`）判断是否继续翻页与生成 `continue` token。
+   - 当无服务端选择器过滤（`pred.Empty()`）时，使用 `remainingItemCount = count - len(kvs)` 返回给客户端；当过滤命中率较低时，`store.go` 会在循环中自适应倍增 `limit`（默认 500 起倍增至上限 10,000）。
    - **约束**：服务端不得在达到 `limit` 后直接把 `count` 截断为 `limit + 1`，否则会破坏 `remainingItemCount` 与继续判定契约；但若每页重复全扫剩余范围计算 `count`，总扫描量为 $O(N^2 / \text{page\_size})$。
 4. **排序与过滤**：始终按 Key 升序（默认顺序），不使用降序、非 Key 排序或 `min/max_{mod,create}_revision` 过滤。
 
@@ -46,7 +52,8 @@ Kubernetes 不直接调用裸 `KV.Put` / `KV.DeleteRange`，全部变更均通�
 
 ### 3.1 List-Watch 交接
 
-- `cacher`（`apiserver/pkg/storage/cacher`）启动时先执行全量 `List` 拿到快照版本 `R`，再从 **`start_revision = R + 1`** 建立前缀 Watch（开启 `prev_kv = true`、`progress_notify = true`，并附带 `hasleader = true` metadata）。
+- `cacher`（`apiserver/pkg/storage/cacher`）启动时先执行全量 `List` 拿到快照版本 `R`，再从 **`start_revision = R + 1`** 建立前缀 Watch（固定开启 `prev_kv = true`、`progress_notify = true`，并附带 `hasleader = true` metadata）；不使用 `filters`、`fragment` 与 `send_initial_events`；此外各 `apiserver` 副本也会单独 Watch 根级单键 `compact_rev_key`。
+- `cacher` 为底层 Reflector 配置 `MaxInternalErrorRetryDuration = 30s` 容错窗口：收到 `Unavailable`（含 `etcdserver: no leader`）时在 30 秒内仅从上次 `lastRev + 1` 原地重建流而不清空内存缓存，超时后才退化为全量 relist；收到 `ErrCompacted` 时普通 Watch 触发全量 relist，分页 LIST 经 `handleCompactedErrorForPaging` 返回带 `ResourceVersion = -1` 的 410 continue token。
 - 期间若有并发写入，Watch 需从历史日志追平 `R + 1 .. head` 后无缝衔接实时流，保证无丢事件、无乱序、无重复。
 
 ### 3.2 `ProgressNotify` → Bookmark → 缓存水位
@@ -64,7 +71,10 @@ Kubernetes 不直接调用裸 `KV.Put` / `KV.DeleteRange`，全部变更均通�
 
 ## 4. Lease 复用与事件对象 TTL
 
-- Kubernetes 主要将 etcd Lease 用于 **Events** 等带 TTL 的对象（默认 Event TTL 通常为 1 小时）。
+- Kubernetes 将 etcd Lease 主要用于三类不同生命周期机制的区分：
+  - **`/registry/events/*`**：挂载 etcd 原生租约（默认 1 小时 TTL + 60s 复用余量即 `3660s`），写入后不再续期，依赖存储端到期批量清理；
+  - **`/registry/masterleases/*` 与 `/registry/peerserverleases/*`**：挂载短租约（默认 `15s`，`5% * 15s = 0` 不触发复用），每 `10s` 申请新租约并覆写换绑实现续期；
+  - **`/registry/leases/*`（`coordination.k8s.io/v1`）**：完全不使用 etcd 租约（`lease = 0`），是普通 KV 对象，由客户端经 CAS Txn 周期更新 `spec.renewTime`。
 - `apiserver/pkg/storage/etcd3/lease_manager.go` 通过 `LeaseManager` 复用租约以减少 `LeaseGrant` 调用：
   - 默认单租约最多复用 **`MaxObjectCount = 1000`** 个对象，并结合 `ReuseDurationSeconds`（默认 60s）窗口复用。
   - **关键特征**：当单个租约到期时，其下可能集中挂载近 **1000 个对象**同时需要回收删除并产生 Watch `DELETE` 事件（在 KubeFoundation 中由 `LeaseRecord` 非快照读与持久化 `revoking` 标记之间的 FDB 原生 OCC 保护并发写，并由 `Lessor` 经 `Mvcc::revoke_page` 按每事务 `revoke_batch` 批量删除与同 revision 推送）。
@@ -72,7 +82,7 @@ Kubernetes 不直接调用裸 `KV.Put` / `KV.DeleteRange`，全部变更均通�
 
 ## 5. 压缩（Compaction）行为
 
-- `apiserver/pkg/storage/etcd3/compact.go` 默认每 **5 分钟**执行一次周期压缩，调用 `Compact(ctx, targetRev)` 时**不传 `WithCompactPhysical()`**（即 `physical = false`）。
+- `apiserver/pkg/storage/etcd3/compact.go` 默认每 **5 分钟**执行一次周期压缩，使用根级键 `compact_rev_key` 经 `Version == expectVersion` 互斥协调，且每次传入 `Compact(ctx, targetRev)` 的是**上一周期（5 分钟前）记录的版本号**（滞后一个周期为慢 Watch 预留追赶窗口），调用时**不传 `WithCompactPhysical()`**（`physical` 恒为 `false`）。
 - 多实例 `kube-apiserver` 通过协调键避免重复压缩，能够容忍合理的 `ErrCompacted` 竞争返回。
 
 ## 6. 存储层错误容忍度与未知状态契约

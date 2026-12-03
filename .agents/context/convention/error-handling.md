@@ -17,7 +17,7 @@
 | `Internal(String)`                                  | `Internal`                             | 内部状态异常或 schema 不匹配                                                                                 |
 | `Fdb(FdbError)`                                     | `Aborted` / `Unavailable` / `Internal` | `NOT_COMMITTED (1020)` -> `Aborted`；`e.is_retryable()` -> `Unavailable`；其余 -> `Internal`                 |
 
-特殊路径：[service/maintenance.rs](../../../kubefoundation-core/src/service/maintenance.rs) 的未实现 RPC 与 [service/watch.rs](../../../kubefoundation-core/src/service/watch.rs) 的停服检测直接构造 `tonic::Status` 返回；空 Watch 请求经 `into_status(Error::Invalid(...))` 统一映射；`WatchService` 的流内请求校验失败后向下游发送 `Err(Error)` 并立即结束对应流。
+特殊路径：[service/maintenance.rs](../../../kubefoundation-core/src/service/maintenance.rs) 的未实现 RPC 直接构造 `tonic::Status` 返回；[service/watch.rs](../../../kubefoundation-core/src/service/watch.rs) 的停服检测统一返回 `Status::unavailable("etcdserver: no leader")`；空 Watch 请求经 `into_status(Error::Invalid(...))` 统一映射；`WatchService` 的流内请求校验失败后向下游发送 `Err(Error)` 并立即结束对应流；[service/kv.rs](../../../kubefoundation-core/src/service/kv.rs) 中 `Range` 与 `Txn.failure`（`check_else_get`）共用 `check_read_options` 对齐基础非法/不支持参数映射。
 
 ## 2. 事务重试与未知提交收敛协议
 
