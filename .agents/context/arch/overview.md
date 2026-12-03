@@ -41,9 +41,9 @@
 | 子空间常量    | ID  | Key Tuple 结构                     | Value / 用途                                                                                                                     |
 | ------------- | --- | ---------------------------------- | -------------------------------------------------------------------------------------------------------------------------------- |
 | `SUB_LATEST`  | `1` | `(key,)`                           | `LatestRecord`（41B 定长 `bincode`，内嵌 `mod_commit` Versionstamp 占位并由 FDB 原子回填与 `ValueHeader`），记录最新状态与墓碑标记 |
-| `SUB_VALUE`   | `2` | `(key, Versionstamp, chunk_idx)`   | `chunk_idx = 0` 存 `ValueHeader`（31B 定长 `bincode`，无 payload）；`chunk_idx >= 1` 存每块最多 `CHUNK_SIZE = 4096` 字节的切片   |
+| `SUB_VALUE`   | `2` | `(key, Versionstamp, chunk_idx)`   | `chunk_idx = 0` 存 `ValueHeader`（31B 定长 `bincode`）+ 首块最多 `CHUNK_SIZE = 8192` 字节切片；`chunk_idx >= 1` 存后续每块最多 `8192` 字节切片 |
 | `SUB_CHANGE`  | `3` | `(bucket, Versionstamp)`           | 按 `fnv1a32(key) % 128` 分桶记录 `ChangeRecord`（`op`、`prev_tombstone`、`prev_commit`、`key`），`Versionstamp.user_version` 为事务内递增事件序号（`0..u16::MAX`），支撑同事务多事件有序 Watch 与增量物理压缩 |
-| `SUB_COUNTER` | `4` | `(suffix: &[u8],)`                 | 针对 `/registry/` 下全部键（保留首尾 `/` 的原始字节后缀，根键为 `b"/"`，有界深度 `MAX_COUNTER_DEPTH = 8` 属 Schema 契约）使用 FDB `MutationType::Add` 维护计数，支撑根与深度 ≤ 8 前缀 O(1) 单键快照点查 |
+| `SUB_COUNTER` | `4` | `(suffix: &[u8],)`                 | 针对 `/registry/` 下全部键（保留首尾 `/` 的原始字节后缀，根键为 `b"/"`，有界深度 `MAX_COUNTER_DEPTH = 4` 属 Schema 契约）使用 FDB `MutationType::Add` 维护计数，支撑根与深度 ≤ 4 前缀 O(1) 单键快照点查 |
 | `SUB_META`    | `5` | `(name,)`                          | `schema`、`base`、`compact_revision`、`leader_epoch`（33B）、`leader_heartbeat`（16B）                                           |
 | `SUB_LEASE`   | `6` | `(kind, ...)`                      | `1`: `(vs,)` → 租约记录 `LeaseRecord`（17B 定长 `{ ttl_secs, expire_at_ms, revoking }`）；`2`: `(expiry_ms, vs)` → 持久到期索引（Active 存 `expire_at_ms`，Revoking 迁移至 `0` 置顶）；`3`: `(vs, key)` 绑定键集合 |
 

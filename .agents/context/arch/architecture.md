@@ -65,15 +65,15 @@ kubefoundation (bin)
 3. 写事务按业务语义经 `Fdb::write` / `Fdb::write_stamped` / `Fdb::write_stamped_with_hook` 或 `Mvcc::write_events` 执行：
    - **无 KV 事件写**：`put_lease`（`write_stamped` + `AtMostOnce`）、`conflict_barrier_revision`（单事务纯写冲突 `write_stamped` + `ReplaySafe`）、`compact` / `reclaim_step`（`Fdb::write`，明确指定 `WritePolicy` 与 `TxBudget`）。
    - **带 KV 事件写**（`cas_txn` 使用 `TxBudget::Op`、`revoke_lease_step` 使用 `TxBudget::batch_op()`，均采用 `WritePolicy::AtMostOnce`）：通过 `Mvcc::write_events` 与 `EventCommitHook`，在 `get_approximate_size().await` 之后、紧贴 `tx.commit()` 前通过 `on_before_commit` 登记二态 `CommitGuard`；明确未提交时经 `on_not_committed` 在 `on_error()` 退避前立即 `release()`；提交成功取回 versionstamp 后单次定型事件与单一预留计费字节 `bytes` 并 `complete` 至 `CommitTracker`。未知提交、版本戳失败或取消由活动 `CommitGuard::drop` 标 `UnknownCommit` 触发屏障恢复。
-4. 写操作通过 `MvccTxn::put`（生成 mutation 前受检校验 `chunks`/`raw_len` 上限）/ `delete` / `attach` / `detach` 原子写入 `LatestRecord`、`ValueHeader` + payload 分块（`CHUNK_SIZE = 4096`）、带 `user_version = event_seq` 的分桶 `ChangeRecord`（`CHANGE_BUCKETS = 128`）、`/registry/` 原始字节前缀计数器（至多 9 个斜杠层级）以及 `(3, vs, key)` 绑定索引。
+4. 写操作通过 `MvccTxn::put`（生成 mutation 前受检校验 `chunks`/`raw_len` 上限）/ `delete` / `attach` / `detach` 原子写入 `LatestRecord`、`chunk=0` 内联 `ValueHeader` + payload 分块（`CHUNK_SIZE = 8192`）、带 `user_version = event_seq` 的分桶 `ChangeRecord`（`CHANGE_BUCKETS = 128`）、`/registry/` 原始字节前缀计数器（至多 5 个斜杠层级）以及 `(3, vs, key)` 绑定索引。
 
 ### 3.3 读路径与快路径
 
 1. `KvService::range` 经 `to_query` 转换为 `RangeQuery` 直接调用 `Mvcc::range`。
 2. `Mvcc::range` 分为三条路径：
-   - **计数器快路径（`range_fast_count`）**：`revision == 0 && count_only` 且命中 `/registry/` 或深度 `<= MAX_COUNTER_DEPTH`（8）的 `/registry/<prefix>/` 时，经 `Fdb::read` 单键 O(1) 快照点查 `SUB_COUNTER`。
+   - **计数器快路径（`range_fast_count`）**：`revision == 0 && count_only` 且命中 `/registry/` 或深度 `<= MAX_COUNTER_DEPTH`（4）的 `/registry/<prefix>/` 时，经 `Fdb::read` 单键 O(1) 快照点查 `SUB_COUNTER`。
    - **单键点查快路径（`range_point`）**：`KeySpan::Point(key)` 单次 `Fdb::read(TxOp::Range, TxBudget::Op)` 并发执行 `get_read_version`、`tx.get(latest_key)` 与按需 `refresh_compact_revision`，共用 `resolve_read_revision` 校验 `FutureRevision`/`Compacted` 并保持 `header_revision = current`。
-   - **范围扫描（`RangeScan`）**：单次 FDB 读事务受 `TxBudget::Op` (5s) 硬护栏与内层 2s / 16 批主动续扫保护，`read_batch` 首轮保持 `get_range + refresh_compact_revision` 并发（零额外 RTT）且 `remaining == 0` 时直接跳过 `read_kv` 流；历史分页余量复用 `PageCountCache`；历史版本经 `SUB_VALUE` `KeySelector::last_less_than` 定位并聚合分块（单块零拷贝 `Bytes::from_owner`）。
+   - **范围扫描（`RangeScan`）**：单次 FDB 读事务受 `TxBudget::Op` (5s) 硬护栏与内层 2s / 16 批主动续扫保护，`read_batch` 首轮保持 `get_range + refresh_compact_revision` 并发（零额外 RTT）且 `remaining == 0` 时直接跳过 `read_kv` 流；历史分页余量复用 `PageCountCache`；历史版本经 `SUB_VALUE` `KeySelector::last_less_than` 定位并读取 `chunk=0`（单块零拷贝 `Bytes::from_owner` 切片直返，多块聚合后续分块）。
 
 ### 3.4 Watch 路径
 
