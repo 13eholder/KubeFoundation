@@ -16,6 +16,9 @@ use metrics_exporter_prometheus::PrometheusHandle;
 use tokio::net::TcpListener;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
+const HTTP2_CONNECTION_WINDOW_BYTES: u32 = 16 * 1024 * 1024;
+const HTTP2_STREAM_WINDOW_BYTES: u32 = 4 * 1024 * 1024;
+const HTTP2_MAX_FRAME_BYTES: u32 = 64 * 1024;
 
 const USAGE: &str = "usage: kubefoundation --config <toml>\n       kubefoundation --help\n       kubefoundation --version";
 
@@ -168,7 +171,10 @@ async fn serve(config: Config, metrics_handle: PrometheusHandle) -> Result<(), S
 
             let (stop, stopped) = tokio::sync::oneshot::channel();
             let server = tonic::transport::Server::builder()
-                .http2_adaptive_window(Some(true))
+                .http2_adaptive_window(Some(false))
+                .initial_connection_window_size(Some(HTTP2_CONNECTION_WINDOW_BYTES))
+                .initial_stream_window_size(Some(HTTP2_STREAM_WINDOW_BYTES))
+                .max_frame_size(Some(HTTP2_MAX_FRAME_BYTES))
                 .add_service(KvServer::new(backend.kv_service()))
                 .add_service(LeaseServer::new(backend.lease_service()))
                 .add_service(WatchServer::new(backend.watch_service()))
