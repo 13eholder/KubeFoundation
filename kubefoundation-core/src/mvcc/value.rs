@@ -13,19 +13,25 @@ enum ChunkScan {
     Header { chunks: usize, raw_len: usize },
 }
 
+pub(super) fn kv_from_meta(key: &Bytes, meta: &KeyValueMeta, value: Bytes) -> KeyValue {
+    KeyValue {
+        key: key.clone(),
+        value,
+        create_revision: meta.create_rev,
+        mod_revision: meta.mod_rev,
+        version: meta.version,
+        lease: meta.lease,
+    }
+}
+
 pub(super) async fn read_kv(
     tx: &Tx,
     layout: &Layout,
     key: &Bytes,
     meta: &KeyValueMeta,
-    inline_value: Option<&Bytes>,
     fetch_value: bool,
 ) -> Result<KeyValue, Error> {
-    let value = if !fetch_value {
-        Bytes::new()
-    } else if let Some(inline) = inline_value {
-        inline.clone()
-    } else {
+    let value = if fetch_value {
         read_value(
             tx,
             layout,
@@ -35,15 +41,10 @@ pub(super) async fn read_kv(
             meta.chunks as usize,
         )
         .await?
+    } else {
+        Bytes::new()
     };
-    Ok(KeyValue {
-        key: key.clone(),
-        value,
-        create_revision: meta.create_rev,
-        mod_revision: meta.mod_rev,
-        version: meta.version,
-        lease: meta.lease,
-    })
+    Ok(kv_from_meta(key, meta, value))
 }
 
 pub(super) async fn read_version_value(
@@ -58,14 +59,7 @@ pub(super) async fn read_version_value(
     let meta = header
         .view(commit, codec.to_revision(commit))
         .expect("header scan rejects tombstones");
-    Ok(KeyValue {
-        key: key.clone(),
-        value,
-        create_revision: meta.create_rev,
-        mod_revision: meta.mod_rev,
-        version: meta.version,
-        lease: meta.lease,
-    })
+    Ok(kv_from_meta(key, &meta, value))
 }
 
 pub(super) async fn read_value(

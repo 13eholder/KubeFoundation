@@ -6,7 +6,7 @@ use tokio::time::{Instant as TokioInstant, timeout_at};
 
 use super::counter::{counter_target, read_counter};
 use super::page_cache::PageCountKey;
-use super::value::read_kv;
+use super::value::{kv_from_meta, read_kv};
 use super::{Mvcc, SCAN_TX_DURATION, SCAN_TX_ROUNDS};
 use crate::Error;
 use crate::command::{KeySpan, KeyValue, RangeQuery, RangeResult};
@@ -40,13 +40,19 @@ fn resolve_read_revision(requested: i64, current: i64, compact: Option<i64>) -> 
     Ok(requested)
 }
 
+enum VisibleRecord {
+    Meta(KeyValueMeta),
+    Ready(KeyValue),
+}
+
 async fn historical_visible_at(
     tx: &Tx,
     layout: &Layout,
     codec: RevisionCodec,
     key: &Bytes,
     revision: i64,
-) -> Result<Option<(KeyValueMeta, Option<Bytes>)>, Error> {
+    fetch_value: bool,
+) -> Result<Option<VisibleRecord>, Error> {
     record_range_historical_read();
     let (begin, _) = layout.value_range(key);
     let (_, end) = layout.value_version_range(key, codec.versionstamp(revision));
@@ -66,14 +72,21 @@ async fn historical_visible_at(
     let Some(meta) = header.view(commit, codec.to_revision(commit)) else {
         return Ok(None);
     };
-    let inline = if meta.chunks == 0 {
-        Some(Bytes::new())
-    } else if meta.chunks == 1 {
-        Some(Bytes::from_owner(raw).slice(VALUE_HEADER_LEN..))
-    } else {
-        None
-    };
-    Ok(Some((meta, inline)))
+    if !fetch_value {
+        return Ok(Some(VisibleRecord::Meta(meta)));
+    }
+    if meta.chunks == 0 {
+        return Ok(Some(VisibleRecord::Ready(kv_from_meta(
+            key,
+            &meta,
+            Bytes::new(),
+        ))));
+    }
+    if meta.chunks == 1 {
+        let value = Bytes::from_owner(raw).slice(VALUE_HEADER_LEN..);
+        return Ok(Some(VisibleRecord::Ready(kv_from_meta(key, &meta, value))));
+    }
+    Ok(Some(VisibleRecord::Meta(meta)))
 }
 
 async fn visible_at(
@@ -83,12 +96,26 @@ async fn visible_at(
     key: &Bytes,
     latest: &LatestRecord,
     revision: i64,
-) -> Result<Option<(KeyValueMeta, Option<Bytes>)>, Error> {
+    fetch_value: bool,
+) -> Result<Option<VisibleRecord>, Error> {
     let latest_rev = codec.to_revision(latest.mod_commit);
     if latest_rev <= revision {
-        Ok(latest.view(latest_rev).map(|meta| (meta, None)))
+        Ok(latest.view(latest_rev).map(VisibleRecord::Meta))
     } else {
-        historical_visible_at(tx, layout, codec, key, revision).await
+        historical_visible_at(tx, layout, codec, key, revision, fetch_value).await
+    }
+}
+
+async fn materialize_visible(
+    tx: &Tx,
+    layout: &Layout,
+    key: &Bytes,
+    visible: VisibleRecord,
+    fetch_value: bool,
+) -> Result<KeyValue, Error> {
+    match visible {
+        VisibleRecord::Ready(kv) => Ok(kv),
+        VisibleRecord::Meta(meta) => read_kv(tx, layout, key, &meta, fetch_value).await,
     }
 }
 
@@ -500,6 +527,7 @@ impl Mvcc {
         )?;
         let current = self.cluster.codec.max_revision(rv);
         let read_revision = resolve_read_revision(query.revision, current, compact)?;
+        let fetch_value = !query.count_only && !query.keys_only;
         let visible = match latest_raw {
             Some(raw) => {
                 let latest = LatestRecord::decode(&raw, key)?;
@@ -510,6 +538,7 @@ impl Mvcc {
                     key,
                     &latest,
                     read_revision,
+                    fetch_value,
                 )
                 .await?
             }
@@ -517,18 +546,11 @@ impl Mvcc {
         };
         let count = i64::from(visible.is_some());
         let kvs = if !query.count_only
-            && let Some((meta, inline)) = visible
+            && let Some(visible) = visible
         {
             vec![
-                read_kv(
-                    tx,
-                    &self.cluster.layout,
-                    key,
-                    &meta,
-                    inline.as_ref(),
-                    !query.keys_only,
-                )
-                .await?,
+                materialize_visible(tx, &self.cluster.layout, key, visible, !query.keys_only)
+                    .await?,
             ]
         } else {
             Vec::new()
@@ -642,6 +664,7 @@ impl Mvcc {
         {
             return Err(Error::Compacted);
         }
+        let prefetch_value = fetch_value && remaining > 0;
         let visible = stream::iter(0..batch.len())
             .map(|index| {
                 let batch = &batch;
@@ -658,9 +681,10 @@ impl Mvcc {
                         &key,
                         &latest,
                         read_revision,
+                        prefetch_value,
                     )
                     .await?;
-                    Ok::<_, Error>(visible.map(|(meta, inline)| (key, meta, inline)))
+                    Ok::<_, Error>(visible.map(|visible| (key, visible)))
                 }
             })
             .buffered(self.config.scan_concurrency)
@@ -679,19 +703,13 @@ impl Mvcc {
             let rows = visible
                 .enumerate()
                 .map(|(index, result)| async move {
-                    let (key, meta, inline) = result?;
+                    let (key, visible) = result?;
                     if index as i64 >= remaining {
                         return Ok::<_, Error>(None);
                     }
-                    let kv = read_kv(
-                        tx,
-                        &self.cluster.layout,
-                        &key,
-                        &meta,
-                        inline.as_ref(),
-                        fetch_value,
-                    )
-                    .await?;
+                    let kv =
+                        materialize_visible(tx, &self.cluster.layout, &key, visible, fetch_value)
+                            .await?;
                     Ok(Some(kv))
                 })
                 .buffered(self.config.scan_concurrency);
