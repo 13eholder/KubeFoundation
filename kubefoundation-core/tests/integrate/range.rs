@@ -974,6 +974,7 @@ async fn test_range_final_batch_truncate() {
             scan_batch: 16,
             scan_concurrency: 8,
             compact_batch: 64,
+            ..MvccConfig::default()
         },
     )
     .await
@@ -1017,6 +1018,7 @@ async fn test_range_multi_tx_handoff() {
             scan_batch: 2,
             scan_concurrency: 4,
             compact_batch: 64,
+            ..MvccConfig::default()
         },
     )
     .await
@@ -1102,6 +1104,7 @@ async fn test_range_budget_timeout() {
             scan_batch: 50,
             scan_concurrency: 1,
             compact_batch: 64,
+            ..MvccConfig::default()
         },
     )
     .await
@@ -1455,6 +1458,7 @@ async fn test_range_uncached_page_boundaries() {
             scan_batch: 4,
             scan_concurrency: 2,
             compact_batch: 64,
+            ..MvccConfig::default()
         },
     )
     .await
@@ -1558,4 +1562,296 @@ async fn test_range_uncached_page_boundaries() {
         store.range(pods_query(false, 5)).await,
         Err(Error::DataLoss(_))
     ));
+}
+
+#[tokio::test]
+async fn test_historical_reverse_scan() {
+    let store = new_store().await;
+    let k = b"/registry/pods/adj";
+    let k_nul = b"/registry/pods/adj\x00";
+    let k_multi = b"/registry/pods/multi";
+    let k_empty = b"/registry/pods/empty";
+
+    let r0 = store
+        .cas_txn(put_txn(k_nul, b"neighbor", 0))
+        .await
+        .unwrap()
+        .revision;
+    let before = store.range(point_query_at(k, r0)).await.unwrap();
+    assert_eq!(before.count, 0);
+
+    let r1 = store.cas_txn(put_txn(k, b"v1", 0)).await.unwrap().revision;
+    let r2 = store.cas_txn(put_txn(k, b"v2", r1)).await.unwrap().revision;
+    let _r3 = store.cas_txn(delete_txn(k, r2)).await.unwrap().revision;
+
+    let big1 = vec![b'm'; CHUNK_SIZE * 2 + 123];
+    let rm1 = store
+        .cas_txn(put_txn(k_multi, &big1, 0))
+        .await
+        .unwrap()
+        .revision;
+    let rm2 = store
+        .cas_txn(put_txn(k_multi, b"small-latest", rm1))
+        .await
+        .unwrap()
+        .revision;
+
+    let re1 = store
+        .cas_txn(put_txn(k_empty, b"", 0))
+        .await
+        .unwrap()
+        .revision;
+    let _re2 = store
+        .cas_txn(put_txn(k_empty, b"non-empty", re1))
+        .await
+        .unwrap()
+        .revision;
+
+    let p1 = store.range(point_query_at(k, r1)).await.unwrap();
+    assert_eq!(p1.kvs[0].value.as_ref(), b"v1");
+    let p2 = store.range(point_query_at(k, r2)).await.unwrap();
+    assert_eq!(p2.kvs[0].value.as_ref(), b"v2");
+
+    let pm1 = store.range(point_query_at(k_multi, rm1)).await.unwrap();
+    assert_eq!(pm1.kvs[0].value.as_ref(), big1.as_slice());
+
+    let span = KeySpan::Range {
+        start: Bytes::from_static(b"/registry/pods/"),
+        end: Bytes::from_static(b"/registry/pods0"),
+    };
+    let list_at_rm1 = store
+        .range(RangeQuery::List {
+            span: span.clone(),
+            revision: rm1,
+            keys_only: false,
+        })
+        .await
+        .unwrap();
+    let multi_row = list_at_rm1
+        .kvs
+        .iter()
+        .find(|kv| kv.key.as_ref() == k_multi)
+        .unwrap();
+    assert_eq!(multi_row.value.as_ref(), big1.as_slice());
+
+    let page_at_rm1 = store
+        .range(RangeQuery::Page {
+            span: span.clone(),
+            revision: rm1,
+            limit: 10,
+            keys_only: false,
+        })
+        .await
+        .unwrap();
+    let multi_page_row = page_at_rm1
+        .kvs
+        .iter()
+        .find(|kv| kv.key.as_ref() == k_multi)
+        .unwrap();
+    assert_eq!(multi_page_row.value.as_ref(), big1.as_slice());
+    assert_eq!(
+        store.cache.commit_hint_for_test(k_multi).map(|h| h.commit),
+        Some(store.cluster.codec.versionstamp(rm2))
+    );
+
+    let keys_only_rm1 = store
+        .range(RangeQuery::Page {
+            span: span.clone(),
+            revision: rm1,
+            limit: 10,
+            keys_only: true,
+        })
+        .await
+        .unwrap();
+    assert!(keys_only_rm1.kvs.iter().all(|kv| kv.value.is_empty()));
+
+    let empty_at_re1 = store.range(point_query_at(k_empty, re1)).await.unwrap();
+    assert!(empty_at_re1.kvs[0].value.is_empty());
+
+    let cnt_rm1 = store
+        .range(RangeQuery::Count {
+            span: span.clone(),
+            revision: rm1,
+        })
+        .await
+        .unwrap();
+    assert_eq!(cnt_rm1.count, list_at_rm1.count);
+
+    let tx = store.cluster.db.tx(TxOp::TxnCas).unwrap();
+    tx.clear(&store.cluster.layout.pack_value_key(
+        k_multi,
+        store.cluster.codec.versionstamp(rm1),
+        1,
+    ));
+    tx.clear(&store.cluster.layout.pack_value_key(
+        k_multi,
+        store.cluster.codec.versionstamp(rm1),
+        2,
+    ));
+    tx.commit().await.unwrap();
+    assert!(matches!(
+        store
+            .range(RangeQuery::Count {
+                span: span.clone(),
+                revision: rm1,
+            })
+            .await,
+        Err(Error::DataLoss(_))
+    ));
+
+    let k_tomb = b"/registry/pods/tomb-orphan";
+    let rt1 = store
+        .cas_txn(put_txn(k_tomb, b"live", 0))
+        .await
+        .unwrap()
+        .revision;
+    let rt2 = store
+        .cas_txn(delete_txn(k_tomb, rt1))
+        .await
+        .unwrap()
+        .revision;
+    let _rt3 = store
+        .cas_txn(put_txn(k_tomb, b"reborn", 0))
+        .await
+        .unwrap()
+        .revision;
+    let tx = store.cluster.db.tx(TxOp::TxnCas).unwrap();
+    tx.set(
+        &store
+            .cluster
+            .layout
+            .pack_value_key(k_tomb, store.cluster.codec.versionstamp(rt2), 1),
+        b"orphan",
+    );
+    tx.commit().await.unwrap();
+    assert!(matches!(
+        store.range(point_query_at(k_tomb, rt2)).await,
+        Err(Error::DataLoss(_))
+    ));
+
+    let k_extra = b"/registry/pods/live-extra-chunk";
+    let two_chunks = vec![b'e'; CHUNK_SIZE + 64];
+    let rx1 = store
+        .cas_txn(put_txn(k_extra, &two_chunks, 0))
+        .await
+        .unwrap()
+        .revision;
+    let _rx2 = store
+        .cas_txn(put_txn(k_extra, b"later", rx1))
+        .await
+        .unwrap()
+        .revision;
+    let check_tx = store.cluster.db.tx(TxOp::Range).unwrap();
+    let rx1_commit = store.cluster.codec.versionstamp(rx1);
+    assert!(matches!(
+        super::super::value::read_version_value_with_max_chunk(
+            &check_tx,
+            &store.cluster.layout,
+            store.cluster.codec,
+            &Bytes::from_static(k_extra),
+            rx1_commit,
+            2,
+        )
+        .await,
+        Err(Error::DataLoss(_))
+    ));
+    assert!(matches!(
+        super::super::value::read_version_value_with_max_chunk(
+            &check_tx,
+            &store.cluster.layout,
+            store.cluster.codec,
+            &Bytes::from_static(k_extra),
+            rx1_commit,
+            0,
+        )
+        .await,
+        Err(Error::DataLoss(_))
+    ));
+    drop(check_tx);
+    let tx = store.cluster.db.tx(TxOp::TxnCas).unwrap();
+    tx.set(
+        &store
+            .cluster
+            .layout
+            .pack_value_key(k_extra, store.cluster.codec.versionstamp(rx1), 2),
+        b"extra",
+    );
+    tx.commit().await.unwrap();
+    assert!(matches!(
+        store.range(point_query_at(k_extra, rx1)).await,
+        Err(Error::DataLoss(_))
+    ));
+    let extra_span = KeySpan::Range {
+        start: Bytes::from_static(b"/registry/pods/live-extra-chunk"),
+        end: Bytes::from_static(b"/registry/pods/live-extra-chunk\x00"),
+    };
+    assert!(matches!(
+        store
+            .range(RangeQuery::List {
+                span: extra_span.clone(),
+                revision: rx1,
+                keys_only: false,
+            })
+            .await,
+        Err(Error::DataLoss(_))
+    ));
+    assert!(matches!(
+        store
+            .range(RangeQuery::Page {
+                span: extra_span,
+                revision: rx1,
+                limit: 10,
+                keys_only: false,
+            })
+            .await,
+        Err(Error::DataLoss(_))
+    ));
+}
+
+#[tokio::test]
+async fn test_collect_batch_unselected_corrupt_record() {
+    let store = new_store().await;
+    let span = KeySpan::Range {
+        start: Bytes::from_static(b"/registry/1/2/3/4/5/"),
+        end: Bytes::from_static(b"/registry/1/2/3/4/50"),
+    };
+    for i in 0..4 {
+        let key = format!("/registry/1/2/3/4/5/k{i:02}");
+        store
+            .cas_txn(put_txn(key.as_bytes(), format!("v{i}").as_bytes(), 0))
+            .await
+            .unwrap();
+    }
+    let tx = store.cluster.db.tx(TxOp::TxnCas).unwrap();
+    tx.set(
+        &store
+            .cluster
+            .layout
+            .pack_latest_key(b"/registry/1/2/3/4/5/k03"),
+        b"bad",
+    );
+    tx.commit().await.unwrap();
+
+    let (begin, end) = store
+        .cluster
+        .layout
+        .latest_range(span.start(), span.end().as_deref());
+    let tx = store.cluster.db.tx(TxOp::Range).unwrap();
+    let window = store
+        .collect_tx_for_test(
+            &tx,
+            CollectWindowInput {
+                bounds: (&begin, &end),
+                snapshot: SnapshotSource::Latest,
+                limit: Some(2),
+                fetch_value: true,
+                deadline: tokio::time::Instant::now() + Duration::from_secs(2),
+                max_batches: 16,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(window.kvs.len(), 2);
+    assert_eq!(window.kvs[0].key.as_ref(), b"/registry/1/2/3/4/5/k00");
+    assert_eq!(window.kvs[1].key.as_ref(), b"/registry/1/2/3/4/5/k01");
 }

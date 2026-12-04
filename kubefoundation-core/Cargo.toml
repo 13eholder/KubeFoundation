@@ -19,6 +19,7 @@ kubefoundation-proto.workspace = true
 foundationdb.workspace = true
 async-stream.workspace = true
 getrandom.workspace = true
+quick_cache.workspace = true
 
 [features]
 fdb-tests = []

@@ -9,6 +9,8 @@ const RANGE_SCAN_DURATION_SECONDS: &str = "kubefoundation_range_scan_duration_se
 const RANGE_HISTORICAL_READS_TOTAL: &str = "kubefoundation_range_historical_reads_total";
 const RANGE_TOMBSTONES_TOTAL: &str = "kubefoundation_range_tombstones_total";
 const RANGE_GET_RANGE_CALLS_TOTAL: &str = "kubefoundation_range_get_range_calls_total";
+const VALUE_CACHE_LOOKUPS_TOTAL: &str = "kubefoundation_value_cache_lookups_total";
+const COMMIT_HINT_PREFETCHES_TOTAL: &str = "kubefoundation_commit_hint_prefetches_total";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RangeScanMode {
@@ -60,6 +62,16 @@ pub(super) fn register_descriptions() {
         Unit::Count,
         "Total FDB get_range calls executed during range operations"
     );
+    describe_counter!(
+        VALUE_CACHE_LOOKUPS_TOTAL,
+        Unit::Count,
+        "Total MVCC value cache lookups by result"
+    );
+    describe_counter!(
+        COMMIT_HINT_PREFETCHES_TOTAL,
+        Unit::Count,
+        "Total MVCC commit hint speculative prefetches by result"
+    );
 }
 
 pub(crate) fn record_page_count_lookup(hit: bool) {
@@ -83,4 +95,13 @@ pub(crate) fn record_range_tombstone() {
 
 pub(crate) fn record_range_get_range() {
     counter!(RANGE_GET_RANGE_CALLS_TOTAL).increment(1);
+}
+
+pub(crate) fn record_value_cache_lookup(hit: bool) {
+    let result = if hit { "hit" } else { "miss" };
+    counter!(VALUE_CACHE_LOOKUPS_TOTAL, "result" => result).increment(1);
+}
+
+pub(crate) fn record_commit_hint_prefetch(result: &'static str) {
+    counter!(COMMIT_HINT_PREFETCHES_TOTAL, "result" => result).increment(1);
 }

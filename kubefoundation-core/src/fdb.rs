@@ -10,7 +10,7 @@ use foundationdb::api::NetworkAutoStop;
 pub(crate) use foundationdb::future::FdbValues;
 pub(crate) use foundationdb::options::{MutationType, StreamingMode};
 use foundationdb::{Database, Transaction, TransactionMetrics};
-pub(crate) use foundationdb::{FdbError, KeySelector, RangeOption};
+pub(crate) use foundationdb::{FdbError, RangeOption};
 use futures::future::BoxFuture;
 use tokio::time::{Instant as TokioInstant, timeout_at};
 pub(crate) use tx::Tx;

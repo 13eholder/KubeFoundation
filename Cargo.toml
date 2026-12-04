@@ -42,6 +42,7 @@ getrandom = "0.3"
 tonic-prost-build = "0.14"
 protoc-bin-vendored = "3"
 async-stream = "0.3"
+quick_cache = "0.7"
 
 # LOCAL
 kubefoundation-proto = { path = "kubefoundation-proto" }

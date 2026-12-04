@@ -13,8 +13,9 @@ pub(crate) use leader::{
 };
 pub(crate) use lease::{ReapOutcome, record_lessor_reap};
 pub(crate) use range::{
-    RangeScanMode, record_page_count_lookup, record_range_get_range, record_range_historical_read,
-    record_range_scan, record_range_tombstone,
+    RangeScanMode, record_commit_hint_prefetch, record_page_count_lookup, record_range_get_range,
+    record_range_historical_read, record_range_scan, record_range_tombstone,
+    record_value_cache_lookup,
 };
 pub(crate) use storage::{
     ReclaimOutcome, record_compact_revisions, record_compactor_batch, record_revision_current,

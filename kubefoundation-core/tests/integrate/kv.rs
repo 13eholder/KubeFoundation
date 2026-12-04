@@ -670,3 +670,211 @@ async fn test_stale_leader_historical_read() {
     assert_eq!(current_page.kvs.len(), 1);
     assert_eq!(current_page.kvs[0].value.as_ref(), b"v3");
 }
+
+#[tokio::test]
+async fn test_cas_speculative_cache() {
+    let hints_only = bootstrap_store_with_mvcc(
+        fdb(),
+        random_cluster(),
+        MvccConfig {
+            commit_cache_entries: 1024,
+            value_cache_entries: 0,
+            ..MvccConfig::default()
+        },
+    )
+    .await
+    .unwrap();
+
+    let key = b"/registry/pods/spec-single";
+    let v1 = vec![b'a'; 4096];
+    let r1 = hints_only
+        .cas_txn(put_txn(key, &v1, 0))
+        .await
+        .unwrap()
+        .revision;
+    assert_eq!(
+        hints_only
+            .cache
+            .commit_hint_for_test(key)
+            .map(|h| (h.commit, h.chunks)),
+        Some((hints_only.cluster.codec.versionstamp(r1), 1))
+    );
+    let got = hints_only.range(point_query(key)).await.unwrap();
+    assert_eq!(got.kvs[0].value.as_ref(), v1.as_slice());
+
+    let v2 = vec![b'b'; 20 * 1024];
+    let r2 = hints_only
+        .cas_txn(put_txn(key, &v2, r1))
+        .await
+        .unwrap()
+        .revision;
+    assert_eq!(
+        hints_only
+            .cache
+            .commit_hint_for_test(key)
+            .map(|h| (h.commit, h.chunks)),
+        Some((hints_only.cluster.codec.versionstamp(r2), 3))
+    );
+    let got = hints_only.range(point_query(key)).await.unwrap();
+    assert_eq!(got.kvs[0].value.as_ref(), v2.as_slice());
+
+    let mut failed = put_txn(key, b"unused", r1);
+    failed.get_on_failure = true;
+    let out = hints_only.cas_txn(failed).await.unwrap();
+    assert!(!out.succeeded);
+    assert_eq!(out.kv.unwrap().value.as_ref(), v2.as_slice());
+
+    let over = vec![b'c'; 70 * 1024];
+    let r3 = hints_only
+        .cas_txn(put_txn(key, &over, r2))
+        .await
+        .unwrap()
+        .revision;
+    assert!(hints_only.cache.speculative_hint(key).is_none());
+    let got = hints_only.range(point_query(key)).await.unwrap();
+    assert_eq!(got.kvs[0].value.as_ref(), over.as_slice());
+
+    let r4 = hints_only
+        .cas_txn(put_txn(key, b"", r3))
+        .await
+        .unwrap()
+        .revision;
+    let got = hints_only.range(point_query(key)).await.unwrap();
+    assert!(got.kvs[0].value.is_empty());
+
+    hints_only.compact(r4).await.unwrap();
+    for bucket in 0..hints_only.change_buckets() as i64 {
+        let mut cursor = None;
+        while let Some(next) = hints_only
+            .reclaim_step(bucket, cursor.as_deref(), r4)
+            .await
+            .unwrap()
+        {
+            cursor = Some(next);
+        }
+    }
+    assert!(!value_version_exists(&hints_only, key, r1).await);
+
+    let v5 = b"after-stale-hint";
+    let r5 = hints_only
+        .cas_txn(put_txn(key, v5, r4))
+        .await
+        .unwrap()
+        .revision;
+    hints_only
+        .cache
+        .evict_up_to(key, hints_only.cluster.codec.versionstamp(r5));
+    hints_only.cache.record_commit_hint(
+        key,
+        super::super::cache::CommitHint {
+            commit: hints_only.cluster.codec.versionstamp(r1),
+            chunks: 1,
+        },
+    );
+    let got = hints_only.range(point_query(key)).await.unwrap();
+    assert_eq!(got.kvs[0].value.as_ref(), v5);
+    assert_eq!(
+        hints_only.cache.commit_hint_for_test(key).map(|h| h.commit),
+        Some(hints_only.cluster.codec.versionstamp(r5))
+    );
+
+    let corrupt_key = b"/registry/pods/spec-corrupt";
+    let cr1 = hints_only
+        .cas_txn(put_txn(corrupt_key, b"good", 0))
+        .await
+        .unwrap()
+        .revision;
+    let tx = hints_only.cluster.db.tx(TxOp::TxnCas).unwrap();
+    tx.clear(&hints_only.cluster.layout.pack_value_key(
+        corrupt_key,
+        hints_only.cluster.codec.versionstamp(cr1),
+        0,
+    ));
+    tx.commit().await.unwrap();
+
+    let no_else = put_txn(corrupt_key, b"wont-run", cr1 + 100);
+    let out = hints_only.cas_txn(no_else).await.unwrap();
+    assert!(!out.succeeded);
+    assert!(out.kv.is_none());
+
+    let bad_lease = CasTxn {
+        key: Bytes::from_static(corrupt_key),
+        compare: Compare::Mod(cr1),
+        then: Mutation::Put {
+            value: Bytes::from_static(b"x"),
+            lease: 999_999,
+        },
+        get_on_failure: false,
+    };
+    assert!(matches!(
+        hints_only.cas_txn(bad_lease).await,
+        Err(Error::LeaseNotFound)
+    ));
+    assert!(matches!(
+        hints_only.range(point_query(corrupt_key)).await,
+        Err(Error::DataLoss(_))
+    ));
+
+    let store = new_store().await;
+    let lkey = b"/registry/pods/leased";
+    let expiry = now_ms() - 1;
+    let lease_id = store.put_lease(5, expiry).await.unwrap();
+    let put_leased = CasTxn {
+        key: Bytes::from_static(lkey),
+        compare: Compare::Mod(0),
+        then: Mutation::Put {
+            value: Bytes::from_static(b"ephemeral"),
+            lease: lease_id,
+        },
+        get_on_failure: false,
+    };
+    store.cas_txn(put_leased).await.unwrap();
+    assert!(store.cache.has_value_for_test(lkey));
+    let step = store
+        .revoke_lease_step(
+            &mut super::super::ExpiredLease::for_test(lease_id, expiry),
+            100,
+            1024 * 1024,
+        )
+        .await
+        .unwrap();
+    assert_eq!(step, super::super::RevokeStep::Done);
+    assert!(!store.cache.has_value_for_test(lkey));
+    assert!(store.cache.commit_hint_for_test(lkey).is_none());
+
+    let race_key = b"/registry/pods/spec-race";
+    let rr1 = store
+        .cas_txn(put_txn(race_key, b"race-val", 0))
+        .await
+        .unwrap()
+        .revision;
+    let commit = store.cluster.codec.versionstamp(rr1);
+    let tx = store.cluster.db.tx(TxOp::Range).unwrap();
+    let meta = crate::layout::KeyValueMeta {
+        commit,
+        mod_rev: rr1,
+        create_rev: rr1,
+        version: 1,
+        raw_len: 8,
+        chunks: 1,
+        lease: 0,
+    };
+    let hint = super::super::cache::CommitHint { commit, chunks: 1 };
+    let spec_slot = std::pin::pin!(Some(async {
+        Err::<super::super::value::SpeculativeValue, Error>(Error::data_loss(
+            "observed corruption",
+            race_key,
+        ))
+    }));
+    let ((), pending) =
+        super::super::drive_with_speculative(async { Ok::<_, Error>(()) }, Some(hint), spec_slot)
+            .await
+            .unwrap();
+    assert!(store.cache.has_value_for_test(race_key));
+    assert!(matches!(
+        store
+            .resolve_live_value(&tx, &Bytes::from_static(race_key), &meta, pending)
+            .await,
+        Err(Error::DataLoss(_))
+    ));
+}

@@ -19,6 +19,7 @@ use crate::rev::{CommitVersion, RevisionCodec};
 struct DraftEvent {
     event: Event,
     create_self: bool,
+    chunks: u16,
 }
 
 struct PreparedWrite<T> {
@@ -172,6 +173,7 @@ impl<'a> MvccTxn<'a> {
                 prev_kv,
             },
             create_self: create,
+            chunks,
         });
         Ok(())
     }
@@ -216,6 +218,7 @@ impl<'a> MvccTxn<'a> {
                 prev_kv: Some(prev_kv),
             },
             create_self: false,
+            chunks: 0,
         });
         Ok(())
     }
@@ -349,6 +352,21 @@ impl Mvcc {
                 value: prepared,
                 commit,
             } => {
+                for draft in &prepared.drafts {
+                    match draft.event.kind {
+                        EventType::Put => {
+                            self.cache.record_put(
+                                &draft.event.kv.key,
+                                commit,
+                                &draft.event.kv.value,
+                                draft.chunks,
+                            );
+                        }
+                        EventType::Delete => {
+                            self.cache.record_delete(&draft.event.kv.key, commit);
+                        }
+                    }
+                }
                 let revision = if let Some(guard) = hook.guard.take() {
                     let rev = self.cluster.codec.to_revision(commit);
                     record_revision_current(rev);

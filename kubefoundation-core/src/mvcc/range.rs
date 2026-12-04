@@ -1,17 +1,21 @@
+use std::future::Future;
 use std::time::Instant;
 
 use bytes::Bytes;
 use futures::{StreamExt, TryStreamExt, stream};
 use tokio::time::{Instant as TokioInstant, timeout_at};
 
+use super::cache::CommitHint;
 use super::counter::{counter_target, read_counter};
 use super::page_cache::PageCountKey;
-use super::value::{kv_from_meta, read_kv};
-use super::{Mvcc, SCAN_TX_DURATION, SCAN_TX_ROUNDS};
+use super::value::{
+    kv_from_meta, read_kv, read_value_speculative, read_version_value_with_max_chunk,
+};
+use super::{Mvcc, SCAN_TX_DURATION, SCAN_TX_ROUNDS, drive_with_speculative};
 use crate::Error;
 use crate::command::{KeySpan, KeyValue, RangeQuery, RangeResult};
-use crate::fdb::{FdbValues, KeySelector, RangeOption, StreamingMode, Tx, TxBudget};
-use crate::layout::{KeyValueMeta, LatestRecord, Layout, VALUE_HEADER_LEN, ValueHeader};
+use crate::fdb::{FdbValues, RangeOption, StreamingMode, Tx, TxBudget};
+use crate::layout::{KeyValueMeta, LatestRecord, Layout, ValueHeader};
 use crate::metrics::{
     RangeScanMode, TxOp, record_page_count_lookup, record_range_get_range,
     record_range_historical_read, record_range_scan, record_range_tombstone,
@@ -62,9 +66,142 @@ fn resolve_read_revision(requested: i64, current: i64, compact: Option<i64>) -> 
     Ok(requested)
 }
 
-enum VisibleRecord {
+pub(super) enum VisibleRecord {
     Meta(KeyValueMeta),
     Ready(KeyValue),
+}
+
+pub(super) enum BatchCandidate {
+    Ready {
+        index: usize,
+        kv: KeyValue,
+    },
+    NeedValue {
+        index: usize,
+        key: Bytes,
+        meta: KeyValueMeta,
+    },
+    NeedHistorical {
+        index: usize,
+        key: Bytes,
+    },
+    DecodeError(Error),
+}
+
+pub(super) enum SelectedRow {
+    Ready(KeyValue),
+    NeedValue {
+        key: Bytes,
+        meta: KeyValueMeta,
+        is_latest: bool,
+    },
+}
+
+pub(super) async fn select_batch_rows<F, Fut>(
+    candidates: Vec<BatchCandidate>,
+    cap: usize,
+    fetch_value: bool,
+    concurrency: usize,
+    resolve_historical: F,
+) -> Result<(Vec<SelectedRow>, Option<usize>), Error>
+where
+    F: FnMut(Bytes) -> Fut,
+    Fut: Future<Output = Result<Option<VisibleRecord>, Error>>,
+{
+    if cap == 0 {
+        return Ok((Vec::new(), None));
+    }
+    let has_historical = candidates
+        .iter()
+        .any(|candidate| matches!(candidate, BatchCandidate::NeedHistorical { .. }));
+    if !has_historical {
+        let mut selected = Vec::with_capacity(candidates.len().min(cap));
+        let mut last_index = None;
+        for candidate in candidates {
+            if selected.len() == cap {
+                break;
+            }
+            match candidate {
+                BatchCandidate::Ready { index, kv } => {
+                    selected.push(SelectedRow::Ready(kv));
+                    last_index = Some(index);
+                }
+                BatchCandidate::NeedValue { index, key, meta } => {
+                    selected.push(SelectedRow::NeedValue {
+                        key,
+                        meta,
+                        is_latest: true,
+                    });
+                    last_index = Some(index);
+                }
+                BatchCandidate::DecodeError(err) => return Err(err),
+                BatchCandidate::NeedHistorical { .. } => unreachable!(),
+            }
+        }
+        return Ok((selected, last_index));
+    }
+
+    let historical_keys: Vec<Bytes> = candidates
+        .iter()
+        .filter_map(|candidate| match candidate {
+            BatchCandidate::NeedHistorical { key, .. } => Some(key.clone()),
+            _ => None,
+        })
+        .collect();
+    let mut hist_stream = stream::iter(historical_keys)
+        .map(resolve_historical)
+        .buffered(concurrency);
+    let mut selected = Vec::with_capacity(candidates.len().min(cap));
+    let mut last_index = None;
+    for candidate in candidates {
+        if selected.len() == cap {
+            break;
+        }
+        match candidate {
+            BatchCandidate::Ready { index, kv } => {
+                selected.push(SelectedRow::Ready(kv));
+                last_index = Some(index);
+            }
+            BatchCandidate::NeedValue { index, key, meta } => {
+                selected.push(SelectedRow::NeedValue {
+                    key,
+                    meta,
+                    is_latest: true,
+                });
+                last_index = Some(index);
+            }
+            BatchCandidate::DecodeError(err) => return Err(err),
+            BatchCandidate::NeedHistorical { index, key } => {
+                let resolved = hist_stream
+                    .next()
+                    .await
+                    .expect("historical stream matches NeedHistorical count")?;
+                if let Some(visible) = resolved {
+                    match visible {
+                        VisibleRecord::Ready(kv) => selected.push(SelectedRow::Ready(kv)),
+                        VisibleRecord::Meta(meta) => {
+                            if !fetch_value {
+                                selected.push(SelectedRow::Ready(kv_from_meta(
+                                    &key,
+                                    &meta,
+                                    Bytes::new(),
+                                )));
+                            } else {
+                                selected.push(SelectedRow::NeedValue {
+                                    key,
+                                    meta,
+                                    is_latest: false,
+                                });
+                            }
+                        }
+                    }
+                    last_index = Some(index);
+                }
+            }
+        }
+    }
+    drop(hist_stream);
+    Ok((selected, last_index))
 }
 
 async fn historical_visible_at(
@@ -74,71 +211,75 @@ async fn historical_visible_at(
     key: &Bytes,
     revision: i64,
     fetch_value: bool,
+    eager_multichunk: bool,
 ) -> Result<Option<VisibleRecord>, Error> {
     record_range_historical_read();
     let (begin, _) = layout.value_range(key);
     let (_, end) = layout.value_version_range(key, codec.versionstamp(revision));
 
-    let selected = tx.get_key(&KeySelector::last_less_than(end), true).await?;
-    if selected.as_ref() < begin.as_slice() {
+    record_range_get_range();
+    let rows = tx
+        .get_range(
+            &RangeOption {
+                limit: Some(1),
+                reverse: true,
+                mode: StreamingMode::Exact,
+                ..RangeOption::from((begin.as_slice(), end.as_slice()))
+            },
+            1,
+            true,
+        )
+        .await?;
+    let Some(row) = rows.iter().next() else {
         return Ok(None);
+    };
+
+    let (_, commit, chunk) = layout.unpack_value_key(row.key())?;
+    if chunk < 0 {
+        return Err(Error::data_loss("invalid value chunk index", key));
+    }
+    if chunk == 0 {
+        let (header, payload) = ValueHeader::decode_chunk0(row.value(), key)?;
+        let Some(meta) = header.view(commit, codec.to_revision(commit)) else {
+            return Ok(None);
+        };
+        if meta.chunks > 1 {
+            return Err(Error::data_loss("missing value chunk", key));
+        }
+        if !fetch_value {
+            return Ok(Some(VisibleRecord::Meta(meta)));
+        }
+        if meta.chunks == 0 {
+            return Ok(Some(VisibleRecord::Ready(kv_from_meta(
+                key,
+                &meta,
+                Bytes::new(),
+            ))));
+        }
+        let value = Bytes::copy_from_slice(payload);
+        return Ok(Some(VisibleRecord::Ready(kv_from_meta(key, &meta, value))));
     }
 
-    let (_, commit, _) = layout.unpack_value_key(selected.as_ref())?;
+    if eager_multichunk {
+        let kv = read_version_value_with_max_chunk(tx, layout, codec, key, commit, chunk).await?;
+        return Ok(Some(VisibleRecord::Ready(kv)));
+    }
+
     let raw = tx
         .get(&layout.pack_value_key(key, commit, 0), true)
         .await?
         .ok_or_else(|| Error::data_loss("missing chunk0", key))?;
-
     let (header, _) = ValueHeader::decode_chunk0(&raw, key)?;
     let Some(meta) = header.view(commit, codec.to_revision(commit)) else {
-        return Ok(None);
+        return Err(Error::data_loss("unexpected chunk for tombstone", key));
     };
-    if !fetch_value {
-        return Ok(Some(VisibleRecord::Meta(meta)));
+    if (meta.chunks as i64) <= chunk {
+        return Err(Error::data_loss("unexpected value chunk", key));
     }
-    if meta.chunks == 0 {
-        return Ok(Some(VisibleRecord::Ready(kv_from_meta(
-            key,
-            &meta,
-            Bytes::new(),
-        ))));
-    }
-    if meta.chunks == 1 {
-        let value = Bytes::from_owner(raw).slice(VALUE_HEADER_LEN..);
-        return Ok(Some(VisibleRecord::Ready(kv_from_meta(key, &meta, value))));
+    if (meta.chunks as i64) != chunk + 1 {
+        return Err(Error::data_loss("missing value chunk", key));
     }
     Ok(Some(VisibleRecord::Meta(meta)))
-}
-
-async fn visible_at(
-    tx: &Tx,
-    layout: &Layout,
-    codec: RevisionCodec,
-    key: &Bytes,
-    latest: &LatestRecord,
-    revision: i64,
-    fetch_value: bool,
-) -> Result<Option<VisibleRecord>, Error> {
-    let latest_rev = codec.to_revision(latest.mod_commit);
-    if latest_rev <= revision {
-        Ok(latest.view(latest_rev).map(VisibleRecord::Meta))
-    } else {
-        historical_visible_at(tx, layout, codec, key, revision, fetch_value).await
-    }
-}
-
-async fn materialize_visible(
-    tx: &Tx,
-    layout: &Layout,
-    key: &Bytes,
-    visible: VisibleRecord,
-    fetch_value: bool,
-) -> Result<KeyValue, Error> {
-    match visible {
-        VisibleRecord::Ready(kv) => Ok(kv),
-        VisibleRecord::Meta(meta) => read_kv(tx, layout, key, &meta, fetch_value).await,
-    }
 }
 
 pub(super) enum WindowStatus {
@@ -225,40 +366,84 @@ impl Mvcc {
     async fn read_point(&self, tx: &Tx, key: &Bytes, revision: i64) -> Result<RangeResult, Error> {
         let need_compact = revision > 0;
         let latest_key = self.cluster.layout.pack_latest_key(key);
-        let (rv, latest_raw, compact) = futures::try_join!(
-            async { tx.get_read_version().await.map_err(Error::from) },
-            async { tx.get(&latest_key, true).await.map_err(Error::from) },
+        let hint = (revision == 0)
+            .then(|| self.cache.speculative_hint(key))
+            .flatten();
+        let spec_slot = std::pin::pin!(hint.map(|h| {
+            read_value_speculative(tx, &self.cluster.layout, key, h.commit, h.chunks)
+        }));
+        let ((rv, latest_raw, compact), speculative) = drive_with_speculative(
             async {
-                if need_compact {
-                    self.refresh_compact_revision(tx, true).await.map(Some)
-                } else {
-                    Ok(None)
-                }
+                futures::try_join!(
+                    async { tx.get_read_version().await.map_err(Error::from) },
+                    async { tx.get(&latest_key, true).await.map_err(Error::from) },
+                    async {
+                        if need_compact {
+                            self.refresh_compact_revision(tx, true).await.map(Some)
+                        } else {
+                            Ok(None)
+                        }
+                    },
+                )
             },
-        )?;
+            hint,
+            spec_slot,
+        )
+        .await?;
         let current = self.cluster.codec.max_revision(rv);
         let read_revision = resolve_read_revision(revision, current, compact)?;
-        let visible = match latest_raw {
+        let kvs = match latest_raw {
+            None => {
+                if let Some(spec) = speculative {
+                    spec.discard("discard");
+                }
+                self.cache
+                    .evict_up_to(key, self.cluster.codec.versionstamp(current));
+                Vec::new()
+            }
             Some(raw) => {
                 let latest = LatestRecord::decode(&raw, key)?;
-                visible_at(
-                    tx,
-                    &self.cluster.layout,
-                    self.cluster.codec,
-                    key,
-                    &latest,
-                    read_revision,
-                    true,
-                )
-                .await?
+                let latest_rev = self.cluster.codec.to_revision(latest.mod_commit);
+                if latest_rev <= read_revision {
+                    if latest.is_tombstone() {
+                        if let Some(spec) = speculative {
+                            spec.discard("discard");
+                        }
+                        self.cache.evict_up_to(key, latest.mod_commit);
+                        Vec::new()
+                    } else {
+                        let meta = latest
+                            .view(latest_rev)
+                            .ok_or_else(|| Error::data_loss("live record without view", key))?;
+                        let value = self.resolve_live_value(tx, key, &meta, speculative).await?;
+                        vec![kv_from_meta(key, &meta, value)]
+                    }
+                } else {
+                    if let Some(spec) = speculative {
+                        spec.discard("discard");
+                    }
+                    if latest.is_tombstone() {
+                        self.cache.evict_up_to(key, latest.mod_commit);
+                    }
+                    match historical_visible_at(
+                        tx,
+                        &self.cluster.layout,
+                        self.cluster.codec,
+                        key,
+                        read_revision,
+                        true,
+                        true,
+                    )
+                    .await?
+                    {
+                        None => Vec::new(),
+                        Some(VisibleRecord::Ready(kv)) => vec![kv],
+                        Some(VisibleRecord::Meta(meta)) => {
+                            vec![read_kv(tx, &self.cluster.layout, key, &meta, true).await?]
+                        }
+                    }
+                }
             }
-            None => None,
-        };
-        let kvs = match visible {
-            Some(visible) => {
-                vec![materialize_visible(tx, &self.cluster.layout, key, visible, true).await?]
-            }
-            None => Vec::new(),
         };
         Ok(RangeResult {
             count: i64::from(!kvs.is_empty()),
@@ -869,32 +1054,6 @@ impl Mvcc {
         Ok(batch)
     }
 
-    async fn decode_visible_entry(
-        &self,
-        tx: &Tx,
-        raw_key: &[u8],
-        raw_value: &[u8],
-        read_revision: i64,
-        fetch_value: bool,
-    ) -> Result<Option<(Bytes, VisibleRecord)>, Error> {
-        let key = self.cluster.layout.unpack_latest_key(raw_key)?;
-        let latest = LatestRecord::decode(raw_value, &key)?;
-        if latest.is_tombstone() {
-            record_range_tombstone();
-        }
-        let visible = visible_at(
-            tx,
-            &self.cluster.layout,
-            self.cluster.codec,
-            &key,
-            &latest,
-            read_revision,
-            fetch_value,
-        )
-        .await?;
-        Ok(visible.map(|rec| (key, rec)))
-    }
-
     async fn collect_batch(
         &self,
         tx: &Tx,
@@ -907,43 +1066,162 @@ impl Mvcc {
         let batch = self
             .fetch_latest_batch(tx, bounds, read_revision, check_compact)
             .await?;
-        let visible = stream::iter(0..batch.len())
-            .map(|index| {
-                let batch = &batch;
-                async move {
-                    let found = self
-                        .decode_visible_entry(
-                            tx,
-                            batch[index].key(),
-                            batch[index].value(),
-                            read_revision,
-                            fetch_value,
-                        )
-                        .await?;
-                    Ok::<_, Error>(found.map(|(key, rec)| (index, key, rec)))
-                }
-            })
-            .buffered(self.config.scan_concurrency)
-            .try_filter_map(|item| std::future::ready(Ok(item)));
-
         let cap = limit.unwrap_or(usize::MAX);
-        let rows = visible
-            .take(cap)
-            .map(|result| async move {
-                let (index, key, rec) = result?;
-                let kv =
-                    materialize_visible(tx, &self.cluster.layout, &key, rec, fetch_value).await?;
-                Ok::<_, Error>((index, kv))
-            })
-            .buffered(self.config.scan_concurrency);
-
-        let mut rows = std::pin::pin!(rows);
-        let mut values = Vec::new();
-        let mut last_index = None;
-        while let Some((index, kv)) = rows.try_next().await? {
-            last_index = Some(index);
-            values.push(kv);
+        let mut candidates = Vec::with_capacity(batch.len().min(cap));
+        let mut confirmed_live = 0usize;
+        for index in 0..batch.len() {
+            let key = match self.cluster.layout.unpack_latest_key(batch[index].key()) {
+                Ok(key) => key,
+                Err(err) => {
+                    candidates.push(BatchCandidate::DecodeError(err));
+                    break;
+                }
+            };
+            let latest = match LatestRecord::decode(batch[index].value(), &key) {
+                Ok(latest) => latest,
+                Err(err) => {
+                    candidates.push(BatchCandidate::DecodeError(err));
+                    break;
+                }
+            };
+            let latest_rev = self.cluster.codec.to_revision(latest.mod_commit);
+            if latest_rev <= read_revision {
+                if latest.is_tombstone() {
+                    record_range_tombstone();
+                    self.cache.evict_up_to(&key, latest.mod_commit);
+                    continue;
+                }
+                let meta = match latest.view(latest_rev) {
+                    Some(meta) => meta,
+                    None => {
+                        candidates.push(BatchCandidate::DecodeError(Error::data_loss(
+                            "live record without view",
+                            &key,
+                        )));
+                        break;
+                    }
+                };
+                confirmed_live += 1;
+                if !fetch_value {
+                    candidates.push(BatchCandidate::Ready {
+                        index,
+                        kv: kv_from_meta(&key, &meta, Bytes::new()),
+                    });
+                } else if meta.raw_len == 0 && meta.chunks == 0 {
+                    self.cache.record_commit_hint(
+                        &key,
+                        CommitHint {
+                            commit: meta.commit,
+                            chunks: 0,
+                        },
+                    );
+                    candidates.push(BatchCandidate::Ready {
+                        index,
+                        kv: kv_from_meta(&key, &meta, Bytes::new()),
+                    });
+                } else if let Some(cached) =
+                    self.cache
+                        .lookup_value(&key, meta.commit, meta.raw_len, meta.chunks)
+                {
+                    self.cache.record_commit_hint(
+                        &key,
+                        CommitHint {
+                            commit: meta.commit,
+                            chunks: meta.chunks,
+                        },
+                    );
+                    candidates.push(BatchCandidate::Ready {
+                        index,
+                        kv: kv_from_meta(&key, &meta, cached),
+                    });
+                } else {
+                    candidates.push(BatchCandidate::NeedValue { index, key, meta });
+                }
+                if confirmed_live >= cap {
+                    break;
+                }
+            } else {
+                if latest.is_tombstone() {
+                    record_range_tombstone();
+                    self.cache.evict_up_to(&key, latest.mod_commit);
+                }
+                candidates.push(BatchCandidate::NeedHistorical { index, key });
+            }
         }
+
+        let eager_multichunk = fetch_value && limit.is_none();
+        let (selected, last_index) = select_batch_rows(
+            candidates,
+            cap,
+            fetch_value,
+            self.config.scan_concurrency,
+            |key| async move {
+                historical_visible_at(
+                    tx,
+                    &self.cluster.layout,
+                    self.cluster.codec,
+                    &key,
+                    read_revision,
+                    fetch_value,
+                    eager_multichunk,
+                )
+                .await
+            },
+        )
+        .await?;
+
+        let has_need_value = selected
+            .iter()
+            .any(|row| matches!(row, SelectedRow::NeedValue { .. }));
+        let values: Vec<KeyValue> = if !has_need_value {
+            selected
+                .into_iter()
+                .map(|row| match row {
+                    SelectedRow::Ready(kv) => kv,
+                    SelectedRow::NeedValue { .. } => unreachable!(),
+                })
+                .collect()
+        } else {
+            let mut slots: Vec<Option<KeyValue>> = Vec::with_capacity(selected.len());
+            let mut fetches = Vec::new();
+            for (pos, row) in selected.into_iter().enumerate() {
+                match row {
+                    SelectedRow::Ready(kv) => slots.push(Some(kv)),
+                    SelectedRow::NeedValue {
+                        key,
+                        meta,
+                        is_latest,
+                    } => {
+                        slots.push(None);
+                        fetches.push((pos, key, meta, is_latest));
+                    }
+                }
+            }
+            let fetched: Vec<(usize, KeyValue)> = stream::iter(fetches)
+                .map(|(pos, key, meta, is_latest)| async move {
+                    let kv = read_kv(tx, &self.cluster.layout, &key, &meta, true).await?;
+                    if is_latest {
+                        self.cache.record_commit_hint(
+                            &key,
+                            CommitHint {
+                                commit: meta.commit,
+                                chunks: meta.chunks,
+                            },
+                        );
+                    }
+                    Ok::<_, Error>((pos, kv))
+                })
+                .buffered(self.config.scan_concurrency)
+                .try_collect()
+                .await?;
+            for (pos, kv) in fetched {
+                slots[pos] = Some(kv);
+            }
+            slots
+                .into_iter()
+                .map(|slot| slot.expect("all selected rows materialized"))
+                .collect()
+        };
 
         let outcome = if limit.is_some_and(|cap| values.len() == cap) {
             let idx = last_index.expect("limit reached implies at least one row");
@@ -976,27 +1254,47 @@ impl Mvcc {
         let batch = self
             .fetch_latest_batch(tx, bounds, read_revision, check_compact)
             .await?;
-        let visible = stream::iter(0..batch.len())
-            .map(|index| {
-                let batch = &batch;
-                async move {
-                    self.decode_visible_entry(
+        let mut live_count = 0i64;
+        let mut historical_keys = Vec::new();
+        for index in 0..batch.len() {
+            let key = self.cluster.layout.unpack_latest_key(batch[index].key())?;
+            let latest = LatestRecord::decode(batch[index].value(), &key)?;
+            let latest_rev = self.cluster.codec.to_revision(latest.mod_commit);
+            if latest_rev <= read_revision {
+                if latest.is_tombstone() {
+                    record_range_tombstone();
+                    self.cache.evict_up_to(&key, latest.mod_commit);
+                } else {
+                    live_count += 1;
+                }
+            } else {
+                if latest.is_tombstone() {
+                    record_range_tombstone();
+                    self.cache.evict_up_to(&key, latest.mod_commit);
+                }
+                historical_keys.push(key);
+            }
+        }
+        if !historical_keys.is_empty() {
+            let mut resolved = stream::iter(historical_keys)
+                .map(|key| async move {
+                    historical_visible_at(
                         tx,
-                        batch[index].key(),
-                        batch[index].value(),
+                        &self.cluster.layout,
+                        self.cluster.codec,
+                        &key,
                         read_revision,
+                        false,
                         false,
                     )
                     .await
+                })
+                .buffered(self.config.scan_concurrency);
+            while let Some(found) = resolved.try_next().await? {
+                if found.is_some() {
+                    live_count += 1;
                 }
-            })
-            .buffered(self.config.scan_concurrency)
-            .try_filter_map(|item| std::future::ready(Ok(item)));
-
-        let mut visible = std::pin::pin!(visible);
-        let mut live_count = 0i64;
-        while visible.try_next().await?.is_some() {
-            live_count += 1;
+            }
         }
 
         let next_cursor = if batch.more() {

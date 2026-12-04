@@ -17,6 +17,8 @@ step_down_timeout_ms = 1000
 scan_batch = 1000
 scan_concurrency = 256
 compact_batch = 64
+commit_cache_entries = 500000
+value_cache_entries = 5000
 
 [compactor]
 interval_ms = 300000
