@@ -164,7 +164,7 @@ impl Mvcc {
             commit_tracker,
             compact_rev: AtomicI64::new(compact),
             page_counts: Mutex::new(PageCountCache::new()),
-            cache: MvccCache::new(config.commit_cache_entries, config.value_cache_entries),
+            cache: MvccCache::new(config.commit_cache_entries, config.value_cache_bytes),
         }
     }
 

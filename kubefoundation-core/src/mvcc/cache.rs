@@ -1,12 +1,16 @@
 use bytes::Bytes;
-use quick_cache::sync::{Cache, EntryAction, EntryResult};
+use quick_cache::sync::{Cache, DefaultLifecycle, EntryAction, EntryResult};
+use quick_cache::{DefaultHashBuilder, OptionsBuilder, Weighter};
 
 use crate::layout::CHUNK_SIZE;
 use crate::metrics::record_value_cache_lookup;
 use crate::rev::CommitVersion;
 
 pub(super) const SPECULATIVE_MAX_CHUNKS: u16 = 8;
-pub(super) const VALUE_CACHE_MAX_BYTES: usize = 64 * 1024;
+pub(super) const VALUE_CACHE_MAX_BYTES: usize = 256 * 1024;
+const VALUE_CACHE_ESTIMATED_ENTRY_BYTES: usize = 4096;
+const VALUE_CACHE_MAX_SHARDS: usize = 64;
+const VALUE_CACHE_MIN_SHARD_BYTES: usize = VALUE_CACHE_MAX_BYTES * 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct CommitHint {
@@ -26,16 +30,42 @@ struct CachedValue {
     value: Bytes,
 }
 
+#[derive(Clone, Default)]
+struct ValueWeighter;
+
+impl Weighter<Bytes, CachedValue> for ValueWeighter {
+    fn weight(&self, key: &Bytes, val: &CachedValue) -> u64 {
+        key.len().saturating_add(val.value.len()).max(1) as u64
+    }
+}
+
 pub(super) struct MvccCache {
     commit_hints: Option<Cache<Bytes, CommitHint>>,
-    value_cache: Option<Cache<Bytes, CachedValue>>,
+    value_cache: Option<Cache<Bytes, CachedValue, ValueWeighter>>,
 }
 
 impl MvccCache {
-    pub(super) fn new(commit_entries: usize, value_entries: usize) -> Self {
+    pub(super) fn new(commit_entries: usize, value_bytes: usize) -> Self {
         Self {
             commit_hints: (commit_entries > 0).then(|| Cache::new(commit_entries)),
-            value_cache: (value_entries > 0).then(|| Cache::new(value_entries)),
+            value_cache: (value_bytes > 0).then(|| {
+                let estimated_items = (value_bytes / VALUE_CACHE_ESTIMATED_ENTRY_BYTES).max(1);
+                let max_shards =
+                    (value_bytes / VALUE_CACHE_MIN_SHARD_BYTES).clamp(1, VALUE_CACHE_MAX_SHARDS);
+                let shards = 1usize << (usize::BITS - 1 - max_shards.leading_zeros());
+                let options = OptionsBuilder::new()
+                    .shards(shards)
+                    .estimated_items_capacity(estimated_items)
+                    .weight_capacity(value_bytes as u64)
+                    .build()
+                    .expect("valid value cache options");
+                Cache::with_options(
+                    options,
+                    ValueWeighter,
+                    DefaultHashBuilder::default(),
+                    DefaultLifecycle::default(),
+                )
+            }),
         }
     }
 
@@ -115,17 +145,25 @@ impl MvccCache {
             return;
         }
         let owned_key = Bytes::copy_from_slice(key);
+        let new_len = value.len();
         let mut entry = Some(CachedValue {
             commit,
             value: Bytes::copy_from_slice(value),
         });
-        if let EntryResult::Vacant(guard) = values.entry(&owned_key, None, |_k, cur| {
-            if commit >= cur.commit {
+        match values.entry(&owned_key, None, |_k, cur| {
+            if commit < cur.commit {
+                EntryAction::Retain(())
+            } else if new_len <= cur.value.len() {
                 *cur = entry.take().expect("cached value entry");
+                EntryAction::Retain(())
+            } else {
+                EntryAction::ReplaceWithGuard
             }
-            EntryAction::Retain(())
         }) {
-            let _ = guard.insert(entry.take().expect("cached value entry"));
+            EntryResult::Vacant(guard) | EntryResult::Replaced(guard, _) => {
+                let _ = guard.insert(entry.take().expect("cached value entry"));
+            }
+            EntryResult::Retained(()) | EntryResult::Removed(_, _) | EntryResult::Timeout => {}
         }
     }
 
@@ -153,5 +191,11 @@ impl MvccCache {
         self.value_cache
             .as_ref()
             .is_some_and(|values| values.peek(key).is_some())
+    }
+
+    pub(super) fn value_weight_for_test(&self) -> u64 {
+        self.value_cache
+            .as_ref()
+            .map_or(0, quick_cache::sync::Cache::weight)
     }
 }

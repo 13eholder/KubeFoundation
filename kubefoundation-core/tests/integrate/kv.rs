@@ -679,7 +679,7 @@ async fn test_cas_speculative_cache() {
         random_cluster(),
         MvccConfig {
             commit_cache_entries: 1024,
-            value_cache_entries: 0,
+            value_cache_bytes: 0,
             ..MvccConfig::default()
         },
     )

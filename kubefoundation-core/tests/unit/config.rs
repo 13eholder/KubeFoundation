@@ -22,7 +22,7 @@ fn test_config_load() {
     assert_eq!(cfg.mvcc.scan_concurrency, 256);
     assert_eq!(cfg.mvcc.compact_batch, 256);
     assert_eq!(cfg.mvcc.commit_cache_entries, 500_000);
-    assert_eq!(cfg.mvcc.value_cache_entries, 5_000);
+    assert_eq!(cfg.mvcc.value_cache_bytes, 1024 * 1024 * 1024);
     assert_eq!(cfg.compactor.interval_ms, 300_000);
     assert_eq!(cfg.compactor.concurrency, 2);
     assert_eq!(cfg.compactor.max_batches_per_sec, 20);
@@ -49,7 +49,7 @@ fn test_config_load() {
          [listen]\nclient = '127.0.0.1:12379'\nadmin = '127.0.0.1:12380'\n\
          [fdb]\ncluster_file = 'var/fdb.cluster'\nmax_attempts = 10\n\
          [election]\nlease_ms = 9000\nrenew_interval_ms = 2000\nself_fence_ms = 7000\nstep_down_timeout_ms = 2000\n\
-         [mvcc]\nscan_batch = 512\nscan_concurrency = 16\ncompact_batch = 128\ncommit_cache_entries = 0\nvalue_cache_entries = 1024\n\
+         [mvcc]\nscan_batch = 512\nscan_concurrency = 16\ncompact_batch = 128\ncommit_cache_entries = 0\nvalue_cache_bytes = 65536\n\
          [compactor]\ninterval_ms = 60000\nconcurrency = 16\nmax_batches_per_sec = 50\n\
          [lease]\nrevoke_batch = 500\nrevoke_page_bytes = 524288\nscan_interval_ms = 30000\n\
          [watch]\nbroadcast_capacity = 128\npage_bytes = 262144\nbucket_page = 32\nsync_bucket_page = 64\nmetrics_interval_ms = 50\nprogress_interval_ms = 5000\nevent_queue = 512\npublish_buffer_bytes = 33554432\nrecent_bytes = 16777216\nrecent_max_pages = 128\npublish_batch_ms = 5\npublish_stall_ms = 80\n\
@@ -66,7 +66,7 @@ fn test_config_load() {
     assert_eq!(custom.mvcc.scan_concurrency, 16);
     assert_eq!(custom.mvcc.compact_batch, 128);
     assert_eq!(custom.mvcc.commit_cache_entries, 0);
-    assert_eq!(custom.mvcc.value_cache_entries, 1024);
+    assert_eq!(custom.mvcc.value_cache_bytes, 65_536);
     assert_eq!(custom.compactor.interval_ms, 60_000);
     assert_eq!(custom.compactor.concurrency, 16);
     assert_eq!(custom.compactor.max_batches_per_sec, 50);

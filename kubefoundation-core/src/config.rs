@@ -15,7 +15,7 @@ const DEFAULT_SCAN_BATCH: usize = 1000;
 const DEFAULT_SCAN_CONCURRENCY: usize = 256;
 const DEFAULT_COMPACT_BATCH: usize = 256;
 const DEFAULT_COMMIT_CACHE_ENTRIES: usize = 500_000;
-const DEFAULT_VALUE_CACHE_ENTRIES: usize = 5_000;
+const DEFAULT_VALUE_CACHE_BYTES: usize = 1024 * 1024 * 1024;
 const DEFAULT_COMPACTOR_INTERVAL_MS: u64 = 300_000;
 const DEFAULT_COMPACTOR_CONCURRENCY: usize = 2;
 const DEFAULT_COMPACTOR_MAX_BATCHES_PER_SEC: u32 = 20;
@@ -121,7 +121,7 @@ pub struct MvccConfig {
     pub scan_concurrency: usize,
     pub compact_batch: usize,
     pub commit_cache_entries: usize,
-    pub value_cache_entries: usize,
+    pub value_cache_bytes: usize,
 }
 
 impl Default for MvccConfig {
@@ -131,7 +131,7 @@ impl Default for MvccConfig {
             scan_concurrency: DEFAULT_SCAN_CONCURRENCY,
             compact_batch: DEFAULT_COMPACT_BATCH,
             commit_cache_entries: DEFAULT_COMMIT_CACHE_ENTRIES,
-            value_cache_entries: DEFAULT_VALUE_CACHE_ENTRIES,
+            value_cache_bytes: DEFAULT_VALUE_CACHE_BYTES,
         }
     }
 }

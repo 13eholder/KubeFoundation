@@ -18,7 +18,7 @@ scan_batch = 1000
 scan_concurrency = 256
 compact_batch = 256
 commit_cache_entries = 500000
-value_cache_entries = 5000
+value_cache_bytes = 1073741824
 
 [compactor]
 interval_ms = 300000
