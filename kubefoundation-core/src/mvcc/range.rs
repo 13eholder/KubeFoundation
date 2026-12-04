@@ -1,8 +1,11 @@
 use std::future::Future;
+use std::sync::Arc;
+use std::task::Poll;
 use std::time::Instant;
 
 use bytes::Bytes;
 use futures::{StreamExt, TryStreamExt, stream};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio::time::{Instant as TokioInstant, timeout_at};
 
 use super::cache::CommitHint;
@@ -11,26 +14,31 @@ use super::page_cache::PageCountKey;
 use super::value::{
     kv_from_meta, read_kv, read_value_speculative, read_version_value_with_max_chunk,
 };
-use super::{Mvcc, SCAN_TX_DURATION, SCAN_TX_ROUNDS, drive_with_speculative};
+use super::{Mvcc, SCAN_TX_DURATION, drive_with_speculative};
 use crate::Error;
 use crate::command::{KeySpan, KeyValue, RangeQuery, RangeResult};
 use crate::fdb::{FdbValues, RangeOption, StreamingMode, Tx, TxBudget};
 use crate::layout::{KeyValueMeta, LatestRecord, Layout, ValueHeader};
 use crate::metrics::{
     RangeScanMode, TxOp, record_page_count_lookup, record_range_get_range,
-    record_range_historical_read, record_range_scan, record_range_tombstone,
+    record_range_historical_read, record_range_scan, record_range_split, record_range_tombstone,
 };
 use crate::rev::RevisionCodec;
 use crate::util::continue_key;
 
+const SPLIT_CHUNK_BYTES: i64 = 512 * 1024;
+const SPLIT_CONCURRENCY: usize = 12;
+const SPLIT_BATCH_QUEUE: usize = 4;
+const EST_ROWS_PER_SPLIT: usize = 1500;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct ReadSnapshot {
-    pub(super) read_revision: i64,
-    pub(super) header_revision: i64,
+struct ReadSnapshot {
+    read_revision: i64,
+    header_revision: i64,
 }
 
 #[derive(Clone, Copy)]
-pub(super) enum SnapshotSource<'a> {
+enum SnapshotSource<'a> {
     Latest,
     LatestWithCounter(&'a [u8]),
     Historical(i64),
@@ -64,6 +72,60 @@ fn resolve_read_revision(requested: i64, current: i64, compact: Option<i64>) -> 
         return Err(Error::Compacted);
     }
     Ok(requested)
+}
+
+pub(super) fn build_subranges(
+    begin: &[u8],
+    end: &[u8],
+    raw_points: &[&[u8]],
+) -> Vec<(Vec<u8>, Vec<u8>)> {
+    if begin >= end {
+        return Vec::new();
+    }
+    let mut subranges = Vec::with_capacity(raw_points.len().max(1));
+    let mut prev = begin;
+    for &point in raw_points {
+        if point > prev && point < end {
+            subranges.push((prev.to_vec(), point.to_vec()));
+            prev = point;
+        }
+    }
+    subranges.push((prev.to_vec(), end.to_vec()));
+    subranges
+}
+
+async fn split_subranges(
+    tx: &Tx,
+    bounds: (&[u8], &[u8]),
+) -> Result<Vec<(Vec<u8>, Vec<u8>)>, Error> {
+    let split_keys = tx
+        .get_range_split_points(bounds.0, bounds.1, SPLIT_CHUNK_BYTES)
+        .await?;
+    let subranges = {
+        let raw_points: Vec<&[u8]> = split_keys.iter().map(|k| k.key()).collect();
+        build_subranges(bounds.0, bounds.1, &raw_points)
+    };
+    drop(split_keys);
+    record_range_split(subranges.len());
+    Ok(subranges)
+}
+
+pub(super) async fn drive_with_background<C, T, B>(consumer: C, background: B) -> Result<T, Error>
+where
+    C: Future<Output = Result<T, Error>>,
+    B: Future<Output = ()>,
+{
+    let mut consumer = std::pin::pin!(consumer);
+    let mut bg = std::pin::pin!(Some(background));
+    futures::future::poll_fn(|cx| {
+        if let Some(fut) = bg.as_mut().as_pin_mut()
+            && fut.poll(cx).is_ready()
+        {
+            bg.set(None);
+        }
+        consumer.as_mut().poll(cx)
+    })
+    .await
 }
 
 pub(super) enum VisibleRecord {
@@ -282,26 +344,170 @@ async fn historical_visible_at(
     Ok(Some(VisibleRecord::Meta(meta)))
 }
 
+#[derive(Debug, PartialEq, Eq)]
 pub(super) enum WindowStatus {
     Continue(Vec<u8>),
     ReachedLimit(Vec<u8>),
     Exhausted,
 }
 
-pub(super) struct CollectWindow {
-    pub(super) snapshot: ReadSnapshot,
-    counter: Option<i64>,
-    pub(super) kvs: Vec<KeyValue>,
-    pub(super) status: WindowStatus,
+pub(super) fn batch_window_status<'a>(
+    bounds: (&[u8], &[u8]),
+    window_stop: &[u8],
+    batch_len: usize,
+    batch_more: bool,
+    key_at: impl Fn(usize) -> &'a [u8],
+    reached_limit_at: Option<usize>,
+) -> Result<WindowStatus, Error> {
+    if let Some(idx) = reached_limit_at {
+        if idx + 1 < batch_len {
+            Ok(WindowStatus::ReachedLimit(key_at(idx + 1).to_vec()))
+        } else if batch_more {
+            Ok(WindowStatus::ReachedLimit(
+                continue_key(key_at(idx)).to_vec(),
+            ))
+        } else if bounds.1 < window_stop {
+            Ok(WindowStatus::ReachedLimit(bounds.1.to_vec()))
+        } else {
+            Ok(WindowStatus::Exhausted)
+        }
+    } else if batch_more {
+        if batch_len == 0 {
+            return Err(Error::data_loss("empty scan batch with more", bounds.0));
+        }
+        Ok(WindowStatus::Continue(
+            continue_key(key_at(batch_len - 1)).to_vec(),
+        ))
+    } else if bounds.1 < window_stop {
+        Ok(WindowStatus::Continue(bounds.1.to_vec()))
+    } else {
+        Ok(WindowStatus::Exhausted)
+    }
 }
 
-pub(super) struct CollectWindowInput<'a> {
-    pub(super) bounds: (&'a [u8], &'a [u8]),
-    pub(super) snapshot: SnapshotSource<'a>,
-    pub(super) limit: Option<i64>,
-    pub(super) fetch_value: bool,
-    pub(super) deadline: TokioInstant,
-    pub(super) max_batches: usize,
+struct CollectWindow {
+    snapshot: ReadSnapshot,
+    counter: Option<i64>,
+    kvs: Vec<KeyValue>,
+    status: WindowStatus,
+}
+
+struct CollectWindowInput<'a> {
+    bounds: (&'a [u8], &'a [u8]),
+    snapshot: SnapshotSource<'a>,
+    limit: Option<i64>,
+    fetch_value: bool,
+    deadline: TokioInstant,
+}
+
+struct ScanCtx<'a> {
+    tx: &'a Tx,
+    io_sem: &'a Semaphore,
+    read_revision: i64,
+    window_stop: &'a [u8],
+    fetch_value: bool,
+}
+
+pub(super) struct SubrangeBatch<B> {
+    pub(super) begin: Vec<u8>,
+    pub(super) batch: B,
+    pub(super) permit: OwnedSemaphorePermit,
+}
+
+pub(super) type SubrangeReceiver<B> = (
+    Vec<u8>,
+    Vec<u8>,
+    mpsc::Receiver<Result<SubrangeBatch<B>, Error>>,
+);
+
+pub(super) fn open_subrange_streams<B, F, Fut>(
+    subranges: Vec<(Vec<u8>, Vec<u8>)>,
+    prefetch_conc: usize,
+    batch_queue: usize,
+    deadline: TokioInstant,
+    fetch_batch: F,
+) -> (Vec<SubrangeReceiver<B>>, impl Future<Output = ()>)
+where
+    F: Fn(Vec<u8>, Vec<u8>) -> Fut + Copy,
+    Fut: Future<Output = Result<(B, Option<Vec<u8>>), Error>>,
+{
+    let batch_sem = Arc::new(Semaphore::new(prefetch_conc * batch_queue));
+    let mut producer_inputs = Vec::with_capacity(subranges.len());
+    let mut receivers = Vec::with_capacity(subranges.len());
+    for (sub_begin, sub_end) in subranges {
+        let (batch_tx, batch_rx) = mpsc::channel(batch_queue);
+        receivers.push((sub_begin.clone(), sub_end.clone(), batch_rx));
+        producer_inputs.push(((sub_begin, sub_end), batch_tx));
+    }
+    let producer = async move {
+        stream::iter(producer_inputs)
+            .for_each_concurrent(Some(prefetch_conc), |(sub, batch_tx)| {
+                stream_subrange_batches(
+                    sub,
+                    deadline,
+                    Arc::clone(&batch_sem),
+                    batch_tx,
+                    fetch_batch,
+                )
+            })
+            .await;
+    };
+    (receivers, producer)
+}
+
+async fn stream_subrange_batches<B, F, Fut>(
+    subrange: (Vec<u8>, Vec<u8>),
+    deadline: TokioInstant,
+    batch_sem: Arc<Semaphore>,
+    out: mpsc::Sender<Result<SubrangeBatch<B>, Error>>,
+    fetch_batch: F,
+) where
+    F: Fn(Vec<u8>, Vec<u8>) -> Fut,
+    Fut: Future<Output = Result<(B, Option<Vec<u8>>), Error>>,
+{
+    let (mut cur, sub_end) = subrange;
+    loop {
+        if TokioInstant::now() >= deadline {
+            return;
+        }
+        let Ok(Ok(tx_permit)) = timeout_at(deadline, out.reserve()).await else {
+            return;
+        };
+        let Ok(Ok(batch_permit)) =
+            timeout_at(deadline, Arc::clone(&batch_sem).acquire_owned()).await
+        else {
+            return;
+        };
+        let (batch, next_cur) =
+            match timeout_at(deadline, fetch_batch(cur.clone(), sub_end.clone())).await {
+                Ok(Ok(res)) => res,
+                Ok(Err(err)) => {
+                    drop(batch_permit);
+                    tx_permit.send(Err(err));
+                    return;
+                }
+                Err(_) => return,
+            };
+        match next_cur {
+            Some(next) => {
+                tx_permit.send(Ok(SubrangeBatch {
+                    begin: cur,
+                    batch,
+                    permit: batch_permit,
+                }));
+                cur = next;
+            }
+            None => {
+                tx_permit.send(Ok(SubrangeBatch {
+                    begin: cur,
+                    batch,
+                    permit: batch_permit,
+                }));
+                out.closed().await;
+                return;
+            }
+        }
+    }
 }
 
 struct CollectBatch {
@@ -571,6 +777,7 @@ impl Mvcc {
             .await?;
 
         let known_total = cached_total.or(out.known_total);
+        let mut did_tail_count = false;
         let count = match known_total {
             Some(total) => {
                 if out.rest_cursor.is_none() && out.kvs.len() as i64 != total {
@@ -580,6 +787,7 @@ impl Mvcc {
             }
             None => match out.rest_cursor {
                 Some(next) => {
+                    did_tail_count = true;
                     let (_, tail) = self
                         .count_range(next, stop, SnapshotSource::Fixed(out.snapshot))
                         .await?;
@@ -598,10 +806,10 @@ impl Mvcc {
                 count - out.kvs.len() as i64,
             );
         }
-        let mode = if known_total.is_some() {
-            RangeScanMode::Bounded
+        let mode = if did_tail_count {
+            RangeScanMode::PageTail
         } else {
-            RangeScanMode::Unbounded
+            RangeScanMode::Bounded
         };
         record_range_scan(mode, started.elapsed());
         Ok(RangeResult {
@@ -646,7 +854,6 @@ impl Mvcc {
                                 limit: remaining,
                                 fetch_value,
                                 deadline: TokioInstant::now() + SCAN_TX_DURATION,
-                                max_batches: SCAN_TX_ROUNDS,
                             },
                         ))
                     },
@@ -695,32 +902,11 @@ impl Mvcc {
         input: CollectWindowInput<'_>,
     ) -> Result<CollectWindow, Error> {
         let deadline = input.deadline;
-        let (snapshot, counter) =
-            timeout_at(deadline, self.resolve_tx_snapshot(tx, input.snapshot))
-                .await
-                .map_err(|_| Error::Timeout)??;
-
-        let need_compact = input.snapshot.need_compact();
-        if need_compact && snapshot.read_revision < self.cached_compact_revision() {
-            return Err(Error::Compacted);
-        }
-
-        let effective_limit = match (input.limit, counter) {
-            (Some(cap), Some(total)) => Some(cap.min(total)),
-            (Some(cap), None) => Some(cap),
-            (None, Some(total)) => Some(total),
-            (None, None) => None,
-        };
-
-        if effective_limit == Some(0) || input.bounds.0 >= input.bounds.1 {
-            if need_compact {
-                timeout_at(
-                    deadline,
-                    self.check_compact_revision(tx, snapshot.read_revision),
-                )
-                .await
-                .map_err(|_| Error::Timeout)??;
-            }
+        if input.limit == Some(0) || input.bounds.0 >= input.bounds.1 {
+            let (snapshot, counter) =
+                timeout_at(deadline, self.open_empty_window(tx, input.snapshot))
+                    .await
+                    .map_err(|_| Error::Timeout)??;
             return Ok(CollectWindow {
                 snapshot,
                 counter,
@@ -729,12 +915,134 @@ impl Mvcc {
             });
         }
 
-        let mut local_cursor = input.bounds.0.to_vec();
-        let mut local_kvs = Vec::new();
-        let mut batches = 0usize;
+        let (snapshot, counter, first_batch_opt) = timeout_at(
+            deadline,
+            self.open_first_batch(tx, input.bounds, input.snapshot),
+        )
+        .await
+        .map_err(|_| Error::Timeout)??;
 
-        loop {
-            if batches > 0 && (TokioInstant::now() >= deadline || batches >= input.max_batches) {
+        let effective_limit = match (input.limit, counter) {
+            (Some(cap), Some(total)) => Some(cap.min(total)),
+            (Some(cap), None) => Some(cap),
+            (None, Some(total)) => Some(total),
+            (None, None) => None,
+        };
+
+        let Some(first_batch) = first_batch_opt.filter(|_| effective_limit != Some(0)) else {
+            return Ok(CollectWindow {
+                snapshot,
+                counter,
+                kvs: Vec::new(),
+                status: WindowStatus::Exhausted,
+            });
+        };
+
+        let io_sem = Semaphore::new(self.config.scan_concurrency);
+        let ctx = ScanCtx {
+            tx,
+            io_sem: &io_sem,
+            read_revision: snapshot.read_revision,
+            window_stop: input.bounds.1,
+            fetch_value: input.fetch_value,
+        };
+
+        let first_cap =
+            effective_limit.map(|cap| usize::try_from(cap.max(0)).unwrap_or(usize::MAX));
+        let first_page = timeout_at(
+            deadline,
+            self.materialize_batch(&ctx, input.bounds, &first_batch, first_cap),
+        )
+        .await
+        .map_err(|_| Error::Timeout)??;
+        drop(first_batch);
+
+        let mut local_kvs = first_page.values;
+        let mut local_cursor = match first_page.outcome {
+            WindowStatus::Continue(next) => next,
+            status @ (WindowStatus::ReachedLimit(_) | WindowStatus::Exhausted) => {
+                return Ok(CollectWindow {
+                    snapshot,
+                    counter,
+                    kvs: local_kvs,
+                    status,
+                });
+            }
+        };
+
+        if TokioInstant::now() >= deadline {
+            return Ok(CollectWindow {
+                snapshot,
+                counter,
+                kvs: local_kvs,
+                status: WindowStatus::Continue(local_cursor),
+            });
+        }
+
+        if let Some(cap) = effective_limit {
+            let max_probes = if cap <= (self.config.scan_batch / 2).max(1) as i64 {
+                2usize
+            } else {
+                1usize
+            };
+            for _ in 0..max_probes {
+                let rem =
+                    usize::try_from((cap - local_kvs.len() as i64).max(0)).unwrap_or(usize::MAX);
+                if rem > self.config.scan_batch {
+                    break;
+                }
+                let next_page = match timeout_at(deadline, async {
+                    let batch = self
+                        .fetch_latest_only(tx, (&local_cursor, input.bounds.1))
+                        .await?;
+                    self.materialize_batch(&ctx, (&local_cursor, input.bounds.1), &batch, Some(rem))
+                        .await
+                })
+                .await
+                {
+                    Ok(Ok(page)) => page,
+                    Ok(Err(err)) => return Err(err),
+                    Err(_) => {
+                        return Ok(CollectWindow {
+                            snapshot,
+                            counter,
+                            kvs: local_kvs,
+                            status: WindowStatus::Continue(local_cursor),
+                        });
+                    }
+                };
+                local_kvs.extend(next_page.values);
+                match next_page.outcome {
+                    WindowStatus::Continue(next) => local_cursor = next,
+                    status @ (WindowStatus::ReachedLimit(_) | WindowStatus::Exhausted) => {
+                        return Ok(CollectWindow {
+                            snapshot,
+                            counter,
+                            kvs: local_kvs,
+                            status,
+                        });
+                    }
+                }
+                if TokioInstant::now() >= deadline {
+                    return Ok(CollectWindow {
+                        snapshot,
+                        counter,
+                        kvs: local_kvs,
+                        status: WindowStatus::Continue(local_cursor),
+                    });
+                }
+            }
+        }
+
+        let subranges = match timeout_at(
+            deadline,
+            split_subranges(tx, (&local_cursor, input.bounds.1)),
+        )
+        .await
+        {
+            Ok(Ok(subranges)) => subranges,
+            Ok(Err(err)) => return Err(err),
+            Err(_) => {
                 return Ok(CollectWindow {
                     snapshot,
                     counter,
@@ -742,30 +1050,172 @@ impl Mvcc {
                     status: WindowStatus::Continue(local_cursor),
                 });
             }
+        };
 
+        if subranges.len() <= 1 {
+            return self
+                .collect_serial_tail(
+                    &ctx,
+                    snapshot,
+                    counter,
+                    local_kvs,
+                    local_cursor,
+                    effective_limit,
+                    deadline,
+                )
+                .await;
+        }
+
+        let prefetch_conc = match effective_limit {
+            None => SPLIT_CONCURRENCY,
+            Some(cap) => {
+                let rem =
+                    usize::try_from((cap - local_kvs.len() as i64).max(0)).unwrap_or(usize::MAX);
+                rem.div_ceil(EST_ROWS_PER_SPLIT).clamp(2, SPLIT_CONCURRENCY)
+            }
+        }
+        .min(subranges.len());
+
+        let (receivers, producer) = open_subrange_streams(
+            subranges,
+            prefetch_conc,
+            SPLIT_BATCH_QUEUE,
+            deadline,
+            |cur, sub_end| async move {
+                let batch = self.fetch_latest_only(tx, (&cur, &sub_end)).await?;
+                let next = if batch.more() {
+                    let last = batch
+                        .last()
+                        .ok_or_else(|| Error::data_loss("empty scan batch with more", &cur))?;
+                    Some(continue_key(last.key()).to_vec())
+                } else {
+                    None
+                };
+                Ok((batch, next))
+            },
+        );
+
+        let consumer = async {
+            for (sub_begin, sub_end, mut batch_rx) in receivers {
+                let mut sub_cursor = sub_begin;
+                let mut sub_completed = false;
+                while let Some(item_res) = batch_rx.recv().await {
+                    let SubrangeBatch {
+                        begin: item_begin,
+                        batch: item_batch,
+                        permit: item_permit,
+                    } = item_res?;
+                    if TokioInstant::now() >= deadline {
+                        return Ok(CollectWindow {
+                            snapshot,
+                            counter,
+                            kvs: local_kvs,
+                            status: WindowStatus::Continue(item_begin),
+                        });
+                    }
+                    let batch_more = item_batch.more();
+                    let batch_limit = effective_limit.map(|cap| {
+                        usize::try_from((cap - local_kvs.len() as i64).max(0)).unwrap_or(usize::MAX)
+                    });
+                    let page = match timeout_at(
+                        deadline,
+                        self.materialize_batch(
+                            &ctx,
+                            (&item_begin, &sub_end),
+                            &item_batch,
+                            batch_limit,
+                        ),
+                    )
+                    .await
+                    {
+                        Ok(Ok(page)) => page,
+                        Ok(Err(err)) => return Err(err),
+                        Err(_) => {
+                            return Ok(CollectWindow {
+                                snapshot,
+                                counter,
+                                kvs: local_kvs,
+                                status: WindowStatus::Continue(item_begin),
+                            });
+                        }
+                    };
+                    drop(item_batch);
+                    drop(item_permit);
+                    local_kvs.extend(page.values);
+                    match page.outcome {
+                        WindowStatus::Continue(next) => {
+                            sub_cursor = next;
+                            if !batch_more {
+                                sub_completed = true;
+                                break;
+                            }
+                        }
+                        status @ (WindowStatus::ReachedLimit(_) | WindowStatus::Exhausted) => {
+                            return Ok(CollectWindow {
+                                snapshot,
+                                counter,
+                                kvs: local_kvs,
+                                status,
+                            });
+                        }
+                    }
+                }
+                drop(batch_rx);
+                if !sub_completed {
+                    return Ok(CollectWindow {
+                        snapshot,
+                        counter,
+                        kvs: local_kvs,
+                        status: WindowStatus::Continue(sub_cursor),
+                    });
+                }
+            }
+            Ok(CollectWindow {
+                snapshot,
+                counter,
+                kvs: local_kvs,
+                status: WindowStatus::Exhausted,
+            })
+        };
+
+        drive_with_background(consumer, producer).await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn collect_serial_tail(
+        &self,
+        ctx: &ScanCtx<'_>,
+        snapshot: ReadSnapshot,
+        counter: Option<i64>,
+        mut local_kvs: Vec<KeyValue>,
+        mut local_cursor: Vec<u8>,
+        effective_limit: Option<i64>,
+        deadline: TokioInstant,
+    ) -> Result<CollectWindow, Error> {
+        loop {
+            if TokioInstant::now() >= deadline {
+                return Ok(CollectWindow {
+                    snapshot,
+                    counter,
+                    kvs: local_kvs,
+                    status: WindowStatus::Continue(local_cursor),
+                });
+            }
             let batch_limit = effective_limit.map(|cap| {
                 usize::try_from((cap - local_kvs.len() as i64).max(0)).unwrap_or(usize::MAX)
             });
-
-            let page = match timeout_at(
-                deadline,
-                self.collect_batch(
-                    tx,
-                    (&local_cursor, input.bounds.1),
-                    snapshot.read_revision,
-                    need_compact && batches == 0,
-                    batch_limit,
-                    input.fetch_value,
-                ),
-            )
+            let page = match timeout_at(deadline, async {
+                let batch = self
+                    .fetch_latest_only(ctx.tx, (&local_cursor, ctx.window_stop))
+                    .await?;
+                self.materialize_batch(ctx, (&local_cursor, ctx.window_stop), &batch, batch_limit)
+                    .await
+            })
             .await
             {
                 Ok(Ok(page)) => page,
                 Ok(Err(err)) => return Err(err),
                 Err(_) => {
-                    if batches == 0 {
-                        return Err(Error::Timeout);
-                    }
                     return Ok(CollectWindow {
                         snapshot,
                         counter,
@@ -774,26 +1224,15 @@ impl Mvcc {
                     });
                 }
             };
-
-            batches += 1;
             local_kvs.extend(page.values);
-
             match page.outcome {
                 WindowStatus::Continue(next) => local_cursor = next,
-                WindowStatus::ReachedLimit(next) => {
+                status @ (WindowStatus::ReachedLimit(_) | WindowStatus::Exhausted) => {
                     return Ok(CollectWindow {
                         snapshot,
                         counter,
                         kvs: local_kvs,
-                        status: WindowStatus::ReachedLimit(next),
-                    });
-                }
-                WindowStatus::Exhausted => {
-                    return Ok(CollectWindow {
-                        snapshot,
-                        counter,
-                        kvs: local_kvs,
-                        status: WindowStatus::Exhausted,
+                        status,
                     });
                 }
             }
@@ -827,7 +1266,6 @@ impl Mvcc {
                             (cursor.as_slice(), stop.as_slice()),
                             source,
                             TokioInstant::now() + SCAN_TX_DURATION,
-                            SCAN_TX_ROUNDS,
                         ))
                     },
                 )
@@ -851,26 +1289,11 @@ impl Mvcc {
         bounds: (&[u8], &[u8]),
         source: SnapshotSource<'_>,
         deadline: TokioInstant,
-        max_batches: usize,
     ) -> Result<CountWindow, Error> {
-        let (snapshot, _) = timeout_at(deadline, self.resolve_tx_snapshot(tx, source))
-            .await
-            .map_err(|_| Error::Timeout)??;
-
-        let need_compact = source.need_compact();
-        if need_compact && snapshot.read_revision < self.cached_compact_revision() {
-            return Err(Error::Compacted);
-        }
-
         if bounds.0 >= bounds.1 {
-            if need_compact {
-                timeout_at(
-                    deadline,
-                    self.check_compact_revision(tx, snapshot.read_revision),
-                )
+            let (snapshot, _) = timeout_at(deadline, self.open_empty_window(tx, source))
                 .await
                 .map_err(|_| Error::Timeout)??;
-            }
             return Ok(CountWindow {
                 snapshot,
                 live_count: 0,
@@ -878,113 +1301,320 @@ impl Mvcc {
             });
         }
 
-        let mut local_cursor = bounds.0.to_vec();
-        let mut local_live = 0i64;
-        let mut batches = 0usize;
+        let (snapshot, _, first_batch_opt) =
+            timeout_at(deadline, self.open_first_batch(tx, bounds, source))
+                .await
+                .map_err(|_| Error::Timeout)??;
+        let first_batch = first_batch_opt.expect("count source never skips first batch");
 
-        loop {
-            if batches > 0 && (TokioInstant::now() >= deadline || batches >= max_batches) {
-                return Ok(CountWindow {
-                    snapshot,
-                    live_count: local_live,
-                    next_cursor: Some(local_cursor),
-                });
-            }
+        let io_sem = Semaphore::new(self.config.scan_concurrency);
+        let (first_live, first_next) = timeout_at(
+            deadline,
+            self.count_decoded_batch(tx, &io_sem, bounds, &first_batch, snapshot.read_revision),
+        )
+        .await
+        .map_err(|_| Error::Timeout)??;
+        drop(first_batch);
 
-            let (batch_live, next_cursor) = match timeout_at(
-                deadline,
-                self.count_batch(
-                    tx,
-                    (&local_cursor, bounds.1),
-                    snapshot.read_revision,
-                    need_compact && batches == 0,
-                ),
+        let Some(mut rest_start) = first_next else {
+            return Ok(CountWindow {
+                snapshot,
+                live_count: first_live,
+                next_cursor: None,
+            });
+        };
+
+        let mut total_live = first_live;
+        if TokioInstant::now() >= deadline {
+            return Ok(CountWindow {
+                snapshot,
+                live_count: total_live,
+                next_cursor: Some(rest_start),
+            });
+        }
+
+        let (second_live, second_next) = match timeout_at(deadline, async {
+            let batch = self.fetch_latest_only(tx, (&rest_start, bounds.1)).await?;
+            self.count_decoded_batch(
+                tx,
+                &io_sem,
+                (&rest_start, bounds.1),
+                &batch,
+                snapshot.read_revision,
             )
             .await
-            {
-                Ok(Ok(page)) => page,
+        })
+        .await
+        {
+            Ok(Ok(res)) => res,
+            Ok(Err(err)) => return Err(err),
+            Err(_) => {
+                return Ok(CountWindow {
+                    snapshot,
+                    live_count: total_live,
+                    next_cursor: Some(rest_start),
+                });
+            }
+        };
+        total_live += second_live;
+        let Some(next_after_second) = second_next else {
+            return Ok(CountWindow {
+                snapshot,
+                live_count: total_live,
+                next_cursor: None,
+            });
+        };
+        rest_start = next_after_second;
+
+        if TokioInstant::now() >= deadline {
+            return Ok(CountWindow {
+                snapshot,
+                live_count: total_live,
+                next_cursor: Some(rest_start),
+            });
+        }
+
+        let subranges =
+            match timeout_at(deadline, split_subranges(tx, (&rest_start, bounds.1))).await {
+                Ok(Ok(subranges)) => subranges,
                 Ok(Err(err)) => return Err(err),
                 Err(_) => {
-                    if batches == 0 {
-                        return Err(Error::Timeout);
-                    }
                     return Ok(CountWindow {
                         snapshot,
-                        live_count: local_live,
-                        next_cursor: Some(local_cursor),
+                        live_count: total_live,
+                        next_cursor: Some(rest_start),
                     });
                 }
             };
 
-            batches += 1;
-            local_live += batch_live;
+        if subranges.len() <= 1 {
+            let (tail_live, tail_resume) = self
+                .count_subrange(
+                    tx,
+                    &io_sem,
+                    (&rest_start, bounds.1),
+                    snapshot.read_revision,
+                    deadline,
+                )
+                .await?;
+            return Ok(CountWindow {
+                snapshot,
+                live_count: total_live + tail_live,
+                next_cursor: tail_resume,
+            });
+        }
 
-            match next_cursor {
-                Some(next) => local_cursor = next,
-                None => {
-                    return Ok(CountWindow {
-                        snapshot,
-                        live_count: local_live,
-                        next_cursor: None,
-                    });
+        let mut stream = stream::iter(subranges)
+            .map(|(sub_begin, sub_end)| {
+                let io_sem = &io_sem;
+                async move {
+                    self.count_subrange(
+                        tx,
+                        io_sem,
+                        (&sub_begin, &sub_end),
+                        snapshot.read_revision,
+                        deadline,
+                    )
+                    .await
                 }
+            })
+            .buffered(SPLIT_CONCURRENCY);
+
+        let mut next_cursor = None;
+        while let Some((sub_live, sub_resume)) = stream.try_next().await? {
+            total_live += sub_live;
+            if let Some(resume) = sub_resume {
+                next_cursor = Some(resume);
+                break;
+            }
+        }
+        drop(stream);
+
+        Ok(CountWindow {
+            snapshot,
+            live_count: total_live,
+            next_cursor,
+        })
+    }
+
+    async fn count_subrange(
+        &self,
+        tx: &Tx,
+        io_sem: &Semaphore,
+        bounds: (&[u8], &[u8]),
+        read_revision: i64,
+        deadline: TokioInstant,
+    ) -> Result<(i64, Option<Vec<u8>>), Error> {
+        let mut cur = bounds.0.to_vec();
+        let mut live = 0i64;
+        loop {
+            if TokioInstant::now() >= deadline {
+                return Ok((live, Some(cur)));
+            }
+            let (batch_live, next_cur) = match timeout_at(deadline, async {
+                let batch = self.fetch_latest_only(tx, (&cur, bounds.1)).await?;
+                self.count_decoded_batch(tx, io_sem, (&cur, bounds.1), &batch, read_revision)
+                    .await
+            })
+            .await
+            {
+                Ok(Ok(res)) => res,
+                Ok(Err(err)) => return Err(err),
+                Err(_) => return Ok((live, Some(cur))),
+            };
+            live += batch_live;
+            match next_cur {
+                Some(next) => cur = next,
+                None => return Ok((live, None)),
             }
         }
     }
 
-    async fn resolve_tx_snapshot(
+    async fn open_empty_window(
         &self,
         tx: &Tx,
         source: SnapshotSource<'_>,
     ) -> Result<(ReadSnapshot, Option<i64>), Error> {
-        match source {
-            SnapshotSource::Fixed(snapshot) => Ok((snapshot, None)),
-            SnapshotSource::Latest => {
-                let rv = tx.get_read_version().await?;
-                let current = self.cluster.codec.max_revision(rv);
-                Ok((
-                    ReadSnapshot {
-                        read_revision: current,
-                        header_revision: current,
-                    },
-                    None,
-                ))
-            }
-            SnapshotSource::LatestWithCounter(target) => {
-                let (rv, count) = futures::try_join!(
-                    async { tx.get_read_version().await.map_err(Error::from) },
-                    read_counter(tx, &self.cluster.layout, target),
-                )?;
-                let current = self.cluster.codec.max_revision(rv);
-                Ok((
-                    ReadSnapshot {
-                        read_revision: current,
-                        header_revision: current,
-                    },
-                    Some(count),
-                ))
-            }
-            SnapshotSource::Historical(requested) => {
-                let rv = tx.get_read_version().await?;
-                let current = self.cluster.codec.max_revision(rv);
-                let read_revision = resolve_read_revision(requested, current, None)?;
-                Ok((
-                    ReadSnapshot {
-                        read_revision,
-                        header_revision: current,
-                    },
-                    None,
-                ))
-            }
-        }
+        let need_compact = source.need_compact();
+        let (rv_opt, counter, compact) = futures::try_join!(
+            async {
+                if matches!(source, SnapshotSource::Fixed(_)) {
+                    Ok(None)
+                } else {
+                    tx.get_read_version().await.map(Some).map_err(Error::from)
+                }
+            },
+            async {
+                if let SnapshotSource::LatestWithCounter(target) = source {
+                    read_counter(tx, &self.cluster.layout, target)
+                        .await
+                        .map(Some)
+                } else {
+                    Ok(None)
+                }
+            },
+            async {
+                if need_compact {
+                    self.refresh_compact_revision(tx, true).await.map(Some)
+                } else {
+                    Ok(None)
+                }
+            },
+        )?;
+        let snapshot = self.resolve_snapshot_from_parts(source, rv_opt, compact)?;
+        Ok((snapshot, counter))
     }
 
-    async fn check_compact_revision(&self, tx: &Tx, read_revision: i64) -> Result<(), Error> {
-        let compact = self.refresh_compact_revision(tx, true).await?;
-        if read_revision < compact {
-            return Err(Error::Compacted);
+    async fn open_first_batch(
+        &self,
+        tx: &Tx,
+        bounds: (&[u8], &[u8]),
+        source: SnapshotSource<'_>,
+    ) -> Result<(ReadSnapshot, Option<i64>, Option<FdbValues>), Error> {
+        if let SnapshotSource::LatestWithCounter(target) = source {
+            let mut batch_ready = None;
+            let mut batch_slot = std::pin::pin!(Some(self.fetch_latest_only(tx, bounds)));
+            let mut auth = std::pin::pin!(async {
+                futures::try_join!(
+                    async { tx.get_read_version().await.map_err(Error::from) },
+                    read_counter(tx, &self.cluster.layout, target),
+                )
+            });
+            let auth_res = futures::future::poll_fn(|cx| {
+                if let Some(fut) = batch_slot.as_mut().as_pin_mut()
+                    && let Poll::Ready(res) = fut.poll(cx)
+                {
+                    batch_ready = Some(res);
+                    batch_slot.set(None);
+                }
+                auth.as_mut().poll(cx)
+            })
+            .await;
+            let (rv, count) = match auth_res {
+                Ok(val) => val,
+                Err(err) => {
+                    batch_slot.set(None);
+                    return Err(err);
+                }
+            };
+            let current = self.cluster.codec.max_revision(rv);
+            let snapshot = ReadSnapshot {
+                read_revision: current,
+                header_revision: current,
+            };
+            if count == 0 {
+                batch_slot.set(None);
+                return Ok((snapshot, Some(0), None));
+            }
+            let batch = match batch_ready {
+                Some(res) => res?,
+                None => {
+                    batch_slot
+                        .as_mut()
+                        .as_pin_mut()
+                        .expect("pending first batch future")
+                        .await?
+                }
+            };
+            batch_slot.set(None);
+            return Ok((snapshot, Some(count), Some(batch)));
         }
-        Ok(())
+
+        let need_compact = source.need_compact();
+        let (rv_opt, compact, batch) = futures::try_join!(
+            async {
+                if matches!(source, SnapshotSource::Fixed(_)) {
+                    Ok(None)
+                } else {
+                    tx.get_read_version().await.map(Some).map_err(Error::from)
+                }
+            },
+            async {
+                if need_compact {
+                    self.refresh_compact_revision(tx, true).await.map(Some)
+                } else {
+                    Ok(None)
+                }
+            },
+            self.fetch_latest_only(tx, bounds),
+        )?;
+        let snapshot = self.resolve_snapshot_from_parts(source, rv_opt, compact)?;
+        Ok((snapshot, None, Some(batch)))
+    }
+
+    fn resolve_snapshot_from_parts(
+        &self,
+        source: SnapshotSource<'_>,
+        rv_opt: Option<i64>,
+        compact: Option<i64>,
+    ) -> Result<ReadSnapshot, Error> {
+        match source {
+            SnapshotSource::Fixed(snapshot) => {
+                if let Some(compact) = compact
+                    && snapshot.read_revision < compact
+                {
+                    return Err(Error::Compacted);
+                }
+                Ok(snapshot)
+            }
+            SnapshotSource::Latest | SnapshotSource::LatestWithCounter(_) => {
+                let rv = rv_opt.expect("non-fixed snapshot requires read version");
+                let current = self.cluster.codec.max_revision(rv);
+                Ok(ReadSnapshot {
+                    read_revision: current,
+                    header_revision: current,
+                })
+            }
+            SnapshotSource::Historical(requested) => {
+                let rv = rv_opt.expect("historical snapshot requires read version");
+                let current = self.cluster.codec.max_revision(rv);
+                let read_revision = resolve_read_revision(requested, current, compact)?;
+                Ok(ReadSnapshot {
+                    read_revision,
+                    header_revision: current,
+                })
+            }
+        }
     }
 
     fn lookup_page_count(&self, start: &[u8], end: Option<&Bytes>, revision: i64) -> Option<i64> {
@@ -1016,57 +1646,31 @@ impl Mvcc {
             );
     }
 
-    async fn fetch_latest_batch(
-        &self,
-        tx: &Tx,
-        bounds: (&[u8], &[u8]),
-        read_revision: i64,
-        check_compact: bool,
-    ) -> Result<FdbValues, Error> {
-        let (batch, compact) = futures::try_join!(
-            async {
-                record_range_get_range();
-                tx.get_range(
-                    &RangeOption {
-                        limit: Some(self.config.scan_batch),
-                        mode: StreamingMode::WantAll,
-                        ..RangeOption::from(bounds)
-                    },
-                    1,
-                    true,
-                )
-                .await
-                .map_err(Error::from)
+    async fn fetch_latest_only(&self, tx: &Tx, bounds: (&[u8], &[u8])) -> Result<FdbValues, Error> {
+        record_range_get_range();
+        tx.get_range(
+            &RangeOption {
+                limit: Some(self.config.scan_batch),
+                mode: StreamingMode::WantAll,
+                ..RangeOption::from(bounds)
             },
-            async {
-                if check_compact {
-                    self.refresh_compact_revision(tx, true).await.map(Some)
-                } else {
-                    Ok(None)
-                }
-            },
-        )?;
-        if let Some(compact) = compact
-            && read_revision < compact
-        {
-            return Err(Error::Compacted);
-        }
-        Ok(batch)
+            1,
+            true,
+        )
+        .await
+        .map_err(Error::from)
     }
 
-    async fn collect_batch(
+    async fn materialize_batch(
         &self,
-        tx: &Tx,
+        ctx: &ScanCtx<'_>,
         bounds: (&[u8], &[u8]),
-        read_revision: i64,
-        check_compact: bool,
+        batch: &FdbValues,
         limit: Option<usize>,
-        fetch_value: bool,
     ) -> Result<CollectBatch, Error> {
-        let batch = self
-            .fetch_latest_batch(tx, bounds, read_revision, check_compact)
-            .await?;
         let cap = limit.unwrap_or(usize::MAX);
+        let read_revision = ctx.read_revision;
+        let fetch_value = ctx.fetch_value;
         let mut candidates = Vec::with_capacity(batch.len().min(cap));
         let mut confirmed_live = 0usize;
         for index in 0..batch.len() {
@@ -1149,15 +1753,16 @@ impl Mvcc {
             }
         }
 
-        let eager_multichunk = fetch_value && limit.is_none();
+        let eager_multichunk = fetch_value && candidates.len() <= cap;
         let (selected, last_index) = select_batch_rows(
             candidates,
             cap,
             fetch_value,
             self.config.scan_concurrency,
             |key| async move {
+                let _permit = ctx.io_sem.acquire().await.expect("scan semaphore open");
                 historical_visible_at(
-                    tx,
+                    ctx.tx,
                     &self.cluster.layout,
                     self.cluster.codec,
                     &key,
@@ -1199,7 +1804,8 @@ impl Mvcc {
             }
             let fetched: Vec<(usize, KeyValue)> = stream::iter(fetches)
                 .map(|(pos, key, meta, is_latest)| async move {
-                    let kv = read_kv(tx, &self.cluster.layout, &key, &meta, true).await?;
+                    let _permit = ctx.io_sem.acquire().await.expect("scan semaphore open");
+                    let kv = read_kv(ctx.tx, &self.cluster.layout, &key, &meta, true).await?;
                     if is_latest {
                         self.cache.record_commit_hint(
                             &key,
@@ -1211,7 +1817,7 @@ impl Mvcc {
                     }
                     Ok::<_, Error>((pos, kv))
                 })
-                .buffered(self.config.scan_concurrency)
+                .buffer_unordered(self.config.scan_concurrency)
                 .try_collect()
                 .await?;
             for (pos, kv) in fetched {
@@ -1223,37 +1829,29 @@ impl Mvcc {
                 .collect()
         };
 
-        let outcome = if limit.is_some_and(|cap| values.len() == cap) {
-            let idx = last_index.expect("limit reached implies at least one row");
-            if idx + 1 < batch.len() {
-                WindowStatus::ReachedLimit(batch[idx + 1].key().to_vec())
-            } else if batch.more() {
-                WindowStatus::ReachedLimit(continue_key(batch[idx].key()).to_vec())
-            } else {
-                WindowStatus::Exhausted
-            }
-        } else if batch.more() {
-            let last = batch
-                .last()
-                .ok_or_else(|| Error::data_loss("empty scan batch with more", bounds.0))?;
-            WindowStatus::Continue(continue_key(last.key()).to_vec())
-        } else {
-            WindowStatus::Exhausted
-        };
+        let reached_limit_at = limit
+            .is_some_and(|cap| values.len() == cap)
+            .then(|| last_index.expect("limit reached implies at least one row"));
+        let outcome = batch_window_status(
+            bounds,
+            ctx.window_stop,
+            batch.len(),
+            batch.more(),
+            |i| batch[i].key(),
+            reached_limit_at,
+        )?;
 
         Ok(CollectBatch { values, outcome })
     }
 
-    async fn count_batch(
+    async fn count_decoded_batch(
         &self,
         tx: &Tx,
+        io_sem: &Semaphore,
         bounds: (&[u8], &[u8]),
+        batch: &FdbValues,
         read_revision: i64,
-        check_compact: bool,
     ) -> Result<(i64, Option<Vec<u8>>), Error> {
-        let batch = self
-            .fetch_latest_batch(tx, bounds, read_revision, check_compact)
-            .await?;
         let mut live_count = 0i64;
         let mut historical_keys = Vec::new();
         for index in 0..batch.len() {
@@ -1263,14 +1861,12 @@ impl Mvcc {
             if latest_rev <= read_revision {
                 if latest.is_tombstone() {
                     record_range_tombstone();
-                    self.cache.evict_up_to(&key, latest.mod_commit);
                 } else {
                     live_count += 1;
                 }
             } else {
                 if latest.is_tombstone() {
                     record_range_tombstone();
-                    self.cache.evict_up_to(&key, latest.mod_commit);
                 }
                 historical_keys.push(key);
             }
@@ -1278,6 +1874,7 @@ impl Mvcc {
         if !historical_keys.is_empty() {
             let mut resolved = stream::iter(historical_keys)
                 .map(|key| async move {
+                    let _permit = io_sem.acquire().await.expect("scan semaphore open");
                     historical_visible_at(
                         tx,
                         &self.cluster.layout,
@@ -1289,7 +1886,7 @@ impl Mvcc {
                     )
                     .await
                 })
-                .buffered(self.config.scan_concurrency);
+                .buffer_unordered(self.config.scan_concurrency);
             while let Some(found) = resolved.try_next().await? {
                 if found.is_some() {
                     live_count += 1;

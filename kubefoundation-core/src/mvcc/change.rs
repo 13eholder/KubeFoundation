@@ -5,7 +5,7 @@ use futures::{StreamExt, TryStreamExt, stream};
 use tokio::time::Instant as TokioInstant;
 
 use super::value::read_version_value;
-use super::{Mvcc, SCAN_TX_DURATION, SCAN_TX_ROUNDS};
+use super::{Mvcc, SCAN_TX_DURATION};
 use crate::Error;
 use crate::command::{
     ChangePage, ChangePageLimit, Event, EventType, KV_OVERHEAD_BYTES, KeySpan, KeyValue,
@@ -19,6 +19,7 @@ use crate::metrics::TxOp;
 use crate::rev::CommitVersion;
 use crate::util::continue_key;
 
+const SCAN_TX_ROUNDS: usize = 16;
 const WATCH_EVENT_CONCURRENCY: usize = 32;
 
 #[derive(Clone, Copy)]

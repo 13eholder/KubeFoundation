@@ -36,7 +36,6 @@ use crate::metrics::{TxOp, record_commit_hint_prefetch};
 
 const BG_SCAN_CONCURRENCY: usize = 8;
 pub(super) const SCAN_TX_DURATION: Duration = Duration::from_secs(2);
-pub(super) const SCAN_TX_ROUNDS: usize = 16;
 
 struct PendingSpeculative<'a, F> {
     hint: CommitHint,

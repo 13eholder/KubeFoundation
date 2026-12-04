@@ -9,6 +9,8 @@ const RANGE_SCAN_DURATION_SECONDS: &str = "kubefoundation_range_scan_duration_se
 const RANGE_HISTORICAL_READS_TOTAL: &str = "kubefoundation_range_historical_reads_total";
 const RANGE_TOMBSTONES_TOTAL: &str = "kubefoundation_range_tombstones_total";
 const RANGE_GET_RANGE_CALLS_TOTAL: &str = "kubefoundation_range_get_range_calls_total";
+const RANGE_SPLITS_TOTAL: &str = "kubefoundation_range_splits_total";
+const RANGE_SPLIT_SUBRANGES_TOTAL: &str = "kubefoundation_range_split_subranges_total";
 const VALUE_CACHE_LOOKUPS_TOTAL: &str = "kubefoundation_value_cache_lookups_total";
 const COMMIT_HINT_PREFETCHES_TOTAL: &str = "kubefoundation_commit_hint_prefetches_total";
 
@@ -17,6 +19,7 @@ pub(crate) enum RangeScanMode {
     Point,
     FastCount,
     Bounded,
+    PageTail,
     Unbounded,
 }
 
@@ -26,6 +29,7 @@ impl RangeScanMode {
             RangeScanMode::Point => "point",
             RangeScanMode::FastCount => "fast_count",
             RangeScanMode::Bounded => "bounded",
+            RangeScanMode::PageTail => "page_tail",
             RangeScanMode::Unbounded => "unbounded",
         }
     }
@@ -63,6 +67,16 @@ pub(super) fn register_descriptions() {
         "Total FDB get_range calls executed during range operations"
     );
     describe_counter!(
+        RANGE_SPLITS_TOTAL,
+        Unit::Count,
+        "Total FDB get_range_split_points calls during range scans"
+    );
+    describe_counter!(
+        RANGE_SPLIT_SUBRANGES_TOTAL,
+        Unit::Count,
+        "Total subranges produced by FDB get_range_split_points during range scans"
+    );
+    describe_counter!(
         VALUE_CACHE_LOOKUPS_TOTAL,
         Unit::Count,
         "Total MVCC value cache lookups by result"
@@ -95,6 +109,11 @@ pub(crate) fn record_range_tombstone() {
 
 pub(crate) fn record_range_get_range() {
     counter!(RANGE_GET_RANGE_CALLS_TOTAL).increment(1);
+}
+
+pub(crate) fn record_range_split(subranges: usize) {
+    counter!(RANGE_SPLITS_TOTAL).increment(1);
+    counter!(RANGE_SPLIT_SUBRANGES_TOTAL).increment(subranges as u64);
 }
 
 pub(crate) fn record_value_cache_lookup(hit: bool) {

@@ -427,3 +427,262 @@ async fn test_range_count_fast_path() {
 
     srv.shutdown().await;
 }
+
+#[tokio::test]
+async fn test_historical_split_scan() {
+    let mut cfg = test_config(random_cluster());
+    cfg.mvcc.scan_batch = 32;
+    cfg.mvcc.scan_concurrency = 16;
+    let srv = TestServer::start_with_config(cfg).await;
+
+    let prefix = b"/registry/pods/split/";
+    let end = prefix_end(prefix);
+    let pad = "x".repeat(900);
+    let total_initial = 1200usize;
+    let tail_start = 1120usize;
+
+    let make_key = |i: usize| format!("/registry/pods/split/{pad}/k{i:04}");
+    let make_val = |i: usize, tag: u8| -> Vec<u8> {
+        if i.is_multiple_of(20) {
+            let mut v = vec![tag; 20 * 1024 + (i % 97)];
+            v[0..4].copy_from_slice(&(i as u32).to_be_bytes());
+            v
+        } else {
+            format!("val-{tag}-{i:04}").into_bytes()
+        }
+    };
+
+    let mut mod_revs = vec![0i64; total_initial];
+    for chunk_start in (0..total_initial).step_by(32) {
+        let chunk_end = (chunk_start + 32).min(total_initial);
+        let mut tasks = Vec::with_capacity(chunk_end - chunk_start);
+        for i in chunk_start..chunk_end {
+            let mut client = srv.kv();
+            let key = Bytes::from(make_key(i));
+            let val = Bytes::from(make_val(i, b'a'));
+            tasks.push(tokio::spawn(async move {
+                let resp = client
+                    .txn(TxnRequest {
+                        compare: vec![Compare {
+                            result: CompareResult::Equal as i32,
+                            target: CompareTarget::Mod as i32,
+                            key: key.clone(),
+                            target_union: Some(TargetUnion::ModRevision(0)),
+                            range_end: Bytes::new(),
+                        }],
+                        success: vec![RequestOp {
+                            request: Some(OpRequest::RequestPut(PutRequest {
+                                key,
+                                value: val,
+                                ..Default::default()
+                            })),
+                        }],
+                        failure: vec![],
+                    })
+                    .await
+                    .unwrap()
+                    .into_inner();
+                assert!(resp.succeeded);
+                (i, resp.header.unwrap().revision)
+            }));
+        }
+        for task in tasks {
+            let (i, rev) = task.await.unwrap();
+            mod_revs[i] = rev;
+        }
+    }
+
+    let to_delete: Vec<usize> = (0..total_initial)
+        .filter(|&i| i >= tail_start || i % 2 == 1)
+        .collect();
+    for chunk in to_delete.chunks(32) {
+        let mut tasks = Vec::with_capacity(chunk.len());
+        for &i in chunk {
+            let mut client = srv.kv();
+            let key = Bytes::from(make_key(i));
+            let expected_mod = mod_revs[i];
+            tasks.push(tokio::spawn(async move {
+                let resp = client
+                    .txn(TxnRequest {
+                        compare: vec![Compare {
+                            result: CompareResult::Equal as i32,
+                            target: CompareTarget::Mod as i32,
+                            key: key.clone(),
+                            target_union: Some(TargetUnion::ModRevision(expected_mod)),
+                            range_end: Bytes::new(),
+                        }],
+                        success: vec![RequestOp {
+                            request: Some(OpRequest::RequestDeleteRange(
+                                kubefoundation_proto::etcdserverpb::DeleteRangeRequest {
+                                    key,
+                                    ..Default::default()
+                                },
+                            )),
+                        }],
+                        failure: vec![],
+                    })
+                    .await
+                    .unwrap()
+                    .into_inner();
+                assert!(resp.succeeded);
+                (i, resp.header.unwrap().revision)
+            }));
+        }
+        for task in tasks {
+            let (i, rev) = task.await.unwrap();
+            mod_revs[i] = rev;
+        }
+    }
+
+    let mut snap_expected: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+    let mut snap_rev = *mod_revs.iter().max().unwrap();
+    for (i, mod_rev) in mod_revs.iter_mut().enumerate().take(tail_start) {
+        if !i.is_multiple_of(2) {
+            continue;
+        }
+        let key = make_key(i);
+        let val = if i.is_multiple_of(10) {
+            let updated = make_val(i, b'b');
+            let resp = srv
+                .cas_update(key.as_bytes(), *mod_rev, &updated, 0)
+                .await
+                .unwrap();
+            assert!(resp.succeeded);
+            *mod_rev = resp.header.unwrap().revision;
+            snap_rev = snap_rev.max(*mod_rev);
+            updated
+        } else {
+            make_val(i, b'a')
+        };
+        snap_expected.push((key.into_bytes(), val));
+    }
+
+    let mut post_deleted = 0usize;
+    for (i, &mod_rev) in mod_revs.iter().enumerate().take(tail_start) {
+        if i.is_multiple_of(8) {
+            let del = srv
+                .cas_delete(make_key(i).as_bytes(), mod_rev)
+                .await
+                .unwrap();
+            assert!(del.succeeded);
+            post_deleted += 1;
+        } else if i.is_multiple_of(2) && i.is_multiple_of(6) {
+            let late_val = make_val(i, b'c');
+            let upd = srv
+                .cas_update(make_key(i).as_bytes(), mod_rev, &late_val, 0)
+                .await
+                .unwrap();
+            assert!(upd.succeeded);
+        } else if !i.is_multiple_of(2) && i % 15 == 1 {
+            srv.cas_create(make_key(i).as_bytes(), b"recreated")
+                .await
+                .unwrap();
+        }
+    }
+    let mut post_created = 0usize;
+    for i in total_initial..(total_initial + 40) {
+        srv.cas_create(make_key(i).as_bytes(), &make_val(i, b'd'))
+            .await
+            .unwrap();
+        post_created += 1;
+    }
+    let recreated = (0..tail_start)
+        .filter(|&i| !i.is_multiple_of(2) && i % 15 == 1)
+        .count();
+    let expected_latest_count = snap_expected.len() - post_deleted + recreated + post_created;
+
+    let full_hist = srv
+        .range(RangeRequest {
+            key: Bytes::from_static(prefix),
+            range_end: Bytes::from(end.clone()),
+            revision: snap_rev,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(!full_hist.more);
+    assert_eq!(full_hist.count, snap_expected.len() as i64);
+    assert_eq!(full_hist.kvs.len(), snap_expected.len());
+    for (kv, (exp_k, exp_v)) in full_hist.kvs.iter().zip(snap_expected.iter()) {
+        assert_eq!(kv.key.as_ref(), exp_k.as_slice());
+        assert_eq!(kv.value.as_ref(), exp_v.as_slice());
+    }
+
+    let keys_only_hist = srv
+        .range(RangeRequest {
+            key: Bytes::from_static(prefix),
+            range_end: Bytes::from(end.clone()),
+            revision: snap_rev,
+            keys_only: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(!keys_only_hist.more);
+    assert_eq!(keys_only_hist.count, snap_expected.len() as i64);
+    assert_eq!(keys_only_hist.kvs.len(), snap_expected.len());
+    assert!(keys_only_hist.kvs.iter().all(|kv| kv.value.is_empty()));
+
+    let (_, hist_count) = srv.count(prefix, &end, snap_rev).await.unwrap();
+    assert_eq!(hist_count, snap_expected.len() as i64);
+
+    let exact_limit_page = srv
+        .range(RangeRequest {
+            key: Bytes::from_static(prefix),
+            range_end: Bytes::from(end.clone()),
+            revision: snap_rev,
+            limit: snap_expected.len() as i64,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(!exact_limit_page.more);
+    assert_eq!(exact_limit_page.count, snap_expected.len() as i64);
+    assert_eq!(exact_limit_page.kvs.len(), snap_expected.len());
+
+    let page_limit = 130i64;
+    let mut cursor = prefix.to_vec();
+    let mut paged_kvs = Vec::new();
+    loop {
+        let expected_rem = (snap_expected.len() - paged_kvs.len()) as i64;
+        let page = srv
+            .range(RangeRequest {
+                key: Bytes::from(cursor),
+                range_end: Bytes::from(end.clone()),
+                revision: snap_rev,
+                limit: page_limit,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(page.count, expected_rem);
+        for kv in &page.kvs {
+            paged_kvs.push((kv.key.to_vec(), kv.value.to_vec()));
+        }
+        if !page.more {
+            break;
+        }
+        assert_eq!(page.kvs.len() as i64, page_limit);
+        cursor = page.kvs.last().unwrap().key.to_vec();
+        cursor.push(0);
+    }
+    assert_eq!(paged_kvs, snap_expected);
+
+    let (_, latest_count) = srv.count(prefix, &end, 0).await.unwrap();
+    assert_eq!(latest_count, expected_latest_count as i64);
+
+    let latest_page = srv
+        .range(RangeRequest {
+            key: Bytes::from_static(prefix),
+            range_end: Bytes::from(end),
+            limit: 100,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(latest_page.more);
+    assert_eq!(latest_page.count, expected_latest_count as i64);
+    assert_eq!(latest_page.kvs.len(), 100);
+
+    srv.shutdown().await;
+}
