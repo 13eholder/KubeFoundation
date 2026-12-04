@@ -25,4 +25,5 @@ quick_cache.workspace = true
 fdb-tests = []
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
 tonic = { workspace = true, features = ["transport", "router"] }

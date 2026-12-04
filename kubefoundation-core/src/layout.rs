@@ -7,14 +7,10 @@ mod value;
 
 pub(crate) use change::{CHANGE_BUCKETS, ChangeRecord, OP_DELETE, OP_PUT, change_bucket};
 use foundationdb::tuple::{Subspace, Versionstamp};
-#[cfg(test)]
+#[cfg(all(test, feature = "fdb-tests"))]
 pub(crate) use latest::LATEST_RECORD_LEN;
 pub(crate) use latest::LatestRecord;
-#[cfg(test)]
-pub(crate) use lease::LEASE_RECORD_LEN;
 pub(crate) use lease::{LEASE_REVOKING_EXPIRY_MS, LeaseRecord};
-#[cfg(test)]
-pub(crate) use meta::{LEADER_EPOCH_RECORD_LEN, LEADER_HEARTBEAT_RECORD_LEN};
 pub(crate) use meta::{
     LEADER_STATE_ACTIVE, LEADER_STATE_VACANT, LeaderEpochRecord, LeaderHeartbeatRecord, Meta,
     SCHEMA_VERSION,

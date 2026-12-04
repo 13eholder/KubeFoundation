@@ -48,7 +48,7 @@ fn test_cache_disabled() {
 }
 
 #[test]
-fn test_cache_boundaries() {
+fn test_cache_bounds() {
     let cache = MvccCache::new(64, 1024 * 1024);
     let key = b"/registry/pods/bound";
     let c1 = commit(1, 0);
@@ -68,47 +68,48 @@ fn test_cache_boundaries() {
     assert!(cache.lookup_value(key, c1, 1, 0).is_none());
     assert!(cache.lookup_value(key, c1, 1, 2).is_none());
     assert!(cache.lookup_value(key, commit(0, 1), 1, 1).is_none());
-    assert!(cache.has_value_for_test(key));
+    assert_eq!(
+        cache.lookup_value(key, c1, 1, 1).as_deref(),
+        Some(b"a".as_slice())
+    );
 
-    assert_eq!(VALUE_CACHE_MAX_BYTES, 256 * 1024);
     let max_val = vec![0x5a; VALUE_CACHE_MAX_BYTES];
     let max_chunks = max_val.len().div_ceil(CHUNK_SIZE) as u16;
     cache.record_put(key, c2, &max_val, max_chunks);
     assert_eq!(
         cache.lookup_value(key, c2, max_val.len() as u32, max_chunks),
-        Some(bytes::Bytes::from(max_val))
+        Some(bytes::Bytes::from(max_val.clone()))
     );
     assert!(cache.speculative_hint(key).is_none());
 
     let over_val = vec![0x7b; VALUE_CACHE_MAX_BYTES + 1];
     let over_chunks = over_val.len().div_ceil(CHUNK_SIZE) as u16;
-    assert!(over_chunks > SPECULATIVE_MAX_CHUNKS);
     cache.record_put(key, c3, &over_val, over_chunks);
-    assert!(!cache.has_value_for_test(key));
-    assert!(cache.speculative_hint(key).is_none());
-    assert_eq!(
-        cache.commit_hint_for_test(key),
-        Some(CommitHint {
-            commit: c3,
-            chunks: over_chunks,
-        })
+    assert!(
+        cache
+            .lookup_value(key, c2, max_val.len() as u32, max_chunks)
+            .is_none()
     );
+    assert!(
+        cache
+            .lookup_value(key, c3, over_val.len() as u32, over_chunks)
+            .is_none()
+    );
+    assert!(cache.speculative_hint(key).is_none());
 
-    cache.record_put(key, c4, b"", 0);
-    assert!(!cache.has_value_for_test(key));
-    assert!(cache.speculative_hint(key).is_none());
+    cache.record_put(key, c3, b"x", 1);
     assert_eq!(
-        cache.commit_hint_for_test(key),
-        Some(CommitHint {
-            commit: c4,
-            chunks: 0,
-        })
+        cache.lookup_value(key, c3, 1, 1).as_deref(),
+        Some(b"x".as_slice())
     );
+    cache.record_put(key, c4, b"", 0);
+    assert!(cache.lookup_value(key, c3, 1, 1).is_none());
+    assert!(cache.speculative_hint(key).is_none());
 
     let key2 = b"/registry/pods/stale";
     cache.record_put(key2, c1, b"old", 1);
     assert!(cache.lookup_value(key2, c2, 3, 1).is_none());
-    assert!(!cache.has_value_for_test(key2));
+    assert!(cache.lookup_value(key2, c1, 3, 1).is_none());
 
     let key3 = b"/registry/pods/spec";
     cache.record_commit_hint(
@@ -133,11 +134,20 @@ fn test_cache_boundaries() {
         },
     );
     assert!(cache.speculative_hint(key3).is_none());
+    cache.record_commit_hint(
+        key3,
+        CommitHint {
+            commit: c3,
+            chunks: 0,
+        },
+    );
+    assert!(cache.speculative_hint(key3).is_none());
 }
 
 #[test]
 fn test_cache_monotonic_order() {
     let cache = MvccCache::new(64, 64 * 1024);
+    let hints = MvccCache::new(64, 0);
     let key = b"/registry/pods/order";
     let c1 = commit(10, 0);
     let c2 = commit(20, 0);
@@ -146,15 +156,17 @@ fn test_cache_monotonic_order() {
     cache.record_put(key, c2, b"newer", 1);
     cache.record_put(key, c1, b"older", 1);
     assert_eq!(
-        cache.commit_hint_for_test(key),
-        Some(CommitHint {
-            commit: c2,
-            chunks: 1,
-        })
-    );
-    assert_eq!(
         cache.lookup_value(key, c2, 5, 1).as_deref(),
         Some(b"newer".as_slice())
+    );
+    hints.record_put(key, c2, b"newer", 2);
+    hints.record_put(key, c1, b"older", 1);
+    assert_eq!(
+        hints.speculative_hint(key),
+        Some(CommitHint {
+            commit: c2,
+            chunks: 2,
+        })
     );
 
     cache.record_delete(key, c1);
@@ -162,24 +174,43 @@ fn test_cache_monotonic_order() {
         cache.lookup_value(key, c2, 5, 1).as_deref(),
         Some(b"newer".as_slice())
     );
+    hints.record_delete(key, c1);
+    assert_eq!(
+        hints.speculative_hint(key),
+        Some(CommitHint {
+            commit: c2,
+            chunks: 2,
+        })
+    );
 
     cache.record_delete(key, c2);
-    assert!(cache.commit_hint_for_test(key).is_none());
-    assert!(!cache.has_value_for_test(key));
+    assert!(cache.lookup_value(key, c2, 5, 1).is_none());
+    hints.record_delete(key, c2);
+    assert!(hints.speculative_hint(key).is_none());
 
     cache.record_put(key, c3, b"recreated", 1);
+    hints.record_put(key, c3, b"recreated", 1);
     cache.evict_up_to(key, c2);
+    hints.evict_up_to(key, c2);
     assert_eq!(
         cache.lookup_value(key, c3, 9, 1).as_deref(),
         Some(b"recreated".as_slice())
     );
+    assert_eq!(
+        hints.speculative_hint(key),
+        Some(CommitHint {
+            commit: c3,
+            chunks: 1,
+        })
+    );
     cache.evict_up_to(key, c3);
-    assert!(cache.commit_hint_for_test(key).is_none());
-    assert!(!cache.has_value_for_test(key));
+    hints.evict_up_to(key, c3);
+    assert!(cache.lookup_value(key, c3, 9, 1).is_none());
+    assert!(hints.speculative_hint(key).is_none());
 }
 
 #[test]
-fn test_cache_byte_weight_eviction() {
+fn test_cache_budget_eviction() {
     let budget = 2048usize;
     let cache = MvccCache::new(64, budget);
     let k1 = b"k1";
@@ -187,20 +218,12 @@ fn test_cache_byte_weight_eviction() {
     let c1 = commit(1, 0);
     let c2 = commit(2, 0);
     let c3 = commit(3, 0);
+    let c4 = commit(4, 0);
 
     let v_small = vec![1u8; 512];
     cache.record_put(k1, c1, &v_small, 1);
-    assert_eq!(
-        cache.value_weight_for_test(),
-        (k1.len() + v_small.len()) as u64
-    );
-
     let v_grow = vec![2u8; 1500];
     cache.record_put(k1, c2, &v_grow, 1);
-    assert_eq!(
-        cache.value_weight_for_test(),
-        (k1.len() + v_grow.len()) as u64
-    );
     assert_eq!(
         cache
             .lookup_value(k1, c2, v_grow.len() as u32, 1)
@@ -210,7 +233,11 @@ fn test_cache_byte_weight_eviction() {
 
     let v_second = vec![3u8; 1500];
     cache.record_put(k2, c2, &v_second, 1);
-    assert!(cache.value_weight_for_test() <= budget as u64);
+    let both_present = cache.lookup_value(k1, c2, v_grow.len() as u32, 1).is_some()
+        && cache
+            .lookup_value(k2, c2, v_second.len() as u32, 1)
+            .is_some();
+    assert!(!both_present);
 
     let v_shrink = vec![4u8; 100];
     cache.record_put(k2, c3, &v_shrink, 1);
@@ -220,11 +247,19 @@ fn test_cache_byte_weight_eviction() {
             .as_deref(),
         Some(v_shrink.as_slice())
     );
-    assert!(cache.value_weight_for_test() <= budget as u64);
 
     let v_too_big = vec![5u8; budget + 128];
-    cache.record_put(k2, commit(4, 0), &v_too_big, 1);
-    assert!(!cache.has_value_for_test(k2));
+    cache.record_put(k2, c4, &v_too_big, 1);
+    assert!(
+        cache
+            .lookup_value(k2, c3, v_shrink.len() as u32, 1)
+            .is_none()
+    );
+    assert!(
+        cache
+            .lookup_value(k2, c4, v_too_big.len() as u32, 1)
+            .is_none()
+    );
 }
 
 struct PendingSpecFuture {

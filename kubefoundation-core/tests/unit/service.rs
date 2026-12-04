@@ -69,14 +69,13 @@ fn test_range_conversion() {
     assert!(matches!(
         &q,
         RangeQuery::List { span, revision: 0, keys_only: false }
-            if span == &KeySpan::From(Bytes::new()) && span.start() == b"" && span.end().is_none()
+            if span == &KeySpan::From(Bytes::new())
     ));
 
     let q = to_query(&range(b"a", b"\x00")).unwrap();
     assert!(matches!(
         &q,
-        RangeQuery::List { span, .. }
-            if span == &KeySpan::From(Bytes::from_static(b"a")) && span.start() == b"a" && span.end().is_none()
+        RangeQuery::List { span, .. } if span == &KeySpan::From(Bytes::from_static(b"a"))
     ));
 
     let mut point_req = range(b"a", b"");
@@ -95,7 +94,7 @@ fn test_range_conversion() {
             if span == &KeySpan::Range {
                 start: Bytes::from_static(b"a"),
                 end: Bytes::from_static(b"a"),
-            } && span.end() == Some(Bytes::from_static(b"a"))
+            }
     ));
 
     let mut req = range(b"a", b"b");
@@ -127,45 +126,31 @@ fn test_range_conversion() {
 
 #[test]
 fn test_range_invalid() {
-    let err = to_query(&range(b"", b"")).unwrap_err();
-    assert!(matches!(err, Error::Invalid(_)));
-
-    let mut req = range(b"a", b"b");
-    req.serializable = true;
-    assert!(matches!(to_query(&req).unwrap_err(), Error::Invalid(_)));
-
-    let mut req = range(b"a", b"b");
-    req.limit = -1;
-    assert!(matches!(to_query(&req).unwrap_err(), Error::Invalid(_)));
-
-    let mut req = range(b"a", b"b");
-    req.revision = -1;
-    assert!(matches!(to_query(&req).unwrap_err(), Error::Invalid(_)));
+    let cases: [fn(&mut RangeRequest); 4] = [
+        |r| {
+            r.key.clear();
+            r.range_end.clear();
+        },
+        |r| r.serializable = true,
+        |r| r.limit = -1,
+        |r| r.revision = -1,
+    ];
+    for mutate in cases {
+        let mut req = range(b"a", b"b");
+        mutate(&mut req);
+        assert!(matches!(to_query(&req), Err(Error::Invalid(_))));
+    }
 }
 
 #[test]
 fn test_range_unsupported() {
-    let mut req = range(b"a", b"b");
-    req.sort_order = range_request::SortOrder::Descend as i32;
-    assert!(matches!(to_query(&req).unwrap_err(), Error::Unsupported(_)));
-
-    let mut req = range(b"a", b"b");
-    req.sort_target = range_request::SortTarget::Version as i32;
-    assert!(matches!(to_query(&req).unwrap_err(), Error::Unsupported(_)));
-
-    let filters: [fn(&mut RangeRequest); 4] = [
+    let cases: [fn(&mut RangeRequest); 11] = [
+        |r| r.sort_order = range_request::SortOrder::Descend as i32,
+        |r| r.sort_target = range_request::SortTarget::Version as i32,
         |r| r.min_mod_revision = 1,
         |r| r.max_mod_revision = 5,
         |r| r.min_create_revision = 1,
         |r| r.max_create_revision = 5,
-    ];
-    for filter in filters {
-        let mut req = range(b"a", b"b");
-        filter(&mut req);
-        assert!(matches!(to_query(&req).unwrap_err(), Error::Unsupported(_)));
-    }
-
-    let invalid_combos: [fn(&mut RangeRequest); 5] = [
         |r| {
             r.range_end.clear();
             r.count_only = true;
@@ -187,10 +172,10 @@ fn test_range_unsupported() {
             r.limit = 1;
         },
     ];
-    for combo in invalid_combos {
+    for mutate in cases {
         let mut req = range(b"a", b"b");
-        combo(&mut req);
-        assert!(matches!(to_query(&req).unwrap_err(), Error::Unsupported(_)));
+        mutate(&mut req);
+        assert!(matches!(to_query(&req), Err(Error::Unsupported(_))));
     }
 }
 
@@ -243,142 +228,100 @@ fn test_cas_supported() {
 }
 
 #[test]
-fn test_cas_unsupported() {
-    let mut req = cas_request(b"k", 0);
-    req.compare.push(cmp_mod(b"k", 0));
-    assert!(to_cas(&req).is_err());
-
-    let mut req = cas_request(b"k", 0);
-    req.compare[0].result = CompareResult::Greater as i32;
-    assert!(to_cas(&req).is_err());
-
-    let mut req = cas_request(b"k", 0);
-    req.compare[0].range_end = Bytes::from_static(b"z");
-    assert!(to_cas(&req).is_err());
-
-    let mut req = cas_request(b"k", 0);
-    req.compare[0].target = CompareTarget::Create as i32;
-    req.compare[0].target_union = Some(TargetUnion::CreateRevision(0));
-    assert!(to_cas(&req).is_err());
-
-    let mut req = cas_request(b"k", 0);
-    req.compare[0].target = CompareTarget::Value as i32;
-    req.compare[0].target_union = Some(TargetUnion::Value(Bytes::from_static(b"v")));
-    assert!(to_cas(&req).is_err());
-
-    let mut req = cas_request(b"k", 0);
-    req.compare[0].target = CompareTarget::Lease as i32;
-    req.compare[0].target_union = Some(TargetUnion::Lease(1));
-    assert!(to_cas(&req).is_err());
-
-    let mut req = cas_request(b"k", 0);
-    req.compare[0].target_union = Some(TargetUnion::Version(1));
-    assert!(to_cas(&req).is_err());
-
-    let req = cas_request(b"", 0);
-    assert!(matches!(to_cas(&req).unwrap_err(), Error::Invalid(_)));
-
-    let mut req = cas_request(b"k", 0);
-    req.compare[0].key = Bytes::from_static(b"a");
-    assert!(to_cas(&req).is_err());
-
-    let mut req = cas_request(b"k", 0);
-    req.success.clear();
-    assert!(to_cas(&req).is_err());
-
-    let mut req = cas_request(b"k", 0);
-    req.success[0] = get_op(b"k");
-    assert!(to_cas(&req).is_err());
-
-    let mut req = cas_request(b"k", 0);
-    req.success[0] = put_op(b"other", b"v");
-    assert!(to_cas(&req).is_err());
-
-    let mut req = cas_request(b"k", 0);
-    req.success[0] = put_op(b"", b"v");
-    assert!(matches!(to_cas(&req).unwrap_err(), Error::Invalid(_)));
-
-    let mut req = cas_request(b"k", 0);
-    req.success[0].request = Some(OpRequest::RequestDeleteRange(DeleteRangeRequest {
-        key: Bytes::from_static(b"k"),
-        range_end: Bytes::from_static(b"z"),
-        ..DeleteRangeRequest::default()
-    }));
-    assert!(to_cas(&req).is_err());
-
-    let mut req = cas_request(b"k", 0);
-    req.success[0] = RequestOp {
-        request: Some(OpRequest::RequestDeleteRange(DeleteRangeRequest {
-            key: Bytes::from_static(b"k"),
-            prev_kv: true,
-            ..DeleteRangeRequest::default()
-        })),
-    };
-    assert!(to_cas(&req).is_err());
-
-    let mut req = cas_request(b"k", 0);
-    req.success[0].request = Some(OpRequest::RequestDeleteRange(DeleteRangeRequest::default()));
-    assert!(matches!(to_cas(&req).unwrap_err(), Error::Invalid(_)));
-
-    let unsupported_puts: [fn(&mut PutRequest); 3] = [
-        |p| p.prev_kv = true,
-        |p| p.ignore_value = true,
-        |p| p.ignore_lease = true,
+fn test_cas_invalid() {
+    let invalid_cases: [fn(&mut TxnRequest); 4] = [
+        |req| req.compare[0].key.clear(),
+        |req| req.success[0] = put_op(b"", b"v"),
+        |req| {
+            req.success[0].request =
+                Some(OpRequest::RequestDeleteRange(DeleteRangeRequest::default()));
+        },
+        |req| req.failure = vec![get_op_with(b"k", |r| r.serializable = true)],
     ];
-    for unsupported in unsupported_puts {
+    for mutate in invalid_cases {
         let mut req = cas_request(b"k", 0);
-        if let Some(OpRequest::RequestPut(p)) = &mut req.success[0].request {
-            unsupported(p);
-        }
-        assert!(matches!(to_cas(&req).unwrap_err(), Error::Unsupported(_)));
+        mutate(&mut req);
+        assert!(matches!(to_cas(&req), Err(Error::Invalid(_))));
     }
+}
 
-    let mut req = cas_request(b"k", 0);
-    req.failure = vec![get_op(b"other")];
-    assert!(to_cas(&req).is_err());
-
-    let mut req = cas_request(b"k", 0);
-    req.failure = vec![put_op(b"k", b"v")];
-    assert!(to_cas(&req).is_err());
-
-    let mut req = cas_request(b"k", 0);
-    req.failure = vec![get_op(b"k"), get_op(b"k")];
-    assert!(to_cas(&req).is_err());
-
-    let mut req = cas_request(b"k", 0);
-    req.failure = vec![RequestOp {
-        request: Some(OpRequest::RequestRange(RangeRequest {
-            keys_only: true,
-            key: Bytes::from_static(b"k"),
-            ..RangeRequest::default()
-        })),
-    }];
-    assert!(to_cas(&req).is_err());
-
-    let mut req = cas_request(b"k", 0);
-    req.failure = vec![RequestOp {
-        request: Some(OpRequest::RequestRange(RangeRequest {
-            limit: 2,
-            key: Bytes::from_static(b"k"),
-            ..RangeRequest::default()
-        })),
-    }];
-    assert!(to_cas(&req).is_err());
-
-    for failure in [
-        get_op_with(b"k", |r| r.revision = 1),
-        get_op_with(b"k", |r| r.serializable = true),
-        get_op_with(b"k", |r| {
-            r.sort_order = range_request::SortOrder::Ascend as i32
-        }),
-        get_op_with(b"k", |r| r.count_only = true),
-        get_op_with(b"k", |r| r.min_mod_revision = 1),
-        get_op_with(b"k", |r| r.min_create_revision = 1),
-        get_op_with(b"k", |r| r.max_create_revision = 1),
-        get_op_with(b"k", |r| r.range_end = Bytes::from_static(b"z")),
-    ] {
+#[test]
+fn test_cas_unsupported() {
+    let unsupported_cases: [fn(&mut TxnRequest); 29] = [
+        |req| req.compare.push(cmp_mod(b"k", 0)),
+        |req| req.compare[0].result = CompareResult::Greater as i32,
+        |req| req.compare[0].range_end = Bytes::from_static(b"z"),
+        |req| {
+            req.compare[0].target = CompareTarget::Create as i32;
+            req.compare[0].target_union = Some(TargetUnion::CreateRevision(0));
+        },
+        |req| {
+            req.compare[0].target = CompareTarget::Value as i32;
+            req.compare[0].target_union = Some(TargetUnion::Value(Bytes::from_static(b"v")));
+        },
+        |req| {
+            req.compare[0].target = CompareTarget::Lease as i32;
+            req.compare[0].target_union = Some(TargetUnion::Lease(1));
+        },
+        |req| req.compare[0].target_union = Some(TargetUnion::Version(1)),
+        |req| req.compare[0].key = Bytes::from_static(b"a"),
+        |req| req.success.clear(),
+        |req| req.success[0] = get_op(b"k"),
+        |req| req.success[0] = put_op(b"other", b"v"),
+        |req| {
+            req.success[0].request = Some(OpRequest::RequestDeleteRange(DeleteRangeRequest {
+                key: Bytes::from_static(b"k"),
+                range_end: Bytes::from_static(b"z"),
+                ..DeleteRangeRequest::default()
+            }));
+        },
+        |req| {
+            req.success[0].request = Some(OpRequest::RequestDeleteRange(DeleteRangeRequest {
+                key: Bytes::from_static(b"k"),
+                prev_kv: true,
+                ..DeleteRangeRequest::default()
+            }));
+        },
+        |req| {
+            if let Some(OpRequest::RequestPut(p)) = &mut req.success[0].request {
+                p.prev_kv = true;
+            }
+        },
+        |req| {
+            if let Some(OpRequest::RequestPut(p)) = &mut req.success[0].request {
+                p.ignore_value = true;
+            }
+        },
+        |req| {
+            if let Some(OpRequest::RequestPut(p)) = &mut req.success[0].request {
+                p.ignore_lease = true;
+            }
+        },
+        |req| req.failure = vec![get_op(b"other")],
+        |req| req.failure = vec![put_op(b"k", b"v")],
+        |req| req.failure = vec![get_op(b"k"), get_op(b"k")],
+        |req| req.failure = vec![get_op_with(b"k", |r| r.keys_only = true)],
+        |req| req.failure = vec![get_op_with(b"k", |r| r.limit = 2)],
+        |req| req.failure = vec![get_op_with(b"k", |r| r.revision = 1)],
+        |req| {
+            req.failure = vec![get_op_with(b"k", |r| {
+                r.sort_order = range_request::SortOrder::Ascend as i32
+            })]
+        },
+        |req| req.failure = vec![get_op_with(b"k", |r| r.count_only = true)],
+        |req| req.failure = vec![get_op_with(b"k", |r| r.min_mod_revision = 1)],
+        |req| req.failure = vec![get_op_with(b"k", |r| r.max_mod_revision = 1)],
+        |req| req.failure = vec![get_op_with(b"k", |r| r.min_create_revision = 1)],
+        |req| req.failure = vec![get_op_with(b"k", |r| r.max_create_revision = 1)],
+        |req| {
+            req.failure = vec![get_op_with(b"k", |r| {
+                r.range_end = Bytes::from_static(b"z")
+            })]
+        },
+    ];
+    for mutate in unsupported_cases {
         let mut req = cas_request(b"k", 0);
-        req.failure = vec![failure];
-        assert!(to_cas(&req).is_err());
+        mutate(&mut req);
+        assert!(matches!(to_cas(&req), Err(Error::Unsupported(_))));
     }
 }

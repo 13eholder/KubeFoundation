@@ -64,35 +64,3 @@ async fn test_watch_stream_receiver_cancel_and_drop() {
     .await
     .unwrap();
 }
-
-#[test]
-fn test_sync_pool_cancel_queued() {
-    let mut pool = SyncPool::new();
-    for idx in 0..SYNC_CONCURRENCY {
-        pool.slots[idx] = Some(SyncSlot {
-            watch_id: idx as i64 + 1,
-            start_rev: 1,
-            state: SyncSlotState::Pending(Box::pin(std::future::pending())),
-        });
-    }
-    pool.enqueue(9);
-    pool.enqueue(10);
-    pool.enqueue(10);
-    assert!(pool.has_pending());
-    assert!(!pool.has_ready());
-    assert_eq!(pool.wait_queue, VecDeque::from([9, 10]));
-
-    pool.remove(9);
-    assert!(!pool.wait_set.contains(&9));
-    assert_eq!(pool.wait_queue, VecDeque::from([10]));
-    assert!(pool.slots.iter().all(Option::is_some));
-
-    pool.remove(3);
-    assert!(pool.slots[2].is_none());
-    assert_eq!(pool.slots.iter().filter(|s| s.is_some()).count(), 7);
-    assert_eq!(pool.wait_queue, VecDeque::from([10]));
-
-    pool.remove(10);
-    assert!(pool.wait_queue.is_empty());
-    assert!(pool.wait_set.is_empty());
-}

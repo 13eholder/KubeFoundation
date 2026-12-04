@@ -181,7 +181,7 @@ impl MvccCache {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "fdb-tests"))]
 impl MvccCache {
     pub(super) fn commit_hint_for_test(&self, key: &[u8]) -> Option<CommitHint> {
         self.commit_hints.as_ref()?.peek(key)
@@ -191,11 +191,5 @@ impl MvccCache {
         self.value_cache
             .as_ref()
             .is_some_and(|values| values.peek(key).is_some())
-    }
-
-    pub(super) fn value_weight_for_test(&self) -> u64 {
-        self.value_cache
-            .as_ref()
-            .map_or(0, quick_cache::sync::Cache::weight)
     }
 }

@@ -39,7 +39,7 @@ Rust 测试函数统一命名为 `test_<场景>_<行为>`：
 ❌ test_golden_l_mutation_param_is_60_bytes_with_offset_two
    // 实现细节（长度/偏移）+ 冗长
 ❌ test_getter / test_config_default
-   // trivial 场景不测；默认值断言并入 test_config_load
+   // trivial 场景不测，也不写死默认调优常量
 ```
 
 ## 测什么
