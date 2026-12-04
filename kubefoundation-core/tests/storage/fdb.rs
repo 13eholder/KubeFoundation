@@ -1,0 +1,470 @@
+use std::sync::Arc;
+
+use bytes::Bytes;
+
+use super::Mvcc;
+use super::compact::ReclaimStep;
+use super::lease::{ExpiredLease, RevokeStep};
+use crate::Error;
+use crate::cluster_meta::ClusterDb;
+use crate::command::{CasTxn, ChangePageLimit, Compare, KeySpan, Mutation, RangeQuery};
+use crate::commit::CommitTracker;
+use crate::config::{ElectionConfig, FdbConfig, MvccConfig, WatchConfig};
+use crate::error::NOT_COMMITTED;
+use crate::fdb::{Fdb, RangeOption, StreamingMode, TxBudget, WriteStep, start};
+use crate::layout::{
+    CHANGE_BUCKETS, CHUNK_SIZE, Layout, Meta, change_bucket, encode_i64, encode_u64,
+};
+use crate::metrics::TxOp;
+use crate::util::now_ms;
+
+const CLUSTER_FILE: &str = "../var/fdb.cluster";
+
+fn random_cluster() -> u64 {
+    let mut bytes = [0u8; 8];
+    getrandom::fill(&mut bytes).expect("getrandom");
+    u64::from_le_bytes(bytes) | (1 << 63)
+}
+
+fn open_fdb() -> Fdb {
+    let (net, db) =
+        start(CLUSTER_FILE).expect("var/fdb.cluster unreachable; run scripts/start-fdb.sh");
+    Fdb::new(db, net, FdbConfig::default().max_attempts)
+}
+
+async fn bootstrap_store(mvcc: MvccConfig) -> Mvcc {
+    let db = open_fdb();
+    let cluster = ClusterDb::open(db, random_cluster()).await.unwrap();
+    let (_stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    let leadership = crate::election::campaign_until_leader(
+        &cluster.db,
+        &cluster.layout,
+        ElectionConfig::default(),
+        stop_rx,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let (head, compact) = Mvcc::read_head(&cluster).await.unwrap();
+    let tracker = Arc::new(CommitTracker::new(
+        head,
+        WatchConfig::default().publish_buffer_bytes,
+    ));
+    Mvcc::open_leader(
+        cluster,
+        Arc::clone(&leadership.fence),
+        mvcc,
+        tracker,
+        compact,
+    )
+}
+
+async fn cas_put(store: &Mvcc, key: &[u8], expected_mod: i64, value: &[u8], lease: i64) -> i64 {
+    let res = store
+        .cas_txn(CasTxn {
+            key: Bytes::copy_from_slice(key),
+            compare: Compare::Mod(expected_mod),
+            then: Mutation::Put {
+                value: Bytes::copy_from_slice(value),
+                lease,
+            },
+            get_on_failure: false,
+        })
+        .await
+        .unwrap();
+    assert!(res.succeeded);
+    res.revision
+}
+
+async fn cas_del(store: &Mvcc, key: &[u8], expected_mod: i64) -> i64 {
+    let res = store
+        .cas_txn(CasTxn {
+            key: Bytes::copy_from_slice(key),
+            compare: Compare::Mod(expected_mod),
+            then: Mutation::Delete,
+            get_on_failure: false,
+        })
+        .await
+        .unwrap();
+    assert!(res.succeeded);
+    res.revision
+}
+
+async fn range_empty(store: &Mvcc, begin: Vec<u8>, end: Vec<u8>) -> bool {
+    let tx = store.cluster.db.tx(TxOp::Range).unwrap();
+    let opt = RangeOption {
+        begin: foundationdb::KeySelector::first_greater_or_equal(begin),
+        end: foundationdb::KeySelector::first_greater_or_equal(end),
+        limit: Some(1),
+        mode: StreamingMode::Exact,
+        ..RangeOption::default()
+    };
+    tx.get_range(&opt, 1, true).await.unwrap().is_empty()
+}
+
+#[tokio::test]
+async fn test_schema_mismatch() {
+    let db = open_fdb();
+    let cluster_id = random_cluster();
+    let layout = Layout::new(cluster_id);
+    let tx = db.tx(TxOp::ClusterMeta).unwrap();
+    tx.set(&layout.pack_meta_key(Meta::Base), &encode_i64(100));
+    tx.set(&layout.pack_meta_key(Meta::Schema), &encode_u64(1));
+    tx.commit().await.unwrap();
+
+    assert!(matches!(
+        ClusterDb::open(db, cluster_id).await,
+        Err(Error::Internal(_))
+    ));
+}
+
+#[tokio::test]
+async fn test_corrupt_storage_data_loss() {
+    let store = bootstrap_store(MvccConfig {
+        commit_cache_entries: 0,
+        value_cache_bytes: 0,
+        ..MvccConfig::default()
+    })
+    .await;
+
+    let chunked_key = b"/registry/pods/default/chunked";
+    let payload = vec![0x55u8; CHUNK_SIZE * 2 + 17];
+    let r1 = cas_put(&store, chunked_key, 0, &payload, 0).await;
+    let commit1 = store.cluster.codec.versionstamp(r1);
+    let tx = store.cluster.db.tx(TxOp::TxnCas).unwrap();
+    tx.clear(&store.cluster.layout.pack_value_key(chunked_key, commit1, 1));
+    tx.commit().await.unwrap();
+    assert!(matches!(
+        store
+            .range(RangeQuery::Point {
+                key: Bytes::from_static(chunked_key),
+                revision: 0,
+            })
+            .await,
+        Err(Error::DataLoss(_))
+    ));
+
+    let tomb_key = b"/registry/pods/default/tomb";
+    let rt1 = cas_put(&store, tomb_key, 0, b"v", 0).await;
+    let rt2 = cas_del(&store, tomb_key, rt1).await;
+    let _rt3 = cas_put(&store, tomb_key, 0, b"reborn", 0).await;
+    let tx = store.cluster.db.tx(TxOp::TxnCas).unwrap();
+    tx.set(
+        &store
+            .cluster
+            .layout
+            .pack_value_key(tomb_key, store.cluster.codec.versionstamp(rt2), 1),
+        b"orphan",
+    );
+    tx.commit().await.unwrap();
+    assert!(matches!(
+        store
+            .range(RangeQuery::Point {
+                key: Bytes::from_static(tomb_key),
+                revision: rt2,
+            })
+            .await,
+        Err(Error::DataLoss(_))
+    ));
+
+    let tx = store.cluster.db.tx(TxOp::TxnCas).unwrap();
+    tx.set(
+        &store.cluster.layout.pack_counter_key(b"/neg/"),
+        &encode_i64(-1),
+    );
+    tx.commit().await.unwrap();
+    assert!(matches!(
+        store
+            .range(RangeQuery::Count {
+                span: KeySpan::Range {
+                    start: Bytes::from_static(b"/registry/neg/"),
+                    end: Bytes::from_static(b"/registry/neg0"),
+                },
+                revision: 0,
+            })
+            .await,
+        Err(Error::DataLoss(_))
+    ));
+
+    cas_put(&store, b"/registry/drift/k1", 0, b"a", 0).await;
+    let tx = store.cluster.db.tx(TxOp::TxnCas).unwrap();
+    tx.set(
+        &store.cluster.layout.pack_counter_key(b"/drift/"),
+        &encode_i64(5),
+    );
+    tx.commit().await.unwrap();
+    assert!(matches!(
+        store
+            .range(RangeQuery::Page {
+                span: KeySpan::Range {
+                    start: Bytes::from_static(b"/registry/drift/"),
+                    end: Bytes::from_static(b"/registry/drift0"),
+                },
+                revision: 0,
+                limit: 1,
+                keys_only: false,
+            })
+            .await,
+        Err(Error::DataLoss(_))
+    ));
+
+    let expiry = now_ms() - 1000;
+    let dangling_id = store.put_lease(5, expiry).await.unwrap();
+    let tx = store.cluster.db.tx(TxOp::LeaseRevoke).unwrap();
+    tx.clear(
+        &store
+            .cluster
+            .layout
+            .pack_lease_record_key(store.cluster.codec.versionstamp(dangling_id)),
+    );
+    tx.commit().await.unwrap();
+    let mut dangling = ExpiredLease::for_test(dangling_id, expiry);
+    assert!(matches!(
+        store
+            .revoke_lease_step(&mut dangling, 16, 1024 * 1024)
+            .await,
+        Err(Error::DataLoss(_))
+    ));
+
+    let bad_key = b"/registry/pods/default/corrupt-change";
+    let rc = cas_put(&store, bad_key, 0, b"v", 0).await;
+    let bucket = change_bucket(bad_key);
+    let commit_c = store.cluster.codec.versionstamp(rc);
+    let (begin, end) = store
+        .cluster
+        .layout
+        .change_bucket_range(bucket, commit_c, commit_c);
+    let tx = store.cluster.db.tx(TxOp::TxnCas).unwrap();
+    let rows = tx
+        .get_range(
+            &RangeOption {
+                begin: foundationdb::KeySelector::first_greater_or_equal(begin),
+                end: foundationdb::KeySelector::first_greater_or_equal(end),
+                mode: StreamingMode::WantAll,
+                ..RangeOption::default()
+            },
+            1,
+            true,
+        )
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    tx.set(rows[0].key(), b"corrupt");
+    tx.commit().await.unwrap();
+    assert!(matches!(
+        store
+            .change_page(
+                rc,
+                rc,
+                None,
+                false,
+                ChangePageLimit {
+                    page_bytes: 1024 * 1024,
+                    bucket_page: 16,
+                },
+            )
+            .await,
+        Err(Error::DataLoss(_))
+    ));
+}
+
+#[tokio::test]
+async fn test_physical_compact_reclaims_fdb_bytes() {
+    let store = bootstrap_store(MvccConfig {
+        compact_batch: 16,
+        ..MvccConfig::default()
+    })
+    .await;
+
+    let live_key = b"/registry/pods/default/live";
+    let dead_key = b"/registry/pods/default/dead";
+    let mut live_rev = cas_put(&store, live_key, 0, &vec![0x11u8; CHUNK_SIZE + 5], 0).await;
+    let first_live_rev = live_rev;
+    for idx in 1..40u8 {
+        live_rev = cas_put(&store, live_key, live_rev, &[idx; 32], 0).await;
+    }
+    let dead_create = cas_put(&store, dead_key, 0, b"bye", 0).await;
+    let dead_del = cas_del(&store, dead_key, dead_create).await;
+    let after_rev = cas_put(&store, live_key, live_rev, b"final", 0).await;
+
+    store.compact(after_rev).await.unwrap();
+
+    let mut total_steps = 0usize;
+    for bucket in 0..CHANGE_BUCKETS as i64 {
+        let mut cursor: Option<Vec<u8>> = None;
+        loop {
+            match store
+                .reclaim_step(bucket, cursor.as_deref(), after_rev)
+                .await
+                .unwrap()
+            {
+                ReclaimStep::Empty => break,
+                ReclaimStep::Done => {
+                    total_steps += 1;
+                    break;
+                }
+                ReclaimStep::More(next) => {
+                    total_steps += 1;
+                    cursor = Some(next);
+                }
+            }
+        }
+    }
+    assert!(total_steps >= 2);
+
+    let (old_v_begin, old_v_end) = store
+        .cluster
+        .layout
+        .value_version_range(live_key, store.cluster.codec.versionstamp(first_live_rev));
+    assert!(range_empty(&store, old_v_begin, old_v_end).await);
+
+    let tx = store.cluster.db.tx(TxOp::Range).unwrap();
+    assert!(
+        tx.get(&store.cluster.layout.pack_latest_key(dead_key), true)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let _ = dead_del;
+
+    let (c_begin, c_end) = store.cluster.layout.change_range();
+    let changes = tx
+        .get_range(
+            &RangeOption {
+                begin: foundationdb::KeySelector::first_greater_or_equal(c_begin),
+                end: foundationdb::KeySelector::first_greater_or_equal(c_end),
+                mode: StreamingMode::WantAll,
+                ..RangeOption::default()
+            },
+            1,
+            true,
+        )
+        .await
+        .unwrap();
+    assert!(changes.iter().all(|kv| {
+        let (_, commit, _) = store.cluster.layout.unpack_change_key(kv.key()).unwrap();
+        store.cluster.codec.to_revision(commit) >= after_rev
+    }));
+
+    let live_res = store
+        .range(RangeQuery::Point {
+            key: Bytes::from_static(live_key),
+            revision: 0,
+        })
+        .await
+        .unwrap();
+    assert_eq!(live_res.kvs[0].value, Bytes::from_static(b"final"));
+}
+
+#[tokio::test]
+async fn test_stale_lease_attachment_preserved() {
+    let store = bootstrap_store(MvccConfig::default()).await;
+    let expiry = now_ms() - 1000;
+    let lease_id = store.put_lease(5, expiry).await.unwrap();
+    let key = b"/registry/pods/default/rebound";
+    cas_put(&store, key, 0, b"kept", 0).await;
+
+    let tx = store.cluster.db.tx(TxOp::LeaseRevoke).unwrap();
+    tx.set(
+        &store
+            .cluster
+            .layout
+            .pack_lease_attachment_key(store.cluster.codec.versionstamp(lease_id), key),
+        &[],
+    );
+    tx.commit().await.unwrap();
+
+    let mut expired = ExpiredLease::for_test(lease_id, expiry);
+    while matches!(
+        store
+            .revoke_lease_step(&mut expired, 16, 1024 * 1024)
+            .await
+            .unwrap(),
+        RevokeStep::Continue
+    ) {}
+
+    let res = store
+        .range(RangeQuery::Point {
+            key: Bytes::from_static(key),
+            revision: 0,
+        })
+        .await
+        .unwrap();
+    assert_eq!(res.kvs[0].value, Bytes::from_static(b"kept"));
+}
+
+#[tokio::test]
+async fn test_conflict_barrier_fencing() {
+    let store = bootstrap_store(MvccConfig::default()).await;
+
+    let delayed_tx = store.cluster.db.tx(TxOp::TxnCas).unwrap();
+    let mut mtxn = store.new_txn(&delayed_tx);
+    let prepared = store
+        .prepare_cas(
+            &mut mtxn,
+            &CasTxn {
+                key: Bytes::from_static(b"/registry/pods/default/barrier"),
+                compare: Compare::Mod(0),
+                then: Mutation::Put {
+                    value: Bytes::from_static(b"late"),
+                    lease: 0,
+                },
+                get_on_failure: false,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(matches!(prepared, WriteStep::Commit(_)));
+
+    store.conflict_barrier_revision().await.unwrap();
+    let err = delayed_tx.commit().await.unwrap_err();
+    assert_eq!(err.code(), NOT_COMMITTED);
+
+    let expiry = now_ms() - 1000;
+    let lease_id = store.put_lease(5, expiry).await.unwrap();
+    let lease_tx = store.cluster.db.tx(TxOp::TxnCas).unwrap();
+    let mut lease_mtxn = store.new_txn(&lease_tx);
+    let prepared_lease = store
+        .prepare_cas(
+            &mut lease_mtxn,
+            &CasTxn {
+                key: Bytes::from_static(b"/registry/pods/default/attach-race"),
+                compare: Compare::Mod(0),
+                then: Mutation::Put {
+                    value: Bytes::from_static(b"v"),
+                    lease: lease_id,
+                },
+                get_on_failure: false,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(matches!(prepared_lease, WriteStep::Commit(_)));
+
+    let mut expired = ExpiredLease::for_test(lease_id, expiry);
+    while matches!(
+        store
+            .revoke_lease_step(&mut expired, 16, 1024 * 1024)
+            .await
+            .unwrap(),
+        RevokeStep::Continue
+    ) {}
+
+    let lease_err = lease_tx.commit().await.unwrap_err();
+    assert_eq!(lease_err.code(), NOT_COMMITTED);
+}
+
+#[tokio::test]
+async fn test_fdb_invalid_system_key_error() {
+    let db = open_fdb();
+    let err = db
+        .read(TxOp::Range, TxBudget::Op, &(), |tx, _| {
+            Box::pin(async move {
+                let _ = tx.get(b"\xff\x01invalid", false).await?;
+                Ok(())
+            })
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::Fdb(e) if !e.is_retryable()));
+}

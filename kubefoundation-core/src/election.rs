@@ -7,11 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 pub(crate) use campaign::campaign_until_leader;
-#[cfg(all(test, feature = "fdb-tests"))]
-pub(crate) use campaign::try_campaign;
 pub(crate) use fence::LeaderFence;
-#[cfg(all(test, feature = "fdb-tests"))]
-pub(crate) use observe::{ObserveOutcome, observe_and_watch};
 pub(crate) use renew::{confirm_leader, run as run_renewer};
 use tokio::time::Instant;
 

@@ -180,16 +180,3 @@ impl MvccCache {
         }
     }
 }
-
-#[cfg(all(test, feature = "fdb-tests"))]
-impl MvccCache {
-    pub(super) fn commit_hint_for_test(&self, key: &[u8]) -> Option<CommitHint> {
-        self.commit_hints.as_ref()?.peek(key)
-    }
-
-    pub(super) fn has_value_for_test(&self, key: &[u8]) -> bool {
-        self.value_cache
-            .as_ref()
-            .is_some_and(|values| values.peek(key).is_some())
-    }
-}

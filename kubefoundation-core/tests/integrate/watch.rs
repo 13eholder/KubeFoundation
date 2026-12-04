@@ -1,396 +1,475 @@
-use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
-use kubefoundation_proto::etcdserverpb::maintenance_server::MaintenanceServer;
-use kubefoundation_proto::etcdserverpb::watch_client::WatchClient;
 use kubefoundation_proto::etcdserverpb::watch_request::RequestUnion;
-use kubefoundation_proto::etcdserverpb::watch_server::WatchServer;
-use kubefoundation_proto::etcdserverpb::{
-    WatchCreateRequest, WatchProgressRequest, WatchRequest, WatchResponse,
+use kubefoundation_proto::etcdserverpb::{RangeRequest, WatchCreateRequest, WatchRequest};
+use tonic::Code;
+
+use crate::{
+    TestServer, prefix_end, random_cluster, recv_watch, test_config, watch_cancel, watch_create,
+    watch_create_with_progress, watch_progress,
 };
-use tokio::sync::{mpsc, oneshot, watch};
-use tokio::task::JoinHandle;
-use tonic::{Request, Streaming};
 
-pub(super) use super::{
-    bootstrap_backend, bootstrap_backend_with_watch, delete_txn, fdb, keys_in_bucket, lease_record,
-    random_cluster, shared_store,
-};
-use crate::Backend;
-use crate::command::ChangePageLimit;
-use crate::config::WatchConfig;
-use crate::lessor::Lessor;
-use crate::mvcc::Mvcc;
-use crate::watcher::{StreamMsg, WatchStreamControl, WatchStreamReceiver, Watcher};
+#[tokio::test]
+async fn test_watch_crud_filters_and_invalid_create() {
+    let srv = TestServer::start().await;
+    let (tx, mut rx) = srv.watch_stream().await;
 
-pub(super) fn page_limit() -> ChangePageLimit {
-    let cfg = WatchConfig::default();
-    ChangePageLimit {
-        page_bytes: cfg.page_bytes,
-        bucket_page: cfg.bucket_page,
-    }
-}
+    tx.send(watch_create(b"/registry/pods/a", b"", 0, true))
+        .await
+        .unwrap();
+    let created_a = recv_watch(&mut rx).await;
+    assert!(created_a.created);
+    let id_a = created_a.watch_id;
 
-pub(super) async fn new_watcher(
-    store: &Arc<Mvcc>,
-    stopped: watch::Receiver<bool>,
-    config: WatchConfig,
-) -> Arc<Watcher> {
-    let head = store.current_revision().await.unwrap();
-    Arc::new(Watcher::new(
-        Arc::clone(store),
-        Arc::clone(store.commit_tracker()),
-        head,
-        stopped,
-        config,
+    tx.send(watch_create(
+        b"/registry/pods/",
+        &prefix_end(b"/registry/pods/"),
+        0,
+        false,
     ))
-}
+    .await
+    .unwrap();
+    let created_prefix = recv_watch(&mut rx).await;
+    assert!(created_prefix.created);
+    let id_prefix = created_prefix.watch_id;
+    assert_ne!(id_a, id_prefix);
 
-pub(super) struct Server {
-    pub(super) backend: Option<Backend>,
-    task: JoinHandle<Result<(), tonic::transport::Error>>,
-    stop: Option<oneshot::Sender<()>>,
-    pub(super) store: Arc<Mvcc>,
-    pub(super) lessor: Arc<Lessor>,
-    pub(super) endpoint: String,
-}
-
-impl Server {
-    pub(super) async fn start() -> Self {
-        let cluster = random_cluster();
-        let backend = bootstrap_backend(fdb(), cluster).await.unwrap();
-        Self::from_backend(backend).await
-    }
-
-    pub(super) async fn start_with_watch(watch: WatchConfig) -> Self {
-        let cluster = random_cluster();
-        let backend = bootstrap_backend_with_watch(fdb(), cluster, watch)
-            .await
-            .unwrap();
-        Self::from_backend(backend).await
-    }
-
-    pub(super) async fn from_backend(backend: Backend) -> Self {
-        let store = Arc::clone(&backend.mvcc);
-        let lessor = Arc::clone(&backend.lessor);
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let endpoint = format!("http://{}", listener.local_addr().unwrap());
-        let incoming = futures::stream::unfold(listener, |listener| async {
-            let accepted = listener.accept().await.map(|(stream, _)| stream);
-            Some((accepted, listener))
-        });
-        let server = tonic::transport::Server::builder()
-            .add_service(WatchServer::new(backend.watch_service()))
-            .add_service(MaintenanceServer::new(backend.maintenance_service()));
-        let (stop, stopped) = oneshot::channel();
-        let task = tokio::spawn(server.serve_with_incoming_shutdown(incoming, async {
-            let _ = stopped.await;
-        }));
-        Self {
-            backend: Some(backend),
-            task,
-            stop: Some(stop),
-            store,
-            lessor,
-            endpoint,
-        }
-    }
-
-    pub(super) async fn stream(&self) -> (mpsc::Sender<WatchRequest>, Streaming<WatchResponse>) {
-        let mut client = WatchClient::connect(self.endpoint.clone()).await.unwrap();
-        let (sender, receiver) = mpsc::channel(8);
-        let input = futures::stream::unfold(receiver, |mut receiver| async {
-            receiver.recv().await.map(|message| (message, receiver))
-        });
-        let mut request = Request::new(input);
-        request
-            .metadata_mut()
-            .insert("hasleader", "true".parse().unwrap());
-        let output = client.watch(request).await.unwrap().into_inner();
-        (sender, output)
-    }
-
-    pub(super) async fn finish(mut self) {
-        self.backend.as_ref().unwrap().request_shutdown();
-        let _ = self.stop.take().unwrap().send(());
-        tokio::time::timeout(Duration::from_secs(5), &mut self.task)
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
-        self.backend.take().unwrap().shutdown().await.unwrap();
-    }
-}
-
-impl Drop for Server {
-    fn drop(&mut self) {
-        if let Some(backend) = &self.backend {
-            backend.request_shutdown();
-        }
-        if let Some(stop) = self.stop.take() {
-            let _ = stop.send(());
-        }
-        self.task.abort();
-    }
-}
-
-pub(super) fn create(key: &[u8], end: &[u8], revision: i64) -> WatchRequest {
-    WatchRequest {
-        request_union: Some(RequestUnion::CreateRequest(WatchCreateRequest {
-            key: Bytes::copy_from_slice(key),
-            range_end: Bytes::copy_from_slice(end),
-            start_revision: revision,
-            prev_kv: true,
-            ..Default::default()
-        })),
-    }
-}
-
-pub(super) async fn receive(stream: &mut Streaming<WatchResponse>) -> WatchResponse {
-    tokio::time::timeout(Duration::from_secs(15), stream.message())
+    let r1 = srv.cas_create(b"/registry/pods/a", b"v1").await.unwrap();
+    let r2 = srv
+        .cas_update(b"/registry/pods/a", r1, b"v2", 0)
         .await
         .unwrap()
+        .header
         .unwrap()
+        .revision;
+
+    let mut got_a_prev = false;
+    let mut got_prefix_no_prev = false;
+    while !(got_a_prev && got_prefix_no_prev) {
+        let msg = recv_watch(&mut rx).await;
+        for ev in msg.events {
+            let kv = ev.kv.unwrap();
+            if kv.mod_revision == r2 {
+                if msg.watch_id == id_a {
+                    assert_eq!(ev.prev_kv.unwrap().value, b"v1".as_slice());
+                    got_a_prev = true;
+                } else if msg.watch_id == id_prefix {
+                    assert!(ev.prev_kv.is_none());
+                    got_prefix_no_prev = true;
+                }
+            }
+        }
+    }
+
+    tx.send(watch_cancel(id_a)).await.unwrap();
+    let canceled = recv_watch(&mut rx).await;
+    assert!(canceled.canceled);
+    assert_eq!(canceled.watch_id, id_a);
+
+    tx.send(watch_cancel(id_a)).await.unwrap();
+    let r3 = srv
+        .cas_update(b"/registry/pods/a", r2, b"v3", 0)
+        .await
         .unwrap()
+        .header
+        .unwrap()
+        .revision;
+    loop {
+        let msg = recv_watch(&mut rx).await;
+        assert_ne!(msg.watch_id, id_a);
+        if msg
+            .events
+            .iter()
+            .any(|ev| ev.kv.as_ref().unwrap().mod_revision == r3)
+        {
+            assert_eq!(msg.watch_id, id_prefix);
+            break;
+        }
+    }
+
+    for bad_req in [
+        WatchCreateRequest {
+            key: Bytes::new(),
+            ..Default::default()
+        },
+        WatchCreateRequest {
+            key: Bytes::from_static(b"/k"),
+            start_revision: -1,
+            ..Default::default()
+        },
+        WatchCreateRequest {
+            key: Bytes::from_static(b"/k"),
+            fragment: true,
+            ..Default::default()
+        },
+        WatchCreateRequest {
+            key: Bytes::from_static(b"/k"),
+            filters: vec![1],
+            ..Default::default()
+        },
+    ] {
+        let (bad_tx, mut bad_rx) = srv.watch_stream().await;
+        bad_tx
+            .send(WatchRequest {
+                request_union: Some(RequestUnion::CreateRequest(bad_req)),
+            })
+            .await
+            .unwrap();
+        let err = tokio::time::timeout(Duration::from_secs(5), bad_rx.message())
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert!(matches!(
+            err.code(),
+            Code::InvalidArgument | Code::Unimplemented
+        ));
+    }
+
+    srv.shutdown().await;
 }
 
-pub(super) async fn progress(sender: &mpsc::Sender<WatchRequest>) {
-    sender
-        .send(WatchRequest {
-            request_union: Some(RequestUnion::ProgressRequest(WatchProgressRequest {})),
+#[tokio::test]
+async fn test_watch_list_handoff_and_order() {
+    let srv = TestServer::start().await;
+    let prefix = b"/registry/pods/handoff/";
+    let end = prefix_end(prefix);
+
+    let r1 = srv
+        .cas_create(b"/registry/pods/handoff/p0", b"v0")
+        .await
+        .unwrap();
+    let list = srv
+        .range(RangeRequest {
+            key: Bytes::from_static(prefix),
+            range_end: Bytes::from(end.clone()),
+            ..Default::default()
         })
         .await
         .unwrap();
-}
+    let list_rev = list.header.unwrap().revision;
+    assert!(list_rev >= r1);
+    assert_eq!(list.kvs.len(), 1);
 
-pub(super) async fn wait_head_or_tailer(
-    watcher: &Watcher,
-    target: i64,
-    tailer: &mut JoinHandle<Result<(), crate::Error>>,
-) {
-    tokio::time::timeout(Duration::from_secs(5), async {
-        tokio::select! {
-            _ = watcher.wait_head(target) => {}
-            res = tailer => panic!("tailer exited early: {res:?}"),
-        }
-    })
-    .await
-    .unwrap();
-}
+    let mut expected_revs = Vec::new();
+    for i in 1..=12usize {
+        let key = format!("/registry/pods/handoff/p{i:02}");
+        let rev = srv.cas_create(key.as_bytes(), b"v").await.unwrap();
+        expected_revs.push(rev);
+    }
 
-pub(super) async fn bootstrap_unstarted(
-    watch: WatchConfig,
-) -> (
-    u64,
-    Arc<Mvcc>,
-    Arc<Lessor>,
-    Arc<Watcher>,
-    watch::Sender<bool>,
-) {
-    let cluster_id = random_cluster();
-    let cluster = crate::cluster_meta::ClusterDb::open(fdb(), cluster_id)
+    let (tx, mut rx) = srv.watch_stream().await;
+    tx.send(watch_create(prefix, &end, list_rev + 1, false))
         .await
         .unwrap();
-    let (stop_tx, stop_rx) = watch::channel(false);
-    let leadership = crate::election::campaign_until_leader(
-        &cluster.db,
-        &cluster.layout,
-        crate::config::ElectionConfig::default(),
-        stop_rx.clone(),
-    )
-    .await
-    .unwrap()
-    .unwrap();
-    let (initial_head, compact) = Mvcc::read_head(&cluster).await.unwrap();
-    let commit_tracker = Arc::new(crate::commit::CommitTracker::new(
-        initial_head,
-        watch.publish_buffer_bytes,
-    ));
-    let mvcc = Arc::new(Mvcc::open_leader(
-        cluster,
-        Arc::clone(&leadership.fence),
-        crate::config::MvccConfig::default(),
-        Arc::clone(&commit_tracker),
-        compact,
-    ));
-    let lessor = Arc::new(Lessor::new(
-        Arc::clone(&mvcc),
-        crate::config::LeaseConfig::default(),
-    ));
-    let watcher = Arc::new(Watcher::new(
-        Arc::clone(&mvcc),
-        commit_tracker,
-        initial_head,
-        stop_rx,
-        watch,
-    ));
-    (cluster_id, mvcc, lessor, watcher, stop_tx)
+    let created = recv_watch(&mut rx).await;
+    assert!(created.created);
+
+    let mut seen_revs = Vec::new();
+    while seen_revs.len() < expected_revs.len() {
+        let msg = recv_watch(&mut rx).await;
+        for ev in msg.events {
+            seen_revs.push(ev.kv.unwrap().mod_revision);
+        }
+    }
+    assert_eq!(seen_revs, expected_revs);
+
+    let r_live = srv
+        .cas_create(b"/registry/pods/handoff/live", b"now")
+        .await
+        .unwrap();
+    loop {
+        let msg = recv_watch(&mut rx).await;
+        if let Some(ev) = msg.events.into_iter().next() {
+            assert_eq!(ev.kv.unwrap().mod_revision, r_live);
+            break;
+        }
+    }
+
+    srv.shutdown().await;
 }
 
-pub(super) async fn drain_watch_events_until_progress(
-    control: &WatchStreamControl,
-    receiver: &mut WatchStreamReceiver<std::convert::Infallible>,
-    min_progress: i64,
-    allow_canceled: bool,
-) -> Vec<(i64, crate::command::Event)> {
-    control.progress().await.unwrap();
-    let mut events = Vec::new();
+#[tokio::test]
+async fn test_watch_compact_boundary_and_idle() {
+    let srv = TestServer::start().await;
+    let prefix = b"/registry/pods/cmp/";
+    let end = prefix_end(prefix);
+
+    let r1 = srv
+        .cas_create(b"/registry/pods/cmp/k1", b"v1")
+        .await
+        .unwrap();
+    let r2 = srv
+        .cas_create(b"/registry/pods/cmp/k2", b"v2")
+        .await
+        .unwrap();
+    let r3 = srv
+        .cas_create(b"/registry/pods/cmp/k3", b"v3")
+        .await
+        .unwrap();
+
+    let (idle_tx, mut idle_rx) = srv.watch_stream().await;
+    idle_tx
+        .send(watch_create(prefix, &end, 0, false))
+        .await
+        .unwrap();
+    let idle_created = recv_watch(&mut idle_rx).await;
+    assert!(idle_created.created);
+
+    srv.compact(r2, false).await.unwrap();
+
+    let (tx, mut rx) = srv.watch_stream().await;
+    tx.send(watch_create(prefix, &end, r1, false))
+        .await
+        .unwrap();
+    let created_old = recv_watch(&mut rx).await;
+    assert!(created_old.created);
+    let canceled = recv_watch(&mut rx).await;
+    assert!(canceled.canceled);
+    assert_eq!(canceled.compact_revision, r2);
+
+    tx.send(watch_create(prefix, &end, r2, false))
+        .await
+        .unwrap();
+    let ok_at_compact = recv_watch(&mut rx).await;
+    assert!(ok_at_compact.created);
+    let mut revs = Vec::new();
+    while revs.len() < 2 {
+        let msg = recv_watch(&mut rx).await;
+        for ev in msg.events {
+            revs.push(ev.kv.unwrap().mod_revision);
+        }
+    }
+    assert_eq!(revs, vec![r2, r3]);
+
+    let r4 = srv
+        .cas_create(b"/registry/pods/cmp/k4", b"v4")
+        .await
+        .unwrap();
     loop {
-        match tokio::time::timeout(Duration::from_secs(10), receiver.recv())
+        let msg = recv_watch(&mut idle_rx).await;
+        assert!(!msg.canceled);
+        if let Some(ev) = msg.events.into_iter().next() {
+            assert_eq!(ev.kv.unwrap().mod_revision, r4);
+            break;
+        }
+    }
+
+    srv.shutdown().await;
+}
+
+#[tokio::test]
+async fn test_watch_progress() {
+    let mut cfg = test_config(random_cluster());
+    cfg.watch.progress_interval_ms = 100;
+    let srv = TestServer::start_with_config(cfg).await;
+    let prefix = b"/registry/pods/prog/";
+    let end = prefix_end(prefix);
+
+    let (tx, mut rx) = srv.watch_stream().await;
+    tx.send(watch_create_with_progress(prefix, &end, 0, false, true))
+        .await
+        .unwrap();
+    let created = recv_watch(&mut rx).await;
+    assert!(created.created);
+
+    let periodic = recv_watch(&mut rx).await;
+    assert!(periodic.events.is_empty());
+    assert!(periodic.header.unwrap().revision >= created.header.unwrap().revision);
+
+    let future_start = i64::MAX / 2;
+    tx.send(watch_create_with_progress(
+        b"/registry/pods/future/",
+        &prefix_end(b"/registry/pods/future/"),
+        future_start,
+        false,
+        true,
+    ))
+    .await
+    .unwrap();
+    let future_created = recv_watch(&mut rx).await;
+    assert!(future_created.created);
+
+    let r1 = srv
+        .cas_create(b"/registry/pods/prog/k1", b"v1")
+        .await
+        .unwrap();
+    tx.send(watch_progress()).await.unwrap();
+
+    let mut saw_event = false;
+    loop {
+        let msg = recv_watch(&mut rx).await;
+        if !msg.events.is_empty() {
+            if msg
+                .events
+                .iter()
+                .any(|ev| ev.kv.as_ref().unwrap().mod_revision == r1)
+            {
+                saw_event = true;
+            }
+            continue;
+        }
+        let rev = msg.header.unwrap().revision;
+        if rev >= r1 {
+            assert!(saw_event);
+            assert_eq!(msg.watch_id, created.watch_id);
+            break;
+        }
+    }
+
+    srv.shutdown().await;
+}
+
+#[tokio::test]
+async fn test_watch_backpressure_lagged_and_half_close() {
+    let mut cfg = test_config(random_cluster());
+    cfg.watch.broadcast_capacity = 2;
+    cfg.watch.event_queue = 2;
+    cfg.watch.recent_bytes = 256;
+    cfg.watch.recent_max_pages = 2;
+    let srv = TestServer::start_with_config(cfg).await;
+    let prefix = b"/registry/pods/lag/";
+    let end = prefix_end(prefix);
+
+    let (tx, mut rx) = srv.watch_stream().await;
+    tx.send(watch_create(prefix, &end, 0, false)).await.unwrap();
+    let created = recv_watch(&mut rx).await;
+    assert!(created.created);
+
+    let mut expected = Vec::new();
+    let payload = vec![b'x'; 512];
+    for i in 0..20usize {
+        let key = format!("/registry/pods/lag/k{i:02}");
+        let rev = srv.cas_create(key.as_bytes(), &payload).await.unwrap();
+        expected.push(rev);
+    }
+
+    let mut got = Vec::new();
+    while got.len() < expected.len() {
+        let msg = recv_watch(&mut rx).await;
+        assert!(!msg.canceled);
+        for ev in msg.events {
+            got.push(ev.kv.unwrap().mod_revision);
+        }
+    }
+    assert_eq!(got, expected);
+
+    drop(tx);
+    let r_after = srv
+        .cas_create(b"/registry/pods/lag/after", b"ok")
+        .await
+        .unwrap();
+    loop {
+        let msg = recv_watch(&mut rx).await;
+        if let Some(ev) = msg.events.into_iter().next() {
+            assert_eq!(ev.kv.unwrap().mod_revision, r_after);
+            break;
+        }
+    }
+
+    let (empty_tx, mut empty_rx) = srv.watch_stream().await;
+    drop(empty_tx);
+    assert!(
+        tokio::time::timeout(Duration::from_secs(5), empty_rx.message())
             .await
             .unwrap()
             .unwrap()
-            .unwrap()
-        {
-            StreamMsg::Event {
-                watch_id,
-                events: batch,
-                ..
-            } => {
-                for event in batch {
-                    events.push((watch_id, event));
-                }
-            }
-            StreamMsg::Progress { revision, .. } if revision >= min_progress => return events,
-            StreamMsg::Progress { .. } | StreamMsg::Created { .. } => {}
-            StreamMsg::Canceled { .. } if allow_canceled => return events,
-            StreamMsg::Canceled { .. } => panic!("unexpected Canceled during drain"),
-        }
-    }
+            .is_none()
+    );
+
+    srv.shutdown().await;
 }
 
-pub(super) async fn drain_events_until_progress(
-    control: &WatchStreamControl,
-    receiver: &mut WatchStreamReceiver<std::convert::Infallible>,
-    min_progress: i64,
-    allow_canceled: bool,
-) -> Vec<crate::command::Event> {
-    drain_watch_events_until_progress(control, receiver, min_progress, allow_canceled)
+#[tokio::test]
+async fn test_watch_lagged_compacted() {
+    let mut cfg = test_config(random_cluster());
+    cfg.watch.broadcast_capacity = 2;
+    cfg.watch.event_queue = 1;
+    cfg.watch.page_bytes = 16 * 1024;
+    cfg.watch.publish_buffer_bytes = 64 * 1024;
+    cfg.watch.recent_bytes = 64;
+    cfg.watch.recent_max_pages = 1;
+    let srv = TestServer::start_with_config(cfg).await;
+    let prefix = b"/registry/pods/lagcmp/";
+    let end = prefix_end(prefix);
+
+    let slow_channel = tonic::transport::Endpoint::from_shared(srv.endpoint.clone())
+        .unwrap()
+        .http2_adaptive_window(false)
+        .initial_stream_window_size(16 * 1024)
+        .initial_connection_window_size(16 * 1024)
+        .connect()
         .await
-        .into_iter()
-        .map(|(_, event)| event)
-        .collect()
-}
+        .unwrap();
+    let mut client =
+        kubefoundation_proto::etcdserverpb::watch_client::WatchClient::new(slow_channel);
+    let (tx, in_rx) = tokio::sync::mpsc::channel(4);
+    let input = futures::stream::unfold(in_rx, |mut rx| async {
+        rx.recv().await.map(|msg| (msg, rx))
+    });
+    let mut req = tonic::Request::new(input);
+    req.metadata_mut()
+        .insert("hasleader", "true".parse().unwrap());
+    let mut rx = client.watch(req).await.unwrap().into_inner();
 
-pub(super) struct LagRecorderState {
-    pub(super) lags: std::sync::Mutex<Vec<(std::time::Instant, f64)>>,
-    pub(super) recent_hits: std::sync::atomic::AtomicU64,
-    pub(super) lagged_resyncs: std::sync::atomic::AtomicU64,
-}
+    tx.send(watch_create(prefix, &end, 0, false)).await.unwrap();
+    let created = recv_watch(&mut rx).await;
+    assert!(created.created);
 
-struct LagGaugeHandle(Arc<LagRecorderState>);
-
-impl metrics::GaugeFn for LagGaugeHandle {
-    fn increment(&self, _value: f64) {}
-    fn decrement(&self, _value: f64) {}
-    fn set(&self, value: f64) {
-        self.0
-            .lags
-            .lock()
-            .unwrap()
-            .push((std::time::Instant::now(), value));
+    let payload = vec![b'y'; 16 * 1024];
+    let mut last_rev = 0;
+    for i in 0..16usize {
+        let key = format!("/registry/pods/lagcmp/k{i:02}");
+        last_rev = srv.cas_create(key.as_bytes(), &payload).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(5)).await;
     }
-}
+    srv.compact(last_rev, false).await.unwrap();
 
-struct RecentHitCounterHandle(Arc<LagRecorderState>);
-
-impl metrics::CounterFn for RecentHitCounterHandle {
-    fn increment(&self, value: u64) {
-        self.0
-            .recent_hits
-            .fetch_add(value, std::sync::atomic::Ordering::Relaxed);
-    }
-
-    fn absolute(&self, _value: u64) {}
-}
-
-struct LaggedResyncCounterHandle(Arc<LagRecorderState>);
-
-impl metrics::CounterFn for LaggedResyncCounterHandle {
-    fn increment(&self, value: u64) {
-        self.0
-            .lagged_resyncs
-            .fetch_add(value, std::sync::atomic::Ordering::Relaxed);
-    }
-
-    fn absolute(&self, _value: u64) {}
-}
-
-pub(super) struct LagRecorder(Arc<LagRecorderState>);
-
-impl metrics::Recorder for LagRecorder {
-    fn describe_counter(
-        &self,
-        _key: metrics::KeyName,
-        _unit: Option<metrics::Unit>,
-        _description: metrics::SharedString,
-    ) {
-    }
-    fn describe_gauge(
-        &self,
-        _key: metrics::KeyName,
-        _unit: Option<metrics::Unit>,
-        _description: metrics::SharedString,
-    ) {
-    }
-    fn describe_histogram(
-        &self,
-        _key: metrics::KeyName,
-        _unit: Option<metrics::Unit>,
-        _description: metrics::SharedString,
-    ) {
-    }
-
-    fn register_counter(
-        &self,
-        key: &metrics::Key,
-        _metadata: &metrics::Metadata<'_>,
-    ) -> metrics::Counter {
-        if key.name() == "kubefoundation_watch_recent_lookups_total"
-            && key
-                .labels()
-                .any(|l| l.key() == "result" && l.value() == "hit")
-        {
-            return metrics::Counter::from_arc(Arc::new(RecentHitCounterHandle(Arc::clone(
-                &self.0,
-            ))));
+    loop {
+        let msg = recv_watch(&mut rx).await;
+        if msg.canceled {
+            assert_eq!(msg.compact_revision, last_rev);
+            break;
         }
-        if key.name() == "kubefoundation_watch_lagged_resync_total" {
-            return metrics::Counter::from_arc(Arc::new(LaggedResyncCounterHandle(Arc::clone(
-                &self.0,
-            ))));
-        }
-        metrics::Counter::noop()
     }
 
-    fn register_gauge(
-        &self,
-        key: &metrics::Key,
-        _metadata: &metrics::Metadata<'_>,
-    ) -> metrics::Gauge {
-        if key.name() == "kubefoundation_watch_buffer_lag_seconds" {
-            return metrics::Gauge::from_arc(Arc::new(LagGaugeHandle(Arc::clone(&self.0))));
-        }
-        metrics::Gauge::noop()
-    }
-
-    fn register_histogram(
-        &self,
-        _key: &metrics::Key,
-        _metadata: &metrics::Metadata<'_>,
-    ) -> metrics::Histogram {
-        metrics::Histogram::noop()
-    }
+    srv.shutdown().await;
 }
 
-#[path = "watch/backpressure.rs"]
-mod backpressure;
-#[path = "watch/progress.rs"]
-mod progress;
-#[path = "watch/publisher.rs"]
-mod publisher;
-#[path = "watch/stream.rs"]
-mod stream;
-#[path = "watch/sync.rs"]
-mod sync;
+#[tokio::test]
+async fn test_watch_failover_recovery() {
+    let cluster_id = random_cluster();
+    let cfg = test_config(cluster_id);
+    let prefix = b"/registry/pods/fo/";
+    let end = prefix_end(prefix);
+
+    let first = TestServer::start_with_config(cfg.clone()).await;
+    let r1 = first
+        .cas_create(b"/registry/pods/fo/k1", b"v1")
+        .await
+        .unwrap();
+    let r2 = first
+        .cas_create(b"/registry/pods/fo/k2", b"v2")
+        .await
+        .unwrap();
+    first.shutdown().await;
+
+    let second = TestServer::start_with_config(cfg).await;
+    let (tx, mut rx) = second.watch_stream().await;
+    tx.send(watch_create(prefix, &end, r1, false))
+        .await
+        .unwrap();
+    let created = recv_watch(&mut rx).await;
+    assert!(created.created);
+
+    let mut revs = Vec::new();
+    while revs.len() < 2 {
+        let msg = recv_watch(&mut rx).await;
+        for ev in msg.events {
+            revs.push(ev.kv.unwrap().mod_revision);
+        }
+    }
+    assert_eq!(revs, vec![r1, r2]);
+
+    second.shutdown().await;
+}

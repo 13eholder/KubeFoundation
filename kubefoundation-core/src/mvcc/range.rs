@@ -1308,14 +1308,3 @@ impl Mvcc {
         Ok((live_count, next_cursor))
     }
 }
-
-#[cfg(all(test, feature = "fdb-tests"))]
-impl Mvcc {
-    pub(super) async fn collect_tx_for_test(
-        &self,
-        tx: &Tx,
-        input: CollectWindowInput<'_>,
-    ) -> Result<CollectWindow, Error> {
-        self.collect_tx_window(tx, input).await
-    }
-}

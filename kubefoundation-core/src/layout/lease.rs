@@ -27,11 +27,6 @@ impl Layout {
         ))
     }
 
-    #[cfg(all(test, feature = "fdb-tests"))]
-    pub(crate) fn lease_record_range(&self) -> (Vec<u8>, Vec<u8>) {
-        self.lease.subspace(&(LEASE_KEY_RECORD,)).range()
-    }
-
     pub(crate) fn pack_lease_expiry_key(&self, expiry_ms: i64, commit: CommitVersion) -> Vec<u8> {
         self.lease.pack(&(
             LEASE_KEY_EXPIRY,
@@ -58,11 +53,6 @@ impl Layout {
         let begin = self.lease.subspace(&(LEASE_KEY_EXPIRY, now_ms)).range().1;
         let end = self.lease.subspace(&(LEASE_KEY_EXPIRY,)).range().1;
         (begin, end)
-    }
-
-    #[cfg(all(test, feature = "fdb-tests"))]
-    pub(crate) fn lease_expiry_range(&self) -> (Vec<u8>, Vec<u8>) {
-        self.lease.subspace(&(LEASE_KEY_EXPIRY,)).range()
     }
 
     pub(crate) fn unpack_lease_expiry_key(

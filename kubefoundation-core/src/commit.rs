@@ -448,35 +448,6 @@ impl CommitTracker {
     }
 }
 
-#[cfg(all(test, feature = "fdb-tests"))]
-impl CommitTracker {
-    pub(crate) fn latest_buffered_rev(&self) -> Option<i64> {
-        self.inner
-            .lock()
-            .expect("commit tracker lock poisoned")
-            .buffered
-            .keys()
-            .next_back()
-            .copied()
-    }
-
-    pub(crate) fn dirty_reason(&self) -> Option<DirtyReason> {
-        self.inner
-            .lock()
-            .expect("commit tracker lock poisoned")
-            .pending_dirty
-    }
-
-    pub(crate) fn has_inflight(&self) -> bool {
-        !self
-            .inner
-            .lock()
-            .expect("commit tracker lock poisoned")
-            .inflight
-            .is_empty()
-    }
-}
-
 pub(crate) struct CommitGuard {
     tracker: Arc<CommitTracker>,
     id: u64,

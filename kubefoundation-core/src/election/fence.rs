@@ -76,9 +76,6 @@ impl LeaderFence {
     }
 }
 
-#[cfg(all(test, feature = "fdb-tests"))]
-impl LeaderFence {
-    pub(crate) fn owner(&self) -> [u8; 16] {
-        self.owner
-    }
-}
+#[cfg(test)]
+#[path = "../../tests/unit/election.rs"]
+mod tests;

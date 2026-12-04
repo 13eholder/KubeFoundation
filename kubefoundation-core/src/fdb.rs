@@ -2,7 +2,7 @@ mod error;
 mod tx;
 
 use std::future::Future;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use error::retry_reason_from_fdb;
@@ -140,8 +140,11 @@ async fn drive_retry(
     Ok(next)
 }
 
-pub(crate) fn start(cluster_file: &str) -> Result<(NetworkAutoStop, Database), FdbError> {
-    let network = unsafe { foundationdb::boot() };
+pub(crate) fn start(cluster_file: &str) -> Result<(Arc<NetworkAutoStop>, Database), FdbError> {
+    static NET: OnceLock<Arc<NetworkAutoStop>> = OnceLock::new();
+    let network = NET
+        .get_or_init(|| Arc::new(unsafe { foundationdb::boot() }))
+        .clone();
     let database = Database::new(Some(cluster_file))?;
     Ok((network, database))
 }

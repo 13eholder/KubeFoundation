@@ -7,8 +7,6 @@ mod value;
 
 pub(crate) use change::{CHANGE_BUCKETS, ChangeRecord, OP_DELETE, OP_PUT, change_bucket};
 use foundationdb::tuple::{Subspace, Versionstamp};
-#[cfg(all(test, feature = "fdb-tests"))]
-pub(crate) use latest::LATEST_RECORD_LEN;
 pub(crate) use latest::LatestRecord;
 pub(crate) use lease::{LEASE_REVOKING_EXPIRY_MS, LeaseRecord};
 pub(crate) use meta::{

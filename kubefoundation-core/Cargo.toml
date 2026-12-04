@@ -27,3 +27,12 @@ fdb-tests = []
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }
 tonic = { workspace = true, features = ["transport", "router"] }
+
+[[test]]
+name = "unit"
+path = "tests/unit/main.rs"
+
+[[test]]
+name = "integrate"
+path = "tests/integrate/main.rs"
+required-features = ["fdb-tests"]

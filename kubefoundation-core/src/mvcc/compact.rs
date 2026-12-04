@@ -20,16 +20,6 @@ pub(crate) enum ReclaimStep {
     More(Vec<u8>),
 }
 
-#[cfg(all(test, feature = "fdb-tests"))]
-impl ReclaimStep {
-    pub(crate) fn into_next(self) -> Option<Vec<u8>> {
-        match self {
-            Self::More(next) => Some(next),
-            Self::Empty | Self::Done => None,
-        }
-    }
-}
-
 impl Mvcc {
     pub(crate) async fn compact(&self, revision: i64) -> Result<i64, Error> {
         if revision <= 0 {

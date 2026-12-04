@@ -3,8 +3,10 @@
 ## 边界
 
 - 当前阶段不做注入测试与冒烟测试。
-- 禁止在生产逻辑中加入 `#[cfg(test)]` 测试分支、埋点或注入钩子；仅为测试开放内部入口时须使用独立的 `#[cfg(test)] impl ...` 块。
-- 公开门面黑盒测试挂在 `tests/unit/main.rs`（`config.rs`）；内部纯逻辑测试（`tests/unit/{commit_status,error,layout,range,service,watch_progress,watch_stream}.rs`）与集成测试（`tests/integrate/fdb.rs` 及其子模块）通过 `#[cfg(test)] #[path = "..."]` 挂载在对应模块下（`commit.rs`、`service.rs`、`layout.rs`、`mvcc.rs`、`watcher/progress.rs`、`watcher/stream.rs`）；源文件内不放 `#[cfg(test)] mod tests` 内联测试块。
+- 禁止在生产逻辑中加入 `#[cfg(test)]` 测试分支、埋点或注入钩子；仅为测试开放内部入口时须使用独立的 `#[cfg(test)] impl ...` 块且控制在最小范围。
+- **单元测试（白盒 / 门面纯逻辑）**：公开门面单测挂在 `tests/unit/main.rs`（`config.rs`）；内部纯逻辑白盒单测（`tests/unit/{cache,commit_status,election,error,layout,range,service,watch_progress,watch_stream}.rs`）通过 `#[cfg(test)] #[path = "..."]` 挂载在对应模块下；源文件内不放 `#[cfg(test)] mod tests` 内联测试块。
+- **集成测试（黑盒）**：位于 `tests/integrate/`（`main.rs` + `{cluster,kv,lease,watch}.rs`），在 `kubefoundation-core/Cargo.toml` 声明为独立 `[[test]]` target（`required-features = ["fdb-tests"]`），**编译期强约束仅通过 `kubefoundation_core` 公开门面与 gRPC 协议验证端到端行为**，严禁访问 crate 内部实现。
+- **存储持久层契约测试（极瘦白盒 FDB 子集）**：位于 `tests/storage/fdb.rs`（经 `#[cfg(all(test, feature = "fdb-tests"))]` 挂在 `src/mvcc.rs` 下），严格限定仅覆盖公开 gRPC API 无法构造或观测的底层持久层契约（磁盘损坏 `DataLoss`、物理 compact 字节清理、残留 lease 索引保护、FDB conflict barrier fencing 与不可重试系统键错误）。
 - 测试代码同受仓库规则约束：不新增注释。
 
 ## 命名
@@ -52,27 +54,27 @@ Rust 测试函数统一命名为 `test_<场景>_<行为>`：
 
 ## 分层
 
-- `tests/unit/`：`main.rs` 运行纯公开门面单元测试（`config.rs`），内部纯逻辑单元测试文件（`commit_status.rs`、`error.rs`、`layout.rs`、`range.rs`、`service.rs`、`watch_progress.rs`、`watch_stream.rs`）由对应 crate 内模块经 `#[cfg(test)] #[path = "..."]` 引入，不为此扩大 `lib.rs` 公开接口。
-- `tests/integrate/fdb.rs` 及其子模块（`bootstrap.rs`、`kv.rs`、`range.rs`、`compact.rs`、`lease.rs`、`election.rs`、`fdb_tx.rs`）：in-crate 编译（挂在 `mvcc.rs` 下），可访问私有项（`Mvcc`、`Lessor`、`Layout`、`RevisionCodec` 等内部字段），但不扩大公开接口；纯编码单测不得混入 `fdb-tests` 门控。
-- FDB 用例以随机 `cluster_id` 建独立根子空间隔离；禁止清空或复用共享数据目录。
+- `tests/unit/`：无 FDB 依赖，默认 `cargo test --workspace` 执行。
+- `tests/integrate/`：外部纯黑盒 FDB 集成测试（`required-features = ["fdb-tests"]`），以随机 `cluster_id` 建独立根子空间隔离；禁止清空或复用共享数据目录。
+- `tests/storage/fdb.rs`：极瘦 crate 内存储持久层契约测试（`#[cfg(all(test, feature = "fdb-tests"))]`），禁止混入纯逻辑单测，也禁止演变为白盒业务集成测试。
 - 缺 FDB 后端时测试失败而非 skip（beta fail-fast）。
 - `fdb-tests` 门控下的测试不在默认构建里，相关检查必须显式覆盖该 feature。
-- 对外协议以 etcdctl 3.6.5 对真实进程手工验收，覆盖 CAS（MOD/VERSION）、失败分支 else-get、prefix range、count_only 快路径、compact 错误映射与双实例竞争。
-- Watch 用例位于 `tests/integrate/watch.rs` 及 `tests/integrate/watch/{stream,sync,publisher,progress,backpressure}.rs`，由 `fdb.rs` 经 `#[path]` 引入；使用真实 FDB 和本机 tonic TCP 服务，不增加生产测试分支。窄检查：`cargo test -p kubefoundation-core --features fdb-tests --lib 'mvcc::fdb_tests::watch_tests::'`。
-- Watch 协议验收同时覆盖原生 clientv3 的 PrevKV、RequestProgress 广播、取消与重连；现有 KV 写入仍走 CAS Txn，不为验收添加独立 Put/Delete RPC。
+- 对外协议以 etcdctl 3.6.5 对真实进程手工验收，覆盖 CAS（MOD/VERSION）、失败分支 else-get、prefix range、count_only 快路径、compact 错误映射与双实例竞争；Watch 协议验收同时覆盖原生 clientv3 的 PrevKV、RequestProgress 广播、取消与重连。
 
 ## 门槛
 
-提交与合入前：必须执行 `cargo +nightly fmt` 格式化并运行全量测试（纯逻辑测试与真实 FDB 测试），同时普通与 `fdb-tests` 两套 clippy 全部通过。
+提交与合入前：必须执行 `cargo +nightly fmt` 格式化并运行全量测试（纯逻辑单元测试、存储契约测试与外部黑盒 FDB 集成测试），同时普通与 `fdb-tests` 两套 clippy 全部通过。
 
 ## 执行命令与前置条件
 
 - **工作目录**：仓库根目录（Cargo workspace 根）。
-- **FDB 集成测试前置条件**：宿主机需安装 `libfdb_c`（兼容 `fdb-7_3`），并通过 [scripts/start-fdb.sh](../../../scripts/start-fdb.sh) 启动单节点 `fdbserver`（监听 `127.0.0.1:14500` 并生成 `var/fdb.cluster`；[fdb.rs](../../../kubefoundation-core/tests/integrate/fdb.rs) 以 `../var/fdb.cluster` 相对 crate 目录读取）。
+- **FDB 集成测试前置条件**：宿主机需安装 `libfdb_c`（兼容 `fdb-7_3`），并通过 [scripts/start-fdb.sh](../../../scripts/start-fdb.sh) 启动单节点 `fdbserver`（监听 `127.0.0.1:14500` 并生成 `var/fdb.cluster`；测试以 `../var/fdb.cluster` 相对 crate 目录读取）。
 - **参考命令**（对应 [Cargo.toml](../../../Cargo.toml) 与 [kubefoundation-core/Cargo.toml](../../../kubefoundation-core/Cargo.toml)）：
   - 格式化：`cargo +nightly fmt --all`（检查：`cargo +nightly fmt --all -- --check`）
   - Clippy（默认）：`cargo clippy --workspace --all-targets -- -D warnings`
   - Clippy（含 FDB 测试）：`cargo clippy -p kubefoundation-core --features fdb-tests --all-targets -- -D warnings`
-  - 纯逻辑单元测试：`cargo test --workspace`（核心单测位于 `kubefoundation-core/tests/unit/`）
-  - 真实 FDB 全量集成测试：`cargo test -p kubefoundation-core --features fdb-tests --lib`
-  - Watch 窄检查（开发调试用，不能替代提交前全量测试）：`cargo test -p kubefoundation-core --features fdb-tests --lib 'mvcc::fdb_tests::watch_tests::'`
+  - 纯逻辑单元测试：`cargo test --workspace`（位于 `kubefoundation-core/tests/unit/`）
+  - 真实 FDB 全量测试（含单测 + 存储契约 + 黑盒集成）：`cargo test -p kubefoundation-core --features fdb-tests`
+  - 仅黑盒集成测试：`cargo test -p kubefoundation-core --features fdb-tests --test integrate`
+  - 仅存储契约测试：`cargo test -p kubefoundation-core --features fdb-tests --lib storage_tests::`
+  - Watch 黑盒窄检查（开发调试用，不能替代提交前全量测试）：`cargo test -p kubefoundation-core --features fdb-tests --test integrate watch::`

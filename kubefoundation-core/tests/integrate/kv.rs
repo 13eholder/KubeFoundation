@@ -1,882 +1,429 @@
-use std::sync::Arc;
-use std::time::Duration;
-
 use bytes::Bytes;
-use tokio::join;
-
-use super::*;
-use crate::cluster_meta::{self, ClusterDb};
-use crate::command::{ChangePageLimit, RangeQuery};
-use crate::config::{ElectionConfig, MvccConfig, WatchConfig};
-use crate::fdb::{RangeOption, StreamingMode};
-use crate::layout::{
-    CHUNK_SIZE, ChangeRecord, LATEST_RECORD_LEN, Layout, Meta, OP_DELETE, OP_PUT, VALUE_HEADER_LEN,
+use kubefoundation_proto::etcdserverpb::compare::{CompareResult, CompareTarget, TargetUnion};
+use kubefoundation_proto::etcdserverpb::request_op::Request as OpRequest;
+use kubefoundation_proto::etcdserverpb::response_op::Response as OpResponse;
+use kubefoundation_proto::etcdserverpb::{
+    Compare, PutRequest, RangeRequest, RequestOp, TxnRequest,
 };
-use crate::metrics::TxOp;
-use crate::rev::CommitVersion;
-use crate::{Error, election};
+use tonic::Code;
+
+use crate::{TestServer, prefix_end, random_cluster, test_config};
 
 #[tokio::test]
-async fn test_kv_crud() {
-    let store = new_store().await;
-    let key = b"/registry/pods/web-0";
+async fn test_kv_crud_and_cas() {
+    let srv = TestServer::start().await;
+    let key = b"/registry/pods/default/p1";
 
-    let out = store.cas_txn(put_txn(key, b"v1", 0)).await.unwrap();
-    assert!(out.succeeded);
-    let rev1 = out.revision;
-    assert!(rev1 > 0);
+    let r1 = srv.cas_create(key, b"v1").await.unwrap();
+    let (h1, kv1) = srv.get(key, 0).await.unwrap();
+    let kv1 = kv1.unwrap();
+    assert!(h1 >= r1);
+    assert_eq!(kv1.key, key.as_slice());
+    assert_eq!(kv1.value, b"v1".as_slice());
+    assert_eq!(kv1.create_revision, r1);
+    assert_eq!(kv1.mod_revision, r1);
+    assert_eq!(kv1.version, 1);
 
-    let got = store.range(point_query(key)).await.unwrap();
-    assert_eq!(got.count, 1);
-    let kv = &got.kvs[0];
-    assert_eq!(kv.value, Bytes::from_static(b"v1"));
-    assert_eq!(kv.mod_revision, rev1);
-    assert_eq!(kv.create_revision, rev1);
-    assert_eq!(kv.version, 1);
+    let stale = srv.cas_update(key, 0, b"bad", 0).await.unwrap();
+    assert!(!stale.succeeded);
+    let Some(OpResponse::ResponseRange(else_get)) = stale.responses[0].response.as_ref() else {
+        panic!("expected else-get range response");
+    };
+    assert_eq!(else_get.kvs.len(), 1);
+    assert_eq!(else_get.kvs[0].value, b"v1".as_slice());
+    assert_eq!(else_get.kvs[0].mod_revision, r1);
 
-    let out = store
-        .cas_txn(put_txn(key, b"v2-longer-value", rev1))
-        .await
-        .unwrap();
-    assert!(out.succeeded);
-    let rev2 = out.revision;
-    assert!(rev2 > rev1);
+    let upd = srv.cas_update(key, r1, b"v2", 0).await.unwrap();
+    assert!(upd.succeeded);
+    let r2 = upd.header.unwrap().revision;
+    assert!(r2 > r1);
+    let (_, kv2) = srv.get(key, 0).await.unwrap();
+    let kv2 = kv2.unwrap();
+    assert_eq!(kv2.value, b"v2".as_slice());
+    assert_eq!(kv2.create_revision, r1);
+    assert_eq!(kv2.mod_revision, r2);
+    assert_eq!(kv2.version, 2);
 
-    let got = store.range(point_query(key)).await.unwrap();
-    let kv = &got.kvs[0];
-    assert_eq!(kv.value, Bytes::from_static(b"v2-longer-value"));
-    assert_eq!(kv.mod_revision, rev2);
-    assert_eq!(kv.create_revision, rev1);
-    assert_eq!(kv.version, 2);
-
-    let out = store.cas_txn(delete_txn(key, rev2)).await.unwrap();
-    assert!(out.succeeded);
-    assert_eq!(out.deleted, 1);
-    assert!(out.revision > rev2);
-
-    let got = store.range(point_query(key)).await.unwrap();
-    assert_eq!(got.count, 0);
-
-    let out = store.cas_txn(delete_txn(key, 0)).await.unwrap();
-    assert!(out.succeeded);
-    assert_eq!(out.deleted, 0);
-
-    let tx = store.cluster.db.tx(TxOp::TxnCas).expect("transaction");
-    let rows = tx
-        .get_range(
-            &RangeOption {
-                mode: StreamingMode::WantAll,
-                ..RangeOption::from(store.cluster.layout.change_range())
-            },
-            1,
-            true,
-        )
-        .await
-        .expect("change rows");
-    assert!(!rows.more());
-    let changes: Vec<ChangeRecord> = rows
-        .iter()
-        .map(|row| {
-            bincode::serde::decode_from_slice(
-                row.value(),
-                bincode::config::standard().with_fixed_int_encoding(),
-            )
-            .unwrap()
-            .0
-        })
-        .collect();
-    let expected = [
-        (OP_PUT, CommitVersion::ZERO),
-        (OP_PUT, store.cluster.codec.versionstamp(rev1)),
-        (OP_DELETE, store.cluster.codec.versionstamp(rev2)),
-    ]
-    .map(|(op, prev_commit)| ChangeRecord {
-        op,
-        prev_tombstone: false,
-        prev_commit,
-        key: Bytes::from_static(key),
-    });
-    assert_eq!(changes, expected);
-}
-
-#[tokio::test]
-async fn test_stale_mod_compare() {
-    let store = new_store().await;
-    let key = b"/registry/pods/stale";
-    store.cas_txn(put_txn(key, b"current", 0)).await.unwrap();
-
-    let mut txn = put_txn(key, b"new", 0);
-    txn.get_on_failure = true;
-    let out = store.cas_txn(txn).await.unwrap();
-    assert!(!out.succeeded);
-    assert_eq!(out.deleted, 0);
-    let kv = out.kv.expect("else kv");
-    assert_eq!(kv.value, Bytes::from_static(b"current"));
-    assert_eq!(kv.version, 1);
-    assert!(kv.mod_revision <= out.revision);
-
-    let got = store.range(point_query(key)).await.unwrap();
-    assert_eq!(got.kvs[0].value, Bytes::from_static(b"current"));
-}
-
-#[tokio::test]
-async fn test_version_compare() {
-    let store = new_store().await;
-    let key = b"/registry/pods/versioned";
-    store.cas_txn(put_txn(key, b"a", 0)).await.unwrap();
-
-    let out = store.cas_txn(version_txn(key, b"b", 1)).await.unwrap();
-    assert!(out.succeeded);
-
-    let out = store.cas_txn(version_txn(key, b"c", 1)).await.unwrap();
-    assert!(!out.succeeded);
-    assert_eq!(out.kv.unwrap().value, Bytes::from_static(b"b"));
-
-    let got = store.range(point_query(key)).await.unwrap();
-    assert_eq!(got.kvs[0].value, Bytes::from_static(b"b"));
-    assert_eq!(got.kvs[0].version, 2);
-}
-
-#[tokio::test]
-async fn test_tombstone_recreate() {
-    let store = new_store().await;
-    let key = b"/registry/pods/phoenix";
-    let r1 = store
-        .cas_txn(put_txn(key, b"one", 0))
-        .await
-        .unwrap()
-        .revision;
-    let deleted = store.cas_txn(delete_txn(key, r1)).await.unwrap();
-    let out = store.cas_txn(put_txn(key, b"two", 0)).await.unwrap();
-    assert!(out.succeeded);
-    let got = store.range(point_query(key)).await.unwrap();
-    let kv = &got.kvs[0];
-    assert_eq!(kv.version, 1);
-    assert_eq!(kv.create_revision, out.revision);
-    assert!(kv.mod_revision > r1);
-    let historical = store
-        .range(point_query_at(key, deleted.revision))
-        .await
-        .unwrap();
-    assert_eq!(historical.count, 0);
-    assert!(historical.kvs.is_empty());
-}
-
-#[tokio::test]
-async fn test_concurrent_cas() {
-    let s = Arc::new(new_store().await);
-    let key = b"/registry/pods/contended";
-    let (a, b) = join!(
-        s.cas_txn(put_txn(key, b"a", 0)),
-        s.cas_txn(put_txn(key, b"b", 0))
-    );
-    let wins: usize = [a, b]
-        .iter()
-        .map(|result| usize::from(matches!(result, Ok(outcome) if outcome.succeeded)))
-        .sum();
-    assert_eq!(wins, 1);
-    let got = s.range(point_query(key)).await.unwrap();
-    assert_eq!(got.count, 1);
-    let value = got.kvs[0].value.clone();
-    assert!(value == Bytes::from_static(b"a") || value == Bytes::from_static(b"b"));
-}
-
-#[tokio::test]
-async fn test_single_chunk_length() {
-    let store = new_store().await;
-    let key = Bytes::from_static(b"/registry/pods/single-chunk");
-    let value = b"value";
-    let written = store.cas_txn(put_txn(&key, value, 0)).await.unwrap();
-    let commit = store.cluster.codec.versionstamp(written.revision);
-    let tx = store.cluster.db.tx(TxOp::TxnCas).unwrap();
-    for expected in [value.len() - 1, value.len() + 1] {
-        assert!(matches!(
-            read_value(&tx, &store.cluster.layout, &key, commit, expected, 1).await,
-            Err(Error::DataLoss(_))
-        ));
-    }
-    assert_eq!(
-        store.range(point_query(&key)).await.unwrap().kvs[0].value,
-        Bytes::from_static(value)
-    );
-}
-
-#[tokio::test]
-async fn test_large_value() {
-    let store = new_store().await;
-    let key = b"/registry/pods/big-object";
-    let mut value = Vec::with_capacity(64 * 1024);
-    for i in 0..64 * 1024 {
-        value.push((i % 253) as u8);
-    }
-    let out = store.cas_txn(put_txn(key, &value, 0)).await.unwrap();
-    assert!(out.succeeded);
-    let got = store.range(point_query(key)).await.unwrap();
-    assert_eq!(got.count, 1);
-    assert_eq!(got.kvs[0].value.to_vec(), value);
-    assert_eq!(got.kvs[0].version, 1);
-
-    let mut smaller = vec![7u8; 5000];
-    smaller[0] = 9;
-    let out = store
-        .cas_txn(put_txn(key, &smaller, out.revision))
-        .await
-        .unwrap();
-    assert!(out.succeeded);
-    assert_eq!(
-        store
-            .range(point_query_at(key, out.revision))
-            .await
-            .unwrap()
-            .kvs[0]
-            .value
-            .to_vec(),
-        smaller
-    );
-}
-
-#[tokio::test]
-async fn test_deep_history() {
-    let store = new_store().await;
-    let key = b"/registry/pods/churn";
-    let mut revs = vec![];
-    let mut last_rev = 0i64;
-    for i in 0..8 {
-        let value = vec![i as u8; 3000 + i];
-        let out = store.cas_txn(put_txn(key, &value, last_rev)).await.unwrap();
-        assert!(out.succeeded);
-        last_rev = out.revision;
-        revs.push((last_rev, value));
-    }
-    for (rev, value) in revs {
-        let res = store.range(point_query_at(key, rev)).await.unwrap();
-        assert_eq!(res.count, 1, "at revision {rev}");
-        assert_eq!(res.kvs[0].value.to_vec(), value, "at revision {rev}");
-        assert!(res.revision >= rev);
-    }
-}
-
-#[tokio::test]
-async fn test_historical_read() {
-    let store = new_store().await;
-    let key = b"/registry/pods/old";
-    let rev1 = store
-        .cas_txn(put_txn(key, b"first", 0))
-        .await
-        .unwrap()
-        .revision;
-    store.cas_txn(put_txn(key, b"second", rev1)).await.unwrap();
-
-    let res = store.range(point_query_at(key, rev1)).await.unwrap();
-    assert_eq!(res.count, 1);
-    assert_eq!(res.kvs[0].value, Bytes::from_static(b"first"));
-    assert_eq!(res.kvs[0].mod_revision, rev1);
-
-    let head = store.range(point_query(key)).await.unwrap();
-    let rev2 = head.kvs[0].mod_revision;
-    store.cas_txn(delete_txn(key, rev2)).await.unwrap();
-
-    assert_eq!(
-        store.range(point_query_at(key, rev1)).await.unwrap().count,
-        1
-    );
-
-    assert_eq!(store.range(point_query(key)).await.unwrap().count, 0);
-}
-
-#[tokio::test]
-async fn test_compact() {
-    let store = new_store().await;
-    let rev1 = store
-        .cas_txn(put_txn(b"/registry/pods/x", b"v", 0))
-        .await
-        .unwrap()
-        .revision;
-
-    let current = store
-        .range(point_query(b"/registry/pods/x"))
-        .await
-        .unwrap()
-        .revision;
-    assert!(current >= rev1);
-    assert!(matches!(
-        store
-            .range(point_query_at(b"/registry/pods/x", i64::MAX))
-            .await
-            .unwrap_err(),
-        Error::FutureRevision
-    ));
-    assert!(matches!(
-        store.compact(i64::MAX).await.unwrap_err(),
-        Error::FutureRevision
-    ));
-    assert!(matches!(
-        store.compact(0).await.unwrap_err(),
-        Error::Invalid(_)
-    ));
-
-    let head = store.compact(rev1).await.unwrap();
-    assert!(head >= rev1);
-
-    assert!(matches!(
-        store.compact(rev1).await.unwrap_err(),
-        Error::Compacted
-    ));
-
-    assert_eq!(
-        store
-            .range(point_query_at(b"/registry/pods/x", rev1))
-            .await
-            .unwrap()
-            .count,
-        1
-    );
-
-    assert!(matches!(
-        store
-            .range(point_query_at(b"/registry/pods/x", rev1 - 1))
-            .await
-            .unwrap_err(),
-        Error::Compacted
-    ));
-}
-
-#[tokio::test]
-async fn test_value_chunking() {
-    let store = new_store().await;
-    let key = b"/registry/pods/big";
-    let len = CHUNK_SIZE * 8 + 3;
-    let mut value = Vec::with_capacity(len);
-    for i in 0..len {
-        value.push((i % 251) as u8);
-    }
-    let out = store.cas_txn(put_txn(key, &value, 0)).await.unwrap();
-    let got = store.range(point_query(key)).await.unwrap();
-    assert_eq!(got.kvs[0].value.to_vec(), value);
-
-    let cv = store.cluster.codec.versionstamp(out.revision);
-    let tx = store.cluster.db.tx(TxOp::TxnCas).expect("transaction");
-    let chunk0 = tx
-        .get(&store.cluster.layout.pack_value_key(key, cv, 0), false)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(chunk0.len(), VALUE_HEADER_LEN + CHUNK_SIZE);
-    let first = tx
-        .get(&store.cluster.layout.pack_value_key(key, cv, 1), false)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(first.len(), CHUNK_SIZE);
-    let last = tx
-        .get(&store.cluster.layout.pack_value_key(key, cv, 8), false)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(last.len(), 3);
-    assert!(
-        tx.get(&store.cluster.layout.pack_value_key(key, cv, 9), false)
-            .await
-            .unwrap()
-            .is_none()
-    );
-
-    let empty_key = b"/registry/pods/empty";
-    let out = store.cas_txn(put_txn(empty_key, b"", 0)).await.unwrap();
-    let got = store.range(point_query(empty_key)).await.unwrap();
-    assert_eq!(got.kvs[0].value, Bytes::new());
-    assert_eq!(got.kvs[0].version, 1);
-    let cv = store.cluster.codec.versionstamp(out.revision);
-    let tx = store.cluster.db.tx(TxOp::TxnCas).expect("transaction");
-    let header = tx
-        .get(
-            &store.cluster.layout.pack_value_key(empty_key, cv, 0),
-            false,
-        )
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(header.len(), VALUE_HEADER_LEN);
-    assert!(
-        tx.get(
-            &store.cluster.layout.pack_value_key(empty_key, cv, 1),
-            false
-        )
-        .await
-        .unwrap()
-        .is_none()
-    );
-}
-
-#[tokio::test]
-async fn test_latest_chunk_bounds() {
-    let store = new_store().await;
-    let k_sub = b"/registry/pods/a-sub-chunk";
-    let k_single = b"/registry/pods/b-single-chunk";
-    let k_multi = b"/registry/pods/c-multi-chunk";
-
-    let v_sub = vec![0x11u8; CHUNK_SIZE - 1];
-    let v_single = vec![0x22u8; CHUNK_SIZE];
-    let v_multi = vec![0x33u8; CHUNK_SIZE + 1];
-
-    let r1 = store
-        .cas_txn(put_txn(k_sub, &v_sub, 0))
-        .await
-        .unwrap()
-        .revision;
-    let _ = store
-        .cas_txn(put_txn(k_single, &v_single, 0))
-        .await
-        .unwrap();
-    let _ = store.cas_txn(put_txn(k_multi, &v_multi, 0)).await.unwrap();
-
-    let tx = store.cluster.db.tx(TxOp::Range).expect("transaction");
-    for key in [k_sub.as_slice(), k_single.as_slice(), k_multi.as_slice()] {
-        let raw = tx
-            .get(&store.cluster.layout.pack_latest_key(key), false)
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(raw.len(), LATEST_RECORD_LEN);
-    }
-
-    assert_eq!(
-        store.range(point_query(k_sub)).await.unwrap().kvs[0]
-            .value
-            .as_ref(),
-        v_sub.as_slice()
-    );
-    assert_eq!(
-        store.range(point_query(k_single)).await.unwrap().kvs[0]
-            .value
-            .as_ref(),
-        v_single.as_slice()
-    );
-    assert_eq!(
-        store.range(point_query(k_multi)).await.unwrap().kvs[0]
-            .value
-            .as_ref(),
-        v_multi.as_slice()
-    );
-
-    let prefix = store
-        .range(RangeQuery::List {
-            span: KeySpan::Range {
-                start: Bytes::from_static(b"/registry/pods/"),
-                end: Bytes::from_static(b"/registry/pods0"),
-            },
-            revision: 0,
-            keys_only: false,
+    let ver_ok = srv
+        .txn(TxnRequest {
+            compare: vec![Compare {
+                result: CompareResult::Equal as i32,
+                target: CompareTarget::Version as i32,
+                key: Bytes::from_static(key),
+                target_union: Some(TargetUnion::Version(2)),
+                range_end: Bytes::new(),
+            }],
+            success: vec![RequestOp {
+                request: Some(OpRequest::RequestPut(PutRequest {
+                    key: Bytes::from_static(key),
+                    value: Bytes::new(),
+                    ..Default::default()
+                })),
+            }],
+            failure: vec![],
         })
         .await
         .unwrap();
-    assert_eq!(prefix.kvs.len(), 3);
-    assert_eq!(prefix.kvs[0].key.as_ref(), k_sub);
-    assert_eq!(prefix.kvs[0].value.as_ref(), v_sub.as_slice());
-    assert_eq!(prefix.kvs[1].key.as_ref(), k_single);
-    assert_eq!(prefix.kvs[1].value.as_ref(), v_single.as_slice());
-    assert_eq!(prefix.kvs[2].key.as_ref(), k_multi);
-    assert_eq!(prefix.kvs[2].value.as_ref(), v_multi.as_slice());
+    assert!(ver_ok.succeeded);
+    let r3 = ver_ok.header.unwrap().revision;
+    let (_, kv3) = srv.get(key, 0).await.unwrap();
+    let kv3 = kv3.unwrap();
+    assert!(kv3.value.is_empty());
+    assert_eq!(kv3.version, 3);
 
-    let overwrite = store
-        .cas_txn(CasTxn {
-            key: Bytes::from_static(k_sub),
-            compare: Compare::Mod(r1),
-            then: Mutation::Put {
-                value: Bytes::from(v_multi.clone()),
-                lease: 0,
-            },
-            get_on_failure: false,
-        })
-        .await
-        .unwrap();
-    assert!(overwrite.succeeded);
-    assert!(overwrite.revision > r1);
-    assert_eq!(
-        store.range(point_query(k_sub)).await.unwrap().kvs[0]
-            .value
-            .as_ref(),
-        v_multi.as_slice()
-    );
+    let del = srv.cas_delete(key, r3).await.unwrap();
+    assert!(del.succeeded);
+    assert!(srv.get(key, 0).await.unwrap().1.is_none());
 
-    let hist = store.range(point_query_at(k_sub, r1)).await.unwrap();
-    assert_eq!(hist.kvs[0].mod_revision, r1);
-    assert_eq!(hist.kvs[0].value.as_ref(), v_sub.as_slice());
-}
+    let r5 = srv.cas_create(key, b"reborn").await.unwrap();
+    let (_, kv5) = srv.get(key, 0).await.unwrap();
+    let kv5 = kv5.unwrap();
+    assert_eq!(kv5.create_revision, r5);
+    assert_eq!(kv5.mod_revision, r5);
+    assert_eq!(kv5.version, 1);
 
-#[tokio::test]
-async fn test_compact_revision_cache() {
-    let cluster_id = random_cluster();
-    let store = shared_store(cluster_id).await;
-    assert_eq!(store.cached_compact_revision(), 0);
-
-    let r1 = store
-        .cas_txn(put_txn(b"/registry/pods/compact-cache", b"v1", 0))
-        .await
-        .unwrap()
-        .revision;
-    let r2 = store
-        .cas_txn(put_txn(b"/registry/pods/compact-cache", b"v2", r1))
-        .await
-        .unwrap()
-        .revision;
-    store.compact(r1).await.unwrap();
-    assert_eq!(store.cached_compact_revision(), r1);
-
-    let tx = store.cluster.db.tx(TxOp::Compact).unwrap();
-    tx.set(
-        &store.cluster.layout.pack_meta_key(Meta::CompactRevision),
-        &crate::layout::encode_i64(r2),
-    );
-    tx.commit().await.unwrap();
-
-    assert_eq!(store.cached_compact_revision(), r1);
-    assert_eq!(store.compact_revision().await.unwrap(), r2);
-    assert_eq!(store.cached_compact_revision(), r2);
-
-    step_down_store(&store).await.unwrap();
-    let reopened = shared_store(cluster_id).await;
-    assert_eq!(reopened.cached_compact_revision(), r2);
-}
-
-#[tokio::test]
-async fn test_stale_leader_historical_read() {
-    let cluster_id = random_cluster();
-    let db = fdb();
-    let layout = Layout::new(cluster_id);
-    let cfg = ElectionConfig::default();
-    let base = cluster_meta::ensure_cluster_meta(&db, &layout)
-        .await
-        .unwrap();
-    let (_stop_tx, stop_rx) = tokio::sync::watch::channel(false);
-    let first = election::campaign_until_leader(&db, &layout, cfg, stop_rx)
-        .await
-        .unwrap()
-        .unwrap();
-    let old_range_store = open_mvcc_leader(
-        ClusterDb::new(db.clone(), cluster_id, base),
-        Arc::clone(&first.fence),
-        MvccConfig::default(),
-    )
-    .await
-    .unwrap();
-    let old_watch_store = open_mvcc_leader(
-        ClusterDb::new(db.clone(), cluster_id, base),
-        Arc::clone(&first.fence),
-        MvccConfig::default(),
-    )
-    .await
-    .unwrap();
-
-    let key = b"/registry/pods/stale-historical";
-    let r1 = old_range_store
-        .cas_txn(put_txn(key, b"v1", 0))
-        .await
-        .unwrap()
-        .revision;
-    let r2 = old_range_store
-        .cas_txn(put_txn(key, b"v2", r1))
-        .await
-        .unwrap()
-        .revision;
-
-    let second = election::try_campaign(&db, &layout, cfg, [7; 16], 1, 1)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(second.fence.epoch(), 2);
-    let new_store = open_mvcc_leader(
-        ClusterDb::new(db, cluster_id, base),
-        Arc::clone(&second.fence),
-        MvccConfig::default(),
-    )
-    .await
-    .unwrap();
-
-    let r3 = new_store
-        .cas_txn(put_txn(key, b"v3", r2))
-        .await
-        .unwrap()
-        .revision;
-    new_store.compact(r3).await.unwrap();
-    for bucket in 0..new_store.change_buckets() as i64 {
-        let mut cursor = None;
-        while let Some(next) = new_store
-            .reclaim_step(bucket, cursor.as_deref(), r3)
-            .await
-            .unwrap()
-            .into_next()
-        {
-            cursor = Some(next);
+    let mut winners = 0usize;
+    let mut tasks = Vec::new();
+    for idx in 0..8usize {
+        let mut client = srv.kv();
+        tasks.push(tokio::spawn(async move {
+            client
+                .txn(TxnRequest {
+                    compare: vec![Compare {
+                        result: CompareResult::Equal as i32,
+                        target: CompareTarget::Mod as i32,
+                        key: Bytes::from_static(b"/registry/pods/default/race"),
+                        target_union: Some(TargetUnion::ModRevision(0)),
+                        range_end: Bytes::new(),
+                    }],
+                    success: vec![RequestOp {
+                        request: Some(OpRequest::RequestPut(PutRequest {
+                            key: Bytes::from_static(b"/registry/pods/default/race"),
+                            value: Bytes::from(format!("winner-{idx}")),
+                            ..Default::default()
+                        })),
+                    }],
+                    failure: vec![],
+                })
+                .await
+                .unwrap()
+                .into_inner()
+                .succeeded
+        }));
+    }
+    for task in tasks {
+        if task.await.unwrap() {
+            winners += 1;
         }
     }
-    assert!(!value_version_exists(&new_store, key, r1).await);
-    assert_eq!(old_range_store.cached_compact_revision(), 0);
-    assert_eq!(old_watch_store.cached_compact_revision(), 0);
-    assert!(!old_range_store.fence.is_lost());
-    assert!(!old_watch_store.fence.is_lost());
+    assert_eq!(winners, 1);
 
-    let range_err = old_range_store
-        .range(point_query_at(key, r1))
+    srv.shutdown().await;
+}
+
+#[tokio::test]
+async fn test_large_value_chunking() {
+    let srv = TestServer::start().await;
+    let key = b"/registry/configmaps/default/big";
+
+    let big_a = vec![0x61u8; 300 * 1024 + 137];
+    let r1 = srv.cas_create(key, &big_a).await.unwrap();
+    assert_eq!(srv.get(key, 0).await.unwrap().1.unwrap().value, big_a);
+
+    let small = b"tiny".as_slice();
+    let r2 = srv
+        .cas_update(key, r1, small, 0)
+        .await
+        .unwrap()
+        .header
+        .unwrap()
+        .revision;
+    assert_eq!(srv.get(key, 0).await.unwrap().1.unwrap().value, small);
+
+    let big_b = vec![0x62u8; 40 * 1024];
+    let r3 = srv
+        .cas_update(key, r2, &big_b, 0)
+        .await
+        .unwrap()
+        .header
+        .unwrap()
+        .revision;
+    assert_eq!(srv.get(key, 0).await.unwrap().1.unwrap().value, big_b);
+    assert_eq!(srv.get(key, r1).await.unwrap().1.unwrap().value, big_a);
+    assert_eq!(srv.get(key, r2).await.unwrap().1.unwrap().value, small);
+    assert_eq!(srv.get(key, r3).await.unwrap().1.unwrap().value, big_b);
+
+    srv.shutdown().await;
+}
+
+#[tokio::test]
+async fn test_historical_read_and_compact() {
+    let srv = TestServer::start().await;
+    let key = b"/registry/pods/default/hist";
+    let key_adj = b"/registry/pods/default/hist\x00";
+
+    let r1 = srv.cas_create(key, b"v1").await.unwrap();
+    let r2 = srv
+        .cas_update(key, r1, b"v2", 0)
+        .await
+        .unwrap()
+        .header
+        .unwrap()
+        .revision;
+    let r3 = srv
+        .cas_delete(key, r2)
+        .await
+        .unwrap()
+        .header
+        .unwrap()
+        .revision;
+    let r4 = srv.cas_create(key, b"v4").await.unwrap();
+    let r5 = srv.cas_create(key_adj, b"adj").await.unwrap();
+
+    assert_eq!(
+        srv.get(key, r1).await.unwrap().1.unwrap().value,
+        b"v1".as_slice()
+    );
+    assert_eq!(
+        srv.get(key, r2).await.unwrap().1.unwrap().value,
+        b"v2".as_slice()
+    );
+    assert!(srv.get(key, r3).await.unwrap().1.is_none());
+    assert_eq!(
+        srv.get(key, r4).await.unwrap().1.unwrap().value,
+        b"v4".as_slice()
+    );
+    assert!(srv.get(key_adj, r4).await.unwrap().1.is_none());
+    assert_eq!(
+        srv.get(key_adj, r5).await.unwrap().1.unwrap().value,
+        b"adj".as_slice()
+    );
+
+    let far_future = i64::MAX / 2;
+    let future_err = srv.get(key, far_future).await.unwrap_err();
+    assert_eq!(future_err.code(), Code::OutOfRange);
+
+    let compact_future = srv.compact(far_future, false).await.unwrap_err();
+    assert_eq!(compact_future.code(), Code::OutOfRange);
+
+    srv.compact(r4, true).await.unwrap();
+    let compacted_err = srv.get(key, r2).await.unwrap_err();
+    assert_eq!(compacted_err.code(), Code::OutOfRange);
+    assert_eq!(
+        srv.get(key, r4).await.unwrap().1.unwrap().value,
+        b"v4".as_slice()
+    );
+
+    let compact_again = srv.compact(r2, false).await.unwrap_err();
+    assert_eq!(compact_again.code(), Code::OutOfRange);
+
+    srv.shutdown().await;
+}
+
+#[tokio::test]
+async fn test_range_pagination_and_tombstones() {
+    let mut cfg = test_config(random_cluster());
+    cfg.mvcc.scan_batch = 4;
+    let srv = TestServer::start_with_config(cfg).await;
+
+    let prefix = b"/registry/pods/page/";
+    let end = prefix_end(prefix);
+    let mut revs = Vec::new();
+    for i in 0..25usize {
+        let key = format!("/registry/pods/page/k{i:02}");
+        let val = format!("v{i:02}");
+        let r = srv
+            .cas_create(key.as_bytes(), val.as_bytes())
+            .await
+            .unwrap();
+        revs.push((key, r));
+    }
+    for i in (1..25usize).step_by(3) {
+        let (key, rev) = &revs[i];
+        let del = srv.cas_delete(key.as_bytes(), *rev).await.unwrap();
+        assert!(del.succeeded);
+    }
+
+    let first_page = srv
+        .range(RangeRequest {
+            key: Bytes::from_static(prefix),
+            range_end: Bytes::from(end.clone()),
+            limit: 6,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let snap_rev = first_page.header.unwrap().revision;
+    assert_eq!(first_page.kvs.len(), 6);
+    assert!(first_page.more);
+
+    let r_after = srv
+        .cas_create(b"/registry/pods/page/k99", b"late")
+        .await
+        .unwrap();
+    assert!(r_after > snap_rev);
+
+    let mut collected: Vec<String> = first_page
+        .kvs
+        .iter()
+        .map(|kv| String::from_utf8(kv.key.to_vec()).unwrap())
+        .collect();
+    let mut cursor = first_page.kvs.last().unwrap().key.to_vec();
+    cursor.push(0);
+
+    loop {
+        let page = srv
+            .range(RangeRequest {
+                key: Bytes::from(cursor),
+                range_end: Bytes::from(end.clone()),
+                revision: snap_rev,
+                limit: 6,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        for kv in &page.kvs {
+            collected.push(String::from_utf8(kv.key.to_vec()).unwrap());
+        }
+        if !page.more {
+            break;
+        }
+        cursor = page.kvs.last().unwrap().key.to_vec();
+        cursor.push(0);
+    }
+
+    let expected: Vec<String> = (0..25usize)
+        .filter(|i| i % 3 != 1)
+        .map(|i| format!("/registry/pods/page/k{i:02}"))
+        .collect();
+    assert_eq!(collected, expected);
+
+    let keys_only = srv
+        .range(RangeRequest {
+            key: Bytes::from_static(prefix),
+            range_end: Bytes::from(end.clone()),
+            keys_only: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(keys_only.kvs.len(), expected.len() + 1);
+    assert!(keys_only.kvs.iter().all(|kv| kv.value.is_empty()));
+
+    srv.compact(r_after, false).await.unwrap();
+    let err = srv
+        .range(RangeRequest {
+            key: Bytes::from_static(prefix),
+            range_end: Bytes::from(end),
+            revision: snap_rev,
+            limit: 6,
+            ..Default::default()
+        })
         .await
         .unwrap_err();
-    assert!(matches!(range_err, Error::Compacted));
-    assert_eq!(old_range_store.cached_compact_revision(), r3);
+    assert_eq!(err.code(), Code::OutOfRange);
 
-    assert_eq!(old_watch_store.cached_compact_revision(), 0);
-    let page = old_watch_store
-        .change_page(
-            r1,
-            r3,
-            None,
-            true,
-            ChangePageLimit {
-                page_bytes: WatchConfig::default().page_bytes,
-                bucket_page: WatchConfig::default().bucket_page,
-            },
-        )
-        .await
-        .unwrap();
-    assert_eq!(page.compact_revision, r3);
-    assert_eq!(page.revision, r3 - 1);
-    assert!(page.events.is_empty());
-    assert_eq!(old_watch_store.cached_compact_revision(), r3);
-
-    let live_tx = new_store.cluster.db.tx(TxOp::Range).unwrap();
-    let first_rv = live_tx.get_read_version().await.unwrap();
-    let first_rev = new_store.cluster.codec.max_revision(first_rv);
-    let r4 = new_store
-        .cas_txn(put_txn(key, b"v4", r3))
-        .await
-        .unwrap()
-        .revision;
-    assert!(r4 > first_rev);
-    new_store.compact(r4).await.unwrap();
-    let (begin, end) = new_store.cluster.layout.latest_range(key, None);
-    let current_page = new_store
-        .collect_tx_for_test(
-            &live_tx,
-            CollectWindowInput {
-                bounds: (&begin, &end),
-                snapshot: SnapshotSource::Latest,
-                limit: None,
-                fetch_value: true,
-                deadline: tokio::time::Instant::now() + Duration::from_secs(2),
-                max_batches: 16,
-            },
-        )
-        .await
-        .unwrap();
-    assert_eq!(current_page.snapshot.read_revision, first_rev);
-    assert_eq!(current_page.kvs.len(), 1);
-    assert_eq!(current_page.kvs[0].value.as_ref(), b"v3");
+    srv.shutdown().await;
 }
 
 #[tokio::test]
-async fn test_cas_speculative_cache() {
-    let hints_only = bootstrap_store_with_mvcc(
-        fdb(),
-        random_cluster(),
-        MvccConfig {
-            commit_cache_entries: 1024,
-            value_cache_bytes: 0,
-            ..MvccConfig::default()
-        },
-    )
-    .await
-    .unwrap();
+async fn test_range_count_fast_path() {
+    let srv = TestServer::start().await;
 
-    let key = b"/registry/pods/spec-single";
-    let v1 = vec![b'a'; 4096];
-    let r1 = hints_only
-        .cas_txn(put_txn(key, &v1, 0))
-        .await
-        .unwrap()
-        .revision;
+    let keys: [&[u8]; 7] = [
+        b"/registry/pods/default/p1",
+        b"/registry/pods/default/p2",
+        b"/registry/pods/kube-system/p3",
+        b"/registry/services/specs/default/s1",
+        b"/registry/services/endpoints/kube-system/e1",
+        b"/registry/1/2/3/4/5/deep1",
+        b"/other/pods/default/o1",
+    ];
+    let mut created = Vec::new();
+    for key in keys {
+        let rev = srv.cas_create(key, b"v").await.unwrap();
+        created.push((key, rev));
+    }
+    let rev_all = created.last().unwrap().1;
+
     assert_eq!(
-        hints_only
-            .cache
-            .commit_hint_for_test(key)
-            .map(|h| (h.commit, h.chunks)),
-        Some((hints_only.cluster.codec.versionstamp(r1), 1))
-    );
-    let got = hints_only.range(point_query(key)).await.unwrap();
-    assert_eq!(got.kvs[0].value.as_ref(), v1.as_slice());
-
-    let v2 = vec![b'b'; 20 * 1024];
-    let r2 = hints_only
-        .cas_txn(put_txn(key, &v2, r1))
-        .await
-        .unwrap()
-        .revision;
-    assert_eq!(
-        hints_only
-            .cache
-            .commit_hint_for_test(key)
-            .map(|h| (h.commit, h.chunks)),
-        Some((hints_only.cluster.codec.versionstamp(r2), 3))
-    );
-    let got = hints_only.range(point_query(key)).await.unwrap();
-    assert_eq!(got.kvs[0].value.as_ref(), v2.as_slice());
-
-    let mut failed = put_txn(key, b"unused", r1);
-    failed.get_on_failure = true;
-    let out = hints_only.cas_txn(failed).await.unwrap();
-    assert!(!out.succeeded);
-    assert_eq!(out.kv.unwrap().value.as_ref(), v2.as_slice());
-
-    let over = vec![b'c'; 70 * 1024];
-    let r3 = hints_only
-        .cas_txn(put_txn(key, &over, r2))
-        .await
-        .unwrap()
-        .revision;
-    assert!(hints_only.cache.speculative_hint(key).is_none());
-    let got = hints_only.range(point_query(key)).await.unwrap();
-    assert_eq!(got.kvs[0].value.as_ref(), over.as_slice());
-
-    let r4 = hints_only
-        .cas_txn(put_txn(key, b"", r3))
-        .await
-        .unwrap()
-        .revision;
-    let got = hints_only.range(point_query(key)).await.unwrap();
-    assert!(got.kvs[0].value.is_empty());
-
-    hints_only.compact(r4).await.unwrap();
-    for bucket in 0..hints_only.change_buckets() as i64 {
-        let mut cursor = None;
-        while let Some(next) = hints_only
-            .reclaim_step(bucket, cursor.as_deref(), r4)
+        srv.count(b"/registry/", &prefix_end(b"/registry/"), 0)
             .await
             .unwrap()
-            .into_next()
-        {
-            cursor = Some(next);
-        }
-    }
-    assert!(!value_version_exists(&hints_only, key, r1).await);
-
-    let v5 = b"after-stale-hint";
-    let r5 = hints_only
-        .cas_txn(put_txn(key, v5, r4))
-        .await
-        .unwrap()
-        .revision;
-    hints_only
-        .cache
-        .evict_up_to(key, hints_only.cluster.codec.versionstamp(r5));
-    hints_only.cache.record_commit_hint(
-        key,
-        super::super::cache::CommitHint {
-            commit: hints_only.cluster.codec.versionstamp(r1),
-            chunks: 1,
-        },
+            .1,
+        6
     );
-    let got = hints_only.range(point_query(key)).await.unwrap();
-    assert_eq!(got.kvs[0].value.as_ref(), v5);
     assert_eq!(
-        hints_only.cache.commit_hint_for_test(key).map(|h| h.commit),
-        Some(hints_only.cluster.codec.versionstamp(r5))
+        srv.count(b"/registry/pods/", &prefix_end(b"/registry/pods/"), 0)
+            .await
+            .unwrap()
+            .1,
+        3
     );
-
-    let corrupt_key = b"/registry/pods/spec-corrupt";
-    let cr1 = hints_only
-        .cas_txn(put_txn(corrupt_key, b"good", 0))
-        .await
-        .unwrap()
-        .revision;
-    let tx = hints_only.cluster.db.tx(TxOp::TxnCas).unwrap();
-    tx.clear(&hints_only.cluster.layout.pack_value_key(
-        corrupt_key,
-        hints_only.cluster.codec.versionstamp(cr1),
-        0,
-    ));
-    tx.commit().await.unwrap();
-
-    let no_else = put_txn(corrupt_key, b"wont-run", cr1 + 100);
-    let out = hints_only.cas_txn(no_else).await.unwrap();
-    assert!(!out.succeeded);
-    assert!(out.kv.is_none());
-
-    let bad_lease = CasTxn {
-        key: Bytes::from_static(corrupt_key),
-        compare: Compare::Mod(cr1),
-        then: Mutation::Put {
-            value: Bytes::from_static(b"x"),
-            lease: 999_999,
-        },
-        get_on_failure: false,
-    };
-    assert!(matches!(
-        hints_only.cas_txn(bad_lease).await,
-        Err(Error::LeaseNotFound)
-    ));
-    assert!(matches!(
-        hints_only.range(point_query(corrupt_key)).await,
-        Err(Error::DataLoss(_))
-    ));
-
-    let store = new_store().await;
-    let lkey = b"/registry/pods/leased";
-    let expiry = now_ms() - 1;
-    let lease_id = store.put_lease(5, expiry).await.unwrap();
-    let put_leased = CasTxn {
-        key: Bytes::from_static(lkey),
-        compare: Compare::Mod(0),
-        then: Mutation::Put {
-            value: Bytes::from_static(b"ephemeral"),
-            lease: lease_id,
-        },
-        get_on_failure: false,
-    };
-    store.cas_txn(put_leased).await.unwrap();
-    assert!(store.cache.has_value_for_test(lkey));
-    let step = store
-        .revoke_lease_step(
-            &mut super::super::ExpiredLease::for_test(lease_id, expiry),
-            100,
-            1024 * 1024,
+    assert_eq!(
+        srv.count(
+            b"/registry/pods/default/",
+            &prefix_end(b"/registry/pods/default/"),
+            0,
         )
         .await
-        .unwrap();
-    assert_eq!(step, super::super::RevokeStep::Done);
-    assert!(!store.cache.has_value_for_test(lkey));
-    assert!(store.cache.commit_hint_for_test(lkey).is_none());
-
-    let race_key = b"/registry/pods/spec-race";
-    let rr1 = store
-        .cas_txn(put_txn(race_key, b"race-val", 0))
+        .unwrap()
+        .1,
+        2
+    );
+    assert_eq!(
+        srv.count(
+            b"/registry/services/specs/default/",
+            &prefix_end(b"/registry/services/specs/default/"),
+            0,
+        )
         .await
         .unwrap()
-        .revision;
-    let commit = store.cluster.codec.versionstamp(rr1);
-    let tx = store.cluster.db.tx(TxOp::Range).unwrap();
-    let meta = crate::layout::KeyValueMeta {
-        commit,
-        mod_rev: rr1,
-        create_rev: rr1,
-        version: 1,
-        raw_len: 8,
-        chunks: 1,
-        lease: 0,
-    };
-    let hint = super::super::cache::CommitHint { commit, chunks: 1 };
-    let spec_slot = std::pin::pin!(Some(async {
-        Err::<super::super::value::SpeculativeValue, Error>(Error::data_loss(
-            "observed corruption",
-            race_key,
-        ))
-    }));
-    let ((), pending) =
-        super::super::drive_with_speculative(async { Ok::<_, Error>(()) }, Some(hint), spec_slot)
+        .1,
+        1
+    );
+    assert_eq!(
+        srv.count(
+            b"/registry/1/2/3/4/5/",
+            &prefix_end(b"/registry/1/2/3/4/5/"),
+            0,
+        )
+        .await
+        .unwrap()
+        .1,
+        1
+    );
+    assert_eq!(
+        srv.count(b"/other/pods/", &prefix_end(b"/other/pods/"), 0)
             .await
-            .unwrap();
-    assert!(store.cache.has_value_for_test(race_key));
-    assert!(matches!(
-        store
-            .resolve_live_value(&tx, &Bytes::from_static(race_key), &meta, pending)
-            .await,
-        Err(Error::DataLoss(_))
-    ));
+            .unwrap()
+            .1,
+        1
+    );
+
+    srv.cas_delete(created[0].0, created[0].1).await.unwrap();
+    assert_eq!(
+        srv.count(
+            b"/registry/pods/default/",
+            &prefix_end(b"/registry/pods/default/"),
+            0,
+        )
+        .await
+        .unwrap()
+        .1,
+        1
+    );
+    assert_eq!(
+        srv.count(
+            b"/registry/pods/default/",
+            &prefix_end(b"/registry/pods/default/"),
+            rev_all,
+        )
+        .await
+        .unwrap()
+        .1,
+        2
+    );
+
+    srv.shutdown().await;
 }

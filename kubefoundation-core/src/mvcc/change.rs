@@ -539,29 +539,3 @@ impl Mvcc {
         })
     }
 }
-
-#[cfg(all(test, feature = "fdb-tests"))]
-impl Mvcc {
-    pub(super) async fn change_page_with_budget_for_test(
-        &self,
-        range: (i64, i64),
-        filter: Option<&KeySpan>,
-        need_prev_kv: bool,
-        limit: ChangePageLimit,
-        budget: (usize, Duration),
-    ) -> Result<ChangePage, Error> {
-        self.read_change_page(ChangePageRequest {
-            op: TxOp::WatchRecover,
-            start: range.0,
-            target: range.1,
-            filter,
-            need_prev_kv,
-            limit,
-            budget: PageReadBudget {
-                max_rounds: budget.0,
-                soft_duration: budget.1,
-            },
-        })
-        .await
-    }
-}

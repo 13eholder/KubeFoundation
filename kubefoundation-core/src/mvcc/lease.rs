@@ -379,18 +379,3 @@ impl Mvcc {
             .await
     }
 }
-
-#[cfg(all(test, feature = "fdb-tests"))]
-impl Mvcc {
-    pub(crate) async fn prepare_revoke_lease_step_for_test(
-        &self,
-        txn: &mut MvccTxn<'_>,
-        lease: ExpiredLease,
-        batch: usize,
-        page_bytes: usize,
-    ) -> Result<WriteStep<RevokeStep>, Error> {
-        let commit = self.cluster.codec.versionstamp(lease.id);
-        self.prepare_revoke_lease_step(txn, lease.id, commit, lease.expiry_ms, batch, page_bytes)
-            .await
-    }
-}

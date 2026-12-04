@@ -95,53 +95,6 @@ impl Watcher {
     }
 }
 
-#[cfg(all(test, feature = "fdb-tests"))]
-struct TestCmdStream(mpsc::Receiver<StreamCmd>);
-
-#[cfg(all(test, feature = "fdb-tests"))]
-impl Stream for TestCmdStream {
-    type Item = Result<StreamCmd, std::convert::Infallible>;
-
-    fn poll_next(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> Poll<Option<Self::Item>> {
-        self.0.poll_recv(cx).map(|opt| opt.map(Ok))
-    }
-}
-
-#[cfg(all(test, feature = "fdb-tests"))]
-impl Watcher {
-    pub(crate) fn stream_with_capacity(self: &Arc<Self>, capacity: usize) -> WatchStream {
-        let (cmd_tx, cmd_rx) = mpsc::channel(capacity.max(1));
-        let receiver = self.open_stream(TestCmdStream(cmd_rx), capacity);
-        WatchStream {
-            control: WatchStreamControl { cmd_tx },
-            receiver,
-        }
-    }
-}
-
-#[cfg(all(test, feature = "fdb-tests"))]
-pub(crate) struct WatchStreamControl {
-    cmd_tx: mpsc::Sender<StreamCmd>,
-}
-
-#[cfg(all(test, feature = "fdb-tests"))]
-impl WatchStreamControl {
-    pub(crate) async fn create(&self, request: WatchCreate) -> Result<bool, Error> {
-        Ok(self.cmd_tx.send(StreamCmd::Create(request)).await.is_ok())
-    }
-
-    pub(crate) async fn cancel(&self, watch_id: i64) -> bool {
-        self.cmd_tx.send(StreamCmd::Cancel(watch_id)).await.is_ok()
-    }
-
-    pub(crate) async fn progress(&self) -> Result<bool, Error> {
-        Ok(self.cmd_tx.send(StreamCmd::Progress).await.is_ok())
-    }
-}
-
 pub(crate) struct WatchStreamReceiver<E> {
     rx: mpsc::Receiver<StreamMsg>,
     task: Option<JoinHandle<Result<(), SessionError<E>>>>,
@@ -173,24 +126,6 @@ impl<E> Drop for WatchStreamReceiver<E> {
         if let Some(task) = &self.task {
             task.abort();
         }
-    }
-}
-
-#[cfg(all(test, feature = "fdb-tests"))]
-pub(crate) struct WatchStream {
-    control: WatchStreamControl,
-    receiver: WatchStreamReceiver<std::convert::Infallible>,
-}
-
-#[cfg(all(test, feature = "fdb-tests"))]
-impl WatchStream {
-    pub(crate) fn split(
-        self,
-    ) -> (
-        WatchStreamControl,
-        WatchStreamReceiver<std::convert::Infallible>,
-    ) {
-        (self.control, self.receiver)
     }
 }
 

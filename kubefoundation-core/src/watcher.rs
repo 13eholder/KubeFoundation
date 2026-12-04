@@ -9,8 +9,6 @@ use std::time::{Duration, Instant};
 
 pub(crate) use publisher::run as run_publisher;
 pub(crate) use stream::{SessionError, StreamCmd};
-#[cfg(all(test, feature = "fdb-tests"))]
-pub(crate) use stream::{WatchStreamControl, WatchStreamReceiver};
 use tokio::sync::{broadcast, watch};
 
 use crate::command::{ChangePage, ChangePageLimit, ENTRY_OVERHEAD_BYTES, Event, event_bytes};
@@ -266,41 +264,5 @@ fn adjust_counter(counter: &AtomicUsize, delta: isize, order: Ordering) {
         counter.fetch_add(delta as usize, order);
     } else if delta < 0 {
         counter.fetch_sub(delta.unsigned_abs(), order);
-    }
-}
-
-#[cfg(all(test, feature = "fdb-tests"))]
-impl Watcher {
-    pub(crate) async fn wait_head(&self, target: i64) {
-        let (mut rx, head) = self.subscribe();
-        let mut stop = self.subscribe_stop();
-        if head >= target || *stop.borrow() {
-            return;
-        }
-        loop {
-            if self.head() >= target || *stop.borrow() {
-                return;
-            }
-            tokio::select! {
-                biased;
-                _ = crate::util::wait_stop(&mut stop) => return,
-                res = rx.recv() => match res {
-                    Ok(page) if page.revision >= target => return,
-                    Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
-                    Err(broadcast::error::RecvError::Closed) => return,
-                },
-            }
-        }
-    }
-
-    pub(crate) fn active_sessions(&self) -> usize {
-        self.active_sessions.load(Ordering::Relaxed)
-    }
-
-    pub(crate) fn watcher_counts(&self) -> (usize, usize) {
-        (
-            self.syncing_watchers.load(Ordering::Relaxed),
-            self.synced_watchers.load(Ordering::Relaxed),
-        )
     }
 }

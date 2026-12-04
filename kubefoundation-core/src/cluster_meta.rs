@@ -23,17 +23,6 @@ impl ClusterDb {
     }
 }
 
-#[cfg(all(test, feature = "fdb-tests"))]
-impl ClusterDb {
-    pub(crate) fn new(db: Fdb, cluster_id: u64, base: i64) -> Self {
-        Self {
-            db,
-            layout: Layout::new(cluster_id),
-            codec: RevisionCodec::new(base),
-        }
-    }
-}
-
 pub(crate) async fn ensure_cluster_meta(db: &Fdb, layout: &Layout) -> Result<i64, Error> {
     db.write(
         TxOp::ClusterMeta,

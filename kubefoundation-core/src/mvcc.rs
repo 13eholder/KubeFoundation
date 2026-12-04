@@ -257,13 +257,6 @@ impl Mvcc {
     }
 }
 
-#[cfg(all(test, feature = "fdb-tests"))]
-impl Mvcc {
-    pub(crate) fn commit_tracker(&self) -> &Arc<CommitTracker> {
-        &self.commit_tracker
-    }
-}
-
 async fn read_meta(tx: &Tx, layout: &Layout, name: Meta, snapshot: bool) -> Result<i64, Error> {
     let key = name.name().as_bytes();
     let raw = tx
@@ -282,5 +275,5 @@ mod cache_tests;
 mod range_tests;
 
 #[cfg(all(test, feature = "fdb-tests"))]
-#[path = "../tests/integrate/fdb.rs"]
-mod fdb_tests;
+#[path = "../tests/storage/fdb.rs"]
+mod storage_tests;
