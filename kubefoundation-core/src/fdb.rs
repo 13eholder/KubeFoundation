@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use error::retry_reason_from_fdb;
 use foundationdb::api::NetworkAutoStop;
 pub(crate) use foundationdb::future::FdbValues;
-pub(crate) use foundationdb::options::{MutationType, StreamingMode};
+pub(crate) use foundationdb::options::{MutationType, StreamingMode, TransactionOption};
 use foundationdb::{Database, Transaction, TransactionMetrics};
 pub(crate) use foundationdb::{FdbError, RangeOption};
 use futures::future::BoxFuture;

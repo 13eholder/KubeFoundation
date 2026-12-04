@@ -5,15 +5,29 @@ use futures::{StreamExt, TryStreamExt, stream};
 
 use super::Mvcc;
 use crate::Error;
-use crate::fdb::{RangeOption, StreamingMode, Tx, TxBudget, WritePolicy, WriteStep};
+use crate::fdb::{
+    RangeOption, StreamingMode, TransactionOption, Tx, TxBudget, WritePolicy, WriteStep,
+};
 use crate::layout::{CHANGE_BUCKETS, ChangeRecord, LatestRecord, Meta, OP_DELETE, encode_i64};
 use crate::metrics::{ReclaimOutcome, TxOp, record_compactor_batch};
 use crate::rev::CommitVersion;
 use crate::util::continue_key;
 
-enum BucketStep {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ReclaimStep {
+    Empty,
     Done,
-    Cleared(Option<Vec<u8>>),
+    More(Vec<u8>),
+}
+
+#[cfg(all(test, feature = "fdb-tests"))]
+impl ReclaimStep {
+    pub(crate) fn into_next(self) -> Option<Vec<u8>> {
+        match self {
+            Self::More(next) => Some(next),
+            Self::Empty | Self::Done => None,
+        }
+    }
 }
 
 impl Mvcc {
@@ -60,9 +74,9 @@ impl Mvcc {
         bucket: i64,
         cursor: Option<&[u8]>,
         compact: i64,
-    ) -> Result<Option<Vec<u8>>, Error> {
+    ) -> Result<ReclaimStep, Error> {
         if compact <= 0 {
-            return Ok(None);
+            return Ok(ReclaimStep::Empty);
         }
         let end_commit = self.cluster.codec.versionstamp(compact);
         let (begin, end) = self
@@ -81,18 +95,18 @@ impl Mvcc {
                 |tx, &(mvcc, start, end)| {
                     Box::pin(async move {
                         match mvcc.prepare_reclaim_bucket(tx, start, end).await? {
-                            BucketStep::Done => Ok(WriteStep::Done(None)),
-                            BucketStep::Cleared(next) => Ok(WriteStep::Commit(Some(next))),
+                            ReclaimStep::Empty => Ok(WriteStep::Done(ReclaimStep::Empty)),
+                            step => Ok(WriteStep::Commit(step)),
                         }
                     })
                 },
             )
             .await;
         match res {
-            Ok(None) => Ok(None),
-            Ok(Some(next)) => {
+            Ok(ReclaimStep::Empty) => Ok(ReclaimStep::Empty),
+            Ok(step) => {
                 record_compactor_batch(ReclaimOutcome::Ok);
-                Ok(next)
+                Ok(step)
             }
             Err(err) => {
                 record_compactor_batch(ReclaimOutcome::Error);
@@ -106,10 +120,10 @@ impl Mvcc {
         tx: &Tx,
         cursor: &[u8],
         end: &[u8],
-    ) -> Result<BucketStep, Error> {
-        self.fence_leader(tx).await?;
-        let batch = tx
-            .get_range(
+    ) -> Result<ReclaimStep, Error> {
+        tx.set_option(TransactionOption::PriorityBatch)?;
+        let ((), batch) = futures::try_join!(self.fence_leader(tx), async {
+            tx.get_range(
                 &RangeOption {
                     limit: Some(self.config.compact_batch),
                     mode: StreamingMode::WantAll,
@@ -118,30 +132,47 @@ impl Mvcc {
                 1,
                 false,
             )
-            .await?;
+            .await
+            .map_err(Error::from)
+        })?;
         if batch.is_empty() {
-            return Ok(BucketStep::Done);
+            return Ok(ReclaimStep::Empty);
         }
 
+        let mut clear_values: HashMap<Bytes, CommitVersion> = HashMap::new();
         let mut delete_candidates: HashMap<Bytes, CommitVersion> = HashMap::new();
         for row in batch.iter() {
             let (_, commit, _) = self.cluster.layout.unpack_change_key(row.key())?;
             let change = ChangeRecord::decode(row.value(), row.key())?;
             if !change.prev_tombstone && change.prev_commit != CommitVersion::ZERO {
-                let (val_begin, val_end) = self
-                    .cluster
-                    .layout
-                    .value_version_range(&change.key, change.prev_commit);
-                tx.clear_range(&val_begin, &val_end);
+                clear_values
+                    .entry(change.key.clone())
+                    .and_modify(|max| {
+                        if change.prev_commit > *max {
+                            *max = change.prev_commit;
+                        }
+                    })
+                    .or_insert(change.prev_commit);
             }
             if change.op == OP_DELETE {
-                let (val_begin, val_end) =
-                    self.cluster.layout.value_version_range(&change.key, commit);
-                tx.clear_range(&val_begin, &val_end);
+                clear_values
+                    .entry(change.key.clone())
+                    .and_modify(|max| {
+                        if commit > *max {
+                            *max = commit;
+                        }
+                    })
+                    .or_insert(commit);
                 delete_candidates.insert(change.key, commit);
             } else {
                 delete_candidates.remove(&change.key);
             }
+        }
+
+        for (key, max_commit) in clear_values {
+            let (val_begin, _) = self.cluster.layout.value_range(&key);
+            let (_, val_end) = self.cluster.layout.value_version_range(&key, max_commit);
+            tx.clear_range(&val_begin, &val_end);
         }
 
         let doomed = stream::iter(delete_candidates)
@@ -164,17 +195,20 @@ impl Mvcc {
             tx.clear(&latest_key);
         }
 
-        let next = if batch.more() {
+        let step = if batch.more() {
             let last = batch
                 .last()
                 .ok_or_else(|| Error::data_loss("empty compact batch with more", cursor))?;
-            Some(continue_key(last.key()).to_vec())
+            ReclaimStep::More(continue_key(last.key()).to_vec())
         } else {
-            None
+            ReclaimStep::Done
         };
-        let clear_end = next.as_deref().unwrap_or(end);
+        let clear_end = match &step {
+            ReclaimStep::More(next) => next.as_slice(),
+            ReclaimStep::Done | ReclaimStep::Empty => end,
+        };
         tx.clear_range(cursor, clear_end);
-        Ok(BucketStep::Cleared(next))
+        Ok(step)
     }
 
     pub(super) async fn prepare_compact(&self, tx: &Tx, revision: i64) -> Result<i64, Error> {

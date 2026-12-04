@@ -16,13 +16,14 @@ step_down_timeout_ms = 1000
 [mvcc]
 scan_batch = 1000
 scan_concurrency = 256
-compact_batch = 64
+compact_batch = 256
 commit_cache_entries = 500000
 value_cache_entries = 5000
 
 [compactor]
 interval_ms = 300000
-concurrency = 8
+concurrency = 2
+max_batches_per_sec = 20
 
 [lease]
 revoke_batch = 1000

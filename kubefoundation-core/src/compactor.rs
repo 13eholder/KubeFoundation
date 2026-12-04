@@ -2,11 +2,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures::{StreamExt, TryStreamExt, stream};
-use tokio::sync::{Notify, watch};
+use tokio::sync::{Mutex, Notify, watch};
+use tokio::time::{Interval, MissedTickBehavior};
 
 use crate::config::CompactorConfig;
 use crate::metrics::record_compact_revisions;
-use crate::mvcc::Mvcc;
+use crate::mvcc::{Mvcc, ReclaimStep};
 use crate::{Error, util};
 
 pub(crate) struct Compactor {
@@ -40,9 +41,21 @@ pub(crate) async fn run_compactor(
     util::run_until_stop(stop, compact_loop(&compactor)).await
 }
 
+fn new_pacer(max_batches_per_sec: u32) -> Mutex<Interval> {
+    assert!(
+        max_batches_per_sec > 0,
+        "compactor.max_batches_per_sec must be positive"
+    );
+    let period = (Duration::from_secs(1) / max_batches_per_sec).max(Duration::from_nanos(1));
+    let mut interval = tokio::time::interval(period);
+    interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    Mutex::new(interval)
+}
+
 async fn compact_loop(compactor: &Compactor) -> Result<(), Error> {
     let interval = Duration::from_millis(compactor.config.interval_ms);
     let concurrency = compactor.config.concurrency;
+    let pacer = new_pacer(compactor.config.max_batches_per_sec);
     let mut last_reclaimed = 0;
     loop {
         let notified = compactor.wake.notified();
@@ -60,7 +73,7 @@ async fn compact_loop(compactor: &Compactor) -> Result<(), Error> {
         };
         record_compact_revisions(compact, last_reclaimed);
         if compact > last_reclaimed {
-            match reclaim_compacted(&compactor.mvcc, compact, concurrency).await {
+            match reclaim_compacted(&compactor.mvcc, compact, concurrency, &pacer).await {
                 Ok(()) => {
                     last_reclaimed = compact;
                     record_compact_revisions(compact, last_reclaimed);
@@ -81,24 +94,44 @@ async fn compact_loop(compactor: &Compactor) -> Result<(), Error> {
     }
 }
 
-async fn reclaim_compacted(mvcc: &Mvcc, compact: i64, concurrency: usize) -> Result<(), Error> {
+async fn reclaim_compacted(
+    mvcc: &Mvcc,
+    compact: i64,
+    concurrency: usize,
+    pacer: &Mutex<Interval>,
+) -> Result<(), Error> {
     if compact <= 0 {
         return Ok(());
     }
     stream::iter(0..mvcc.change_buckets() as i64)
-        .map(|bucket| reclaim_bucket(mvcc, bucket, compact))
+        .map(|bucket| reclaim_bucket(mvcc, bucket, compact, pacer))
         .buffer_unordered(concurrency)
         .try_collect::<()>()
         .await
 }
 
-async fn reclaim_bucket(mvcc: &Mvcc, bucket: i64, compact: i64) -> Result<(), Error> {
+async fn reclaim_bucket(
+    mvcc: &Mvcc,
+    bucket: i64,
+    compact: i64,
+    pacer: &Mutex<Interval>,
+) -> Result<(), Error> {
     let mut cursor = None;
-    while let Some(next) = mvcc
-        .reclaim_step(bucket, cursor.as_deref(), compact)
-        .await?
-    {
-        cursor = Some(next);
+    loop {
+        match mvcc
+            .reclaim_step(bucket, cursor.as_deref(), compact)
+            .await?
+        {
+            ReclaimStep::Empty => break,
+            ReclaimStep::Done => {
+                pacer.lock().await.tick().await;
+                break;
+            }
+            ReclaimStep::More(next) => {
+                pacer.lock().await.tick().await;
+                cursor = Some(next);
+            }
+        }
     }
     Ok(())
 }

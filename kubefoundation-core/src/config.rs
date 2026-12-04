@@ -13,11 +13,12 @@ const DEFAULT_STEP_DOWN_TIMEOUT_MS: u64 = 1000;
 
 const DEFAULT_SCAN_BATCH: usize = 1000;
 const DEFAULT_SCAN_CONCURRENCY: usize = 256;
-const DEFAULT_COMPACT_BATCH: usize = 64;
+const DEFAULT_COMPACT_BATCH: usize = 256;
 const DEFAULT_COMMIT_CACHE_ENTRIES: usize = 500_000;
 const DEFAULT_VALUE_CACHE_ENTRIES: usize = 5_000;
 const DEFAULT_COMPACTOR_INTERVAL_MS: u64 = 300_000;
-const DEFAULT_COMPACTOR_CONCURRENCY: usize = 8;
+const DEFAULT_COMPACTOR_CONCURRENCY: usize = 2;
+const DEFAULT_COMPACTOR_MAX_BATCHES_PER_SEC: u32 = 20;
 const DEFAULT_REVOKE_BATCH: usize = 1000;
 const DEFAULT_REVOKE_PAGE_BYTES: usize = 1024 * 1024;
 const DEFAULT_SCAN_INTERVAL_MS: u64 = 60_000;
@@ -140,6 +141,7 @@ impl Default for MvccConfig {
 pub struct CompactorConfig {
     pub interval_ms: u64,
     pub concurrency: usize,
+    pub max_batches_per_sec: u32,
 }
 
 impl Default for CompactorConfig {
@@ -147,6 +149,7 @@ impl Default for CompactorConfig {
         Self {
             interval_ms: DEFAULT_COMPACTOR_INTERVAL_MS,
             concurrency: DEFAULT_COMPACTOR_CONCURRENCY,
+            max_batches_per_sec: DEFAULT_COMPACTOR_MAX_BATCHES_PER_SEC,
         }
     }
 }
@@ -299,6 +302,10 @@ impl Config {
             (
                 self.compactor.concurrency as u64,
                 "compactor.concurrency must be positive",
+            ),
+            (
+                u64::from(self.compactor.max_batches_per_sec),
+                "compactor.max_batches_per_sec must be positive",
             ),
             (
                 self.lease.revoke_batch as u64,

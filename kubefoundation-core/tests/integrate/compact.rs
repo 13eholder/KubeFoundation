@@ -698,6 +698,7 @@ async fn test_reclaim_step_mid_commit() {
         .reclaim_step(0, cursor.as_deref(), compact_rev)
         .await
         .unwrap()
+        .into_next()
     {
         steps += 1;
         cursor = Some(next);

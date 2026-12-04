@@ -605,6 +605,7 @@ async fn test_stale_leader_historical_read() {
             .reclaim_step(bucket, cursor.as_deref(), r3)
             .await
             .unwrap()
+            .into_next()
         {
             cursor = Some(next);
         }
@@ -749,6 +750,7 @@ async fn test_cas_speculative_cache() {
             .reclaim_step(bucket, cursor.as_deref(), r4)
             .await
             .unwrap()
+            .into_next()
         {
             cursor = Some(next);
         }

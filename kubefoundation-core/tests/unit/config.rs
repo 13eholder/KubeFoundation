@@ -20,11 +20,12 @@ fn test_config_load() {
     assert_eq!(cfg.election.step_down_timeout_ms, 1000);
     assert_eq!(cfg.mvcc.scan_batch, 1000);
     assert_eq!(cfg.mvcc.scan_concurrency, 256);
-    assert_eq!(cfg.mvcc.compact_batch, 64);
+    assert_eq!(cfg.mvcc.compact_batch, 256);
     assert_eq!(cfg.mvcc.commit_cache_entries, 500_000);
     assert_eq!(cfg.mvcc.value_cache_entries, 5_000);
     assert_eq!(cfg.compactor.interval_ms, 300_000);
-    assert_eq!(cfg.compactor.concurrency, 8);
+    assert_eq!(cfg.compactor.concurrency, 2);
+    assert_eq!(cfg.compactor.max_batches_per_sec, 20);
     assert_eq!(cfg.lease.revoke_batch, 1000);
     assert_eq!(cfg.lease.revoke_page_bytes, 1024 * 1024);
     assert_eq!(cfg.lease.scan_interval_ms, 60_000);
@@ -49,7 +50,7 @@ fn test_config_load() {
          [fdb]\ncluster_file = 'var/fdb.cluster'\nmax_attempts = 10\n\
          [election]\nlease_ms = 9000\nrenew_interval_ms = 2000\nself_fence_ms = 7000\nstep_down_timeout_ms = 2000\n\
          [mvcc]\nscan_batch = 512\nscan_concurrency = 16\ncompact_batch = 128\ncommit_cache_entries = 0\nvalue_cache_entries = 1024\n\
-         [compactor]\ninterval_ms = 60000\nconcurrency = 16\n\
+         [compactor]\ninterval_ms = 60000\nconcurrency = 16\nmax_batches_per_sec = 50\n\
          [lease]\nrevoke_batch = 500\nrevoke_page_bytes = 524288\nscan_interval_ms = 30000\n\
          [watch]\nbroadcast_capacity = 128\npage_bytes = 262144\nbucket_page = 32\nsync_bucket_page = 64\nmetrics_interval_ms = 50\nprogress_interval_ms = 5000\nevent_queue = 512\npublish_buffer_bytes = 33554432\nrecent_bytes = 16777216\nrecent_max_pages = 128\npublish_batch_ms = 5\npublish_stall_ms = 80\n\
          [server]\nloss_drain_timeout_ms = 500\ngraceful_drain_timeout_ms = 10000",
@@ -68,6 +69,7 @@ fn test_config_load() {
     assert_eq!(custom.mvcc.value_cache_entries, 1024);
     assert_eq!(custom.compactor.interval_ms, 60_000);
     assert_eq!(custom.compactor.concurrency, 16);
+    assert_eq!(custom.compactor.max_batches_per_sec, 50);
     assert_eq!(custom.lease.revoke_batch, 500);
     assert_eq!(custom.lease.revoke_page_bytes, 524_288);
     assert_eq!(custom.lease.scan_interval_ms, 30_000);
@@ -185,6 +187,7 @@ fn test_invalid_values() {
         "[mvcc]\ncompact_batch = 0",
         "[compactor]\ninterval_ms = 0",
         "[compactor]\nconcurrency = 0",
+        "[compactor]\nmax_batches_per_sec = 0",
         "[lease]\nrevoke_batch = 0",
         "[lease]\nrevoke_page_bytes = 0",
         "[lease]\nscan_interval_ms = 0",
