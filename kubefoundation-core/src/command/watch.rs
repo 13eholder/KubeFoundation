@@ -54,17 +54,10 @@ pub(crate) fn event_bytes(event: &Event) -> usize {
     size(&event.kv) + event.prev_kv.as_ref().map_or(0, size) + EVENT_OVERHEAD_BYTES
 }
 
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct ChangePageLimit {
-    pub(crate) page_bytes: usize,
-    pub(crate) bucket_page: usize,
-}
-
 #[derive(Debug)]
 pub(crate) struct ChangePage {
     pub(crate) events: Vec<Event>,
     pub(crate) revision: i64,
     pub(crate) compact_revision: i64,
     pub(crate) compacted: bool,
-    pub(crate) periodic_progress: bool,
 }

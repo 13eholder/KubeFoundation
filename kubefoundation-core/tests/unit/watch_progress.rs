@@ -4,7 +4,7 @@ use bytes::Bytes;
 
 use super::*;
 use crate::command::{KeySpan, WatchFilter};
-use crate::mvcc::ChangeScanState;
+use crate::mvcc::ChangeCursor;
 use crate::watcher::stream::{WatcherEntry, WatcherMode};
 
 fn progress_pairs(msgs: Vec<StreamMsg>) -> Vec<(i64, i64)> {
@@ -25,9 +25,10 @@ fn watcher(min_rev: i64, cur_rev: i64, progress_notify: bool) -> WatcherEntry {
             prev_kv: false,
         },
         progress_notify,
+        min_periodic_seq: 1,
         notified_in_window: false,
         mode: WatcherMode::Synced,
-        scan_state: ChangeScanState::default(),
+        change_cursor: ChangeCursor::default(),
     }
 }
 

@@ -17,6 +17,7 @@ struct RingEntry {
 
 struct RingInner {
     head_rev: i64,
+    max_compact_rev: i64,
     base_seq: u64,
     next_seq: u64,
     total_bytes: usize,
@@ -41,6 +42,21 @@ pub(super) enum RingPoll {
     },
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum ReplayStart {
+    Compacted(i64),
+    Done,
+    FromSeq(u64),
+    Miss,
+}
+
+pub(super) enum ReplayStep {
+    Compacted(i64),
+    Done,
+    Evicted,
+    Page(Arc<ChangePage>),
+}
+
 pub(super) struct PageRing {
     max_bytes: usize,
     head: AtomicI64,
@@ -59,6 +75,7 @@ impl PageRing {
             start_rev: AtomicI64::new(initial_start),
             inner: RwLock::new(RingInner {
                 head_rev: initial_head,
+                max_compact_rev: 0,
                 base_seq: 0,
                 next_seq: 0,
                 total_bytes: 0,
@@ -91,6 +108,9 @@ impl PageRing {
         let page = Arc::new(page);
         let next_seq = {
             let mut inner = self.inner.write().expect("page ring lock poisoned");
+            if page.compacted {
+                inner.max_compact_rev = inner.max_compact_rev.max(page.compact_revision);
+            }
             let next_head = inner.head_rev.max(page.revision);
             let start_rev = inner.head_rev.saturating_add(1);
             inner.next_seq += 1;
@@ -134,38 +154,64 @@ impl PageRing {
         RingPoll::Page(Arc::clone(&inner.pages[idx].page))
     }
 
-    pub(super) fn replay_range(
-        &self,
-        start: i64,
-        end: i64,
-        cached_compact: i64,
-    ) -> Option<Result<Vec<Arc<ChangePage>>, i64>> {
+    pub(super) fn locate_replay(&self, start: i64, end: i64, cached_compact: i64) -> ReplayStart {
         if start < cached_compact {
-            return Some(Err(cached_compact));
-        }
-        if start > end {
-            return Some(Ok(Vec::new()));
+            return ReplayStart::Compacted(cached_compact);
         }
         let inner = self.inner.read().expect("page ring lock poisoned");
+        let compact = cached_compact.max(inner.max_compact_rev);
+        if start < compact {
+            return ReplayStart::Compacted(compact);
+        }
+        if start > end {
+            return ReplayStart::Done;
+        }
         if end > inner.head_rev || start < inner.start_rev() {
-            return None;
+            return ReplayStart::Miss;
         }
         let first_idx = inner
             .pages
             .partition_point(|entry| entry.page.revision < start);
-        let mut pages = Vec::new();
-        for entry in inner.pages.iter().skip(first_idx) {
-            if entry.start_rev > end {
-                break;
+        match inner.pages.get(first_idx) {
+            Some(entry) if entry.start_rev <= end => {
+                ReplayStart::FromSeq(inner.base_seq + first_idx as u64)
             }
-            if entry.page.compacted && start < entry.page.compact_revision {
-                return Some(Err(entry.page.compact_revision));
-            }
-            if !entry.page.events.is_empty() {
-                pages.push(Arc::clone(&entry.page));
-            }
+            _ => ReplayStart::Done,
         }
-        Some(Ok(pages))
+    }
+
+    pub(super) fn poll_replay(
+        &self,
+        seq: u64,
+        next_rev: i64,
+        end: i64,
+        cached_compact: i64,
+    ) -> ReplayStep {
+        if next_rev < cached_compact {
+            return ReplayStep::Compacted(cached_compact);
+        }
+        let inner = self.inner.read().expect("page ring lock poisoned");
+        let compact = cached_compact.max(inner.max_compact_rev);
+        if next_rev < compact {
+            return ReplayStep::Compacted(compact);
+        }
+        if next_rev > end {
+            return ReplayStep::Done;
+        }
+        if seq < inner.base_seq {
+            return ReplayStep::Evicted;
+        }
+        if seq >= inner.next_seq {
+            return ReplayStep::Done;
+        }
+        let entry = &inner.pages[(seq - inner.base_seq) as usize];
+        if entry.start_rev > end {
+            return ReplayStep::Done;
+        }
+        if entry.page.compacted && next_rev < entry.page.compact_revision {
+            return ReplayStep::Compacted(entry.page.compact_revision);
+        }
+        ReplayStep::Page(Arc::clone(&entry.page))
     }
 
     pub(super) fn window(&self) -> Duration {

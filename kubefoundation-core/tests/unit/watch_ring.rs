@@ -24,7 +24,6 @@ fn page_at(rev: i64, events: Vec<Event>) -> ChangePage {
         revision: rev,
         compact_revision: 0,
         compacted: false,
-        periodic_progress: false,
     }
 }
 
@@ -74,22 +73,43 @@ fn test_page_ring_replay() {
         revision: 110,
         compact_revision: 0,
         compacted: false,
-        periodic_progress: true,
     });
 
-    let hit = ring.replay_range(105, 110, 0).unwrap().unwrap();
-    assert_eq!(hit.len(), 1);
-    assert_eq!(hit[0].revision, 110);
+    let seq = match ring.locate_replay(105, 110, 0) {
+        ReplayStart::FromSeq(seq) => seq,
+        other => panic!("expected FromSeq, got {other:?}"),
+    };
+    assert_eq!(seq, 0);
+    match ring.poll_replay(seq, 105, 110, 0) {
+        ReplayStep::Page(page) => assert_eq!(page.revision, 110),
+        _ => panic!("expected replay page at 110"),
+    }
+    assert!(matches!(
+        ring.poll_replay(seq + 1, 111, 110, 0),
+        ReplayStep::Done
+    ));
 
     ring.push(page_at(120, vec![event_at(115, 100)]));
     assert_eq!(ring.start_rev(), 111);
-    assert!(ring.replay_range(110, 120, 0).is_none());
+    assert_eq!(ring.locate_replay(110, 120, 0), ReplayStart::Miss);
+    assert!(matches!(
+        ring.poll_replay(0, 110, 120, 0),
+        ReplayStep::Evicted
+    ));
 
-    let tail_hit = ring.replay_range(111, 120, 0).unwrap().unwrap();
-    assert_eq!(tail_hit.len(), 1);
-    assert_eq!(tail_hit[0].revision, 120);
+    let tail_seq = match ring.locate_replay(111, 120, 0) {
+        ReplayStart::FromSeq(seq) => seq,
+        other => panic!("expected tail FromSeq, got {other:?}"),
+    };
+    match ring.poll_replay(tail_seq, 111, 120, 0) {
+        ReplayStep::Page(page) => assert_eq!(page.revision, 120),
+        _ => panic!("expected tail replay page at 120"),
+    }
 
-    assert!(matches!(ring.replay_range(111, 120, 115), Some(Err(115))));
+    assert_eq!(
+        ring.locate_replay(111, 120, 115),
+        ReplayStart::Compacted(115)
+    );
 }
 
 #[test]
@@ -106,5 +126,5 @@ fn test_page_ring_zero_capacity() {
             ring_start_rev: 9
         }
     ));
-    assert!(ring.replay_range(6, 8, 0).is_none());
+    assert_eq!(ring.locate_replay(6, 8, 0), ReplayStart::Miss);
 }

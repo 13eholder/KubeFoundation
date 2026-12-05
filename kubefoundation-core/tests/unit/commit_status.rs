@@ -31,10 +31,12 @@ fn make_batch(revision: i64, events_bytes_hint: usize, prev_bytes: usize) -> Com
 #[test]
 fn test_commit_tracker_dirty_priority() {
     let tracker = Arc::new(CommitTracker::new(10, 300));
-    let unknown = tracker.register_inflight(15);
-    drop(unknown);
+    let unknown1 = tracker.register_inflight(15, 1 << 3);
+    drop(unknown1);
+    let unknown2 = tracker.register_inflight(15, 1 << 9);
+    drop(unknown2);
 
-    let g1 = tracker.register_inflight(16);
+    let g1 = tracker.register_inflight(16, 1 << 5);
     g1.complete(16, make_batch(16, 400, 0));
 
     assert!(matches!(
@@ -42,7 +44,8 @@ fn test_commit_tracker_dirty_priority() {
         CommitAction::Recover {
             reason: DirtyReason::UnknownCommit,
             from_head: 10,
-        }
+            barrier_slots,
+        } if barrier_slots == ((1 << 3) | (1 << 9))
     ));
     assert!(matches!(
         tracker.poll_action(1024, Duration::from_millis(50)),
@@ -53,8 +56,8 @@ fn test_commit_tracker_dirty_priority() {
 #[test]
 fn test_commit_tracker_failed_attempt() {
     let tracker = Arc::new(CommitTracker::new(5, 1024 * 1024));
-    let failed = tracker.register_inflight(6);
-    let ready = tracker.register_inflight(7);
+    let failed = tracker.register_inflight(6, 1);
+    let ready = tracker.register_inflight(7, 2);
     ready.complete(10, make_batch(10, 16, 0));
 
     failed.release();
@@ -67,7 +70,7 @@ fn test_commit_tracker_failed_attempt() {
         _ => panic!("expected publication after failed attempt release"),
     }
 
-    tracker.request_manual_progress(10);
+    tracker.request_progress(10);
     assert!(matches!(
         tracker.poll_action(1024, Duration::from_millis(50)),
         CommitAction::Wait
@@ -77,9 +80,9 @@ fn test_commit_tracker_failed_attempt() {
 #[test]
 fn test_commit_tracker_buffer_offload() {
     let tracker = Arc::new(CommitTracker::new(0, 300));
-    let g1 = tracker.register_inflight(1);
+    let g1 = tracker.register_inflight(1, 1);
     g1.complete(10, make_batch(10, 64, 0));
-    let g2 = tracker.register_inflight(1);
+    let g2 = tracker.register_inflight(1, 2);
     g2.complete(20, make_batch(20, 256, 0));
 
     assert_eq!(tracker.metrics_snapshot().0, 0);
@@ -88,6 +91,7 @@ fn test_commit_tracker_buffer_offload() {
         CommitAction::Recover {
             reason: DirtyReason::BufferOffload,
             from_head: 0,
+            barrier_slots: 0,
         }
     ));
     assert!(matches!(
@@ -99,8 +103,8 @@ fn test_commit_tracker_buffer_offload() {
 #[tokio::test(start_paused = true)]
 async fn test_commit_tracker_stall_recovery() {
     let clean = Arc::new(CommitTracker::new(5, 1024 * 1024));
-    let slow_clean = clean.register_inflight(6);
-    let fast_clean = clean.register_inflight(7);
+    let slow_clean = clean.register_inflight(6, 1);
+    let fast_clean = clean.register_inflight(7, 2);
     fast_clean.complete(10, make_batch(10, 16, 0));
 
     assert!(matches!(
@@ -114,6 +118,7 @@ async fn test_commit_tracker_stall_recovery() {
         CommitAction::Recover {
             reason: DirtyReason::Stall,
             from_head: 5,
+            barrier_slots: 0,
         }
     ));
 
@@ -133,8 +138,8 @@ async fn test_commit_tracker_stall_recovery() {
     }
 
     let dirty = Arc::new(CommitTracker::new(5, 1024 * 1024));
-    let slow_dirty = dirty.register_inflight(6);
-    let fast_dirty = dirty.register_inflight(7);
+    let slow_dirty = dirty.register_inflight(6, 1 << 7);
+    let fast_dirty = dirty.register_inflight(7, 1 << 2);
     fast_dirty.complete(10, make_batch(10, 16, 0));
 
     tokio::time::advance(Duration::from_millis(60)).await;
@@ -143,6 +148,7 @@ async fn test_commit_tracker_stall_recovery() {
         CommitAction::Recover {
             reason: DirtyReason::Stall,
             from_head: 5,
+            barrier_slots: 0,
         }
     ));
 
@@ -153,7 +159,8 @@ async fn test_commit_tracker_stall_recovery() {
         CommitAction::Recover {
             reason: DirtyReason::UnknownCommit,
             from_head: 8,
-        }
+            barrier_slots,
+        } if barrier_slots == (1 << 7)
     ));
 
     dirty.finish_recovery(8, 8);
@@ -170,7 +177,7 @@ async fn test_commit_tracker_stall_recovery() {
 fn test_commit_tracker_prev_bytes_budget() {
     let tracker = Arc::new(CommitTracker::new(0, 128 * 1024 * 1024));
     for rev in 1..=5i64 {
-        let g = tracker.register_inflight(rev);
+        let g = tracker.register_inflight(rev, 1);
         g.complete(rev, make_batch(rev, 32, 1024 * 1024));
     }
 
@@ -188,7 +195,7 @@ fn test_commit_tracker_prev_bytes_budget() {
 
     let tight = Arc::new(CommitTracker::new(0, 600));
     for rev in 1..=2i64 {
-        let g = tight.register_inflight(rev);
+        let g = tight.register_inflight(rev, 1);
         g.complete(rev, make_batch(rev, 40, 204));
     }
     assert_eq!(tight.metrics_snapshot().0, 0);
@@ -197,11 +204,12 @@ fn test_commit_tracker_prev_bytes_budget() {
         CommitAction::Recover {
             reason: DirtyReason::BufferOffload,
             from_head: 0,
+            barrier_slots: 0,
         }
     ));
 
     let huge_prev = Arc::new(CommitTracker::new(0, 600));
-    let g = huge_prev.register_inflight(1);
+    let g = huge_prev.register_inflight(1, 1);
     g.complete(1, make_batch(1, 40, 804));
     assert_eq!(huge_prev.metrics_snapshot().0, 0);
     assert!(matches!(
@@ -209,6 +217,7 @@ fn test_commit_tracker_prev_bytes_budget() {
         CommitAction::Recover {
             reason: DirtyReason::BufferOffload,
             from_head: 0,
+            barrier_slots: 0,
         }
     ));
 }
@@ -216,7 +225,13 @@ fn test_commit_tracker_prev_bytes_budget() {
 #[tokio::test(start_paused = true)]
 async fn test_commit_tracker_progress() {
     let tracker = Arc::new(CommitTracker::new(10, 1024 * 1024));
-    tracker.request_manual_progress(15);
+    tracker.request_progress(10);
+    assert!(matches!(
+        tracker.poll_action(1024, Duration::from_millis(50)),
+        CommitAction::Wait
+    ));
+
+    tracker.request_progress(15);
     assert!(matches!(
         tracker.poll_action(1024, Duration::from_millis(50)),
         CommitAction::AdvanceProgress { target: 15 }
@@ -227,37 +242,20 @@ async fn test_commit_tracker_progress() {
     ));
     tracker.advance_head(15, true);
 
-    let g_late = tracker.register_inflight(12);
+    let g_late = tracker.register_inflight(12, 1);
     g_late.complete(12, make_batch(12, 16, 0));
     assert_eq!(tracker.metrics_snapshot().0, 0);
     assert!(matches!(
         tracker.poll_action(1024, Duration::from_millis(50)),
         CommitAction::Wait
     ));
-
-    tracker.request_periodic_progress(15);
-    assert!(matches!(
-        tracker.poll_action(1024, Duration::from_millis(50)),
-        CommitAction::AdvanceProgress { target: 15 }
-    ));
-    assert!(tracker.take_periodic_if_reached(15));
-    assert!(!tracker.take_periodic_if_reached(15));
-    assert!(matches!(
-        tracker.poll_action(1024, Duration::from_millis(50)),
-        CommitAction::Wait
-    ));
-
-    tracker.request_periodic_progress(20);
-    tracker.advance_head(22, false);
-    assert!(tracker.take_periodic_if_reached(22));
-    assert!(!tracker.take_periodic_if_reached(25));
 }
 
 #[tokio::test(start_paused = true)]
 async fn test_commit_tracker_draining_lag_and_recovery() {
     let tracker = Arc::new(CommitTracker::new(5, 1024 * 1024));
 
-    let g1 = tracker.register_inflight(6);
+    let g1 = tracker.register_inflight(6, 1);
     g1.complete(6, make_batch(6, 32, 0));
     tokio::time::advance(Duration::from_millis(12)).await;
     let (bytes, lag) = tracker.metrics_snapshot();
@@ -281,11 +279,11 @@ async fn test_commit_tracker_draining_lag_and_recovery() {
     tokio::time::advance(Duration::from_millis(15)).await;
     assert_eq!(tracker.metrics_snapshot(), (0, Duration::ZERO));
 
-    let g2 = tracker.register_inflight(7);
+    let g2 = tracker.register_inflight(7, 1);
     g2.complete(8, make_batch(8, 32, 0));
-    let g3 = tracker.register_inflight(9);
+    let g3 = tracker.register_inflight(9, 2);
     g3.complete(10, make_batch(10, 32, 0));
-    let g_bad = tracker.register_inflight(7);
+    let g_bad = tracker.register_inflight(7, 1 << 4);
     drop(g_bad);
 
     assert!(matches!(
@@ -293,7 +291,8 @@ async fn test_commit_tracker_draining_lag_and_recovery() {
         CommitAction::Recover {
             reason: DirtyReason::UnknownCommit,
             from_head: 6,
-        }
+            barrier_slots,
+        } if barrier_slots == (1 << 4)
     ));
     tracker.finish_recovery(8, 8);
     match tracker.poll_action(4096, Duration::from_millis(50)) {
@@ -310,13 +309,13 @@ async fn test_commit_tracker_draining_lag_and_recovery() {
 #[test]
 fn test_commit_tracker_advance_head() {
     let tracker = Arc::new(CommitTracker::new(5, 1024 * 1024));
-    let g_bad = tracker.register_inflight(6);
+    let g_bad = tracker.register_inflight(6, 1 << 11);
     drop(g_bad);
     tracker
-        .register_inflight(7)
+        .register_inflight(7, 1)
         .complete(8, make_batch(8, 32, 0));
     tracker
-        .register_inflight(9)
+        .register_inflight(9, 2)
         .complete(12, make_batch(12, 32, 0));
 
     tracker.advance_head(8, false);
@@ -326,7 +325,8 @@ fn test_commit_tracker_advance_head() {
         CommitAction::Recover {
             reason: DirtyReason::UnknownCommit,
             from_head: 8,
-        }
+            barrier_slots,
+        } if barrier_slots == (1 << 11)
     ));
     tracker.finish_recovery(8, 8);
     match tracker.poll_action(4096, Duration::from_millis(50)) {

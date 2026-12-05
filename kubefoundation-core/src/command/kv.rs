@@ -42,13 +42,6 @@ impl KeySpan {
         }
     }
 
-    pub(crate) fn point_key(&self) -> Option<&[u8]> {
-        match self {
-            Self::Point(key) => Some(key),
-            Self::From(_) | Self::Range { .. } => None,
-        }
-    }
-
     pub(crate) fn matches(&self, key: &[u8]) -> bool {
         match self {
             Self::Point(target) => key == target.as_ref(),

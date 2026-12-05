@@ -27,13 +27,11 @@ const DEFAULT_REVOKE_PAGE_BYTES: usize = 1024 * 1024;
 const DEFAULT_SCAN_INTERVAL_MS: u64 = 60_000;
 
 const DEFAULT_WATCH_PAGE_BYTES: usize = 1024 * 1024;
-const DEFAULT_WATCH_BUCKET_PAGE: usize = 16;
-const DEFAULT_WATCH_SYNC_BUCKET_PAGE: usize = 128;
 const DEFAULT_WATCH_METRICS_INTERVAL_MS: u64 = 1000;
 const DEFAULT_WATCH_PROGRESS_INTERVAL_MS: u64 = 10_000;
 const DEFAULT_WATCH_EVENT_QUEUE: usize = 64;
 const DEFAULT_WATCH_PUBLISH_BUFFER_BYTES: usize = 128 * 1024 * 1024;
-const DEFAULT_WATCH_RECENT_BYTES: usize = 256 * 1024 * 1024;
+const DEFAULT_WATCH_RECENT_BYTES: usize = 512 * 1024 * 1024;
 const DEFAULT_WATCH_PUBLISH_STALL_MS: u64 = 1000;
 
 const DEFAULT_MAX_REQUEST_BYTES: usize = 1_572_864;
@@ -175,8 +173,6 @@ impl Default for LeaseConfig {
 #[serde(default, deny_unknown_fields)]
 pub struct WatchConfig {
     pub page_bytes: usize,
-    pub bucket_page: usize,
-    pub sync_bucket_page: usize,
     pub metrics_interval_ms: u64,
     pub progress_interval_ms: u64,
     pub event_queue: usize,
@@ -189,8 +185,6 @@ impl Default for WatchConfig {
     fn default() -> Self {
         Self {
             page_bytes: DEFAULT_WATCH_PAGE_BYTES,
-            bucket_page: DEFAULT_WATCH_BUCKET_PAGE,
-            sync_bucket_page: DEFAULT_WATCH_SYNC_BUCKET_PAGE,
             metrics_interval_ms: DEFAULT_WATCH_METRICS_INTERVAL_MS,
             progress_interval_ms: DEFAULT_WATCH_PROGRESS_INTERVAL_MS,
             event_queue: DEFAULT_WATCH_EVENT_QUEUE,
@@ -343,14 +337,6 @@ impl Config {
             (
                 self.watch.page_bytes as u64,
                 "watch.page_bytes must be positive",
-            ),
-            (
-                self.watch.bucket_page as u64,
-                "watch.bucket_page must be positive",
-            ),
-            (
-                self.watch.sync_bucket_page as u64,
-                "watch.sync_bucket_page must be positive",
             ),
             (
                 self.watch.metrics_interval_ms,

@@ -172,26 +172,23 @@ async fn reclaim_compacted(
     if compact <= 0 {
         return Ok(());
     }
-    stream::iter(0..mvcc.change_buckets() as i64)
-        .map(|bucket| reclaim_bucket(mvcc, bucket, compact, pacer, bypass_pacer))
-        .buffer_unordered(concurrency)
+    let subranges = mvcc.compact_subranges(compact, concurrency > 1).await?;
+    stream::iter(subranges)
+        .map(|(begin, end)| reclaim_range(mvcc, begin, end, pacer, bypass_pacer))
+        .buffer_unordered(concurrency.max(1))
         .try_collect::<()>()
         .await
 }
 
-async fn reclaim_bucket(
+async fn reclaim_range(
     mvcc: &Mvcc,
-    bucket: i64,
-    compact: i64,
+    mut cursor: Vec<u8>,
+    end: Vec<u8>,
     pacer: &RowPacer,
     bypass_pacer: bool,
 ) -> Result<(), Error> {
-    let mut cursor = None;
     loop {
-        match mvcc
-            .reclaim_step(bucket, cursor.as_deref(), compact)
-            .await?
-        {
+        match mvcc.reclaim_step(&cursor, &end).await? {
             ReclaimStep::Empty => break,
             ReclaimStep::Done { rows } => {
                 pacer.pace(rows, bypass_pacer).await;
@@ -199,7 +196,7 @@ async fn reclaim_bucket(
             }
             ReclaimStep::More { rows, next_cursor } => {
                 pacer.pace(rows, bypass_pacer).await;
-                cursor = Some(next_cursor);
+                cursor = next_cursor;
             }
         }
     }

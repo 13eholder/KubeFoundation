@@ -34,13 +34,11 @@ scan_interval_ms = 60000
 
 [watch]
 page_bytes = 1048576
-bucket_page = 16
-sync_bucket_page = 128
 metrics_interval_ms = 1000
 progress_interval_ms = 10000
 event_queue = 64
 publish_buffer_bytes = 134217728
-recent_bytes = 268435456
+recent_bytes = 536870912
 publish_stall_ms = 1000
 
 [server]

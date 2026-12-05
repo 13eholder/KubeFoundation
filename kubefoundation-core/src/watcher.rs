@@ -9,9 +9,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 pub(crate) use publisher::run as run_publisher;
 use ring::PageRing;
 pub(crate) use stream::{SessionError, StreamCmd};
-use tokio::sync::watch;
+use tokio::sync::{Semaphore, watch};
 
-use crate::command::{ChangePage, ChangePageLimit, Event};
+const GLOBAL_SYNC_CONCURRENCY: usize = 32;
+
+use crate::command::{ChangePage, Event};
 use crate::commit::CommitTracker;
 use crate::config::WatchConfig;
 use crate::metrics::{WatchSnapshot, record_watch_snapshot};
@@ -45,6 +47,8 @@ pub(crate) struct Watcher {
     drain: watch::Receiver<bool>,
     config: WatchConfig,
     ring: PageRing,
+    periodic_tx: watch::Sender<(u64, i64)>,
+    sync_sem: Arc<Semaphore>,
     active_sessions: AtomicUsize,
     syncing_watchers: AtomicUsize,
     synced_watchers: AtomicUsize,
@@ -66,6 +70,8 @@ impl Watcher {
             stop,
             drain,
             ring: PageRing::new(initial_head, config.recent_bytes),
+            periodic_tx: watch::channel((0, initial_head)).0,
+            sync_sem: Arc::new(Semaphore::new(GLOBAL_SYNC_CONCURRENCY)),
             config,
             active_sessions: AtomicUsize::new(0),
             syncing_watchers: AtomicUsize::new(0),
@@ -78,26 +84,28 @@ impl Watcher {
         &self.commit_tracker
     }
 
-    pub(crate) fn request_manual_progress(&self, target: i64) {
-        self.commit_tracker.request_manual_progress(target);
+    pub(crate) fn request_progress(&self, target: i64) {
+        self.commit_tracker.request_progress(target);
     }
 
-    pub(crate) fn request_periodic_progress(&self, target: i64) {
-        self.commit_tracker.request_periodic_progress(target);
+    pub(crate) fn advance_periodic_progress(&self, target: i64) {
+        self.commit_tracker.request_progress(target);
+        self.periodic_tx.send_modify(|(seq, rev)| {
+            *seq += 1;
+            *rev = (*rev).max(target);
+        });
     }
 
-    pub(crate) fn page_limit(&self) -> ChangePageLimit {
-        ChangePageLimit {
-            page_bytes: self.config.page_bytes,
-            bucket_page: self.config.bucket_page,
-        }
+    pub(super) fn subscribe_periodic(&self) -> watch::Receiver<(u64, i64)> {
+        self.periodic_tx.subscribe()
     }
 
-    pub(crate) fn sync_page_limit(&self) -> ChangePageLimit {
-        ChangePageLimit {
-            page_bytes: self.config.page_bytes,
-            bucket_page: self.config.sync_bucket_page,
-        }
+    pub(super) fn sync_semaphore(&self) -> &Arc<Semaphore> {
+        &self.sync_sem
+    }
+
+    pub(crate) fn page_bytes(&self) -> usize {
+        self.config.page_bytes
     }
 
     pub(crate) fn is_draining(&self) -> bool {

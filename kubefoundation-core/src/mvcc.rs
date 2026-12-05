@@ -18,7 +18,8 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use cache::{CachePrefetch, CacheWritePolicy, CommitHint, MvccCache};
-pub(crate) use change::ChangeScanState;
+pub(crate) use change::ChangeCursor;
+use change::ChangeLogCache;
 pub(crate) use compact::ReclaimStep;
 pub(crate) use lease::{ExpiredLease, ExpiredLeases, RevokeStep};
 use page_cache::PageCountCache;
@@ -94,6 +95,7 @@ pub(crate) struct Mvcc {
     compact_rev: AtomicI64,
     page_counts: PageCountCache,
     cache: MvccCache,
+    change_log: ChangeLogCache,
 }
 
 impl Mvcc {
@@ -132,6 +134,7 @@ impl Mvcc {
             compact_rev: AtomicI64::new(compact),
             page_counts: PageCountCache::new(),
             cache: MvccCache::new(config.commit_cache_entries, config.value_cache_bytes),
+            change_log: ChangeLogCache::new(),
         }
     }
 
@@ -141,6 +144,7 @@ impl Mvcc {
 
     pub(super) fn advance_compact_revision(&self, revision: i64) {
         self.compact_rev.fetch_max(revision, Ordering::AcqRel);
+        self.change_log.evict_compacted(revision);
     }
 
     pub(super) async fn refresh_compact_revision(

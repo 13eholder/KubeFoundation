@@ -3,7 +3,9 @@ use serde::{Deserialize, Serialize};
 use super::{Layout, decode_fixed, encode_fixed};
 use crate::Error;
 
-pub(crate) const SCHEMA_VERSION: u64 = 16;
+pub(crate) const SCHEMA_VERSION: u64 = 17;
+pub(crate) const WRITE_BARRIER_SLOTS: u8 = 64;
+const WRITE_BARRIER_PREFIX: &str = "write_barrier";
 
 pub(crate) const LEADER_EPOCH_RECORD_LEN: usize = 33;
 pub(crate) const LEADER_HEARTBEAT_RECORD_LEN: usize = 16;
@@ -74,5 +76,14 @@ impl LeaderHeartbeatRecord {
 impl Layout {
     pub(crate) fn pack_meta_key(&self, name: Meta) -> Vec<u8> {
         self.meta.pack(&(name.name(),))
+    }
+
+    pub(crate) fn pack_write_barrier_key(&self, slot: u8) -> Vec<u8> {
+        debug_assert!(slot < WRITE_BARRIER_SLOTS);
+        self.meta.pack(&(WRITE_BARRIER_PREFIX, i64::from(slot)))
+    }
+
+    pub(crate) fn write_barrier_range(&self) -> (Vec<u8>, Vec<u8>) {
+        self.meta.subspace(&(WRITE_BARRIER_PREFIX,)).range()
     }
 }

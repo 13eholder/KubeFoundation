@@ -5,62 +5,41 @@ use serde::{Deserialize, Serialize};
 use super::{Layout, VALUE_CODEC, VERSIONSTAMP_USER_VERSION, unpack_vs10};
 use crate::Error;
 use crate::rev::CommitVersion;
-use crate::util::fnv1a32;
 
 pub(crate) const OP_PUT: u8 = 1;
 pub(crate) const OP_DELETE: u8 = 2;
-pub(crate) const CHANGE_BUCKETS: u32 = 128;
-
-pub(crate) fn change_bucket(key: &[u8]) -> i64 {
-    (fnv1a32(key) % CHANGE_BUCKETS) as i64
-}
 
 impl Layout {
-    pub(crate) fn pack_change_versionstamped_key(&self, bucket: i64, user_version: u16) -> Vec<u8> {
+    pub(crate) fn pack_change_versionstamped_key(&self, user_version: u16) -> Vec<u8> {
         self.change
-            .pack_with_versionstamp(&(bucket, &Versionstamp::incomplete(user_version)))
+            .pack_with_versionstamp(&(&Versionstamp::incomplete(user_version),))
     }
 
-    pub(crate) fn change_bucket_commit_end(&self, bucket: i64, commit: CommitVersion) -> Vec<u8> {
+    pub(crate) fn change_commit_end(&self, commit: CommitVersion) -> Vec<u8> {
         let end = Versionstamp::complete(*commit.as_vs10(), u16::MAX);
-        self.change.subspace(&(bucket, end)).range().1
+        self.change.subspace(&(end,)).range().1
     }
 
-    pub(crate) fn change_bucket_range(
+    pub(crate) fn change_commit_range(
         &self,
-        bucket: i64,
         start: CommitVersion,
         end: CommitVersion,
     ) -> (Vec<u8>, Vec<u8>) {
         let begin = Versionstamp::complete(*start.as_vs10(), VERSIONSTAMP_USER_VERSION);
-        (
-            self.change.pack(&(bucket, begin)),
-            self.change_bucket_commit_end(bucket, end),
-        )
+        (self.change.pack(&(begin,)), self.change_commit_end(end))
     }
 
-    pub(crate) fn change_bucket_compact_range(
-        &self,
-        bucket: i64,
-        end: CommitVersion,
-    ) -> (Vec<u8>, Vec<u8>) {
+    pub(crate) fn change_compact_range(&self, end: CommitVersion) -> (Vec<u8>, Vec<u8>) {
         let end = Versionstamp::complete(*end.as_vs10(), VERSIONSTAMP_USER_VERSION);
-        (
-            self.change.subspace(&(bucket,)).range().0,
-            self.change.pack(&(bucket, end)),
-        )
+        (self.change.range().0, self.change.pack(&(end,)))
     }
 
-    pub(crate) fn unpack_change_key(&self, key: &[u8]) -> Result<(i64, CommitVersion, u16), Error> {
-        let (bucket, versionstamp) = self
+    pub(crate) fn unpack_change_key(&self, key: &[u8]) -> Result<(CommitVersion, u16), Error> {
+        let (versionstamp,) = self
             .change
-            .unpack::<(i64, Versionstamp)>(key)
+            .unpack::<(Versionstamp,)>(key)
             .map_err(|_| Error::data_loss("bad change key", key))?;
-        if !(0..CHANGE_BUCKETS as i64).contains(&bucket) {
-            return Err(Error::data_loss("bad change bucket", key));
-        }
-        let (commit, seq) = unpack_vs10(&versionstamp);
-        Ok((bucket, commit, seq))
+        Ok(unpack_vs10(&versionstamp))
     }
 }
 

@@ -5,13 +5,13 @@ mod lease;
 mod meta;
 mod value;
 
-pub(crate) use change::{CHANGE_BUCKETS, ChangeRecord, OP_DELETE, OP_PUT, change_bucket};
+pub(crate) use change::{ChangeRecord, OP_DELETE, OP_PUT};
 use foundationdb::tuple::{Subspace, Versionstamp};
 pub(crate) use latest::LatestRecord;
 pub(crate) use lease::{LEASE_REVOKING_EXPIRY_MS, LeaseRecord};
 pub(crate) use meta::{
     LEADER_STATE_ACTIVE, LEADER_STATE_VACANT, LeaderEpochRecord, LeaderHeartbeatRecord, Meta,
-    SCHEMA_VERSION,
+    SCHEMA_VERSION, WRITE_BARRIER_SLOTS,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;

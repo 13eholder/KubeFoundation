@@ -262,6 +262,7 @@ async fn test_watch_compact_boundary_and_idle() {
 async fn test_watch_progress() {
     let mut cfg = test_config(random_cluster());
     cfg.watch.progress_interval_ms = 100;
+    cfg.watch.recent_bytes = 256;
     let srv = TestServer::start_with_config(cfg).await;
     let prefix = b"/registry/pods/prog/";
     let end = prefix_end(prefix);
@@ -273,9 +274,14 @@ async fn test_watch_progress() {
     let created = recv_watch(&mut rx).await;
     assert!(created.created);
 
-    let periodic = recv_watch(&mut rx).await;
-    assert!(periodic.events.is_empty());
-    assert!(periodic.header.unwrap().revision >= created.header.unwrap().revision);
+    let periodic1 = recv_watch(&mut rx).await;
+    assert!(periodic1.events.is_empty());
+    let p1_rev = periodic1.header.unwrap().revision;
+    assert!(p1_rev >= created.header.unwrap().revision);
+
+    let periodic2 = recv_watch(&mut rx).await;
+    assert!(periodic2.events.is_empty());
+    assert!(periodic2.header.unwrap().revision >= p1_rev);
 
     let future_start = i64::MAX / 2;
     tx.send(watch_create_with_progress(
@@ -289,6 +295,21 @@ async fn test_watch_progress() {
     .unwrap();
     let future_created = recv_watch(&mut rx).await;
     assert!(future_created.created);
+
+    let payload = vec![b'z'; 512];
+    let mut noise_rev = 0;
+    for i in 0..6usize {
+        let key = format!("/registry/pods/noise/k{i}");
+        noise_rev = srv.cas_create(key.as_bytes(), &payload).await.unwrap();
+    }
+    loop {
+        let msg = recv_watch(&mut rx).await;
+        assert!(msg.events.is_empty());
+        assert_eq!(msg.watch_id, created.watch_id);
+        if msg.header.unwrap().revision >= noise_rev {
+            break;
+        }
+    }
 
     let r1 = srv
         .cas_create(b"/registry/pods/prog/k1", b"v1")
@@ -495,6 +516,157 @@ async fn test_watch_drain() {
     assert!(rev > 0);
     let (_, kv) = srv.get(b"/registry/pods/d1", 0).await.unwrap();
     assert_eq!(kv.unwrap().value, b"still-writable".as_slice());
+
+    srv.shutdown().await;
+}
+
+#[tokio::test]
+async fn test_watch_physical_compact_prev_kv() {
+    let mut cfg = test_config(random_cluster());
+    cfg.watch.recent_bytes = 0;
+    let srv = TestServer::start_with_config(cfg).await;
+
+    let pkey = b"/registry/pods/phys-prev/k1";
+    let pr0 = srv.cas_create(pkey, b"oldest-v0").await.unwrap();
+    let pr1 = srv
+        .cas_update(pkey, pr0, b"old-v1", 0)
+        .await
+        .unwrap()
+        .header
+        .unwrap()
+        .revision;
+    let pr2 = srv
+        .cas_update(pkey, pr1, b"new-v2", 0)
+        .await
+        .unwrap()
+        .header
+        .unwrap()
+        .revision;
+
+    srv.compact(pr2, true).await.unwrap();
+
+    let (tx, mut rx) = srv.watch_stream().await;
+    tx.send(watch_create(pkey, b"", pr2, true)).await.unwrap();
+    let created = recv_watch(&mut rx).await;
+    assert!(created.created);
+
+    let msg = recv_watch(&mut rx).await;
+    assert!(!msg.canceled);
+    assert_eq!(msg.events.len(), 1);
+    let ev = &msg.events[0];
+    let kv = ev.kv.as_ref().unwrap();
+    let prev = ev.prev_kv.as_ref().unwrap();
+    assert_eq!(kv.mod_revision, pr2);
+    assert_eq!(kv.value, b"new-v2".as_slice());
+    assert_eq!(prev.mod_revision, pr1);
+    assert_eq!(prev.value, b"old-v1".as_slice());
+
+    srv.shutdown().await;
+}
+
+#[tokio::test]
+async fn test_watch_backlog_cancel_fairness() {
+    let mut cfg = test_config(random_cluster());
+    cfg.watch.event_queue = 2;
+    cfg.watch.page_bytes = 1024;
+    let srv = TestServer::start_with_config(cfg).await;
+
+    let slow_channel = tonic::transport::Endpoint::from_shared(srv.endpoint.clone())
+        .unwrap()
+        .http2_adaptive_window(false)
+        .initial_stream_window_size(16 * 1024)
+        .initial_connection_window_size(16 * 1024)
+        .connect()
+        .await
+        .unwrap();
+    let mut client =
+        kubefoundation_proto::etcdserverpb::watch_client::WatchClient::new(slow_channel);
+    let (tx, in_rx) = tokio::sync::mpsc::channel(8);
+    let input = futures::stream::unfold(in_rx, |mut rx| async {
+        rx.recv().await.map(|msg| (msg, rx))
+    });
+    let mut req = tonic::Request::new(input);
+    req.metadata_mut()
+        .insert("hasleader", "true".parse().unwrap());
+    let mut rx = client.watch(req).await.unwrap().into_inner();
+
+    let busy_prefix = b"/registry/pods/busy/";
+    let busy_end = prefix_end(busy_prefix);
+    tx.send(watch_create(busy_prefix, &busy_end, 0, false))
+        .await
+        .unwrap();
+    let busy_watch = recv_watch(&mut rx).await;
+    assert!(busy_watch.created);
+
+    tx.send(watch_create(b"/registry/pods/idle/target", b"", 0, false))
+        .await
+        .unwrap();
+    let target_watch = recv_watch(&mut rx).await;
+    assert!(target_watch.created);
+
+    let total_pages = 80usize;
+    let payload = vec![b'x'; 8 * 1024];
+    let mut first_rev = 0;
+    for idx in 0..total_pages {
+        let key = format!("/registry/pods/busy/k{idx:04}");
+        let rev = srv.cas_create(key.as_bytes(), &payload).await.unwrap();
+        if idx == 0 {
+            first_rev = rev;
+        }
+    }
+
+    tx.send(watch_cancel(target_watch.watch_id)).await.unwrap();
+    tx.send(watch_progress()).await.unwrap();
+
+    let mut busy_events = 0usize;
+    let mut busy_before_cancel = None;
+    let mut saw_canceled = false;
+    let mut saw_progress = false;
+    while busy_events < total_pages || !saw_canceled || !saw_progress {
+        let msg = recv_watch(&mut rx).await;
+        if msg.watch_id == target_watch.watch_id && msg.canceled {
+            saw_canceled = true;
+            busy_before_cancel = Some(busy_events);
+        } else if msg.watch_id == -1 && msg.events.is_empty() && !msg.created && !msg.canceled {
+            saw_progress = true;
+        } else if msg.watch_id == busy_watch.watch_id {
+            busy_events += msg.events.len();
+        }
+    }
+
+    assert!(busy_before_cancel.unwrap() < 16);
+    assert_eq!(busy_events, total_pages);
+
+    tx.send(watch_create(b"/registry/pods/idle/target2", b"", 0, false))
+        .await
+        .unwrap();
+    let idle_watch = recv_watch(&mut rx).await;
+    assert!(idle_watch.created);
+
+    tx.send(watch_create(busy_prefix, &busy_end, first_rev, false))
+        .await
+        .unwrap();
+    let replay_watch = recv_watch(&mut rx).await;
+    assert!(replay_watch.created);
+
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    tx.send(watch_cancel(idle_watch.watch_id)).await.unwrap();
+    tx.send(watch_cancel(replay_watch.watch_id)).await.unwrap();
+
+    let mut replay_events = 0usize;
+    let mut saw_idle_canceled = false;
+    let mut saw_replay_canceled = false;
+    while !(saw_idle_canceled && saw_replay_canceled) {
+        let msg = recv_watch(&mut rx).await;
+        if msg.watch_id == idle_watch.watch_id && msg.canceled {
+            saw_idle_canceled = true;
+        } else if msg.watch_id == replay_watch.watch_id && msg.canceled {
+            saw_replay_canceled = true;
+        } else if msg.watch_id == replay_watch.watch_id {
+            replay_events += msg.events.len();
+        }
+    }
+    assert!(replay_events < 16);
 
     srv.shutdown().await;
 }

@@ -3,7 +3,7 @@ use foundationdb::tuple::Versionstamp;
 
 use super::{
     ChangeRecord, LEADER_STATE_ACTIVE, LEADER_STATE_VACANT, LatestRecord, Layout,
-    LeaderEpochRecord, LeaseRecord, Meta, OP_DELETE, OP_PUT, ValueHeader,
+    LeaderEpochRecord, LeaseRecord, Meta, OP_DELETE, OP_PUT, ValueHeader, WRITE_BARRIER_SLOTS,
 };
 use crate::Error;
 use crate::rev::{CommitVersion, RevisionCodec};
@@ -125,6 +125,20 @@ fn test_change_value_and_latest_codec() {
         layout.unpack_lease_expiry_key(&bad_lease_key),
         Err(Error::DataLoss(_))
     ));
+
+    let chg_key = layout
+        .change
+        .pack(&(Versionstamp::complete(*commit.as_vs10(), 7),));
+    assert_eq!(layout.unpack_change_key(&chg_key).unwrap(), (commit, 7));
+    assert!(matches!(
+        layout.unpack_change_key(b"corrupt-change-key"),
+        Err(Error::DataLoss(_))
+    ));
+    let (wb_begin, wb_end) = layout.write_barrier_range();
+    for slot in [0, WRITE_BARRIER_SLOTS - 1] {
+        let key = layout.pack_write_barrier_key(slot);
+        assert!(key.as_slice() >= wb_begin.as_slice() && key.as_slice() < wb_end.as_slice());
+    }
 
     let header = ValueHeader {
         chunks: 1,

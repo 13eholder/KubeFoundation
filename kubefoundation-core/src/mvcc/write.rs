@@ -14,11 +14,12 @@ use crate::fdb::{
     CommitHook, FDB_MAX_TX_BYTES, MutationType, StampedWrite, Tx, TxBudget, WritePolicy, WriteStep,
 };
 use crate::layout::{
-    CHUNK_SIZE, ChangeRecord, LatestRecord, Layout, OP_DELETE, OP_PUT, ValueHeader, change_bucket,
+    CHUNK_SIZE, ChangeRecord, LatestRecord, Layout, OP_DELETE, OP_PUT, ValueHeader,
+    WRITE_BARRIER_SLOTS,
 };
 use crate::metrics::{TxOp, record_revision_current};
 use crate::rev::{CommitVersion, RevisionCodec};
-use crate::util::encoded_key_len;
+use crate::util::{encoded_key_len, fnv1a32};
 
 pub(crate) fn exceeds_put_budget(key: &[u8], value_len: usize) -> bool {
     let ekey = encoded_key_len(key).saturating_add(64);
@@ -42,6 +43,7 @@ struct PreparedWrite<T> {
     value: T,
     drafts: Vec<DraftEvent>,
     raw_min_rev: Option<i64>,
+    barrier_slots: u64,
 }
 
 struct EventCommitHook<'a> {
@@ -52,7 +54,10 @@ struct EventCommitHook<'a> {
 impl<T> CommitHook<PreparedWrite<T>> for EventCommitHook<'_> {
     fn on_before_commit(&mut self, prepared: &PreparedWrite<T>) {
         if let Some(raw_min_rev) = prepared.raw_min_rev {
-            self.guard = Some(self.tracker.register_inflight(raw_min_rev));
+            self.guard = Some(
+                self.tracker
+                    .register_inflight(raw_min_rev, prepared.barrier_slots),
+            );
         }
     }
 
@@ -116,6 +121,7 @@ pub(crate) struct MvccTxn<'a> {
     layout: &'a Layout,
     codec: RevisionCodec,
     rv: Option<i64>,
+    barrier_slots: u64,
     events: Vec<DraftEvent>,
 }
 
@@ -126,6 +132,7 @@ impl<'a> MvccTxn<'a> {
             layout,
             codec,
             rv: None,
+            barrier_slots: 0,
             events: Vec::new(),
         }
     }
@@ -291,21 +298,26 @@ impl<'a> MvccTxn<'a> {
     }
 
     fn write_records(
-        &self,
+        &mut self,
         key: &[u8],
         record: &LatestRecord,
         change: &ChangeRecord,
     ) -> Result<(), Error> {
         let seq = self.next_event_seq()?;
+        let slot = (fnv1a32(key) % u32::from(WRITE_BARRIER_SLOTS)) as u8;
+        let bit = 1u64 << slot;
+        if self.barrier_slots & bit == 0 {
+            self.tx
+                .add_read_conflict(&self.layout.pack_write_barrier_key(slot))?;
+            self.barrier_slots |= bit;
+        }
         let latest_key = self.layout.pack_latest_key(key);
         self.tx.atomic_op(
             &latest_key,
             &record.encode_versionstamped(),
             MutationType::SetVersionstampedValue,
         );
-        let change_key = self
-            .layout
-            .pack_change_versionstamped_key(change_bucket(key), seq);
+        let change_key = self.layout.pack_change_versionstamped_key(seq);
         self.tx.atomic_op(
             &change_key,
             &change.encode(),
@@ -330,6 +342,13 @@ impl<'a> MvccTxn<'a> {
                 MutationType::SetVersionstampedKey,
             );
         }
+    }
+}
+
+#[cfg(all(test, feature = "fdb-tests"))]
+impl MvccTxn<'_> {
+    pub(crate) fn barrier_slots(&self) -> u64 {
+        self.barrier_slots
     }
 }
 
@@ -376,6 +395,7 @@ impl Mvcc {
                                 value,
                                 drafts: Vec::new(),
                                 raw_min_rev: None,
+                                barrier_slots: 0,
                             })),
                             WriteStep::Commit(value) => {
                                 let raw_min_rev = if !txn.events.is_empty() {
@@ -388,6 +408,7 @@ impl Mvcc {
                                     value,
                                     drafts: txn.events,
                                     raw_min_rev,
+                                    barrier_slots: txn.barrier_slots,
                                 }))
                             }
                         }

@@ -5,7 +5,7 @@ use super::Watcher;
 use crate::command::{ChangePage, Event};
 use crate::commit::{CommitAction, CommitBatch, DirtyReason};
 use crate::metrics::{record_watch_barrier, record_watch_commit_to_publish};
-use crate::mvcc::ChangeScanState;
+use crate::mvcc::ChangeCursor;
 use crate::{Error, util};
 
 const PUBLISH_TURN_BUDGET: usize = 16;
@@ -32,7 +32,7 @@ async fn periodic_progress_loop(watcher: &Watcher) -> Result<(), Error> {
         }
         match watcher.mvcc.current_revision().await {
             Ok(target) => {
-                watcher.request_periodic_progress(target);
+                watcher.advance_periodic_progress(target);
             }
             Err(err) if err.is_transient() => {
                 tracing::warn!("publisher periodic progress read failed, retrying: {err}");
@@ -74,20 +74,22 @@ async fn publish_loop(watcher: &Watcher) -> Result<(), Error> {
                     tokio::task::yield_now().await;
                 }
             }
-            CommitAction::Recover { reason, from_head } => {
+            CommitAction::Recover {
+                reason,
+                from_head,
+                barrier_slots,
+            } => {
                 turn_pages = 0;
                 record_watch_barrier(reason);
-                recover_dirty(watcher, reason, from_head).await?;
+                recover_dirty(watcher, reason, from_head, barrier_slots).await?;
             }
             CommitAction::AdvanceProgress { target } => {
                 turn_pages = 0;
-                let periodic = tracker.take_periodic_if_reached(target);
                 watcher.publish(ChangePage {
                     events: Vec::new(),
                     revision: target,
                     compact_revision: watcher.mvcc.cached_compact_revision(),
                     compacted: false,
-                    periodic_progress: periodic,
                 });
                 tracker.advance_head(target, true);
             }
@@ -116,7 +118,6 @@ fn publish_batches(watcher: &Watcher, batches: Vec<CommitBatch>) {
     let min_rev = batches.first().expect("nonempty batches").revision;
     let max_rev = batches.last().expect("nonempty batches").revision;
     let published_rev = max_rev.max(compact - 1);
-    let periodic = tracker.take_periodic_if_reached(published_rev);
 
     let mut events: Vec<Event> = Vec::new();
     let mut page_rev = 0i64;
@@ -135,7 +136,6 @@ fn publish_batches(watcher: &Watcher, batches: Vec<CommitBatch>) {
             revision: compact - 1,
             compact_revision: compact,
             compacted: true,
-            periodic_progress: events.is_empty() && periodic,
         });
     }
 
@@ -145,7 +145,6 @@ fn publish_batches(watcher: &Watcher, batches: Vec<CommitBatch>) {
             revision: page_rev,
             compact_revision: compact,
             compacted: false,
-            periodic_progress: periodic,
         });
     }
 
@@ -156,10 +155,13 @@ async fn recover_dirty(
     watcher: &Watcher,
     reason: DirtyReason,
     from_head: i64,
+    barrier_slots: u64,
 ) -> Result<(), Error> {
     let raw_target = loop {
         let res = match reason {
-            DirtyReason::UnknownCommit => watcher.mvcc.conflict_barrier_revision().await,
+            DirtyReason::UnknownCommit => {
+                watcher.mvcc.conflict_barrier_revision(barrier_slots).await
+            }
             DirtyReason::Stall | DirtyReason::BufferOffload => {
                 watcher.mvcc.current_revision().await
             }
@@ -175,20 +177,14 @@ async fn recover_dirty(
     };
     let target_v = raw_target.max(from_head);
     let tracker = watcher.commit_tracker();
-    let mut scan_state = ChangeScanState::default();
+    let page_bytes = watcher.page_bytes();
+    let mut change_cursor = ChangeCursor::default();
     let mut cursor = from_head + 1;
     let mut swept_to = from_head;
     while cursor <= target_v {
-        let mut page = match watcher
+        let page = match watcher
             .mvcc
-            .change_page(
-                cursor,
-                target_v,
-                None,
-                true,
-                watcher.page_limit(),
-                &mut scan_state,
-            )
+            .change_page(cursor, target_v, page_bytes, &mut change_cursor)
             .await
         {
             Ok(page) => page,
@@ -203,20 +199,10 @@ async fn recover_dirty(
         if swept < cursor {
             return Err(Error::Internal("change page made no progress".into()));
         }
-        page.periodic_progress = tracker.take_periodic_if_reached(swept);
         watcher.publish(page);
         tracker.advance_head(swept, false);
         swept_to = swept;
         cursor = swept + 1;
-    }
-    if tracker.take_periodic_if_reached(target_v) {
-        watcher.publish(ChangePage {
-            events: Vec::new(),
-            revision: target_v,
-            compact_revision: watcher.mvcc.cached_compact_revision(),
-            compacted: false,
-            periodic_progress: true,
-        });
     }
     tracker.finish_recovery(swept_to, target_v);
     Ok(())

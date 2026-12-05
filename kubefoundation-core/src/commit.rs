@@ -55,8 +55,7 @@ struct InflightSlot {
 struct Inner {
     ordered_head: i64,
     barrier_floor: i64,
-    manual_target: i64,
-    periodic_target: Option<i64>,
+    progress_target: i64,
     next_id: u64,
     inflight: BTreeMap<u64, InflightSlot>,
     buffered: BTreeMap<i64, CommitBatch>,
@@ -64,6 +63,7 @@ struct Inner {
     in_publish: Option<(usize, Instant)>,
     max_buffered_bytes: usize,
     pending_dirty: Option<DirtyReason>,
+    dirty_barrier_slots: u64,
 }
 
 impl Inner {
@@ -71,8 +71,7 @@ impl Inner {
         Self {
             ordered_head: initial_head,
             barrier_floor: initial_head + 1,
-            manual_target: initial_head,
-            periodic_target: None,
+            progress_target: initial_head,
             next_id: 1,
             inflight: BTreeMap::new(),
             buffered: BTreeMap::new(),
@@ -80,6 +79,7 @@ impl Inner {
             in_publish: None,
             max_buffered_bytes,
             pending_dirty: None,
+            dirty_barrier_slots: 0,
         }
     }
 
@@ -181,9 +181,11 @@ impl Inner {
         now: Instant,
     ) -> CommitAction {
         if let Some(reason) = self.pending_dirty.take() {
+            let barrier_slots = std::mem::take(&mut self.dirty_barrier_slots);
             return CommitAction::Recover {
                 reason,
                 from_head: self.ordered_head,
+                barrier_slots,
             };
         }
 
@@ -198,14 +200,8 @@ impl Inner {
         }
 
         let inflight_min = self.inflight_min();
-        let want_manual = (self.manual_target > self.ordered_head).then_some(self.manual_target);
-        let want_periodic = self
-            .periodic_target
-            .map(|target| target.max(self.ordered_head));
-        let progress_target = match (want_manual, want_periodic) {
-            (Some(a), Some(b)) => Some(a.max(b)),
-            (a, b) => a.or(b),
-        };
+        let progress_target =
+            (self.progress_target > self.ordered_head).then_some(self.progress_target);
 
         if let Some(target) = progress_target
             && inflight_min.is_none_or(|rev| rev > target)
@@ -230,6 +226,7 @@ impl Inner {
                 return CommitAction::Recover {
                     reason: DirtyReason::Stall,
                     from_head: self.ordered_head,
+                    barrier_slots: 0,
                 };
             }
             return CommitAction::WaitUntil(earliest_stall + stall_delay);
@@ -259,9 +256,17 @@ impl Inner {
 }
 
 pub(crate) enum CommitAction {
-    Publish { batches: Vec<CommitBatch> },
-    Recover { reason: DirtyReason, from_head: i64 },
-    AdvanceProgress { target: i64 },
+    Publish {
+        batches: Vec<CommitBatch>,
+    },
+    Recover {
+        reason: DirtyReason,
+        from_head: i64,
+        barrier_slots: u64,
+    },
+    AdvanceProgress {
+        target: i64,
+    },
     WaitUntil(Instant),
     Wait,
 }
@@ -289,36 +294,22 @@ impl CommitTracker {
         self.local_committed_max.fetch_max(rev, Ordering::Release);
     }
 
-    pub(crate) fn request_manual_progress(&self, target: i64) {
+    pub(crate) fn request_progress(&self, target: i64) {
         let mut inner = self.inner.lock().expect("commit tracker lock poisoned");
-        if target > inner.manual_target {
-            inner.manual_target = target;
-            drop(inner);
-            self.notify.notify_one();
+        if target > inner.progress_target {
+            inner.progress_target = target;
+            if target > inner.ordered_head {
+                drop(inner);
+                self.notify.notify_one();
+            }
         }
     }
 
-    pub(crate) fn request_periodic_progress(&self, target: i64) {
-        let mut inner = self.inner.lock().expect("commit tracker lock poisoned");
-        let effective = target.max(inner.ordered_head);
-        if inner.periodic_target.is_none_or(|cur| effective > cur) {
-            inner.periodic_target = Some(effective);
-            drop(inner);
-            self.notify.notify_one();
-        }
-    }
-
-    pub(crate) fn take_periodic_if_reached(&self, rev: i64) -> bool {
-        let mut inner = self.inner.lock().expect("commit tracker lock poisoned");
-        if inner.periodic_target.is_some_and(|target| rev >= target) {
-            inner.periodic_target = None;
-            true
-        } else {
-            false
-        }
-    }
-
-    pub(crate) fn register_inflight(self: &Arc<Self>, raw_min_rev: i64) -> CommitGuard {
+    pub(crate) fn register_inflight(
+        self: &Arc<Self>,
+        raw_min_rev: i64,
+        barrier_slots: u64,
+    ) -> CommitGuard {
         let local_min = self.local_committed_max.load(Ordering::Acquire) + 1;
         let mut inner = self.inner.lock().expect("commit tracker lock poisoned");
         let id = inner.next_id;
@@ -334,6 +325,7 @@ impl CommitTracker {
         CommitGuard {
             tracker: Arc::clone(self),
             id,
+            barrier_slots,
             active: true,
         }
     }
@@ -356,9 +348,10 @@ impl CommitTracker {
         self.notify.notify_one();
     }
 
-    fn mark_unknown_inflight(&self, id: u64) {
+    fn mark_unknown_inflight(&self, id: u64, barrier_slots: u64) {
         let mut inner = self.inner.lock().expect("commit tracker lock poisoned");
         inner.inflight.remove(&id);
+        inner.dirty_barrier_slots |= barrier_slots;
         inner.mark_dirty(DirtyReason::UnknownCommit);
         drop(inner);
         self.notify.notify_one();
@@ -428,6 +421,7 @@ impl CommitTracker {
 pub(crate) struct CommitGuard {
     tracker: Arc<CommitTracker>,
     id: u64,
+    barrier_slots: u64,
     active: bool,
 }
 
@@ -451,7 +445,8 @@ impl Drop for CommitGuard {
     fn drop(&mut self) {
         if self.active {
             self.active = false;
-            self.tracker.mark_unknown_inflight(self.id);
+            self.tracker
+                .mark_unknown_inflight(self.id, self.barrier_slots);
         }
     }
 }

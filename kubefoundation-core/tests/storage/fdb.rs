@@ -10,19 +10,20 @@ use metrics::{
     SharedString, Unit,
 };
 
+use super::ChangeCursor;
 use super::Mvcc;
 use super::lease::{ExpiredLease, RevokeStep};
 use crate::Error;
 use crate::cluster_meta::ClusterDb;
-use crate::command::{CasTxn, ChangePageLimit, Compare, KeySpan, Mutation, RangeQuery};
+use crate::command::{CasTxn, Compare, KeySpan, Mutation, RangeQuery};
 use crate::commit::CommitTracker;
 use crate::compactor::{Compactor, run_compactor};
 use crate::config::{CompactorConfig, ElectionConfig, FdbConfig, MvccConfig, WatchConfig};
 use crate::error::NOT_COMMITTED;
 use crate::fdb::{Fdb, RangeOption, StreamingMode, TxBudget, WritePolicy, WriteStep, start};
-use crate::layout::{CHUNK_SIZE, Layout, Meta, change_bucket, encode_i64, encode_u64};
+use crate::layout::{CHUNK_SIZE, Layout, Meta, WRITE_BARRIER_SLOTS, encode_i64, encode_u64};
 use crate::metrics::TxOp;
-use crate::util::now_ms;
+use crate::util::{fnv1a32, now_ms};
 
 const CLUSTER_FILE: &str = "../var/fdb.cluster";
 
@@ -372,12 +373,8 @@ async fn test_corrupt_storage_data_loss() {
 
     let bad_key = b"/registry/pods/default/corrupt-change";
     let rc = cas_put(&store, bad_key, 0, b"v", 0).await;
-    let bucket = change_bucket(bad_key);
     let commit_c = store.cluster.codec.to_commit(rc);
-    let (begin, end) = store
-        .cluster
-        .layout
-        .change_bucket_range(bucket, commit_c, commit_c);
+    let (begin, end) = store.cluster.layout.change_commit_range(commit_c, commit_c);
     let tx = store.cluster.db.tx(TxOp::TxnCas).unwrap();
     let rows = tx
         .get_range(
@@ -395,20 +392,9 @@ async fn test_corrupt_storage_data_loss() {
     assert_eq!(rows.len(), 1);
     tx.set(rows[0].key(), b"corrupt");
     tx.commit().await.unwrap();
-    let mut scan_state = crate::mvcc::ChangeScanState::default();
     assert!(matches!(
         store
-            .change_page(
-                rc,
-                rc,
-                None,
-                false,
-                ChangePageLimit {
-                    page_bytes: 1024 * 1024,
-                    bucket_page: 16,
-                },
-                &mut scan_state,
-            )
+            .change_page(rc, rc, 1024 * 1024, &mut ChangeCursor::default())
             .await,
         Err(Error::DataLoss(_))
     ));
@@ -522,7 +508,7 @@ async fn test_physical_compact_reclaims_fdb_bytes() {
         .await
         .unwrap();
     assert!(changes.iter().all(|kv| {
-        let (_, commit, _) = store.cluster.layout.unpack_change_key(kv.key()).unwrap();
+        let (commit, _) = store.cluster.layout.unpack_change_key(kv.key()).unwrap();
         store.cluster.codec.to_revision(commit) >= after_rev
     }));
 
@@ -620,13 +606,20 @@ async fn test_stale_lease_attachment_preserved() {
 async fn test_conflict_barrier_fencing() {
     let store = bootstrap_store(MvccConfig::default()).await;
 
+    let target_key = b"/registry/pods/default/barrier";
+    let target_slot = (fnv1a32(target_key) % u32::from(WRITE_BARRIER_SLOTS)) as u8;
+    let other_key = (0..256u32)
+        .map(|i| format!("/registry/pods/default/other-{i}").into_bytes())
+        .find(|k| (fnv1a32(k) % u32::from(WRITE_BARRIER_SLOTS)) as u8 != target_slot)
+        .expect("distinct barrier slot key");
+
     let delayed_tx = store.cluster.db.tx(TxOp::TxnCas).unwrap();
     let mut mtxn = store.new_txn(&delayed_tx);
     let prepared = store
         .prepare_cas(
             &mut mtxn,
             &CasTxn {
-                key: Bytes::from_static(b"/registry/pods/default/barrier"),
+                key: Bytes::from_static(target_key),
                 compare: Compare::Mod(0),
                 then: Mutation::Put {
                     value: Bytes::from_static(b"late"),
@@ -639,9 +632,32 @@ async fn test_conflict_barrier_fencing() {
         .unwrap();
     assert!(matches!(prepared, WriteStep::Commit(_)));
 
-    store.conflict_barrier_revision().await.unwrap();
+    let unrelated_tx = store.cluster.db.tx(TxOp::TxnCas).unwrap();
+    let mut unrelated_mtxn = store.new_txn(&unrelated_tx);
+    let prepared_unrelated = store
+        .prepare_cas(
+            &mut unrelated_mtxn,
+            &CasTxn {
+                key: Bytes::from(other_key),
+                compare: Compare::Mod(0),
+                then: Mutation::Put {
+                    value: Bytes::from_static(b"unblocked"),
+                    lease: 0,
+                },
+                get_on_failure: false,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(matches!(prepared_unrelated, WriteStep::Commit(_)));
+
+    store
+        .conflict_barrier_revision(1u64 << target_slot)
+        .await
+        .unwrap();
     let err = delayed_tx.commit().await.unwrap_err();
     assert_eq!(err.code(), NOT_COMMITTED);
+    unrelated_tx.commit().await.unwrap();
 
     let expiry = now_ms() - 1000;
     let lease_id = store.put_lease(5, expiry).await.unwrap();
@@ -675,6 +691,94 @@ async fn test_conflict_barrier_fencing() {
 
     let lease_err = lease_tx.commit().await.unwrap_err();
     assert_eq!(lease_err.code(), NOT_COMMITTED);
+
+    let rev_expiry = now_ms() - 1000;
+    let rev_lease = store.put_lease(5, rev_expiry).await.unwrap();
+    let mk1 = b"/registry/events/default/mslot-a";
+    let ms1 = (fnv1a32(mk1) % u32::from(WRITE_BARRIER_SLOTS)) as u8;
+    let mk2 = (0..256u32)
+        .map(|i| format!("/registry/events/default/mslot-b-{i}").into_bytes())
+        .find(|k| (fnv1a32(k) % u32::from(WRITE_BARRIER_SLOTS)) as u8 != ms1)
+        .expect("second distinct barrier slot");
+    let ms2 = (fnv1a32(&mk2) % u32::from(WRITE_BARRIER_SLOTS)) as u8;
+    let mk_free = (0..256u32)
+        .map(|i| format!("/registry/events/default/mslot-c-{i}").into_bytes())
+        .find(|k| {
+            let s = (fnv1a32(k) % u32::from(WRITE_BARRIER_SLOTS)) as u8;
+            s != ms1 && s != ms2
+        })
+        .expect("third untouched barrier slot");
+
+    cas_put(&store, mk1, 0, b"v1", rev_lease).await;
+    cas_put(&store, &mk2, 0, b"v2", rev_lease).await;
+
+    for single_slot in [ms1, ms2] {
+        let rtx = store.cluster.db.tx(TxOp::LeaseRevoke).unwrap();
+        let mut rmtxn = store.new_txn(&rtx);
+        let step = store
+            .prepare_revoke_for_test(&mut rmtxn, rev_lease, rev_expiry, 16, 1024 * 1024)
+            .await
+            .unwrap();
+        assert!(matches!(step, WriteStep::Commit(RevokeStep::Done)));
+        store
+            .conflict_barrier_revision(1u64 << single_slot)
+            .await
+            .unwrap();
+        assert_eq!(rtx.commit().await.unwrap_err().code(), NOT_COMMITTED);
+    }
+
+    let actual_mask = {
+        let rtx = store.cluster.db.tx(TxOp::LeaseRevoke).unwrap();
+        let mut rmtxn = store.new_txn(&rtx);
+        let step = store
+            .prepare_revoke_for_test(&mut rmtxn, rev_lease, rev_expiry, 16, 1024 * 1024)
+            .await
+            .unwrap();
+        assert!(matches!(step, WriteStep::Commit(RevokeStep::Done)));
+        rmtxn.barrier_slots()
+    };
+    assert_eq!(actual_mask, (1u64 << ms1) | (1u64 << ms2));
+
+    let prep_put = |key: Bytes| {
+        let store = &store;
+        async move {
+            let tx = store.cluster.db.tx(TxOp::TxnCas).unwrap();
+            let mut mtxn = store.new_txn(&tx);
+            let step = store
+                .prepare_cas(
+                    &mut mtxn,
+                    &CasTxn {
+                        key,
+                        compare: Compare::Mod(0),
+                        then: Mutation::Put {
+                            value: Bytes::from_static(b"x"),
+                            lease: 0,
+                        },
+                        get_on_failure: false,
+                    },
+                )
+                .await
+                .unwrap();
+            assert!(matches!(step, WriteStep::Commit(_)));
+            tx
+        }
+    };
+    let k_s1 = (0..256u32)
+        .map(|i| format!("/registry/pods/default/probe1-{i}").into_bytes())
+        .find(|k| (fnv1a32(k) % u32::from(WRITE_BARRIER_SLOTS)) as u8 == ms1)
+        .unwrap();
+    let k_s2 = (0..256u32)
+        .map(|i| format!("/registry/pods/default/probe2-{i}").into_bytes())
+        .find(|k| (fnv1a32(k) % u32::from(WRITE_BARRIER_SLOTS)) as u8 == ms2)
+        .unwrap();
+    let tx_s1 = prep_put(Bytes::from(k_s1)).await;
+    let tx_s2 = prep_put(Bytes::from(k_s2)).await;
+    let tx_free = prep_put(Bytes::from(mk_free)).await;
+
+    store.conflict_barrier_revision(actual_mask).await.unwrap();
+    assert_eq!(tx_s1.commit().await.unwrap_err().code(), NOT_COMMITTED);
+    assert_eq!(tx_s2.commit().await.unwrap_err().code(), NOT_COMMITTED);
+    tx_free.commit().await.unwrap();
 }
 
 #[tokio::test]

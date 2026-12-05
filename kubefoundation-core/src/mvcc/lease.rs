@@ -34,6 +34,22 @@ impl ExpiredLease {
     }
 }
 
+#[cfg(all(test, feature = "fdb-tests"))]
+impl Mvcc {
+    pub(crate) async fn prepare_revoke_for_test(
+        &self,
+        txn: &mut MvccTxn<'_>,
+        id: i64,
+        expiry_ms: i64,
+        batch: usize,
+        page_bytes: usize,
+    ) -> Result<WriteStep<RevokeStep>, Error> {
+        let commit = self.cluster.codec.to_commit(id);
+        self.prepare_revoke_lease_step(txn, id, commit, expiry_ms, batch, page_bytes)
+            .await
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ExpiredLeases {
     Expired(Vec<ExpiredLease>),

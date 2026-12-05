@@ -8,10 +8,12 @@ use crate::Error;
 use crate::fdb::{
     RangeOption, StreamingMode, TransactionOption, Tx, TxBudget, WritePolicy, WriteStep,
 };
-use crate::layout::{CHANGE_BUCKETS, ChangeRecord, LatestRecord, Meta, OP_DELETE, encode_i64};
+use crate::layout::{ChangeRecord, LatestRecord, Meta, OP_DELETE, encode_i64};
 use crate::metrics::{ReclaimOutcome, TxOp, record_compactor_batch};
 use crate::rev::CommitVersion;
 use crate::util::continue_key;
+
+const COMPACT_SPLIT_BYTES: i64 = 512 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ReclaimStep {
@@ -58,25 +60,53 @@ impl Mvcc {
             .await
     }
 
-    pub(crate) fn change_buckets(&self) -> usize {
-        CHANGE_BUCKETS as usize
+    pub(crate) async fn compact_subranges(
+        &self,
+        compact: i64,
+        split: bool,
+    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, Error> {
+        if compact <= 0 {
+            return Ok(Vec::new());
+        }
+        let end_commit = self.cluster.codec.to_commit(compact);
+        let (begin, end) = self.cluster.layout.change_compact_range(end_commit);
+        if !split {
+            return Ok(vec![(begin, end)]);
+        }
+        self.cluster
+            .db
+            .read(
+                TxOp::CompactReclaim,
+                TxBudget::Op,
+                &(self, begin.as_slice(), end.as_slice()),
+                |tx, &(mvcc, begin, end)| {
+                    Box::pin(async move {
+                        let ((), split_keys) = futures::try_join!(mvcc.fence_read(tx), async {
+                            tx.get_range_split_points(begin, end, COMPACT_SPLIT_BYTES)
+                                .await
+                                .map_err(Error::from)
+                        },)?;
+                        let subranges = {
+                            let raw_points: Vec<&[u8]> =
+                                split_keys.iter().map(|k| k.key()).collect();
+                            super::range::build_subranges(begin, end, &raw_points)
+                        };
+                        drop(split_keys);
+                        Ok(subranges)
+                    })
+                },
+            )
+            .await
     }
 
     pub(crate) async fn reclaim_step(
         &self,
-        bucket: i64,
-        cursor: Option<&[u8]>,
-        compact: i64,
+        start: &[u8],
+        end: &[u8],
     ) -> Result<ReclaimStep, Error> {
-        if compact <= 0 {
+        if start >= end {
             return Ok(ReclaimStep::Empty);
         }
-        let end_commit = self.cluster.codec.to_commit(compact);
-        let (begin, end) = self
-            .cluster
-            .layout
-            .change_bucket_compact_range(bucket, end_commit);
-        let start = cursor.unwrap_or(&begin);
         let res = self
             .cluster
             .db
@@ -84,10 +114,10 @@ impl Mvcc {
                 TxOp::CompactReclaim,
                 WritePolicy::ReplaySafe,
                 TxBudget::batch_op(),
-                &(self, start, end.as_slice()),
+                &(self, start, end),
                 |tx, &(mvcc, start, end)| {
                     Box::pin(async move {
-                        match mvcc.prepare_reclaim_bucket(tx, start, end).await? {
+                        match mvcc.prepare_reclaim_range(tx, start, end).await? {
                             ReclaimStep::Empty => Ok(WriteStep::Done(ReclaimStep::Empty)),
                             step => Ok(WriteStep::Commit(step)),
                         }
@@ -108,7 +138,7 @@ impl Mvcc {
         }
     }
 
-    async fn prepare_reclaim_bucket(
+    async fn prepare_reclaim_range(
         &self,
         tx: &Tx,
         cursor: &[u8],
@@ -135,7 +165,7 @@ impl Mvcc {
         let mut clear_values: HashMap<Bytes, CommitVersion> = HashMap::new();
         let mut delete_candidates: HashMap<Bytes, CommitVersion> = HashMap::new();
         for row in batch.iter() {
-            let (_, commit, _) = self.cluster.layout.unpack_change_key(row.key())?;
+            let (commit, _) = self.cluster.layout.unpack_change_key(row.key())?;
             let change = ChangeRecord::decode(row.value(), row.key())?;
             if !change.prev_tombstone && change.prev_commit != CommitVersion::ZERO {
                 clear_values

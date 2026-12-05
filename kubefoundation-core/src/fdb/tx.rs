@@ -134,9 +134,21 @@ impl Tx {
         res
     }
 
+    pub(crate) fn add_read_conflict(&self, key: &[u8]) -> Result<(), Error> {
+        self.inner
+            .add_conflict_range(key, &continue_key(key), ConflictRangeType::Read)
+            .map_err(Error::from)
+    }
+
     pub(crate) fn add_write_conflict(&self, key: &[u8]) -> Result<(), Error> {
         self.inner
             .add_conflict_range(key, &continue_key(key), ConflictRangeType::Write)
+            .map_err(Error::from)
+    }
+
+    pub(crate) fn add_write_conflict_range(&self, begin: &[u8], end: &[u8]) -> Result<(), Error> {
+        self.inner
+            .add_conflict_range(begin, end, ConflictRangeType::Write)
             .map_err(Error::from)
     }
 
