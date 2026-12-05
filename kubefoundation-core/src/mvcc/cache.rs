@@ -14,6 +14,19 @@ const VALUE_CACHE_MAX_SHARDS: usize = 64;
 const VALUE_CACHE_MIN_SHARD_BYTES: usize = VALUE_CACHE_MAX_BYTES * 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum CacheWritePolicy {
+    FillValue,
+    HintOnly,
+    NoWrite,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum CachePrefetch {
+    Value { commit: CommitVersion, value: Bytes },
+    Speculate(CommitHint),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct CommitHint {
     pub(super) commit: CommitVersion,
     pub(super) chunks: u16,
@@ -88,19 +101,23 @@ impl MvccCache {
         }
     }
 
-    pub(super) fn speculative_hint(&self, key: &[u8]) -> Option<CommitHint> {
-        let hint = self.commit_hints.as_ref()?.get(key)?;
-        if !hint.can_speculate() {
-            return None;
-        }
+    pub(super) fn prefetch(&self, key: &[u8]) -> Option<CachePrefetch> {
+        let hint = self.commit_hints.as_ref().and_then(|hints| hints.get(key));
         if let Some(values) = &self.value_cache
-            && values
-                .peek(key)
-                .is_some_and(|cur| cur.commit >= hint.commit)
+            && let Some(entry) = values.get(key)
         {
-            return None;
+            if hint.is_none_or(|h| entry.commit >= h.commit) {
+                return Some(CachePrefetch::Value {
+                    commit: entry.commit,
+                    value: entry.value,
+                });
+            }
+            let min_commit = hint.expect("checked Some").commit;
+            values.remove_if(key, |cur| cur.commit < min_commit);
         }
-        Some(hint)
+        let hint = hint?;
+        hint.can_speculate()
+            .then_some(CachePrefetch::Speculate(hint))
     }
 
     pub(super) fn lookup_value(
@@ -160,6 +177,9 @@ impl MvccCache {
     }
 
     pub(super) fn record_commit_hint(&self, key: &[u8], hint: CommitHint) {
+        if let Some(values) = &self.value_cache {
+            values.remove_if(key, |cur| cur.commit < hint.commit);
+        }
         let Some(hints) = &self.commit_hints else {
             return;
         };
@@ -205,39 +225,75 @@ impl MvccCache {
         self.upsert_value_compact(compact_key, commit, meta, compact_value);
     }
 
-    pub(super) fn record_live_read(&self, key: &[u8], meta: &KeyValueMeta, value: Bytes) {
-        self.record_commit_hint(
-            key,
-            CommitHint {
-                commit: meta.commit,
-                chunks: meta.chunks,
-            },
-        );
-        let Some(values) = &self.value_cache else {
-            return;
-        };
-        if value.is_empty() || value.len() > VALUE_CACHE_MAX_BYTES {
-            values.remove_if(key, |cur| cur.commit <= meta.commit);
-            return;
+    pub(super) fn record_live_read(
+        &self,
+        key: &[u8],
+        meta: &KeyValueMeta,
+        value: Bytes,
+        policy: CacheWritePolicy,
+    ) {
+        match policy {
+            CacheWritePolicy::NoWrite => {
+                if let Some(hints) = &self.commit_hints {
+                    hints.remove_if(key, |cur| cur.commit < meta.commit);
+                }
+                if let Some(values) = &self.value_cache {
+                    if value.is_empty() {
+                        values.remove_if(key, |cur| cur.commit <= meta.commit);
+                    } else {
+                        values.remove_if(key, |cur| cur.commit < meta.commit);
+                    }
+                }
+            }
+            CacheWritePolicy::HintOnly => {
+                self.record_commit_hint(
+                    key,
+                    CommitHint {
+                        commit: meta.commit,
+                        chunks: meta.chunks,
+                    },
+                );
+                if value.is_empty()
+                    && let Some(values) = &self.value_cache
+                {
+                    values.remove_if(key, |cur| cur.commit <= meta.commit);
+                }
+            }
+            CacheWritePolicy::FillValue => {
+                self.record_commit_hint(
+                    key,
+                    CommitHint {
+                        commit: meta.commit,
+                        chunks: meta.chunks,
+                    },
+                );
+                let Some(values) = &self.value_cache else {
+                    return;
+                };
+                if value.is_empty() || value.len() > VALUE_CACHE_MAX_BYTES {
+                    values.remove_if(key, |cur| cur.commit <= meta.commit);
+                    return;
+                }
+                if values.peek(key).is_some_and(|cur| {
+                    cur.commit > meta.commit
+                        || (cur.commit == meta.commit && cur.value.len() == meta.raw_len as usize)
+                }) {
+                    return;
+                }
+                let compact_key = Bytes::copy_from_slice(key);
+                let compact_value = if meta.chunks <= 1 {
+                    Bytes::copy_from_slice(&value)
+                } else {
+                    value
+                };
+                self.upsert_value_compact(
+                    compact_key,
+                    meta.commit,
+                    CachedMeta::from_kv_meta(meta),
+                    compact_value,
+                );
+            }
         }
-        if values.peek(key).is_some_and(|cur| {
-            cur.commit > meta.commit
-                || (cur.commit == meta.commit && cur.value.len() == meta.raw_len as usize)
-        }) {
-            return;
-        }
-        let compact_key = Bytes::copy_from_slice(key);
-        let compact_value = if meta.chunks <= 1 {
-            Bytes::copy_from_slice(&value)
-        } else {
-            value
-        };
-        self.upsert_value_compact(
-            compact_key,
-            meta.commit,
-            CachedMeta::from_kv_meta(meta),
-            compact_value,
-        );
     }
 
     fn upsert_value_compact(

@@ -5,10 +5,11 @@ use futures::stream::{self, BoxStream};
 use futures::{StreamExt, TryStreamExt};
 use tokio::time::{Instant, timeout_at};
 
+use super::cache::CacheWritePolicy;
 use super::counter::{counter_target, read_counter};
 use super::page_cache::PageCountKey;
-use super::value::race_speculation;
-use super::{AuxFuture, Mvcc, race_aux};
+use super::value::race_prefetch;
+use super::{AuxFuture, Mvcc, RowValueMode, race_aux};
 use crate::Error;
 use crate::command::{KeySpan, KeyValue, RangeQuery, RangeResult};
 use crate::fdb::{FdbValues, RangeOption, StreamingMode, Tx, TxBudget};
@@ -392,12 +393,12 @@ impl Mvcc {
     }
 
     async fn read_point(&self, tx: &Tx, key: &Bytes, revision: i64) -> Result<RangeResult, Error> {
-        let mut speculation = if revision == 0 {
-            self.speculate(tx, key)
+        let mut prefetch = if revision == 0 {
+            self.prefetch_live(tx, key)
         } else {
             None
         };
-        let (rv, latest_raw, compact) = race_speculation(
+        let (rv, latest_raw, compact) = race_prefetch(
             async {
                 futures::try_join!(
                     async { tx.get_read_version().await.map_err(Error::from) },
@@ -415,7 +416,7 @@ impl Mvcc {
                     },
                 )
             },
-            &mut speculation,
+            &mut prefetch,
         )
         .await?;
         let current = self.cluster.codec.max_revision(rv);
@@ -428,8 +429,15 @@ impl Mvcc {
             }
             Some(raw) => {
                 let latest = LatestRecord::decode(&raw, key)?;
-                self.resolve_row(tx, key, &latest, read_revision, true, speculation)
-                    .await?
+                self.resolve_row(
+                    tx,
+                    key,
+                    &latest,
+                    read_revision,
+                    RowValueMode::Values(CacheWritePolicy::FillValue),
+                    prefetch,
+                )
+                .await?
             }
         };
         Ok(RangeResult {
@@ -864,13 +872,18 @@ impl Mvcc {
         read_revision: i64,
         fetch_value: bool,
     ) -> Result<Vec<(Bytes, Option<KeyValue>)>, Error> {
+        let mode = if fetch_value {
+            RowValueMode::Values(CacheWritePolicy::HintOnly)
+        } else {
+            RowValueMode::KeysOnly
+        };
         stream::iter(group)
             .map(|row| async move {
                 if row.latest.is_tombstone() {
                     record_range_tombstone();
                 }
                 let kv = self
-                    .resolve_row(tx, &row.key, &row.latest, read_revision, fetch_value, None)
+                    .resolve_row(tx, &row.key, &row.latest, read_revision, mode, None)
                     .await?;
                 Ok::<_, Error>((row.key, kv))
             })

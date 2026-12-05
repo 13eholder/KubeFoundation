@@ -1,6 +1,6 @@
 use super::Mvcc;
-use super::cache::CommitHint;
-use super::value::race_speculation;
+use super::cache::{CacheWritePolicy, CommitHint};
+use super::value::race_prefetch;
 use super::write::MvccTxn;
 use crate::Error;
 use crate::command::{CasTxn, Compare, Mutation, TxnOutcome};
@@ -36,12 +36,12 @@ impl Mvcc {
                 ),
                 _ => None,
             };
-            let mut speculation = if matches!(cas.compare, Compare::Mod(0) | Compare::Version(0)) {
+            let mut prefetch = if matches!(cas.compare, Compare::Mod(0) | Compare::Version(0)) {
                 None
             } else {
-                self.speculate(tx, &cas.key)
+                self.prefetch_live(tx, &cas.key)
             };
-            let (rv, (), latest_raw, lease_raw) = race_speculation(
+            let (rv, (), latest_raw, lease_raw) = race_prefetch(
                 async {
                     futures::try_join!(
                         async { tx.get_read_version().await.map_err(Error::from) },
@@ -59,7 +59,7 @@ impl Mvcc {
                         },
                     )
                 },
-                &mut speculation,
+                &mut prefetch,
             )
             .await?;
 
@@ -98,7 +98,16 @@ impl Mvcc {
             if !matched {
                 match live {
                     Some(record) if cas.get_on_failure => {
-                        outcome.kv = Some(self.live_kv(tx, &cas.key, record, speculation).await?);
+                        outcome.kv = Some(
+                            self.live_kv(
+                                tx,
+                                &cas.key,
+                                record,
+                                prefetch,
+                                CacheWritePolicy::FillValue,
+                            )
+                            .await?,
+                        );
                     }
                     Some(record) => self.cache.record_commit_hint(
                         &cas.key,
@@ -128,7 +137,10 @@ impl Mvcc {
                 }
             }
             let prev_kv = match live {
-                Some(record) => Some(self.live_kv(tx, &cas.key, record, speculation).await?),
+                Some(record) => Some(
+                    self.live_kv(tx, &cas.key, record, prefetch, CacheWritePolicy::NoWrite)
+                        .await?,
+                ),
                 None if matches!(cas.then, Mutation::Delete) => {
                     return Ok(WriteStep::Done(outcome));
                 }

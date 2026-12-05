@@ -81,11 +81,20 @@ impl Drop for Speculation<'_> {
     }
 }
 
-pub(super) async fn race_speculation<T>(
+pub(super) enum LivePrefetch<'a> {
+    Cached { commit: CommitVersion, value: Bytes },
+    Speculate(Speculation<'a>),
+}
+
+pub(super) async fn race_prefetch<T>(
     main: impl Future<Output = Result<T, Error>>,
-    spec: &mut Option<Speculation<'_>>,
+    prefetch: &mut Option<LivePrefetch<'_>>,
 ) -> Result<T, Error> {
-    race_aux(main, spec.as_mut().map(|s| &mut s.aux)).await
+    let aux = match prefetch.as_mut() {
+        Some(LivePrefetch::Speculate(spec)) => Some(&mut spec.aux),
+        Some(LivePrefetch::Cached { .. }) | None => None,
+    };
+    race_aux(main, aux).await
 }
 
 pub(super) fn kv_from_meta(key: &Bytes, meta: &KeyValueMeta, value: Bytes) -> KeyValue {

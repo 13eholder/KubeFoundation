@@ -2,6 +2,7 @@ use bytes::Bytes;
 use futures::{StreamExt, TryStreamExt, stream};
 
 use super::Mvcc;
+use super::cache::CacheWritePolicy;
 use super::write::MvccTxn;
 use crate::Error;
 use crate::command::REVOKE_EVENT_OVERHEAD_BYTES;
@@ -382,7 +383,7 @@ impl Mvcc {
         refs: &[(&Bytes, &LatestRecord)],
     ) -> Result<Vec<crate::command::KeyValue>, Error> {
         stream::iter(0..refs.len())
-            .map(|i| self.live_kv(tx, refs[i].0, refs[i].1, None))
+            .map(|i| self.live_kv(tx, refs[i].0, refs[i].1, None, CacheWritePolicy::NoWrite))
             .buffered(super::BG_SCAN_CONCURRENCY)
             .try_collect()
             .await
