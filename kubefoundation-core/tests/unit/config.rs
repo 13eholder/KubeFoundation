@@ -15,12 +15,18 @@ fn test_config_load() {
     let custom = Config::load(
         "cluster_id = 7\n\
          [listen]\nclient = '127.0.0.1:12379'\nadmin = '127.0.0.1:12380'\n\
-         [fdb]\ncluster_file = 'var/fdb.cluster'\n\
+         [fdb]\ncluster_file = 'var/fdb.cluster'\nclient_threads = 2\nexternal_client_library = '/usr/lib/libfdb_c.so'\nclient_tmp_dir = '/tmp'\n\
          [mvcc]\ncommit_cache_entries = 0\nvalue_cache_bytes = 0\n\
          [watch]\npublish_batch_ms = 0",
     )
     .unwrap();
     assert_eq!(custom.listen_admin.unwrap().to_string(), "127.0.0.1:12380");
+    assert_eq!(custom.fdb.client_threads, 2);
+    assert_eq!(
+        custom.fdb.external_client_library.as_deref(),
+        Some("/usr/lib/libfdb_c.so")
+    );
+    assert_eq!(custom.fdb.client_tmp_dir.as_deref(), Some("/tmp"));
     assert_eq!(custom.mvcc.commit_cache_entries, 0);
     assert_eq!(custom.mvcc.value_cache_bytes, 0);
     assert_eq!(custom.watch.publish_batch_ms, 0);
@@ -69,6 +75,10 @@ fn test_config_invalid() {
         "cluster_id = 42\n[listen]\nclient = '127.0.0.1:12379'\nadmin = '127.0.0.1:12379'\n[fdb]\ncluster_file = 'var/fdb.cluster'".to_string(),
         "cluster_id = 42\n[listen]\nclient = '127.0.0.1:12379'\n[fdb]\ncluster_file = '   '".to_string(),
         "cluster_id = 42\n[listen]\nclient = '127.0.0.1:12379'\n[fdb]\ncluster_file = 'var/fdb.cluster'\nmax_attempts = 0".to_string(),
+        "cluster_id = 42\n[listen]\nclient = '127.0.0.1:12379'\n[fdb]\ncluster_file = 'var/fdb.cluster'\nclient_threads = 0".to_string(),
+        "cluster_id = 42\n[listen]\nclient = '127.0.0.1:12379'\n[fdb]\ncluster_file = 'var/fdb.cluster'\nclient_threads = 1025".to_string(),
+        "cluster_id = 42\n[listen]\nclient = '127.0.0.1:12379'\n[fdb]\ncluster_file = 'var/fdb.cluster'\nexternal_client_library = '  '".to_string(),
+        "cluster_id = 42\n[listen]\nclient = '127.0.0.1:12379'\n[fdb]\ncluster_file = 'var/fdb.cluster'\nclient_tmp_dir = ''".to_string(),
         config("cluster_id = 42", "[election]\nrenew_interval_ms = 0"),
         config("cluster_id = 42", "[election]\nlease_ms = 6000\nrenew_interval_ms = 1500\nself_fence_ms = 1500"),
         config("cluster_id = 42", "[election]\nlease_ms = 6000\nrenew_interval_ms = 1500\nself_fence_ms = 6000"),

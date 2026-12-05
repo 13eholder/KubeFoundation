@@ -18,7 +18,8 @@ impl Drop for DropFlag {
 
 #[tokio::test]
 async fn test_watch_stream_receiver_cancel_and_drop() {
-    let (out_tx, out_rx) = mpsc::channel(1);
+    let queue = OutQueue::new(1);
+    let out_tx = OutQueueSender(Arc::clone(&queue));
     let (close_tx, close_rx) = oneshot::channel();
     let task = tokio::spawn(async move {
         let _ = close_rx.await;
@@ -28,7 +29,7 @@ async fn test_watch_stream_receiver_cancel_and_drop() {
         )))
     });
     let mut receiver: WatchStreamReceiver<std::convert::Infallible> = WatchStreamReceiver {
-        rx: out_rx,
+        queue,
         task: Some(task),
     };
 
@@ -45,14 +46,14 @@ async fn test_watch_stream_receiver_cancel_and_drop() {
 
     let dropped = Arc::new(AtomicBool::new(false));
     let guard = DropFlag(Arc::clone(&dropped));
-    let (_out_tx2, out_rx2) = mpsc::channel(1);
+    let queue2 = OutQueue::new(1);
     let abort_task = tokio::spawn(async move {
         let _guard = guard;
         std::future::pending::<Result<(), SessionError<std::convert::Infallible>>>().await
     });
     tokio::task::yield_now().await;
     let receiver2 = WatchStreamReceiver {
-        rx: out_rx2,
+        queue: queue2,
         task: Some(abort_task),
     };
     drop(receiver2);
@@ -63,4 +64,26 @@ async fn test_watch_stream_receiver_cancel_and_drop() {
     })
     .await
     .unwrap();
+
+    let queue3 = OutQueue::new(2);
+    assert!(matches!(
+        queue3.try_push(StreamMsg::Progress {
+            watch_id: 0,
+            revision: 1,
+        }),
+        TryPush::Pushed
+    ));
+    let abort_err_task = tokio::spawn(async move {
+        Err::<(), SessionError<std::convert::Infallible>>(SessionError::Core(Error::Timeout))
+    });
+    let mut receiver3 = WatchStreamReceiver {
+        queue: Arc::clone(&queue3),
+        task: Some(abort_err_task),
+    };
+    queue3.abort();
+    assert!(queue3.inner.lock().unwrap().queue.is_empty());
+    assert!(matches!(
+        receiver3.recv().await,
+        Err(SessionError::Core(Error::Timeout))
+    ));
 }

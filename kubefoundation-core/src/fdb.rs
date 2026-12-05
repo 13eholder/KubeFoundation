@@ -2,26 +2,32 @@ mod error;
 mod tx;
 
 use std::future::Future;
-use std::sync::{Arc, OnceLock};
+use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use error::retry_reason_from_fdb;
-use foundationdb::api::NetworkAutoStop;
+use foundationdb::api::{FdbApiBuilder, NetworkAutoStop};
 pub(crate) use foundationdb::future::FdbValues;
-pub(crate) use foundationdb::options::{MutationType, StreamingMode, TransactionOption};
+pub(crate) use foundationdb::options::{
+    MutationType, NetworkOption, StreamingMode, TransactionOption,
+};
 use foundationdb::{Database, Transaction, TransactionMetrics};
 pub(crate) use foundationdb::{FdbError, RangeOption};
-use futures::future::BoxFuture;
-use tokio::time::{Instant as TokioInstant, timeout_at};
+use futures::future::{BoxFuture, try_join_all};
+use tokio::time::{Instant as TokioInstant, timeout, timeout_at};
 pub(crate) use tx::Tx;
 use tx::{TxGuard, apply_tx_timeout};
 
 use crate::Error;
+use crate::config::FdbConfig;
 use crate::metrics::{RetryReason, TxOp, record_tx_phase, record_tx_retry};
 use crate::rev::CommitVersion;
 
 pub(crate) const SINGLE_OP_TIMEOUT: Duration = Duration::from_secs(5);
 pub(crate) const BATCH_OP_TIMEOUT: Duration = Duration::from_secs(10);
+const VERSIONSTAMP_TIMEOUT: Duration = Duration::from_secs(1);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TxBudget {
@@ -140,28 +146,143 @@ async fn drive_retry(
     Ok(next)
 }
 
-pub(crate) fn start(cluster_file: &str) -> Result<(Arc<NetworkAutoStop>, Database), FdbError> {
-    static NET: OnceLock<Arc<NetworkAutoStop>> = OnceLock::new();
-    let network = NET
-        .get_or_init(|| Arc::new(unsafe { foundationdb::boot() }))
-        .clone();
-    let database = Database::new(Some(cluster_file))?;
-    Ok((network, database))
+fn detect_loaded_client_library() -> Option<String> {
+    let maps = std::fs::read("/proc/self/maps").ok()?;
+    for raw_line in maps.split(|&b| b == b'\n') {
+        let Ok(line) = std::str::from_utf8(raw_line) else {
+            continue;
+        };
+        let mut fields = line.split_whitespace();
+        let _addr = fields.next();
+        let _perms = fields.next();
+        let _offset = fields.next();
+        let _dev = fields.next();
+        let _inode = fields.next();
+        let Some(first_path) = fields.next() else {
+            continue;
+        };
+        let path_start = first_path.as_ptr() as usize - line.as_ptr() as usize;
+        let path = line[path_start..].trim();
+        let p = Path::new(path);
+        if p.file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.starts_with("libfdb_c.so"))
+            && p.is_file()
+        {
+            return Some(path.to_string());
+        }
+    }
+    None
+}
+
+fn resolve_client_library(configured: Option<&str>) -> Result<String, Error> {
+    let path = match configured {
+        Some(path) => path.to_string(),
+        None => detect_loaded_client_library().ok_or_else(|| {
+            Error::Config(
+                "failed to locate loaded libfdb_c.so; set fdb.external_client_library".into(),
+            )
+        })?,
+    };
+    if !Path::new(&path).is_file() {
+        return Err(Error::Config(format!(
+            "fdb external_client_library not found: {path}"
+        )));
+    }
+    Ok(path)
+}
+
+#[derive(PartialEq, Eq)]
+struct FdbNetworkKey {
+    client_threads: usize,
+    external_client_library: Option<String>,
+    client_tmp_dir: Option<String>,
+}
+
+pub(crate) fn start(config: &FdbConfig) -> Result<(Arc<NetworkAutoStop>, Vec<Database>), Error> {
+    static NET: Mutex<Option<(FdbNetworkKey, Arc<NetworkAutoStop>)>> = Mutex::new(None);
+    let ext_lib = if config.client_threads > 1 {
+        if let Some(tmp_dir) = config.client_tmp_dir.as_deref()
+            && !Path::new(tmp_dir).is_dir()
+        {
+            return Err(Error::Config(format!(
+                "fdb client_tmp_dir not found: {tmp_dir}"
+            )));
+        }
+        Some(resolve_client_library(
+            config.external_client_library.as_deref(),
+        )?)
+    } else {
+        None
+    };
+    let desired = FdbNetworkKey {
+        client_threads: config.client_threads,
+        external_client_library: ext_lib.clone(),
+        client_tmp_dir: if config.client_threads > 1 {
+            config.client_tmp_dir.clone()
+        } else {
+            None
+        },
+    };
+    let network = {
+        let mut slot = NET.lock().expect("fdb network lock poisoned");
+        if let Some((active, net)) = slot.as_ref() {
+            if *active != desired {
+                return Err(Error::Config(
+                    "fdb network already started with different options".into(),
+                ));
+            }
+            Arc::clone(net)
+        } else {
+            let mut builder = FdbApiBuilder::default().build()?;
+            if let Some(lib_path) = ext_lib {
+                if let Some(tmp_dir) = config.client_tmp_dir.as_deref() {
+                    builder =
+                        builder.set_option(NetworkOption::ClientTmpDir(tmp_dir.to_string()))?;
+                }
+                builder = builder
+                    .set_option(NetworkOption::ExternalClientLibrary(lib_path))?
+                    .set_option(NetworkOption::ClientThreadsPerVersion(
+                        config.client_threads as i32,
+                    ))?;
+            }
+            let net = Arc::new(unsafe { builder.boot()? });
+            *slot = Some((desired, Arc::clone(&net)));
+            net
+        }
+    };
+    let mut databases = Vec::with_capacity(config.client_threads);
+    for _ in 0..config.client_threads {
+        databases.push(Database::new(Some(&config.cluster_file))?);
+    }
+    Ok((network, databases))
 }
 
 #[derive(Clone)]
 pub(crate) struct Fdb {
-    db: Arc<Database>,
+    dbs: Arc<[Database]>,
+    next: Arc<AtomicUsize>,
     _net: Arc<NetworkAutoStop>,
     max_attempts: usize,
 }
 
 impl Fdb {
-    pub(crate) fn new(db: Database, net: Arc<NetworkAutoStop>, max_attempts: usize) -> Self {
+    pub(crate) fn new(dbs: Vec<Database>, net: Arc<NetworkAutoStop>, max_attempts: usize) -> Self {
+        assert!(!dbs.is_empty(), "fdb requires at least one database");
         Self {
-            db: Arc::new(db),
+            dbs: dbs.into(),
+            next: Arc::new(AtomicUsize::new(0)),
             _net: net,
             max_attempts,
+        }
+    }
+
+    fn pick_db(&self) -> &Database {
+        if self.dbs.len() == 1 {
+            &self.dbs[0]
+        } else {
+            let idx = self.next.fetch_add(1, Ordering::Relaxed) % self.dbs.len();
+            &self.dbs[idx]
         }
     }
 
@@ -169,10 +290,12 @@ impl Fdb {
         &self,
         metrics: TransactionMetrics,
     ) -> Result<Transaction, FdbError> {
-        self.db.create_instrumented_trx(metrics).map_err(|err| {
-            err.get_fdb_error()
-                .expect("create_instrumented_trx returned non-fdb error")
-        })
+        self.pick_db()
+            .create_instrumented_trx(metrics)
+            .map_err(|err| {
+                err.get_fdb_error()
+                    .expect("create_instrumented_trx returned non-fdb error")
+            })
     }
 
     fn init_tx(&self, op: TxOp, budget: TxBudget) -> Result<(Tx, TxGuard, TokioInstant), Error> {
@@ -361,7 +484,7 @@ impl Fdb {
 
             match commit_res {
                 Ok(_committed) => match versionstamp {
-                    Some(vs) => match timeout_at(deadline, vs).await {
+                    Some(vs) => match timeout(VERSIONSTAMP_TIMEOUT, vs).await {
                         Ok(Ok(stamp)) => {
                             let vs10: [u8; 10] = stamp
                                 .as_ref()
@@ -408,11 +531,13 @@ impl Fdb {
     }
 
     pub(crate) async fn main_thread_busyness(&self) -> Result<f64, FdbError> {
-        self.db.get_main_thread_busyness().await
+        let values = try_join_all(self.dbs.iter().map(Database::get_main_thread_busyness)).await?;
+        Ok(values.into_iter().fold(0.0_f64, f64::max))
     }
 
     pub(crate) async fn health_check(&self) -> Result<(), FdbError> {
-        self.db.perform_no_op().await
+        try_join_all(self.dbs.iter().map(Database::perform_no_op)).await?;
+        Ok(())
     }
 }
 

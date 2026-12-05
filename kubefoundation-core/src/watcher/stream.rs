@@ -1,12 +1,12 @@
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::task::Poll;
 use std::time::Duration;
 
 use futures::future::BoxFuture;
 use futures::{Stream, StreamExt};
 use tokio::sync::broadcast::error::RecvError;
-use tokio::sync::{broadcast, mpsc, watch};
+use tokio::sync::{Notify, broadcast, watch};
 use tokio::task::JoinHandle;
 use tokio::time::Instant as TokioInstant;
 
@@ -21,6 +21,8 @@ use crate::metrics::{
 use crate::util::wait_stop;
 
 const SYNC_CONCURRENCY: usize = 8;
+const MAX_WATCHERS_PER_SESSION: usize = 1024;
+const SEND_OUT_STALL_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Debug)]
 pub(crate) enum SessionError<E> {
@@ -71,6 +73,124 @@ enum ReadyCmd {
     Progress(i64),
 }
 
+struct OutQueueInner {
+    queue: VecDeque<StreamMsg>,
+    closed: bool,
+    aborted: bool,
+}
+
+struct OutQueue {
+    capacity: usize,
+    inner: Mutex<OutQueueInner>,
+    space: Notify,
+    data: Notify,
+}
+
+enum TryPush {
+    Pushed,
+    Full(StreamMsg),
+    Closed,
+}
+
+impl OutQueue {
+    fn new(capacity: usize) -> Arc<Self> {
+        Arc::new(Self {
+            capacity,
+            inner: Mutex::new(OutQueueInner {
+                queue: VecDeque::with_capacity(capacity.min(64)),
+                closed: false,
+                aborted: false,
+            }),
+            space: Notify::new(),
+            data: Notify::new(),
+        })
+    }
+
+    fn try_push(&self, msg: StreamMsg) -> TryPush {
+        let mut inner = self.inner.lock().expect("watch out queue poisoned");
+        if inner.closed {
+            return TryPush::Closed;
+        }
+        if inner.queue.len() >= self.capacity {
+            return TryPush::Full(msg);
+        }
+        inner.queue.push_back(msg);
+        drop(inner);
+        self.data.notify_one();
+        TryPush::Pushed
+    }
+
+    fn close(&self) {
+        let mut inner = self.inner.lock().expect("watch out queue poisoned");
+        inner.closed = true;
+        drop(inner);
+        self.data.notify_waiters();
+        self.space.notify_waiters();
+    }
+
+    fn abort(&self) {
+        let mut inner = self.inner.lock().expect("watch out queue poisoned");
+        inner.queue.clear();
+        inner.closed = true;
+        inner.aborted = true;
+        drop(inner);
+        self.data.notify_waiters();
+        self.space.notify_waiters();
+    }
+
+    fn close_and_clear(&self) {
+        let mut inner = self.inner.lock().expect("watch out queue poisoned");
+        inner.queue.clear();
+        inner.closed = true;
+        drop(inner);
+        self.space.notify_waiters();
+    }
+
+    async fn closed(&self) {
+        loop {
+            let notified = self.space.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.inner.lock().expect("watch out queue poisoned").closed {
+                return;
+            }
+            notified.await;
+        }
+    }
+
+    async fn pop(&self) -> Option<StreamMsg> {
+        loop {
+            let notified = self.data.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            {
+                let mut inner = self.inner.lock().expect("watch out queue poisoned");
+                if inner.aborted {
+                    inner.queue.clear();
+                    return None;
+                }
+                if let Some(msg) = inner.queue.pop_front() {
+                    drop(inner);
+                    self.space.notify_one();
+                    return Some(msg);
+                }
+                if inner.closed {
+                    return None;
+                }
+            }
+            notified.await;
+        }
+    }
+}
+
+struct OutQueueSender(Arc<OutQueue>);
+
+impl Drop for OutQueueSender {
+    fn drop(&mut self) {
+        self.0.close();
+    }
+}
+
 impl Watcher {
     pub(crate) fn stream_with<S, E>(self: &Arc<Self>, inbound: S) -> WatchStreamReceiver<E>
     where
@@ -85,24 +205,34 @@ impl Watcher {
         S: Stream<Item = Result<StreamCmd, E>> + Send + Unpin + 'static,
         E: Send + 'static,
     {
-        let (out_tx, out_rx) = mpsc::channel(capacity);
-        let mut session = WatchSession::new(Arc::clone(self), inbound, out_tx);
-        let task = tokio::spawn(async move { session.run().await });
+        let queue = OutQueue::new(capacity);
+        let mut session = WatchSession::new(
+            Arc::clone(self),
+            inbound,
+            OutQueueSender(Arc::clone(&queue)),
+        );
+        let task = tokio::spawn(async move {
+            let res = session.run().await;
+            if res.is_err() {
+                session.out_tx.0.abort();
+            }
+            res
+        });
         WatchStreamReceiver {
-            rx: out_rx,
+            queue,
             task: Some(task),
         }
     }
 }
 
 pub(crate) struct WatchStreamReceiver<E> {
-    rx: mpsc::Receiver<StreamMsg>,
+    queue: Arc<OutQueue>,
     task: Option<JoinHandle<Result<(), SessionError<E>>>>,
 }
 
 impl<E> WatchStreamReceiver<E> {
     pub(crate) async fn recv(&mut self) -> Result<Option<StreamMsg>, SessionError<E>> {
-        if let Some(msg) = self.rx.recv().await {
+        if let Some(msg) = self.queue.pop().await {
             return Ok(Some(msg));
         }
         let Some(task) = self.task.as_mut() else {
@@ -123,6 +253,7 @@ impl<E> WatchStreamReceiver<E> {
 
 impl<E> Drop for WatchStreamReceiver<E> {
     fn drop(&mut self) {
+        self.queue.close_and_clear();
         if let Some(task) = &self.task {
             task.abort();
         }
@@ -392,7 +523,7 @@ struct WatchSession<S, E> {
     pending_cmd: Option<BoxFuture<'static, Result<ReadyCmd, SessionError<E>>>>,
     ready_cmd: Option<ReadyCmd>,
     sync_pool: SyncPool,
-    out_tx: mpsc::Sender<StreamMsg>,
+    out_tx: OutQueueSender,
     page_rx: broadcast::Receiver<Arc<ChangePage>>,
     stop: watch::Receiver<bool>,
 }
@@ -402,7 +533,7 @@ where
     S: Stream<Item = Result<StreamCmd, E>> + Unpin,
     E: Send + 'static,
 {
-    fn new(watcher: Arc<Watcher>, inbound: S, out_tx: mpsc::Sender<StreamMsg>) -> Self {
+    fn new(watcher: Arc<Watcher>, inbound: S, out_tx: OutQueueSender) -> Self {
         let stop = watcher.subscribe_stop();
         let (page_rx, local_head) = watcher.subscribe();
         let progress =
@@ -463,11 +594,11 @@ where
                 .next_periodic_deadline(self.state.has_progress_notify());
             tokio::select! {
                 _ = wait_stop(&mut self.stop) => return Ok(()),
-                _ = self.out_tx.closed() => return Ok(()),
+                _ = self.out_tx.0.closed() => return Ok(()),
                 res = self.inbound.next(),
                     if !self.inbound_eof && self.pending_cmd.is_none() && self.ready_cmd.is_none() => {
                     match res {
-                        Some(Ok(cmd)) => self.start_cmd(cmd),
+                        Some(Ok(cmd)) => self.start_cmd(cmd)?,
                         Some(Err(err)) => return Err(SessionError::Inbound(err)),
                         None => self.inbound_eof = true,
                     }
@@ -517,9 +648,14 @@ where
         }
     }
 
-    fn start_cmd(&mut self, cmd: StreamCmd) {
+    fn start_cmd(&mut self, cmd: StreamCmd) -> Result<(), SessionError<E>> {
         match cmd {
             StreamCmd::Create(request) => {
+                if self.state.watchers.len() >= MAX_WATCHERS_PER_SESSION {
+                    return Err(SessionError::Core(Error::Invalid(
+                        "watch session watcher limit exceeded",
+                    )));
+                }
                 let watcher = Arc::clone(&self.state.watcher);
                 self.pending_cmd = Some(Box::pin(async move {
                     let (current, compact) = watcher
@@ -550,6 +686,7 @@ where
                 }));
             }
         }
+        Ok(())
     }
 
     async fn handle_ready_cmd(&mut self, cmd: ReadyCmd) -> Result<bool, SessionError<E>> {
@@ -583,21 +720,25 @@ where
         self.state.remove(watch_id)
     }
 
-    async fn send_out(&mut self, msg: StreamMsg) -> Result<bool, SessionError<E>> {
-        let reserve = self.out_tx.reserve();
-        tokio::pin!(reserve);
+    async fn send_out(&mut self, mut msg: StreamMsg) -> Result<bool, SessionError<E>> {
+        let stall = tokio::time::sleep(SEND_OUT_STALL_TIMEOUT);
+        tokio::pin!(stall);
         loop {
+            let space = self.out_tx.0.space.notified();
+            tokio::pin!(space);
+            space.as_mut().enable();
+            match self.out_tx.0.try_push(msg) {
+                TryPush::Pushed => return Ok(true),
+                TryPush::Closed => return Ok(false),
+                TryPush::Full(pending) => msg = pending,
+            }
             tokio::select! {
                 biased;
                 _ = wait_stop(&mut self.stop) => return Ok(false),
-                res = &mut reserve => {
-                    return match res {
-                        Ok(permit) => {
-                            permit.send(msg);
-                            Ok(true)
-                        }
-                        Err(_) => Ok(false),
-                    };
+                _ = &mut space => {}
+                _ = &mut stall => {
+                    record_watch_session_killed("slow_consumer");
+                    return Err(SessionError::Core(Error::Timeout));
                 }
                 res = poll_pending_cmd(&mut self.pending_cmd),
                     if self.pending_cmd.is_some() && self.ready_cmd.is_none() => {

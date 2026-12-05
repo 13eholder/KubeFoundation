@@ -5,6 +5,8 @@ use serde::Deserialize;
 use crate::Error;
 
 const DEFAULT_FDB_MAX_ATTEMPTS: usize = 6;
+const DEFAULT_FDB_CLIENT_THREADS: usize = 4;
+const MAX_FDB_CLIENT_THREADS: usize = 1024;
 
 const DEFAULT_LEASE_MS: u64 = 15_000;
 const DEFAULT_RENEW_INTERVAL_MS: u64 = 3000;
@@ -29,10 +31,10 @@ const DEFAULT_WATCH_BUCKET_PAGE: usize = 16;
 const DEFAULT_WATCH_SYNC_BUCKET_PAGE: usize = 128;
 const DEFAULT_WATCH_METRICS_INTERVAL_MS: u64 = 1000;
 const DEFAULT_WATCH_PROGRESS_INTERVAL_MS: u64 = 10_000;
-const DEFAULT_WATCH_EVENT_QUEUE: usize = 1024;
+const DEFAULT_WATCH_EVENT_QUEUE: usize = 64;
 const DEFAULT_WATCH_PUBLISH_BUFFER_BYTES: usize = 128 * 1024 * 1024;
 const DEFAULT_WATCH_RECENT_BYTES: usize = 32 * 1024 * 1024;
-const DEFAULT_WATCH_RECENT_MAX_PAGES: usize = 256;
+const DEFAULT_WATCH_RECENT_MAX_PAGES: usize = 8192;
 const DEFAULT_WATCH_PUBLISH_BATCH_MS: u64 = 0;
 const DEFAULT_WATCH_PUBLISH_STALL_MS: u64 = 1000;
 
@@ -72,10 +74,20 @@ struct FdbFile {
     cluster_file: String,
     #[serde(default = "default_fdb_max_attempts")]
     max_attempts: usize,
+    #[serde(default = "default_fdb_client_threads")]
+    client_threads: usize,
+    #[serde(default)]
+    external_client_library: Option<String>,
+    #[serde(default)]
+    client_tmp_dir: Option<String>,
 }
 
 fn default_fdb_max_attempts() -> usize {
     DEFAULT_FDB_MAX_ATTEMPTS
+}
+
+fn default_fdb_client_threads() -> usize {
+    DEFAULT_FDB_CLIENT_THREADS
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -83,6 +95,9 @@ fn default_fdb_max_attempts() -> usize {
 pub struct FdbConfig {
     pub cluster_file: String,
     pub max_attempts: usize,
+    pub client_threads: usize,
+    pub external_client_library: Option<String>,
+    pub client_tmp_dir: Option<String>,
 }
 
 impl Default for FdbConfig {
@@ -90,6 +105,9 @@ impl Default for FdbConfig {
         Self {
             cluster_file: String::new(),
             max_attempts: DEFAULT_FDB_MAX_ATTEMPTS,
+            client_threads: DEFAULT_FDB_CLIENT_THREADS,
+            external_client_library: None,
+            client_tmp_dir: None,
         }
     }
 }
@@ -248,6 +266,9 @@ impl Config {
             fdb: FdbConfig {
                 cluster_file: file.fdb.cluster_file,
                 max_attempts: file.fdb.max_attempts,
+                client_threads: file.fdb.client_threads,
+                external_client_library: file.fdb.external_client_library,
+                client_tmp_dir: file.fdb.client_tmp_dir,
             },
             election: file.election,
             mvcc: file.mvcc,
@@ -269,11 +290,36 @@ impl Config {
         if self.fdb.cluster_file.trim().is_empty() {
             return Err(Error::Invalid("fdb.cluster_file must not be empty"));
         }
+        if self.fdb.client_threads > MAX_FDB_CLIENT_THREADS {
+            return Err(Error::Invalid("fdb.client_threads must be at most 1024"));
+        }
+        if self
+            .fdb
+            .external_client_library
+            .as_deref()
+            .is_some_and(|p| p.trim().is_empty())
+        {
+            return Err(Error::Invalid(
+                "fdb.external_client_library must not be empty",
+            ));
+        }
+        if self
+            .fdb
+            .client_tmp_dir
+            .as_deref()
+            .is_some_and(|p| p.trim().is_empty())
+        {
+            return Err(Error::Invalid("fdb.client_tmp_dir must not be empty"));
+        }
         let positive_checks = [
             (self.cluster_id, "cluster_id must not be zero"),
             (
                 self.fdb.max_attempts as u64,
                 "fdb.max_attempts must be positive",
+            ),
+            (
+                self.fdb.client_threads as u64,
+                "fdb.client_threads must be positive",
             ),
             (
                 self.election.renew_interval_ms,

@@ -6,6 +6,7 @@ client = "127.0.0.1:12379"
 [fdb]
 cluster_file = "var/fdb.cluster"
 max_attempts = 6
+client_threads = 4
 
 [election]
 lease_ms = 15000
@@ -37,10 +38,10 @@ bucket_page = 16
 sync_bucket_page = 128
 metrics_interval_ms = 1000
 progress_interval_ms = 10000
-event_queue = 1024
+event_queue = 64
 publish_buffer_bytes = 134217728
 recent_bytes = 33554432
-recent_max_pages = 256
+recent_max_pages = 8192
 publish_batch_ms = 0
 publish_stall_ms = 1000
 

@@ -11,7 +11,7 @@ use crate::command::{CasTxn, ChangePageLimit, Compare, KeySpan, Mutation, RangeQ
 use crate::commit::CommitTracker;
 use crate::config::{ElectionConfig, FdbConfig, MvccConfig, WatchConfig};
 use crate::error::NOT_COMMITTED;
-use crate::fdb::{Fdb, RangeOption, StreamingMode, TxBudget, WriteStep, start};
+use crate::fdb::{Fdb, RangeOption, StreamingMode, TxBudget, WritePolicy, WriteStep, start};
 use crate::layout::{
     CHANGE_BUCKETS, CHUNK_SIZE, Layout, Meta, change_bucket, encode_i64, encode_u64,
 };
@@ -27,9 +27,12 @@ fn random_cluster() -> u64 {
 }
 
 fn open_fdb() -> Fdb {
-    let (net, db) =
-        start(CLUSTER_FILE).expect("var/fdb.cluster unreachable; run scripts/start-fdb.sh");
-    Fdb::new(db, net, FdbConfig::default().max_attempts)
+    let cfg = FdbConfig {
+        cluster_file: CLUSTER_FILE.to_string(),
+        ..FdbConfig::default()
+    };
+    let (net, dbs) = start(&cfg).expect("var/fdb.cluster unreachable; run scripts/start-fdb.sh");
+    Fdb::new(dbs, net, cfg.max_attempts)
 }
 
 async fn bootstrap_store(mvcc: MvccConfig) -> Mvcc {
@@ -107,10 +110,21 @@ async fn test_schema_mismatch() {
     let db = open_fdb();
     let cluster_id = random_cluster();
     let layout = Layout::new(cluster_id);
-    let tx = db.tx(TxOp::ClusterMeta).unwrap();
-    tx.set(&layout.pack_meta_key(Meta::Base), &encode_i64(100));
-    tx.set(&layout.pack_meta_key(Meta::Schema), &encode_u64(1));
-    tx.commit().await.unwrap();
+    db.write(
+        TxOp::ClusterMeta,
+        WritePolicy::ReplaySafe,
+        TxBudget::Op,
+        &layout,
+        |tx, layout| {
+            Box::pin(async move {
+                tx.set(&layout.pack_meta_key(Meta::Base), &encode_i64(100));
+                tx.set(&layout.pack_meta_key(Meta::Schema), &encode_u64(1));
+                Ok(WriteStep::Commit(()))
+            })
+        },
+    )
+    .await
+    .unwrap();
 
     assert!(matches!(
         ClusterDb::open(db, cluster_id).await,

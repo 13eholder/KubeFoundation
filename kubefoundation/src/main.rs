@@ -16,9 +16,15 @@ use metrics_exporter_prometheus::PrometheusHandle;
 use tokio::net::TcpListener;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
-const HTTP2_CONNECTION_WINDOW_BYTES: u32 = 16 * 1024 * 1024;
+const HTTP2_CONNECTION_WINDOW_BYTES: u32 = 64 * 1024 * 1024;
 const HTTP2_STREAM_WINDOW_BYTES: u32 = 4 * 1024 * 1024;
 const HTTP2_MAX_FRAME_BYTES: u32 = 64 * 1024;
+const HTTP2_MAX_CONCURRENT_STREAMS: u32 = 16_384;
+const HTTP2_MAX_PENDING_ACCEPT_RESET_STREAMS: usize = 8192;
+const HTTP2_MAX_LOCAL_ERROR_RESET_STREAMS: usize = 16_384;
+const TCP_KEEPALIVE: Duration = Duration::from_secs(30);
+const HTTP2_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(30);
+const HTTP2_KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(10);
 
 const USAGE: &str = "usage: kubefoundation --config <toml>\n       kubefoundation --help\n       kubefoundation --version";
 
@@ -162,8 +168,9 @@ async fn serve(config: Config, metrics_handle: PrometheusHandle) -> Result<(), S
             Err(format!("failed to bind client {listen}: {error}"))
         }
         Ok(listener) => {
-            let incoming =
-                tonic::transport::server::TcpIncoming::from(listener).with_nodelay(Some(true));
+            let incoming = tonic::transport::server::TcpIncoming::from(listener)
+                .with_nodelay(Some(true))
+                .with_keepalive(Some(TCP_KEEPALIVE));
             ready.store(true, Ordering::Release);
             tracing::info!(cluster_id, listen = %listen, "kubefoundation started as leader");
 
@@ -175,6 +182,13 @@ async fn serve(config: Config, metrics_handle: PrometheusHandle) -> Result<(), S
                 .initial_connection_window_size(Some(HTTP2_CONNECTION_WINDOW_BYTES))
                 .initial_stream_window_size(Some(HTTP2_STREAM_WINDOW_BYTES))
                 .max_frame_size(Some(HTTP2_MAX_FRAME_BYTES))
+                .max_concurrent_streams(Some(HTTP2_MAX_CONCURRENT_STREAMS))
+                .http2_max_pending_accept_reset_streams(Some(
+                    HTTP2_MAX_PENDING_ACCEPT_RESET_STREAMS,
+                ))
+                .http2_max_local_error_reset_streams(Some(HTTP2_MAX_LOCAL_ERROR_RESET_STREAMS))
+                .http2_keepalive_interval(Some(HTTP2_KEEPALIVE_INTERVAL))
+                .http2_keepalive_timeout(Some(HTTP2_KEEPALIVE_TIMEOUT))
                 .add_service(KvServer::new(backend.kv_service()))
                 .add_service(LeaseServer::new(backend.lease_service()))
                 .add_service(WatchServer::new(backend.watch_service()))

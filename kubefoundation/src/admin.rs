@@ -9,7 +9,7 @@ use http_body_util::Full;
 use hyper::body::Incoming;
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
-use hyper_util::rt::TokioIo;
+use hyper_util::rt::{TokioIo, TokioTimer};
 use kubefoundation_core::AdminProbe;
 use metrics_exporter_prometheus::{Matcher, PrometheusBuilder, PrometheusHandle};
 use tokio::net::TcpListener;
@@ -35,6 +35,9 @@ const ATTEMPT_BUCKETS: &[f64] = &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0];
 
 const HEALTH_TIMEOUT: Duration = Duration::from_secs(1);
 const SAMPLE_INTERVAL: Duration = Duration::from_secs(2);
+const SAMPLE_TIMEOUT: Duration = Duration::from_secs(1);
+const ADMIN_MAX_CONNECTIONS: usize = 64;
+const ADMIN_HEADER_READ_TIMEOUT: Duration = Duration::from_secs(5);
 const PROM_CONTENT_TYPE: &str = "text/plain; version=0.0.4; charset=utf-8";
 
 pub(crate) fn init_metrics() -> Result<PrometheusHandle, String> {
@@ -66,6 +69,7 @@ pub(crate) async fn serve(
         tokio::select! {
             biased;
             _ = wait_stop(&mut stop) => break,
+            Some(_) = conns.join_next(), if !conns.is_empty() => {}
             accepted = listener.accept() => {
                 let (stream, _) = match accepted {
                     Ok(conn) => conn,
@@ -74,6 +78,10 @@ pub(crate) async fn serve(
                         continue;
                     }
                 };
+                if conns.len() >= ADMIN_MAX_CONNECTIONS {
+                    drop(stream);
+                    continue;
+                }
                 let io = TokioIo::new(stream);
                 let handle = handle.clone();
                 let probe = probe.clone();
@@ -82,12 +90,16 @@ pub(crate) async fn serve(
                     let svc = service_fn(move |req| {
                         route(req, handle.clone(), probe.clone(), Arc::clone(&ready))
                     });
-                    if let Err(error) = http1::Builder::new().serve_connection(io, svc).await {
+                    if let Err(error) = http1::Builder::new()
+                        .timer(TokioTimer::new())
+                        .header_read_timeout(ADMIN_HEADER_READ_TIMEOUT)
+                        .serve_connection(io, svc)
+                        .await
+                    {
                         tracing::debug!("admin connection closed: {error}");
                     }
                 });
             }
-            Some(_) = conns.join_next(), if !conns.is_empty() => {}
         }
     }
     conns.abort_all();
@@ -110,7 +122,7 @@ pub(crate) async fn run_sampler(
         tokio::select! {
             biased;
             _ = wait_stop(&mut stop) => return,
-            _ = probe.sample_client_metrics() => {}
+            _ = tokio::time::timeout(SAMPLE_TIMEOUT, probe.sample_client_metrics()) => {}
         }
         handle.run_upkeep();
     }
