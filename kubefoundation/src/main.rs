@@ -25,6 +25,7 @@ const HTTP2_MAX_LOCAL_ERROR_RESET_STREAMS: usize = 16_384;
 const TCP_KEEPALIVE: Duration = Duration::from_secs(30);
 const HTTP2_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(30);
 const HTTP2_KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(10);
+const GRPC_MAX_RECV_OVERHEAD_BYTES: usize = 512 * 1024;
 
 const USAGE: &str = "usage: kubefoundation --config <toml>\n       kubefoundation --help\n       kubefoundation --version";
 
@@ -87,6 +88,10 @@ async fn serve(config: Config, metrics_handle: PrometheusHandle) -> Result<(), S
     let cluster_id = config.cluster_id;
     let loss_drain_timeout = Duration::from_millis(config.server.loss_drain_timeout_ms);
     let graceful_drain_timeout = Duration::from_millis(config.server.graceful_drain_timeout_ms);
+    let max_decoding_bytes = config
+        .server
+        .max_request_bytes
+        .saturating_add(GRPC_MAX_RECV_OVERHEAD_BYTES);
     let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
 
     let signal_tx = shutdown_tx.clone();
@@ -189,10 +194,22 @@ async fn serve(config: Config, metrics_handle: PrometheusHandle) -> Result<(), S
                 .http2_max_local_error_reset_streams(Some(HTTP2_MAX_LOCAL_ERROR_RESET_STREAMS))
                 .http2_keepalive_interval(Some(HTTP2_KEEPALIVE_INTERVAL))
                 .http2_keepalive_timeout(Some(HTTP2_KEEPALIVE_TIMEOUT))
-                .add_service(KvServer::new(backend.kv_service()))
-                .add_service(LeaseServer::new(backend.lease_service()))
-                .add_service(WatchServer::new(backend.watch_service()))
-                .add_service(MaintenanceServer::new(backend.maintenance_service()))
+                .add_service(
+                    KvServer::new(backend.kv_service())
+                        .max_decoding_message_size(max_decoding_bytes),
+                )
+                .add_service(
+                    LeaseServer::new(backend.lease_service())
+                        .max_decoding_message_size(max_decoding_bytes),
+                )
+                .add_service(
+                    WatchServer::new(backend.watch_service())
+                        .max_decoding_message_size(max_decoding_bytes),
+                )
+                .add_service(
+                    MaintenanceServer::new(backend.maintenance_service())
+                        .max_decoding_message_size(max_decoding_bytes),
+                )
                 .serve_with_incoming_shutdown(incoming, async {
                     let _ = stopped.await;
                 });

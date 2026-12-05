@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use kubefoundation_proto::etcdserverpb::maintenance_server::Maintenance;
 use kubefoundation_proto::etcdserverpb::{
     AlarmRequest, AlarmResponse, DefragmentRequest, DefragmentResponse, DowngradeRequest,
@@ -8,16 +10,16 @@ use tonic::{Request, Response, Status};
 
 use super::{HeaderCtx, into_status};
 use crate::Error;
-use crate::cluster_meta::StorageStatus;
+use crate::mvcc::Mvcc;
 
 pub struct MaintenanceService {
-    storage: StorageStatus,
+    mvcc: Arc<Mvcc>,
     header: HeaderCtx,
 }
 
 impl MaintenanceService {
-    pub(crate) fn new(storage: StorageStatus, header: HeaderCtx) -> Self {
-        Self { storage, header }
+    pub(crate) fn new(mvcc: Arc<Mvcc>, header: HeaderCtx) -> Self {
+        Self { mvcc, header }
     }
 }
 
@@ -26,9 +28,13 @@ impl Maintenance for MaintenanceService {
     type SnapshotStream = futures::stream::Empty<Result<SnapshotResponse, Status>>;
 
     async fn status(&self, _: Request<StatusRequest>) -> Result<Response<StatusResponse>, Status> {
-        let (revision, size) = self.storage.status().await.map_err(into_status)?;
+        let (revision, size) = self.mvcc.status().await.map_err(into_status)?;
+        let header = self.header.header(revision);
         Ok(Response::new(StatusResponse {
-            header: Some(self.header.header(revision)),
+            leader: header.member_id,
+            raft_term: header.raft_term,
+            raft_index: revision.max(0) as u64,
+            header: Some(header),
             version: "3.6.5".into(),
             db_size: size,
             ..Default::default()

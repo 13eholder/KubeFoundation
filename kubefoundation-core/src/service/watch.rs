@@ -8,7 +8,7 @@ use kubefoundation_proto::etcdserverpb::{WatchCreateRequest, WatchRequest, Watch
 use kubefoundation_proto::mvccpb;
 use tonic::{Request, Response, Status, Streaming};
 
-use super::{HeaderCtx, into_proto_kv, into_status};
+use super::{HeaderCtx, check_bound_len, into_proto_kv, into_status};
 use crate::Error;
 use crate::command::{Event, EventType, KeySpan, WatchCreate, WatchFilter};
 use crate::util::wait_flag;
@@ -101,6 +101,8 @@ pub(super) fn to_watch(request: WatchCreateRequest) -> Result<WatchCreate, Error
     if request.key.is_empty() {
         return Err(Error::Invalid("key is not provided"));
     }
+    check_bound_len(&request.key)?;
+    check_bound_len(&request.range_end)?;
     if request.start_revision < 0 {
         return Err(Error::Invalid("start revision must not be negative"));
     }

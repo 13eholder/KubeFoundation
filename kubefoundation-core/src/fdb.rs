@@ -28,6 +28,7 @@ use crate::rev::CommitVersion;
 pub(crate) const SINGLE_OP_TIMEOUT: Duration = Duration::from_secs(5);
 pub(crate) const BATCH_OP_TIMEOUT: Duration = Duration::from_secs(10);
 const VERSIONSTAMP_TIMEOUT: Duration = Duration::from_secs(1);
+const FDB_MAX_TX_BYTES: i64 = 9_500_000;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TxBudget {
@@ -477,11 +478,14 @@ impl Fdb {
                 }
             };
 
-            let Ok((commit_res, versionstamp)) = timeout_at(deadline, async {
+            let Ok(pre_commit) = timeout_at(deadline, async {
                 if guard.tracks_approx_size()
                     && let Ok(size) = tx.get_approximate_size().await
                 {
                     guard.record_approx_size(size);
+                    if size > FDB_MAX_TX_BYTES {
+                        return Err(Error::RequestTooLarge);
+                    }
                 }
                 let versionstamp =
                     matches!(spec.mode, CommitMode::Stamped).then(|| tx.get_versionstamp());
@@ -489,12 +493,19 @@ impl Fdb {
                 let commit_started = Instant::now();
                 let commit_res = tx.commit().await;
                 record_tx_phase(spec.op, "commit", commit_started.elapsed());
-                (commit_res, versionstamp)
+                Ok((commit_res, versionstamp))
             })
             .await
             else {
                 guard.fail(&Error::Timeout);
                 return Err(Error::Timeout);
+            };
+            let (commit_res, versionstamp) = match pre_commit {
+                Ok(pair) => pair,
+                Err(err) => {
+                    guard.fail(&err);
+                    return Err(err);
+                }
             };
 
             match commit_res {

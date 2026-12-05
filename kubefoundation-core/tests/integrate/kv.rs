@@ -971,3 +971,71 @@ async fn test_range_window_snapshot() {
         .shutdown()
         .await;
 }
+
+#[tokio::test]
+async fn test_request_size_limits() {
+    let mut cfg = test_config(random_cluster());
+    cfg.server.max_request_bytes = 64 * 1024;
+    let srv = TestServer::start_with_config(cfg).await;
+
+    let too_large = vec![0x42u8; 64 * 1024 + 1];
+    let err = srv
+        .cas_create(b"/registry/secrets/default/huge", &too_large)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Code::InvalidArgument);
+    assert_eq!(err.message(), "etcdserver: request is too large");
+
+    let framed_edge = vec![0x42u8; 64 * 1024 - 2];
+    let framed_err = srv.cas_create(b"k", &framed_edge).await.unwrap_err();
+    assert_eq!(framed_err.code(), Code::InvalidArgument);
+    assert_eq!(framed_err.message(), "etcdserver: request is too large");
+
+    let mut max_key = b"/registry/pods/".to_vec();
+    max_key.resize(8192, b'a');
+    let mut next_key = max_key.clone();
+    *next_key.last_mut().unwrap() = b'b';
+
+    srv.cas_create(&max_key, b"v1").await.unwrap();
+    srv.cas_create(&next_key, b"v2").await.unwrap();
+
+    let over_key = {
+        let mut k = max_key.clone();
+        k.push(b'z');
+        k
+    };
+    let key_err = srv.cas_create(&over_key, b"v").await.unwrap_err();
+    assert_eq!(key_err.code(), Code::InvalidArgument);
+
+    let prefix = b"/registry/pods/";
+    let end = prefix_end(prefix);
+    let page1 = srv
+        .range(RangeRequest {
+            key: Bytes::from_static(prefix),
+            range_end: Bytes::from(end.clone()),
+            limit: 1,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(page1.kvs.len(), 1);
+    assert!(page1.more);
+
+    let mut cont = page1.kvs[0].key.to_vec();
+    cont.push(0);
+    let page2 = srv
+        .range(RangeRequest {
+            key: Bytes::from(cont),
+            range_end: Bytes::from(end),
+            revision: page1.header.unwrap().revision,
+            limit: 1,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(page2.kvs.len(), 1);
+    assert!(!page2.more);
+    assert_eq!(page2.kvs[0].key.as_ref(), next_key.as_slice());
+
+    srv.shutdown().await;
+}

@@ -398,9 +398,10 @@ impl Mvcc {
         } else {
             None
         };
-        let (rv, latest_raw, compact) = race_prefetch(
+        let ((), rv, latest_raw, compact) = race_prefetch(
             async {
                 futures::try_join!(
+                    self.fence_read(tx),
                     async { tx.get_read_version().await.map_err(Error::from) },
                     async {
                         tx.get(&self.cluster.layout.pack_latest_key(key), true)
@@ -475,18 +476,19 @@ impl Mvcc {
     }
 
     async fn range_fast_count(&self, target: &[u8]) -> Result<RangeResult, Error> {
-        let (rv, count) = self
+        let ((), rv, count) = self
             .cluster
             .db
             .read(
                 TxOp::RangeCounter,
                 TxBudget::Op,
-                &(&self.cluster.layout, target),
-                |tx, &(layout, target)| {
+                &(self, target),
+                |tx, &(mvcc, target)| {
                     Box::pin(async move {
                         futures::try_join!(
+                            mvcc.fence_read(tx),
                             async { tx.get_read_version().await.map_err(Error::from) },
-                            read_counter(tx, layout, target),
+                            read_counter(tx, &mvcc.cluster.layout, target),
                         )
                     })
                 },
@@ -789,9 +791,16 @@ impl Mvcc {
     ) -> Result<(ReadSnapshot, Option<i64>, Option<FdbValues>), Error> {
         let mut first_aux = (args.limit != Some(0) && args.bounds.0 < args.bounds.1)
             .then(|| AuxFuture::new(self.fetch_latest_batch(tx, args.bounds)));
-        let (rv, counter, compact) = race_aux(
+        let ((), rv, counter, compact) = race_aux(
             async {
                 futures::try_join!(
+                    async {
+                        if matches!(args.source, SnapshotSource::Fixed(_)) {
+                            Ok(())
+                        } else {
+                            self.fence_read(tx).await
+                        }
+                    },
                     async {
                         if matches!(args.source, SnapshotSource::Fixed(_)) {
                             Ok(None)

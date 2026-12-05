@@ -46,11 +46,19 @@ impl LeaderFence {
     }
 
     pub(crate) async fn check(&self, tx: &Tx, layout: &Layout) -> Result<(), Error> {
+        self.check_inner(tx, layout, false).await
+    }
+
+    pub(crate) async fn check_read(&self, tx: &Tx, layout: &Layout) -> Result<(), Error> {
+        self.check_inner(tx, layout, true).await
+    }
+
+    async fn check_inner(&self, tx: &Tx, layout: &Layout, snapshot: bool) -> Result<(), Error> {
         if self.is_lost() {
             return Err(Error::LeadershipLost);
         }
         let Some(raw) = tx
-            .get(&layout.pack_meta_key(Meta::LeaderEpoch), false)
+            .get(&layout.pack_meta_key(Meta::LeaderEpoch), snapshot)
             .await?
         else {
             self.mark_lost();

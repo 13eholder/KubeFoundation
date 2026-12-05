@@ -17,7 +17,8 @@ fn test_config_load() {
          [listen]\nclient = '127.0.0.1:12379'\nadmin = '127.0.0.1:12380'\n\
          [fdb]\ncluster_file = 'var/fdb.cluster'\nclient_threads = 2\nexternal_client_library = '/usr/lib/libfdb_c.so'\nclient_tmp_dir = '/tmp'\n\
          [mvcc]\ncommit_cache_entries = 0\nvalue_cache_bytes = 0\n\
-         [watch]\nrecent_bytes = 0",
+         [watch]\nrecent_bytes = 0\n\
+         [server]\nmax_request_bytes = 2097152",
     )
     .unwrap();
     assert_eq!(custom.listen_admin.unwrap().to_string(), "127.0.0.1:12380");
@@ -30,6 +31,7 @@ fn test_config_load() {
     assert_eq!(custom.mvcc.commit_cache_entries, 0);
     assert_eq!(custom.mvcc.value_cache_bytes, 0);
     assert_eq!(custom.watch.recent_bytes, 0);
+    assert_eq!(custom.server.max_request_bytes, 2_097_152);
 
     let bundled = Config::load(include_str!(
         "../../../kubefoundation/config/kubefoundation.toml"
@@ -86,6 +88,8 @@ fn test_config_invalid() {
         config("cluster_id = 42", "[mvcc]\nscan_batch = 0"),
         config("cluster_id = 42", "[watch]\npage_bytes = 2048\npublish_buffer_bytes = 1024"),
         config("cluster_id = 42", "[server]\ngraceful_drain_timeout_ms = 0"),
+        config("cluster_id = 42", "[server]\nmax_request_bytes = 32768"),
+        config("cluster_id = 42", "[server]\nmax_request_bytes = 8388608"),
     ];
     for text in invalid_semantics {
         assert!(matches!(Config::load(&text), Err(Error::Invalid(_))));

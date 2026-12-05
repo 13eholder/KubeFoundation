@@ -17,6 +17,8 @@ pub enum Error {
     LeaseNotFound,
     #[error("etcdserver: too large lease TTL")]
     LeaseTtlTooLarge,
+    #[error("etcdserver: request is too large")]
+    RequestTooLarge,
     #[error("etcdserver: unsupported request: {0}")]
     Unsupported(&'static str),
     #[error("etcdserver: invalid request: {0}")]

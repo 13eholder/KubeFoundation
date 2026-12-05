@@ -36,6 +36,11 @@ fn test_etcd_error_status() {
             Code::OutOfRange,
             "etcdserver: too large lease TTL",
         ),
+        (
+            Error::RequestTooLarge,
+            Code::InvalidArgument,
+            "etcdserver: request is too large",
+        ),
     ];
     for (err, code, message) in cases {
         let status = into_status(err);

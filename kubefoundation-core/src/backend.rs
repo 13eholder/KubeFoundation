@@ -5,10 +5,12 @@ use std::time::Duration;
 use tokio::sync::watch;
 use tokio::task::{JoinError, JoinSet};
 
-use crate::cluster_meta::{ClusterDb, StorageStatus};
+use crate::cluster_meta::ClusterDb;
 use crate::commit::CommitTracker;
 use crate::compactor::{self, Compactor};
-use crate::config::{CompactorConfig, ElectionConfig, LeaseConfig, MvccConfig, WatchConfig};
+use crate::config::{
+    CompactorConfig, ElectionConfig, LeaseConfig, MvccConfig, ServerConfig, WatchConfig,
+};
 use crate::election::{self, Leadership};
 use crate::fdb::{self, Fdb};
 use crate::lessor::{self, Lessor};
@@ -25,20 +27,21 @@ pub(crate) struct BackendConfig {
     pub(crate) compactor: CompactorConfig,
     pub(crate) lease: LeaseConfig,
     pub(crate) watch: WatchConfig,
+    pub(crate) server: ServerConfig,
 }
 
 #[derive(Clone)]
 pub struct AdminProbe {
-    storage: StorageStatus,
+    db: Fdb,
 }
 
 impl AdminProbe {
     pub async fn health_check(&self) -> Result<(), Error> {
-        self.storage.health_check().await
+        self.db.health_check().await.map_err(Error::from)
     }
 
     pub async fn sample_client_metrics(&self) {
-        if let Ok(busyness) = self.storage.main_thread_busyness().await {
+        if let Ok(busyness) = self.db.main_thread_busyness().await {
             record_main_thread_busyness(busyness);
         }
     }
@@ -53,7 +56,7 @@ pub struct ClusterSession {
 impl ClusterSession {
     pub fn admin_probe(&self) -> AdminProbe {
         AdminProbe {
-            storage: StorageStatus::new(self.cluster.clone()),
+            db: self.cluster.db.clone(),
         }
     }
 
@@ -71,6 +74,7 @@ impl ClusterSession {
                 compactor: config.compactor,
                 lease: config.lease,
                 watch: config.watch,
+                server: config.server,
             },
         })
     }
@@ -195,8 +199,8 @@ pub struct Backend {
     pub(crate) lessor: Arc<Lessor>,
     compactor: Arc<Compactor>,
     cluster: ClusterDb,
-    storage: StorageStatus,
     header: HeaderCtx,
+    max_request_bytes: usize,
     leadership: Leadership,
     step_down_timeout: Duration,
     watcher: Arc<Watcher>,
@@ -277,14 +281,13 @@ impl Backend {
             ),
         );
 
-        let storage = StorageStatus::new(cluster.clone());
         Ok(Self {
             mvcc,
             lessor,
             compactor,
             cluster,
-            storage,
             header,
+            max_request_bytes: config.server.max_request_bytes,
             leadership,
             step_down_timeout: Duration::from_millis(config.election.step_down_timeout_ms),
             watcher,
@@ -297,6 +300,7 @@ impl Backend {
             Arc::clone(&self.mvcc),
             Arc::clone(&self.compactor),
             self.header,
+            self.max_request_bytes,
         )
     }
 
@@ -309,7 +313,7 @@ impl Backend {
     }
 
     pub fn maintenance_service(&self) -> MaintenanceService {
-        MaintenanceService::new(self.storage.clone(), self.header)
+        MaintenanceService::new(Arc::clone(&self.mvcc), self.header)
     }
 
     pub fn start_drain(&self) {

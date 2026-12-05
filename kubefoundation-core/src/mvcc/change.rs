@@ -86,7 +86,7 @@ impl Mvcc {
                 Box::pin(async move {
                     let (rv, ()) = futures::try_join!(
                         async { tx.get_read_version().await.map_err(Error::from) },
-                        mvcc.fence_leader(tx),
+                        mvcc.fence_read(tx),
                     )?;
                     Ok(rv)
                 })
@@ -104,7 +104,7 @@ impl Mvcc {
                     let (rv, compact, ()) = futures::try_join!(
                         async { tx.get_read_version().await.map_err(Error::from) },
                         mvcc.refresh_compact_revision(tx, true),
-                        mvcc.fence_leader(tx),
+                        mvcc.fence_read(tx),
                     )?;
                     Ok((rv, compact))
                 })

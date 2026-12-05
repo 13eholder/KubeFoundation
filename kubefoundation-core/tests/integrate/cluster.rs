@@ -83,8 +83,11 @@ async fn test_two_instances_failover() {
 
     let first = TestServer::start_with_config(cfg.clone()).await;
     let first_status = first.status().await.unwrap();
-    let first_term = first_status.header.unwrap().raft_term;
+    let first_header = first_status.header.unwrap();
+    let first_term = first_header.raft_term;
     assert_eq!(first_term, 1);
+    assert_eq!(first_status.leader, first_header.member_id);
+    assert_eq!(first_status.raft_term, first_term);
 
     let r1 = first.cas_create(b"/registry/pods/p1", b"v1").await.unwrap();
 
@@ -152,6 +155,18 @@ async fn test_election_lease_expiry_and_fencing() {
     let second = TestServer::from_backend(second_backend).await;
 
     let mut old_kv_client = old_kv;
+    let range_err = old_kv_client
+        .range(kubefoundation_proto::etcdserverpb::RangeRequest {
+            key: bytes::Bytes::from_static(b"/registry/pods/f1"),
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(range_err.code(), Code::Unavailable);
+
+    let status_err = first_backend_ref.status().await.unwrap_err();
+    assert_eq!(status_err.code(), Code::Unavailable);
+
     let cas_err = old_kv_client
         .txn(kubefoundation_proto::etcdserverpb::TxnRequest {
             compare: vec![kubefoundation_proto::etcdserverpb::Compare {
@@ -179,15 +194,6 @@ async fn test_election_lease_expiry_and_fencing() {
         .await
         .unwrap_err();
     assert_eq!(cas_err.code(), Code::Unavailable);
-
-    let range_err = old_kv_client
-        .range(kubefoundation_proto::etcdserverpb::RangeRequest {
-            key: bytes::Bytes::from_static(b"/registry/pods/f1"),
-            ..Default::default()
-        })
-        .await
-        .unwrap_err();
-    assert_eq!(range_err.code(), Code::Unavailable);
 
     let compact_err = old_kv_client
         .compact(kubefoundation_proto::etcdserverpb::CompactionRequest {

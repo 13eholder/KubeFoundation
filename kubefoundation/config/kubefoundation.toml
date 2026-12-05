@@ -43,5 +43,6 @@ recent_bytes = 268435456
 publish_stall_ms = 1000
 
 [server]
+max_request_bytes = 1572864
 loss_drain_timeout_ms = 250
 graceful_drain_timeout_ms = 5000

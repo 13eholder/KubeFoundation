@@ -3,12 +3,16 @@ use kubefoundation_proto::etcdserverpb::compare::{CompareResult, CompareTarget, 
 use kubefoundation_proto::etcdserverpb::request_op::Request as OpRequest;
 use kubefoundation_proto::etcdserverpb::{
     Compare as ProtoCompare, DeleteRangeRequest, PutRequest, RangeRequest, RequestOp, TxnRequest,
-    range_request,
+    WatchCreateRequest, range_request,
 };
 
+use super::MAX_KEY_BYTES;
 use super::kv::{to_cas, to_query};
+use super::watch::to_watch;
 use crate::Error;
 use crate::command::{Compare, KeySpan, Mutation, RangeQuery};
+
+const TEST_MAX_REQUEST_BYTES: usize = 1_572_864;
 
 fn range(key: &[u8], end: &[u8]) -> RangeRequest {
     RangeRequest {
@@ -181,7 +185,7 @@ fn test_range_unsupported() {
 
 #[test]
 fn test_cas_supported() {
-    let cas = to_cas(&cas_request(b"k", 3)).unwrap();
+    let cas = to_cas(&cas_request(b"k", 3), TEST_MAX_REQUEST_BYTES).unwrap();
     assert_eq!(cas.key, Bytes::from_static(b"k"));
     assert!(matches!(cas.compare, Compare::Mod(3)));
     assert!(
@@ -197,7 +201,7 @@ fn test_cas_supported() {
         ..PutRequest::default()
     }));
     assert!(matches!(
-        to_cas(&req).unwrap().then,
+        to_cas(&req, TEST_MAX_REQUEST_BYTES).unwrap().then,
         Mutation::Put { lease: 5, .. }
     ));
 
@@ -221,7 +225,7 @@ fn test_cas_supported() {
             })),
         }],
     };
-    let cas = to_cas(&req).unwrap();
+    let cas = to_cas(&req, TEST_MAX_REQUEST_BYTES).unwrap();
     assert!(matches!(cas.compare, Compare::Version(0)));
     assert!(matches!(cas.then, Mutation::Delete));
     assert!(cas.get_on_failure);
@@ -241,7 +245,10 @@ fn test_cas_invalid() {
     for mutate in invalid_cases {
         let mut req = cas_request(b"k", 0);
         mutate(&mut req);
-        assert!(matches!(to_cas(&req), Err(Error::Invalid(_))));
+        assert!(matches!(
+            to_cas(&req, TEST_MAX_REQUEST_BYTES),
+            Err(Error::Invalid(_))
+        ));
     }
 }
 
@@ -322,6 +329,69 @@ fn test_cas_unsupported() {
     for mutate in unsupported_cases {
         let mut req = cas_request(b"k", 0);
         mutate(&mut req);
-        assert!(matches!(to_cas(&req), Err(Error::Unsupported(_))));
+        assert!(matches!(
+            to_cas(&req, TEST_MAX_REQUEST_BYTES),
+            Err(Error::Unsupported(_))
+        ));
     }
+}
+
+#[test]
+fn test_request_size_guardrails() {
+    let max_key = vec![b'k'; MAX_KEY_BYTES];
+    let over_key = vec![b'k'; MAX_KEY_BYTES + 1];
+    let nul_heavy = vec![0u8; MAX_KEY_BYTES / 2 + 1];
+
+    assert!(to_cas(&cas_request(&max_key, 0), TEST_MAX_REQUEST_BYTES).is_ok());
+    assert!(matches!(
+        to_cas(&cas_request(&over_key, 0), TEST_MAX_REQUEST_BYTES),
+        Err(Error::Invalid("key is too large"))
+    ));
+    assert!(matches!(
+        to_cas(&cas_request(&nul_heavy, 0), TEST_MAX_REQUEST_BYTES),
+        Err(Error::Invalid("key is too large"))
+    ));
+
+    let mut continue_max = max_key.clone();
+    continue_max.push(0);
+    assert!(to_query(&range(&continue_max, b"\x00")).is_ok());
+    let mut over_bound = continue_max.clone();
+    over_bound.push(b'x');
+    assert!(matches!(
+        to_query(&range(&over_bound, b"\x00")),
+        Err(Error::Invalid("key is too large"))
+    ));
+    assert!(
+        to_watch(WatchCreateRequest {
+            key: Bytes::from(continue_max),
+            range_end: Bytes::from_static(b"\x00"),
+            ..Default::default()
+        })
+        .is_ok()
+    );
+    assert!(matches!(
+        to_watch(WatchCreateRequest {
+            key: Bytes::from(over_bound),
+            ..Default::default()
+        }),
+        Err(Error::Invalid("key is too large"))
+    ));
+
+    let mut big_put = cas_request(b"k", 0);
+    big_put.success[0] = put_op(b"k", &vec![b'v'; 1024]);
+    assert!(matches!(to_cas(&big_put, 512), Err(Error::RequestTooLarge)));
+
+    let mut framed_over = cas_request(b"k", 0);
+    framed_over.success[0] = put_op(b"k", &vec![b'v'; 65_534]);
+    assert!(matches!(
+        to_cas(&framed_over, 65_536),
+        Err(Error::RequestTooLarge)
+    ));
+
+    let mut fdb_budget_over = cas_request(&max_key, 0);
+    fdb_budget_over.success[0] = put_op(&max_key, &vec![b'v'; 3 * 1024 * 1024]);
+    assert!(matches!(
+        to_cas(&fdb_budget_over, 4 * 1024 * 1024),
+        Err(Error::RequestTooLarge)
+    ));
 }

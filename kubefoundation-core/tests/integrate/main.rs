@@ -30,6 +30,7 @@ use tonic::transport::Channel;
 use tonic::{Request, Status, Streaming};
 
 const CLUSTER_FILE: &str = "../var/fdb.cluster";
+const TEST_MAX_DECODING_BYTES: usize = 4 * 1024 * 1024 + 512 * 1024;
 
 fn random_cluster() -> u64 {
     let mut bytes = [0u8; 8];
@@ -89,10 +90,22 @@ impl TestServer {
             Some((accepted, listener))
         });
         let server = tonic::transport::Server::builder()
-            .add_service(KvServer::new(backend.kv_service()))
-            .add_service(LeaseServer::new(backend.lease_service()))
-            .add_service(WatchServer::new(backend.watch_service()))
-            .add_service(MaintenanceServer::new(backend.maintenance_service()));
+            .add_service(
+                KvServer::new(backend.kv_service())
+                    .max_decoding_message_size(TEST_MAX_DECODING_BYTES),
+            )
+            .add_service(
+                LeaseServer::new(backend.lease_service())
+                    .max_decoding_message_size(TEST_MAX_DECODING_BYTES),
+            )
+            .add_service(
+                WatchServer::new(backend.watch_service())
+                    .max_decoding_message_size(TEST_MAX_DECODING_BYTES),
+            )
+            .add_service(
+                MaintenanceServer::new(backend.maintenance_service())
+                    .max_decoding_message_size(TEST_MAX_DECODING_BYTES),
+            );
         let (stop, stopped) = oneshot::channel();
         let task = tokio::spawn(server.serve_with_incoming_shutdown(incoming, async {
             let _ = stopped.await;

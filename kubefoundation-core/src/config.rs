@@ -36,6 +36,9 @@ const DEFAULT_WATCH_PUBLISH_BUFFER_BYTES: usize = 128 * 1024 * 1024;
 const DEFAULT_WATCH_RECENT_BYTES: usize = 256 * 1024 * 1024;
 const DEFAULT_WATCH_PUBLISH_STALL_MS: u64 = 1000;
 
+const DEFAULT_MAX_REQUEST_BYTES: usize = 1_572_864;
+const MIN_MAX_REQUEST_BYTES: usize = 64 * 1024;
+const MAX_MAX_REQUEST_BYTES: usize = 4 * 1024 * 1024;
 const DEFAULT_LOSS_DRAIN_TIMEOUT_MS: u64 = 250;
 const DEFAULT_GRACEFUL_DRAIN_TIMEOUT_MS: u64 = 5000;
 
@@ -201,6 +204,7 @@ impl Default for WatchConfig {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ServerConfig {
+    pub max_request_bytes: usize,
     pub loss_drain_timeout_ms: u64,
     pub graceful_drain_timeout_ms: u64,
 }
@@ -208,6 +212,7 @@ pub struct ServerConfig {
 impl Default for ServerConfig {
     fn default() -> Self {
         Self {
+            max_request_bytes: DEFAULT_MAX_REQUEST_BYTES,
             loss_drain_timeout_ms: DEFAULT_LOSS_DRAIN_TIMEOUT_MS,
             graceful_drain_timeout_ms: DEFAULT_GRACEFUL_DRAIN_TIMEOUT_MS,
         }
@@ -399,6 +404,12 @@ impl Config {
         if self.watch.publish_buffer_bytes < self.watch.page_bytes {
             return Err(Error::Invalid(
                 "watch.publish_buffer_bytes must be at least page_bytes",
+            ));
+        }
+        if !(MIN_MAX_REQUEST_BYTES..=MAX_MAX_REQUEST_BYTES).contains(&self.server.max_request_bytes)
+        {
+            return Err(Error::Invalid(
+                "server.max_request_bytes must be between 64 KiB and 4 MiB",
             ));
         }
         Ok(())

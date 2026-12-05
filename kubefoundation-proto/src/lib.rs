@@ -1,3 +1,5 @@
+pub use prost::Message;
+
 pub mod authpb {
     include!(concat!(env!("OUT_DIR"), "/authpb.rs"));
 }

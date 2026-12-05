@@ -32,7 +32,7 @@ use crate::config::MvccConfig;
 use crate::election::LeaderFence;
 use crate::fdb::{Tx, TxBudget};
 use crate::layout::{CHUNK_SIZE, KeyValueMeta, LatestRecord, Layout, Meta, decode_i64};
-use crate::metrics::{TxOp, record_value_cache_lookup};
+use crate::metrics::{TxOp, record_storage_status, record_value_cache_lookup};
 
 const BG_SCAN_CONCURRENCY: usize = 8;
 
@@ -160,6 +160,39 @@ impl Mvcc {
 
     pub(crate) async fn fence_leader(&self, tx: &Tx) -> Result<(), Error> {
         self.fence.check(tx, &self.cluster.layout).await
+    }
+
+    pub(crate) async fn fence_read(&self, tx: &Tx) -> Result<(), Error> {
+        self.fence.check_read(tx, &self.cluster.layout).await
+    }
+
+    pub(crate) async fn status(&self) -> Result<(i64, i64), Error> {
+        let (begin, end) = self.cluster.layout.cluster_range();
+        let (revision, size) = self
+            .cluster
+            .db
+            .read(
+                TxOp::StorageStatus,
+                TxBudget::Op,
+                &(self, begin.as_slice(), end.as_slice()),
+                |tx, &(mvcc, begin, end)| {
+                    Box::pin(async move {
+                        let ((), rv, size) = futures::try_join!(
+                            mvcc.fence_read(tx),
+                            async { tx.get_read_version().await.map_err(Error::from) },
+                            async {
+                                tx.get_estimated_range_size_bytes(begin, end)
+                                    .await
+                                    .map_err(Error::from)
+                            },
+                        )?;
+                        Ok((mvcc.cluster.codec.max_revision(rv), size))
+                    })
+                },
+            )
+            .await?;
+        record_storage_status(revision, size);
+        Ok((revision, size))
     }
 
     fn scan_window_budget(&self) -> Duration {

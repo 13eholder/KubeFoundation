@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use kubefoundation_proto::Message;
 use kubefoundation_proto::etcdserverpb::compare::{CompareResult, CompareTarget, TargetUnion};
 use kubefoundation_proto::etcdserverpb::kv_server::Kv;
 use kubefoundation_proto::etcdserverpb::range_request::{SortOrder, SortTarget};
@@ -13,25 +14,37 @@ use kubefoundation_proto::etcdserverpb::{
 use tokio::time::Instant;
 use tonic::{Request, Response, Status};
 
-use super::{HeaderCtx, into_proto_kv, into_status};
+use super::{
+    HeaderCtx, check_bound_len, check_key_len, encoded_key_len, into_proto_kv, into_status,
+};
 use crate::Error;
 use crate::command::{CasTxn, Compare, KeySpan, Mutation, RangeQuery};
 use crate::compactor::Compactor;
+use crate::layout::CHUNK_SIZE;
 use crate::metrics::{record_grpc_request, record_txn_cas};
 use crate::mvcc::Mvcc;
+
+const FDB_SAFE_TX_BYTES: usize = 9_000_000;
 
 pub struct KvService {
     mvcc: Arc<Mvcc>,
     compactor: Arc<Compactor>,
     header: HeaderCtx,
+    max_request_bytes: usize,
 }
 
 impl KvService {
-    pub(crate) fn new(mvcc: Arc<Mvcc>, compactor: Arc<Compactor>, header: HeaderCtx) -> Self {
+    pub(crate) fn new(
+        mvcc: Arc<Mvcc>,
+        compactor: Arc<Compactor>,
+        header: HeaderCtx,
+        max_request_bytes: usize,
+    ) -> Self {
         Self {
             mvcc,
             compactor,
             header,
+            max_request_bytes,
         }
     }
 }
@@ -40,6 +53,8 @@ fn check_read_options(req: &RangeRequest, allow_sort_ascend: bool) -> Result<(),
     if req.key.is_empty() {
         return Err(Error::Invalid("key is not provided"));
     }
+    check_bound_len(&req.key)?;
+    check_bound_len(&req.range_end)?;
     if req.serializable {
         return Err(Error::Invalid("serializable reads are not supported"));
     }
@@ -108,7 +123,22 @@ pub(super) fn to_query(req: &RangeRequest) -> Result<RangeQuery, Error> {
     }
 }
 
-pub(super) fn to_cas(req: &TxnRequest) -> Result<CasTxn, Error> {
+fn exceeds_fdb_put_budget(key: &[u8], value_len: usize) -> bool {
+    let ekey = encoded_key_len(key).saturating_add(64);
+    let chunks = value_len.div_ceil(CHUNK_SIZE).max(1);
+    let per_chunk = ekey.saturating_mul(3).saturating_add(128);
+    let fixed = ekey.saturating_mul(12).saturating_add(4096);
+    chunks
+        .saturating_mul(per_chunk)
+        .saturating_add(value_len)
+        .saturating_add(fixed)
+        > FDB_SAFE_TX_BYTES
+}
+
+pub(super) fn to_cas(req: &TxnRequest, max_request_bytes: usize) -> Result<CasTxn, Error> {
+    if req.encoded_len() > max_request_bytes {
+        return Err(Error::RequestTooLarge);
+    }
     if req.compare.len() != 1 {
         return Err(Error::Unsupported("txn requires exactly one compare"));
     }
@@ -122,6 +152,7 @@ pub(super) fn to_cas(req: &TxnRequest) -> Result<CasTxn, Error> {
     if cmp.key.is_empty() {
         return Err(Error::Invalid("key is not provided"));
     }
+    check_key_len(&cmp.key)?;
     let compare = match (CompareTarget::try_from(cmp.target), &cmp.target_union) {
         (Ok(CompareTarget::Mod), Some(TargetUnion::ModRevision(rev))) => Compare::Mod(*rev),
         (Ok(CompareTarget::Version), Some(TargetUnion::Version(ver))) => Compare::Version(*ver),
@@ -136,7 +167,7 @@ pub(super) fn to_cas(req: &TxnRequest) -> Result<CasTxn, Error> {
     }
     let then = match req.success[0].request.as_ref() {
         Some(OpRequest::RequestPut(put)) => {
-            check_put(put)?;
+            check_put(put, max_request_bytes)?;
             if put.key != cmp.key {
                 return Err(Error::Unsupported("success op key must match compare key"));
             }
@@ -203,12 +234,16 @@ fn has_revision_filters(req: &RangeRequest) -> bool {
         || req.max_create_revision != 0
 }
 
-fn check_put(put: &PutRequest) -> Result<(), Error> {
+fn check_put(put: &PutRequest, max_request_bytes: usize) -> Result<(), Error> {
     if put.prev_kv || put.ignore_value || put.ignore_lease {
         return Err(Error::Unsupported("put options are not supported"));
     }
     if put.key.is_empty() {
         return Err(Error::Invalid("key is not provided"));
+    }
+    check_key_len(&put.key)?;
+    if put.value.len() > max_request_bytes || exceeds_fdb_put_budget(&put.key, put.value.len()) {
+        return Err(Error::RequestTooLarge);
     }
     Ok(())
 }
@@ -223,6 +258,7 @@ fn check_delete(del: &DeleteRangeRequest) -> Result<(), Error> {
     if del.key.is_empty() {
         return Err(Error::Invalid("key is not provided"));
     }
+    check_key_len(&del.key)?;
     Ok(())
 }
 
@@ -305,7 +341,7 @@ impl KvService {
     }
 
     async fn txn_inner(&self, inner: TxnRequest) -> Result<TxnResponse, Status> {
-        let cas = to_cas(&inner).map_err(into_status)?;
+        let cas = to_cas(&inner, self.max_request_bytes).map_err(into_status)?;
         let get_on_failure = cas.get_on_failure;
         let is_put = matches!(cas.then, Mutation::Put { .. });
         let outcome = self.mvcc.cas_txn(cas).await.map_err(into_status)?;
