@@ -12,17 +12,17 @@ use crate::Error;
 use crate::metrics::{TxCounters, TxOp, TxOutcome, record_fdb_grv, record_tx_finish};
 use crate::util::continue_key;
 
-pub(super) struct TxState {
-    pub(super) op: TxOp,
-    pub(super) metrics: TransactionMetrics,
+pub(super) struct TxGuard {
+    op: TxOp,
+    metrics: TransactionMetrics,
     started: Instant,
-    pub(super) attempts: u32,
+    attempts: u32,
     approx_size_bytes: Option<i64>,
-    pub(super) outcome: Option<TxOutcome>,
+    outcome: Option<TxOutcome>,
     emitted: bool,
 }
 
-impl TxState {
+impl TxGuard {
     pub(super) fn new(op: TxOp) -> Self {
         Self {
             op,
@@ -33,6 +33,38 @@ impl TxState {
             outcome: None,
             emitted: false,
         }
+    }
+
+    pub(super) fn op(&self) -> TxOp {
+        self.op
+    }
+
+    pub(super) fn metrics(&self) -> TransactionMetrics {
+        self.metrics.clone()
+    }
+
+    pub(super) fn attempts(&self) -> u32 {
+        self.attempts
+    }
+
+    pub(super) fn inc_attempt(&mut self) {
+        self.attempts += 1;
+    }
+
+    pub(super) fn tracks_approx_size(&self) -> bool {
+        self.op.tracks_approx_size()
+    }
+
+    pub(super) fn record_approx_size(&mut self, size: i64) {
+        self.approx_size_bytes = Some(self.approx_size_bytes.map_or(size, |prev| prev.max(size)));
+    }
+
+    pub(super) fn ok(&mut self) {
+        self.outcome = Some(TxOutcome::Ok);
+    }
+
+    pub(super) fn fail(&mut self, error: &Error) {
+        self.outcome = Some(outcome_from_error(error));
     }
 
     fn emit(&mut self, outcome: TxOutcome) {
@@ -63,53 +95,12 @@ impl TxState {
     }
 }
 
-impl Drop for TxState {
+impl Drop for TxGuard {
     fn drop(&mut self) {
         if !self.emitted {
             let outcome = self.outcome.unwrap_or(TxOutcome::Cancelled);
             self.emit(outcome);
         }
-    }
-}
-
-pub(super) struct TxGuard(TxState);
-
-impl TxGuard {
-    pub(super) fn new(op: TxOp) -> Self {
-        Self(TxState::new(op))
-    }
-
-    pub(super) fn op(&self) -> TxOp {
-        self.0.op
-    }
-
-    pub(super) fn metrics(&self) -> TransactionMetrics {
-        self.0.metrics.clone()
-    }
-
-    pub(super) fn attempts(&self) -> u32 {
-        self.0.attempts
-    }
-
-    pub(super) fn inc_attempt(&mut self) {
-        self.0.attempts += 1;
-    }
-
-    pub(super) fn tracks_approx_size(&self) -> bool {
-        self.0.op.tracks_approx_size()
-    }
-
-    pub(super) fn record_approx_size(&mut self, size: i64) {
-        self.0.approx_size_bytes =
-            Some(self.0.approx_size_bytes.map_or(size, |prev| prev.max(size)));
-    }
-
-    pub(super) fn ok(&mut self) {
-        self.0.outcome = Some(TxOutcome::Ok);
-    }
-
-    pub(super) fn fail(&mut self, error: &Error) {
-        self.0.outcome = Some(outcome_from_error(error));
     }
 }
 

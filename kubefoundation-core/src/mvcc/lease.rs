@@ -100,7 +100,7 @@ impl Mvcc {
             )
             .await?;
         match res {
-            StampedWrite::Done(()) => Err(Error::Internal("lease grant did not commit".into())),
+            StampedWrite::Skipped(()) => Err(Error::Internal("lease grant did not commit".into())),
             StampedWrite::Committed { commit, .. } => {
                 let rev = self.cluster.codec.to_revision(commit);
                 record_revision_current(rev);

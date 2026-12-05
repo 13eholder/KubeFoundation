@@ -23,8 +23,8 @@ value_cache_bytes = 1073741824
 
 [compactor]
 interval_ms = 300000
-concurrency = 2
-max_batches_per_sec = 20
+concurrency = 4
+max_batches_per_sec = 100
 
 [lease]
 revoke_batch = 1000

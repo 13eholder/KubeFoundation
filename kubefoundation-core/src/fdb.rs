@@ -60,8 +60,14 @@ pub(crate) enum WriteStep<T> {
 }
 
 pub(crate) enum StampedWrite<T> {
-    Done(T),
+    Skipped(T),
     Committed { value: T, commit: CommitVersion },
+}
+
+enum WriteOut<T> {
+    Skipped(T),
+    Plain(T),
+    Stamped { value: T, commit: CommitVersion },
 }
 
 pub(crate) trait CommitHook<T> {
@@ -378,7 +384,9 @@ impl Fdb {
             )
             .await?
         {
-            StampedWrite::Done(value) | StampedWrite::Committed { value, .. } => Ok(value),
+            WriteOut::Skipped(value) | WriteOut::Plain(value) | WriteOut::Stamped { value, .. } => {
+                Ok(value)
+            }
         }
     }
 
@@ -413,18 +421,24 @@ impl Fdb {
         H: CommitHook<T>,
         F: for<'a> FnMut(&'a Tx, &'a C) -> BoxFuture<'a, Result<WriteStep<T>, Error>>,
     {
-        self.write_inner(
-            WriteSpec {
-                op,
-                policy,
-                mode: CommitMode::Stamped,
-                budget,
-            },
-            ctx,
-            hook,
-            f,
-        )
-        .await
+        match self
+            .write_inner(
+                WriteSpec {
+                    op,
+                    policy,
+                    mode: CommitMode::Stamped,
+                    budget,
+                },
+                ctx,
+                hook,
+                f,
+            )
+            .await?
+        {
+            WriteOut::Skipped(value) => Ok(StampedWrite::Skipped(value)),
+            WriteOut::Stamped { value, commit } => Ok(StampedWrite::Committed { value, commit }),
+            WriteOut::Plain(_) => unreachable!("stamped mode produces versionstamp"),
+        }
     }
 
     async fn write_inner<C, T, H, F>(
@@ -433,7 +447,7 @@ impl Fdb {
         ctx: &C,
         hook: &mut H,
         mut f: F,
-    ) -> Result<StampedWrite<T>, Error>
+    ) -> Result<WriteOut<T>, Error>
     where
         C: Sync + ?Sized,
         H: CommitHook<T>,
@@ -448,7 +462,7 @@ impl Fdb {
             let value = match step_res {
                 Ok(WriteStep::Done(value)) => {
                     guard.ok();
-                    return Ok(StampedWrite::Done(value));
+                    return Ok(WriteOut::Skipped(value));
                 }
                 Ok(WriteStep::Commit(value)) => value,
                 Err(Error::Fdb(fdb_err)) if fdb_err.is_retryable() => {
@@ -492,7 +506,7 @@ impl Fdb {
                                 .try_into()
                                 .expect("committed versionstamp must contain 10 bytes");
                             guard.ok();
-                            return Ok(StampedWrite::Committed {
+                            return Ok(WriteOut::Stamped {
                                 value,
                                 commit: CommitVersion::from_vs10(&vs10),
                             });
@@ -504,7 +518,7 @@ impl Fdb {
                     },
                     None => {
                         guard.ok();
-                        return Ok(StampedWrite::Done(value));
+                        return Ok(WriteOut::Plain(value));
                     }
                 },
                 Err(error) => {

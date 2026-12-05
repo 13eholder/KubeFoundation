@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use futures::{StreamExt, TryStreamExt, stream};
 use tokio::sync::{Mutex, Notify, watch};
-use tokio::time::{Interval, MissedTickBehavior};
+use tokio::time::{Instant, Interval, MissedTickBehavior};
 
 use crate::config::CompactorConfig;
 use crate::metrics::record_compact_revisions;
@@ -62,22 +62,51 @@ pub(crate) async fn run_compactor(
     util::run_until_stop(stop, compact_loop(&compactor)).await
 }
 
-fn new_pacer(max_batches_per_sec: u32) -> Mutex<Interval> {
-    assert!(
-        max_batches_per_sec > 0,
-        "compactor.max_batches_per_sec must be positive"
-    );
-    let period = (Duration::from_secs(1) / max_batches_per_sec).max(Duration::from_nanos(1));
-    let mut interval = tokio::time::interval(period);
-    interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
-    Mutex::new(interval)
+struct RowPacer {
+    batch_rows: usize,
+    state: Mutex<(usize, Interval)>,
+}
+
+impl RowPacer {
+    fn new(batch_rows: usize, max_batches_per_sec: u32) -> Self {
+        assert!(
+            max_batches_per_sec > 0,
+            "compactor.max_batches_per_sec must be positive"
+        );
+        let period = (Duration::from_secs(1) / max_batches_per_sec).max(Duration::from_nanos(1));
+        let mut interval = tokio::time::interval(period);
+        interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        Self {
+            batch_rows: batch_rows.max(1),
+            state: Mutex::new((0, interval)),
+        }
+    }
+
+    async fn pace(&self, reclaimed_rows: usize, bypass: bool) {
+        if bypass || reclaimed_rows == 0 {
+            return;
+        }
+        let mut guard = self.state.lock().await;
+        let (carry, interval) = &mut *guard;
+        let total = carry.saturating_add(reclaimed_rows);
+        let ticks = total / self.batch_rows;
+        *carry = total % self.batch_rows;
+        for _ in 0..ticks {
+            interval.tick().await;
+        }
+    }
 }
 
 async fn compact_loop(compactor: &Compactor) -> Result<(), Error> {
     let interval = Duration::from_millis(compactor.config.interval_ms);
+    let lag_threshold = interval / 2;
     let concurrency = compactor.config.concurrency;
-    let pacer = new_pacer(compactor.config.max_batches_per_sec);
+    let pacer = RowPacer::new(
+        compactor.mvcc.compact_batch(),
+        compactor.config.max_batches_per_sec,
+    );
     let mut last_reclaimed = 0;
+    let mut bypass_pacer = false;
     loop {
         let notified = compactor.wake.notified();
         tokio::pin!(notified);
@@ -94,8 +123,18 @@ async fn compact_loop(compactor: &Compactor) -> Result<(), Error> {
         };
         record_compact_revisions(target_compact, last_reclaimed);
         if target_compact > last_reclaimed {
-            match reclaim_compacted(&compactor.mvcc, target_compact, concurrency, &pacer).await {
+            let started = Instant::now();
+            match reclaim_compacted(
+                &compactor.mvcc,
+                target_compact,
+                concurrency,
+                &pacer,
+                bypass_pacer,
+            )
+            .await
+            {
                 Ok(()) => {
+                    bypass_pacer = !lag_threshold.is_zero() && started.elapsed() > lag_threshold;
                     last_reclaimed = target_compact;
                     compactor.reclaimed.send_if_modified(|cur| {
                         if target_compact > *cur {
@@ -127,13 +166,14 @@ async fn reclaim_compacted(
     mvcc: &Mvcc,
     compact: i64,
     concurrency: usize,
-    pacer: &Mutex<Interval>,
+    pacer: &RowPacer,
+    bypass_pacer: bool,
 ) -> Result<(), Error> {
     if compact <= 0 {
         return Ok(());
     }
     stream::iter(0..mvcc.change_buckets() as i64)
-        .map(|bucket| reclaim_bucket(mvcc, bucket, compact, pacer))
+        .map(|bucket| reclaim_bucket(mvcc, bucket, compact, pacer, bypass_pacer))
         .buffer_unordered(concurrency)
         .try_collect::<()>()
         .await
@@ -143,7 +183,8 @@ async fn reclaim_bucket(
     mvcc: &Mvcc,
     bucket: i64,
     compact: i64,
-    pacer: &Mutex<Interval>,
+    pacer: &RowPacer,
+    bypass_pacer: bool,
 ) -> Result<(), Error> {
     let mut cursor = None;
     loop {
@@ -152,13 +193,13 @@ async fn reclaim_bucket(
             .await?
         {
             ReclaimStep::Empty => break,
-            ReclaimStep::Done => {
-                pacer.lock().await.tick().await;
+            ReclaimStep::Done { rows } => {
+                pacer.pace(rows, bypass_pacer).await;
                 break;
             }
-            ReclaimStep::More(next) => {
-                pacer.lock().await.tick().await;
-                cursor = Some(next);
+            ReclaimStep::More { rows, next_cursor } => {
+                pacer.pace(rows, bypass_pacer).await;
+                cursor = Some(next_cursor);
             }
         }
     }

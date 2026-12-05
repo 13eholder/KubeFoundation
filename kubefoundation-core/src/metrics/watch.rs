@@ -4,7 +4,24 @@ use metrics::{
     Unit, counter, describe_counter, describe_gauge, describe_histogram, gauge, histogram,
 };
 
-use crate::commit::DirtyReason;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DirtyReason {
+    UnknownCommit,
+    Stall,
+    BufferOffload,
+}
+
+impl DirtyReason {
+    pub(super) const ALL: [Self; 3] = [Self::UnknownCommit, Self::Stall, Self::BufferOffload];
+
+    pub(super) fn as_str(self) -> &'static str {
+        match self {
+            Self::UnknownCommit => "unknown_commit",
+            Self::Stall => "stall",
+            Self::BufferOffload => "buffer_offload",
+        }
+    }
+}
 
 const WATCH_SESSIONS_ACTIVE: &str = "kubefoundation_watch_sessions_active";
 const WATCHERS_ACTIVE: &str = "kubefoundation_watchers_active";

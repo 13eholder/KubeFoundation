@@ -382,7 +382,7 @@ impl Mvcc {
             .await?;
 
         match res {
-            StampedWrite::Done(prepared) => Ok((prepared.value, None)),
+            StampedWrite::Skipped(prepared) => Ok((prepared.value, None)),
             StampedWrite::Committed {
                 value: prepared,
                 commit,

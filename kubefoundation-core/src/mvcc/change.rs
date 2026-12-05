@@ -136,7 +136,7 @@ impl Mvcc {
             StampedWrite::Committed { commit, .. } => {
                 Ok(self.cluster.codec.max_revision(commit.commit_version()))
             }
-            StampedWrite::Done(()) => {
+            StampedWrite::Skipped(()) => {
                 Err(Error::Internal("conflict barrier did not commit".into()))
             }
         }

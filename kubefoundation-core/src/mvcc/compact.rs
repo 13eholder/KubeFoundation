@@ -16,11 +16,14 @@ use crate::util::continue_key;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ReclaimStep {
     Empty,
-    Done,
-    More(Vec<u8>),
+    Done { rows: usize },
+    More { rows: usize, next_cursor: Vec<u8> },
 }
 
 impl Mvcc {
+    pub(crate) fn compact_batch(&self) -> usize {
+        self.config.compact_batch
+    }
     pub(crate) async fn compact(&self, revision: i64) -> Result<i64, Error> {
         if revision <= 0 {
             return Err(Error::Invalid("revision must be positive"));
@@ -185,17 +188,21 @@ impl Mvcc {
             tx.clear(&latest_key);
         }
 
+        let rows = batch.len();
         let step = if batch.more() {
             let last = batch
                 .last()
                 .ok_or_else(|| Error::data_loss("empty compact batch with more", cursor))?;
-            ReclaimStep::More(continue_key(last.key()).to_vec())
+            ReclaimStep::More {
+                rows,
+                next_cursor: continue_key(last.key()).to_vec(),
+            }
         } else {
-            ReclaimStep::Done
+            ReclaimStep::Done { rows }
         };
         let clear_end = match &step {
-            ReclaimStep::More(next) => next.as_slice(),
-            ReclaimStep::Done | ReclaimStep::Empty => end,
+            ReclaimStep::More { next_cursor, .. } => next_cursor.as_slice(),
+            ReclaimStep::Done { .. } | ReclaimStep::Empty => end,
         };
         tx.clear_range(cursor, clear_end);
         Ok(step)

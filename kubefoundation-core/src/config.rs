@@ -20,8 +20,8 @@ const DEFAULT_COMPACT_BATCH: usize = 256;
 const DEFAULT_COMMIT_CACHE_ENTRIES: usize = 500_000;
 const DEFAULT_VALUE_CACHE_BYTES: usize = 1024 * 1024 * 1024;
 const DEFAULT_COMPACTOR_INTERVAL_MS: u64 = 300_000;
-const DEFAULT_COMPACTOR_CONCURRENCY: usize = 2;
-const DEFAULT_COMPACTOR_MAX_BATCHES_PER_SEC: u32 = 20;
+const DEFAULT_COMPACTOR_CONCURRENCY: usize = 4;
+const DEFAULT_COMPACTOR_MAX_BATCHES_PER_SEC: u32 = 100;
 const DEFAULT_REVOKE_BATCH: usize = 1000;
 const DEFAULT_REVOKE_PAGE_BYTES: usize = 1024 * 1024;
 const DEFAULT_SCAN_INTERVAL_MS: u64 = 60_000;
@@ -44,7 +44,7 @@ const DEFAULT_GRACEFUL_DRAIN_TIMEOUT_MS: u64 = 5000;
 struct ConfigFile {
     cluster_id: u64,
     listen: ListenFile,
-    fdb: FdbFile,
+    fdb: FdbConfig,
     #[serde(default)]
     election: ElectionConfig,
     #[serde(default)]
@@ -64,28 +64,6 @@ struct ConfigFile {
 struct ListenFile {
     client: SocketAddr,
     admin: Option<SocketAddr>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct FdbFile {
-    cluster_file: String,
-    #[serde(default = "default_fdb_max_attempts")]
-    max_attempts: usize,
-    #[serde(default = "default_fdb_client_threads")]
-    client_threads: usize,
-    #[serde(default)]
-    external_client_library: Option<String>,
-    #[serde(default)]
-    client_tmp_dir: Option<String>,
-}
-
-fn default_fdb_max_attempts() -> usize {
-    DEFAULT_FDB_MAX_ATTEMPTS
-}
-
-fn default_fdb_client_threads() -> usize {
-    DEFAULT_FDB_CLIENT_THREADS
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -257,13 +235,7 @@ impl Config {
             cluster_id: file.cluster_id,
             listen_client: file.listen.client,
             listen_admin: file.listen.admin,
-            fdb: FdbConfig {
-                cluster_file: file.fdb.cluster_file,
-                max_attempts: file.fdb.max_attempts,
-                client_threads: file.fdb.client_threads,
-                external_client_library: file.fdb.external_client_library,
-                client_tmp_dir: file.fdb.client_tmp_dir,
-            },
+            fdb: file.fdb,
             election: file.election,
             mvcc: file.mvcc,
             compactor: file.compactor,
