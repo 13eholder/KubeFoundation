@@ -5,15 +5,15 @@ use futures::stream::{self, BoxStream};
 use futures::{StreamExt, TryStreamExt};
 use tokio::time::{Instant, timeout_at};
 
-use super::cache::CacheWritePolicy;
+use super::cache::{CacheWritePolicy, CommitHint};
 use super::counter::{counter_target, read_counter};
 use super::page_cache::PageCountKey;
-use super::value::race_prefetch;
-use super::{AuxFuture, Mvcc, RowValueMode, race_aux};
+use super::value::{kv_from_meta, race_prefetch, read_historical, read_value};
+use super::{AuxFuture, Mvcc, race_aux};
 use crate::Error;
 use crate::command::{KeySpan, KeyValue, RangeQuery, RangeResult};
 use crate::fdb::{FdbValues, RangeOption, StreamingMode, Tx, TxBudget};
-use crate::layout::LatestRecord;
+use crate::layout::{KeyValueMeta, LatestRecord};
 use crate::metrics::{
     RangeScanMode, TxOp, record_page_count_lookup, record_range_get_range, record_range_scan,
     record_range_split, record_range_tombstone,
@@ -96,14 +96,22 @@ pub(super) fn build_subranges(
 }
 
 trait Sink: Default + Send {
+    const COUNT_ONLY: bool;
     fn push(&mut self, kv: KeyValue);
+    fn add_count(&mut self, count: usize);
     fn count(&self) -> usize;
     fn append(&mut self, other: Self);
 }
 
 impl Sink for Vec<KeyValue> {
+    const COUNT_ONLY: bool = false;
+
     fn push(&mut self, kv: KeyValue) {
         Vec::push(self, kv);
+    }
+
+    fn add_count(&mut self, _count: usize) {
+        unreachable!("Vec<KeyValue> requires materialized rows")
     }
 
     fn count(&self) -> usize {
@@ -119,8 +127,14 @@ impl Sink for Vec<KeyValue> {
 struct LiveCount(usize);
 
 impl Sink for LiveCount {
+    const COUNT_ONLY: bool = true;
+
     fn push(&mut self, _kv: KeyValue) {
         self.0 += 1;
+    }
+
+    fn add_count(&mut self, count: usize) {
+        self.0 += count;
     }
 
     fn count(&self) -> usize {
@@ -130,6 +144,18 @@ impl Sink for LiveCount {
     fn append(&mut self, other: Self) {
         self.0 += other.0;
     }
+}
+
+enum PendingSlot {
+    Value {
+        idx: usize,
+        key: Bytes,
+        meta: KeyValueMeta,
+    },
+    Historical {
+        idx: usize,
+        key: Bytes,
+    },
 }
 
 struct Row {
@@ -211,8 +237,8 @@ impl<'a> RowFeed<'a> {
         Ok(feed)
     }
 
-    async fn fill(&mut self, remaining: Option<usize>) -> Result<(), Error> {
-        while self.rows.is_empty() {
+    async fn fill(&mut self, min_rows: usize, remaining: Option<usize>) -> Result<(), Error> {
+        while self.rows.len() < min_rows {
             match std::mem::replace(&mut self.next, FeedNext::Done) {
                 FeedNext::Done => return Ok(()),
                 FeedNext::Undecided(cursor) => {
@@ -299,8 +325,12 @@ impl<'a> RowFeed<'a> {
         })
     }
 
+    fn is_source_done(&self) -> bool {
+        matches!(self.next, FeedNext::Done)
+    }
+
     fn is_exhausted(&self) -> bool {
-        self.rows.is_empty() && matches!(self.next, FeedNext::Done)
+        self.rows.is_empty() && self.is_source_done()
     }
 
     fn take_group(
@@ -435,7 +465,7 @@ impl Mvcc {
                     key,
                     &latest,
                     read_revision,
-                    RowValueMode::Values(CacheWritePolicy::FillValue),
+                    CacheWritePolicy::FillValue,
                     prefetch,
                 )
                 .await?
@@ -714,9 +744,9 @@ impl Mvcc {
             let remaining = limit.map(|cap| cap - rows.count());
             if feed.rows.is_empty() {
                 let filled = if consumed {
-                    timeout_at(deadline, feed.fill(remaining)).await.ok()
+                    timeout_at(deadline, feed.fill(1, remaining)).await.ok()
                 } else {
-                    Some(feed.fill(remaining).await)
+                    Some(feed.fill(1, remaining).await)
                 };
                 let Some(filled) = filled else {
                     return Ok(window(rows, WindowEnd::Continue(cursor)));
@@ -729,13 +759,15 @@ impl Mvcc {
 
             let (group, confirmed_live) =
                 feed.take_group(snapshot.read_revision, remaining, self.config.scan_batch);
+            let last_key = group.last().map(|row| row.key.clone());
             let remaining_after = remaining.map(|rem| rem.saturating_sub(confirmed_live));
             let hit_limit = {
-                let mut prefetch =
-                    (feed.rows.is_empty() && remaining_after != Some(0) && !feed.is_exhausted())
-                        .then(|| AuxFuture::new(feed.fill(remaining_after)));
+                let mut prefetch = (feed.rows.len() < self.config.scan_batch
+                    && remaining_after != Some(0)
+                    && !feed.is_source_done())
+                .then(|| AuxFuture::new(feed.fill(self.config.scan_batch, remaining_after)));
                 let resolve =
-                    self.resolve_group(tx, group, snapshot.read_revision, args.fetch_value);
+                    self.resolve_group::<S>(tx, group, snapshot.read_revision, args.fetch_value);
                 let resolved = if consumed {
                     match timeout_at(deadline, race_aux(resolve, prefetch.as_mut())).await {
                         Ok(res) => res?,
@@ -744,14 +776,8 @@ impl Mvcc {
                 } else {
                     race_aux(resolve, prefetch.as_mut()).await?
                 };
-                let mut last = None;
-                for (key, kv) in resolved {
-                    if let Some(kv) = kv {
-                        rows.push(kv);
-                    }
-                    last = Some(key);
-                }
-                if let Some(last) = last {
+                rows.append(resolved);
+                if let Some(last) = last_key {
                     cursor = continue_key(&self.cluster.layout.pack_latest_key(&last)).to_vec();
                 }
                 consumed = true;
@@ -874,31 +900,171 @@ impl Mvcc {
         }
     }
 
-    async fn resolve_group(
+    async fn resolve_group<S: Sink>(
         &self,
         tx: &Tx,
         group: Vec<Row>,
         read_revision: i64,
         fetch_value: bool,
-    ) -> Result<Vec<(Bytes, Option<KeyValue>)>, Error> {
-        let mode = if fetch_value {
-            RowValueMode::Values(CacheWritePolicy::HintOnly)
-        } else {
-            RowValueMode::KeysOnly
-        };
-        stream::iter(group)
-            .map(|row| async move {
-                if row.latest.is_tombstone() {
-                    record_range_tombstone();
-                }
-                let kv = self
-                    .resolve_row(tx, &row.key, &row.latest, read_revision, mode, None)
-                    .await?;
-                Ok::<_, Error>((row.key, kv))
-            })
-            .buffered(self.config.scan_concurrency)
-            .try_collect()
-            .await
+    ) -> Result<S, Error> {
+        let mut out = S::default();
+        if S::COUNT_ONLY {
+            let live = self.count_group(tx, group, read_revision).await?;
+            out.add_count(live);
+            return Ok(out);
+        }
+        for kv in self
+            .collect_group(tx, group, read_revision, fetch_value)
+            .await?
+        {
+            out.push(kv);
+        }
+        Ok(out)
+    }
+
+    async fn count_group(
+        &self,
+        tx: &Tx,
+        group: Vec<Row>,
+        read_revision: i64,
+    ) -> Result<usize, Error> {
+        let mut live = 0usize;
+        let mut historical = Vec::new();
+        for row in group {
+            let is_tombstone = row.latest.is_tombstone();
+            if is_tombstone {
+                record_range_tombstone();
+            }
+            let latest_rev = self.cluster.codec.to_revision(row.latest.mod_commit);
+            if latest_rev > read_revision {
+                historical.push(row.key);
+            } else if !is_tombstone {
+                live += 1;
+            }
+        }
+        if !historical.is_empty() {
+            let mut hist = stream::iter(historical)
+                .map(|key| async move {
+                    read_historical(
+                        tx,
+                        &self.cluster.layout,
+                        self.cluster.codec,
+                        &key,
+                        read_revision,
+                        false,
+                    )
+                    .await
+                    .map(|kv| usize::from(kv.is_some()))
+                })
+                .buffer_unordered(self.config.scan_concurrency);
+            while let Some(found) = hist.try_next().await? {
+                live += found;
+            }
+        }
+        Ok(live)
+    }
+
+    async fn collect_group(
+        &self,
+        tx: &Tx,
+        group: Vec<Row>,
+        read_revision: i64,
+        fetch_value: bool,
+    ) -> Result<Vec<KeyValue>, Error> {
+        let mut slots: Vec<Option<KeyValue>> = Vec::with_capacity(group.len());
+        let mut pending: Vec<PendingSlot> = Vec::new();
+        for row in group {
+            let is_tombstone = row.latest.is_tombstone();
+            if is_tombstone {
+                record_range_tombstone();
+            }
+            let latest_rev = self.cluster.codec.to_revision(row.latest.mod_commit);
+            if latest_rev > read_revision {
+                let idx = slots.len();
+                slots.push(None);
+                pending.push(PendingSlot::Historical { idx, key: row.key });
+                continue;
+            }
+            if is_tombstone {
+                continue;
+            }
+            let meta = row
+                .latest
+                .view(latest_rev)
+                .ok_or_else(|| Error::data_loss("live record without view", &row.key))?;
+            if !fetch_value {
+                slots.push(Some(kv_from_meta(&row.key, &meta, Bytes::new())));
+                continue;
+            }
+            if meta.raw_len == 0 && meta.chunks == 0 {
+                self.cache.record_live_read(
+                    &row.key,
+                    &meta,
+                    Bytes::new(),
+                    CacheWritePolicy::HintOnly,
+                );
+                slots.push(Some(kv_from_meta(&row.key, &meta, Bytes::new())));
+                continue;
+            }
+            if let Some(cached) =
+                self.cache
+                    .lookup_value(&row.key, meta.commit, meta.raw_len, meta.chunks)
+            {
+                self.cache
+                    .record_commit_hint(&row.key, CommitHint::from_meta(&meta));
+                slots.push(Some(kv_from_meta(&row.key, &meta, cached)));
+                continue;
+            }
+            let idx = slots.len();
+            slots.push(None);
+            pending.push(PendingSlot::Value {
+                idx,
+                key: row.key,
+                meta,
+            });
+        }
+        if !pending.is_empty() {
+            let mut resolved = stream::iter(pending)
+                .map(|item| async move {
+                    match item {
+                        PendingSlot::Value { idx, key, meta } => {
+                            let value = read_value(
+                                tx,
+                                &self.cluster.layout,
+                                &key,
+                                meta.commit,
+                                meta.raw_len as usize,
+                                meta.chunks as usize,
+                            )
+                            .await?;
+                            self.cache.record_live_read(
+                                &key,
+                                &meta,
+                                value.clone(),
+                                CacheWritePolicy::HintOnly,
+                            );
+                            Ok::<_, Error>((idx, Some(kv_from_meta(&key, &meta, value))))
+                        }
+                        PendingSlot::Historical { idx, key } => {
+                            let kv = read_historical(
+                                tx,
+                                &self.cluster.layout,
+                                self.cluster.codec,
+                                &key,
+                                read_revision,
+                                fetch_value,
+                            )
+                            .await?;
+                            Ok((idx, kv))
+                        }
+                    }
+                })
+                .buffer_unordered(self.config.scan_concurrency);
+            while let Some((idx, kv)) = resolved.try_next().await? {
+                slots[idx] = kv;
+            }
+        }
+        Ok(slots.into_iter().flatten().collect())
     }
 
     async fn read_segment(

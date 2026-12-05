@@ -36,12 +36,6 @@ use crate::metrics::{TxOp, record_storage_status, record_value_cache_lookup};
 
 const BG_SCAN_CONCURRENCY: usize = 8;
 
-#[derive(Clone, Copy)]
-enum RowValueMode {
-    KeysOnly,
-    Values(CacheWritePolicy),
-}
-
 pub(super) struct AuxFuture<'a, T> {
     fut: Option<Pin<Box<dyn Future<Output = T> + Send + 'a>>>,
     ready: Option<T>,
@@ -300,7 +294,7 @@ impl Mvcc {
         key: &Bytes,
         latest: &LatestRecord,
         read_revision: i64,
-        mode: RowValueMode,
+        policy: CacheWritePolicy,
         prefetch: Option<LivePrefetch<'_>>,
     ) -> Result<Option<KeyValue>, Error> {
         if latest.is_tombstone() {
@@ -314,19 +308,13 @@ impl Mvcc {
                 self.cluster.codec,
                 key,
                 read_revision,
-                matches!(mode, RowValueMode::Values(_)),
+                true,
             )
             .await;
         }
         if latest.is_tombstone() {
             return Ok(None);
         }
-        let RowValueMode::Values(policy) = mode else {
-            let meta = latest
-                .view(latest_rev)
-                .ok_or_else(|| Error::data_loss("live record without view", key))?;
-            return Ok(Some(kv_from_meta(key, &meta, Bytes::new())));
-        };
         self.live_kv(tx, key, latest, prefetch, policy)
             .await
             .map(Some)
