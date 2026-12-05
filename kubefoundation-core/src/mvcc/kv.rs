@@ -1,12 +1,10 @@
-use std::future::Future;
-
+use super::Mvcc;
 use super::cache::CommitHint;
-use super::value::{SpeculativeValue, kv_from_meta, read_value_speculative};
+use super::value::race_speculation;
 use super::write::MvccTxn;
-use super::{Mvcc, PendingSpeculative, drive_with_speculative};
 use crate::Error;
-use crate::command::{CasTxn, Compare, KeyValue, Mutation, TxnOutcome};
-use crate::fdb::{Tx, TxBudget, WriteStep};
+use crate::command::{CasTxn, Compare, Mutation, TxnOutcome};
+use crate::fdb::{TxBudget, WriteStep};
 use crate::layout::{LatestRecord, LeaseRecord};
 use crate::metrics::TxOp;
 
@@ -38,15 +36,12 @@ impl Mvcc {
                 ),
                 _ => None,
             };
-            let hint = if matches!(cas.compare, Compare::Mod(0) | Compare::Version(0)) {
+            let mut speculation = if matches!(cas.compare, Compare::Mod(0) | Compare::Version(0)) {
                 None
             } else {
-                self.cache.speculative_hint(&cas.key)
+                self.speculate(tx, &cas.key)
             };
-            let spec_slot = std::pin::pin!(hint.map(|h| {
-                read_value_speculative(tx, &self.cluster.layout, &cas.key, h.commit, h.chunks)
-            }));
-            let ((rv, (), latest_raw, lease_raw), speculative) = drive_with_speculative(
+            let (rv, (), latest_raw, lease_raw) = race_speculation(
                 async {
                     futures::try_join!(
                         async { tx.get_read_version().await.map_err(Error::from) },
@@ -64,8 +59,7 @@ impl Mvcc {
                         },
                     )
                 },
-                hint,
-                spec_slot,
+                &mut speculation,
             )
             .await?;
 
@@ -102,80 +96,43 @@ impl Mvcc {
             };
 
             if !matched {
-                if cas.get_on_failure
-                    && let Some(record) = live
-                {
-                    let mod_rev = self.cluster.codec.to_revision(record.mod_commit);
-                    let visible = record
-                        .view(mod_rev)
-                        .ok_or_else(|| Error::data_loss("live record without view", &cas.key))?;
-                    let value = self
-                        .resolve_live_value(tx, &cas.key, &visible, speculative)
-                        .await?;
-                    outcome.kv = Some(kv_from_meta(&cas.key, &visible, value));
-                } else {
-                    if let Some(spec) = speculative {
-                        spec.discard("discard");
+                match live {
+                    Some(record) if cas.get_on_failure => {
+                        outcome.kv = Some(self.live_kv(tx, &cas.key, record, speculation).await?);
                     }
-                    if let Some(record) = live {
-                        self.cache.record_commit_hint(
-                            &cas.key,
-                            CommitHint {
-                                commit: record.mod_commit,
-                                chunks: record.header.chunks,
-                            },
-                        );
-                    }
+                    Some(record) => self.cache.record_commit_hint(
+                        &cas.key,
+                        CommitHint {
+                            commit: record.mod_commit,
+                            chunks: record.header.chunks,
+                        },
+                    ),
+                    None => {}
                 }
                 return Ok(WriteStep::Done(outcome));
             }
 
-            let prev_kv = match &cas.then {
-                Mutation::Delete => {
-                    let Some(record) = live else {
-                        if let Some(spec) = speculative {
-                            spec.discard("discard");
-                        }
-                        return Ok(WriteStep::Done(outcome));
-                    };
-                    Some(
-                        self.read_prev_kv_speculative(tx, &cas.key, record, speculative)
-                            .await?,
-                    )
+            if let Mutation::Put { lease, .. } = &cas.then {
+                if *lease < 0 {
+                    return Err(Error::LeaseNotFound);
                 }
-                Mutation::Put { lease, .. } => {
-                    if *lease < 0 {
-                        if let Some(spec) = speculative {
-                            spec.discard("discard");
-                        }
+                if *lease > 0 {
+                    let lease_key = lease_key.as_deref().expect("positive lease key packed");
+                    let record = lease_raw
+                        .as_deref()
+                        .map(|raw| LeaseRecord::decode(raw, lease_key))
+                        .transpose()?;
+                    if !matches!(record, Some(record) if !record.revoking) {
                         return Err(Error::LeaseNotFound);
                     }
-                    if *lease > 0 {
-                        let lease_key = lease_key.as_deref().expect("positive lease key packed");
-                        let record = lease_raw
-                            .as_deref()
-                            .map(|raw| LeaseRecord::decode(raw, lease_key))
-                            .transpose()?;
-                        if !matches!(record, Some(record) if !record.revoking) {
-                            if let Some(spec) = speculative {
-                                spec.discard("discard");
-                            }
-                            return Err(Error::LeaseNotFound);
-                        }
-                    }
-                    match live {
-                        Some(record) => Some(
-                            self.read_prev_kv_speculative(tx, &cas.key, record, speculative)
-                                .await?,
-                        ),
-                        None => {
-                            if let Some(spec) = speculative {
-                                spec.discard("discard");
-                            }
-                            None
-                        }
-                    }
                 }
+            }
+            let prev_kv = match live {
+                Some(record) => Some(self.live_kv(tx, &cas.key, record, speculation).await?),
+                None if matches!(cas.then, Mutation::Delete) => {
+                    return Ok(WriteStep::Done(outcome));
+                }
+                None => None,
             };
             (rv, latest, outcome, prev_kv)
         };
@@ -196,37 +153,5 @@ impl Mvcc {
             }
         }
         Ok(WriteStep::Commit(outcome))
-    }
-
-    pub(super) async fn read_prev_kv(
-        &self,
-        tx: &Tx,
-        key: &bytes::Bytes,
-        record: &LatestRecord,
-    ) -> Result<KeyValue, Error> {
-        self.read_prev_kv_speculative::<std::future::Pending<Result<SpeculativeValue, Error>>>(
-            tx, key, record, None,
-        )
-        .await
-    }
-
-    async fn read_prev_kv_speculative<F>(
-        &self,
-        tx: &Tx,
-        key: &bytes::Bytes,
-        record: &LatestRecord,
-        speculative: Option<PendingSpeculative<'_, F>>,
-    ) -> Result<KeyValue, Error>
-    where
-        F: Future<Output = Result<SpeculativeValue, Error>>,
-    {
-        let mod_rev = self.cluster.codec.to_revision(record.mod_commit);
-        let visible = record
-            .view(mod_rev)
-            .ok_or_else(|| Error::data_loss("live record without view", key))?;
-        let value = self
-            .resolve_live_value(tx, key, &visible, speculative)
-            .await?;
-        Ok(kv_from_meta(key, &visible, value))
     }
 }

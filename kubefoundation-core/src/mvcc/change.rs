@@ -4,8 +4,8 @@ use bytes::Bytes;
 use futures::{StreamExt, TryStreamExt, stream};
 use tokio::time::Instant;
 
+use super::Mvcc;
 use super::value::read_version_value;
-use super::{Mvcc, SCAN_TX_DURATION};
 use crate::Error;
 use crate::command::{
     ChangePage, ChangePageLimit, Event, EventType, KV_OVERHEAD_BYTES, KeySpan, KeyValue,
@@ -125,7 +125,7 @@ impl Mvcc {
             limit,
             budget: PageReadBudget {
                 max_rounds: 1,
-                soft_duration: SCAN_TX_DURATION,
+                soft_duration: self.scan_window_budget(),
             },
         })
         .await
@@ -148,7 +148,7 @@ impl Mvcc {
             limit,
             budget: PageReadBudget {
                 max_rounds: SCAN_TX_ROUNDS,
-                soft_duration: SCAN_TX_DURATION,
+                soft_duration: self.scan_window_budget(),
             },
         })
         .await

@@ -1,6 +1,14 @@
+use std::collections::BTreeMap;
+use std::future::Future;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
+use std::task::Context;
 
 use bytes::Bytes;
+use metrics::{
+    Counter, CounterFn, Gauge, Histogram, HistogramFn, Key, KeyName, Metadata, Recorder,
+    SharedString, Unit,
+};
 
 use super::Mvcc;
 use super::lease::{ExpiredLease, RevokeStep};
@@ -22,6 +30,90 @@ fn random_cluster() -> u64 {
     let mut bytes = [0u8; 8];
     getrandom::fill(&mut bytes).expect("getrandom");
     u64::from_le_bytes(bytes) | (1 << 63)
+}
+
+#[derive(Default)]
+struct CounterCell(AtomicU64);
+
+impl CounterFn for CounterCell {
+    fn increment(&self, value: u64) {
+        self.0.fetch_add(value, Ordering::Relaxed);
+    }
+
+    fn absolute(&self, value: u64) {
+        self.0.store(value, Ordering::Relaxed);
+    }
+}
+
+#[derive(Default)]
+struct HistogramCount(AtomicU64);
+
+impl HistogramFn for HistogramCount {
+    fn record(&self, _value: f64) {
+        self.0.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+#[derive(Default)]
+struct RangeMetrics {
+    range_tx_ok: Arc<HistogramCount>,
+    splits: Arc<CounterCell>,
+    split_subranges: Arc<CounterCell>,
+}
+
+impl RangeMetrics {
+    fn snapshot(&self) -> (u64, u64, u64) {
+        (
+            self.range_tx_ok.0.load(Ordering::Relaxed),
+            self.splits.0.load(Ordering::Relaxed),
+            self.split_subranges.0.load(Ordering::Relaxed),
+        )
+    }
+}
+
+impl Recorder for RangeMetrics {
+    fn describe_counter(&self, _: KeyName, _: Option<Unit>, _: SharedString) {}
+    fn describe_gauge(&self, _: KeyName, _: Option<Unit>, _: SharedString) {}
+    fn describe_histogram(&self, _: KeyName, _: Option<Unit>, _: SharedString) {}
+
+    fn register_counter(&self, key: &Key, _: &Metadata<'_>) -> Counter {
+        match key.name() {
+            "kubefoundation_range_splits_total" => Counter::from_arc(Arc::clone(&self.splits)),
+            "kubefoundation_range_split_subranges_total" => {
+                Counter::from_arc(Arc::clone(&self.split_subranges))
+            }
+            _ => Counter::noop(),
+        }
+    }
+
+    fn register_gauge(&self, _: &Key, _: &Metadata<'_>) -> Gauge {
+        Gauge::noop()
+    }
+
+    fn register_histogram(&self, key: &Key, _: &Metadata<'_>) -> Histogram {
+        if key.name() == "kubefoundation_tx_duration_seconds"
+            && key
+                .labels()
+                .any(|l| l.key() == "op" && l.value() == "range")
+            && key
+                .labels()
+                .any(|l| l.key() == "outcome" && l.value() == "ok")
+        {
+            Histogram::from_arc(Arc::clone(&self.range_tx_ok))
+        } else {
+            Histogram::noop()
+        }
+    }
+}
+
+async fn observe_range_metrics<F: Future>(fut: F) -> (F::Output, (u64, u64, u64)) {
+    let recorder = RangeMetrics::default();
+    let mut fut = std::pin::pin!(fut);
+    let out = std::future::poll_fn(|cx: &mut Context<'_>| {
+        metrics::with_local_recorder(&recorder, || fut.as_mut().poll(cx))
+    })
+    .await;
+    (out, recorder.snapshot())
 }
 
 fn open_fdb() -> Fdb {
@@ -133,6 +225,7 @@ async fn test_schema_mismatch() {
 #[tokio::test]
 async fn test_corrupt_storage_data_loss() {
     let store = bootstrap_store(MvccConfig {
+        scan_batch: 32,
         commit_cache_entries: 0,
         value_cache_bytes: 0,
         ..MvccConfig::default()
@@ -219,6 +312,45 @@ async fn test_corrupt_storage_data_loss() {
             .await,
         Err(Error::DataLoss(_))
     ));
+
+    let pad = "p".repeat(2000);
+    let split_total = 1400usize;
+    let store = std::sync::Arc::new(store);
+    for chunk_start in (0..split_total).step_by(32) {
+        let chunk_end = (chunk_start + 32).min(split_total);
+        let mut tasks = Vec::with_capacity(chunk_end - chunk_start);
+        for i in chunk_start..chunk_end {
+            let store = std::sync::Arc::clone(&store);
+            let key = format!("/registry/sdrift/{pad}/k{i:04}");
+            tasks.push(tokio::spawn(async move {
+                cas_put(&store, key.as_bytes(), 0, b"x", 0).await;
+            }));
+        }
+        for task in tasks {
+            task.await.unwrap();
+        }
+    }
+    let store = std::sync::Arc::try_unwrap(store).ok().unwrap();
+    let tx = store.cluster.db.tx(TxOp::TxnCas).unwrap();
+    tx.set(
+        &store.cluster.layout.pack_counter_key(b"/sdrift/"),
+        &encode_i64((split_total + 1) as i64),
+    );
+    tx.commit().await.unwrap();
+    let (res, (range_tx_ok, splits, subranges)) =
+        observe_range_metrics(store.range(RangeQuery::Page {
+            span: KeySpan::Range {
+                start: Bytes::from_static(b"/registry/sdrift/"),
+                end: Bytes::from_static(b"/registry/sdrift0"),
+            },
+            revision: 0,
+            limit: split_total as i64,
+            keys_only: true,
+        }))
+        .await;
+    assert_eq!(range_tx_ok, 1);
+    assert!(splits > 0 && subranges > splits);
+    assert!(matches!(res, Err(Error::DataLoss(_))));
 
     let expiry = now_ms() - 1000;
     let dangling_id = store.put_lease(5, expiry).await.unwrap();
@@ -556,4 +688,153 @@ async fn test_fdb_invalid_system_key_error() {
         .await
         .unwrap_err();
     assert!(matches!(err, Error::Fdb(e) if !e.is_retryable()));
+}
+
+#[tokio::test]
+async fn test_range_multi_window_split() {
+    let store = Arc::new(
+        bootstrap_store(MvccConfig {
+            scan_batch: 16,
+            scan_concurrency: 4,
+            scan_window_ms: 1,
+            commit_cache_entries: 0,
+            value_cache_bytes: 0,
+            ..MvccConfig::default()
+        })
+        .await,
+    );
+    let total = 1400usize;
+    let pad = "m".repeat(2000);
+    let key_of = |i: usize| format!("/registry/pods/mw/{pad}/k{i:04}").into_bytes();
+    let val_of = |i: usize, step: usize| {
+        if (i + step).is_multiple_of(10) {
+            let mut v = vec![(step % 251) as u8; 20 * 1024 + (i % 97)];
+            v[0..8].copy_from_slice(&(step as u64).to_be_bytes());
+            v
+        } else {
+            format!("v-{i:04}-{step}").into_bytes()
+        }
+    };
+
+    let mut base: BTreeMap<Vec<u8>, (Vec<u8>, i64, i64, i64)> = BTreeMap::new();
+    for chunk_start in (0..total).step_by(32) {
+        let chunk_end = (chunk_start + 32).min(total);
+        let mut tasks = Vec::with_capacity(chunk_end - chunk_start);
+        for i in chunk_start..chunk_end {
+            let store = Arc::clone(&store);
+            let key = key_of(i);
+            let val = val_of(i, 0);
+            tasks.push(tokio::spawn(async move {
+                let rev = cas_put(&store, &key, 0, &val, 0).await;
+                (key, val, rev)
+            }));
+        }
+        for task in tasks {
+            let (key, val, rev) = task.await.unwrap();
+            base.insert(key, (val, rev, rev, 1));
+        }
+    }
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let writes_done = Arc::new(AtomicUsize::new(0));
+    let latest_rev = Arc::new(AtomicI64::new(0));
+    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<()>();
+    let writer = {
+        let store = Arc::clone(&store);
+        let stop = Arc::clone(&stop);
+        let writes_done = Arc::clone(&writes_done);
+        let latest_rev = Arc::clone(&latest_rev);
+        let keys: Vec<Vec<u8>> = (0..total).map(&key_of).collect();
+        let mut live: BTreeMap<Vec<u8>, i64> = base.iter().map(|(k, v)| (k.clone(), v.2)).collect();
+        tokio::spawn(async move {
+            let mut ready_tx = Some(ready_tx);
+            let mut log: Vec<(i64, Vec<u8>, Option<Vec<u8>>)> = Vec::new();
+            let mut step = 1usize;
+            while !stop.load(Ordering::Acquire) && step <= 1500 {
+                let i = (step * 41) % total;
+                let key = keys[i].clone();
+                let rev = match live.get(&key).copied() {
+                    Some(modr) if step.is_multiple_of(3) => {
+                        let rev = cas_del(&store, &key, modr).await;
+                        live.remove(&key);
+                        log.push((rev, key, None));
+                        rev
+                    }
+                    Some(modr) => {
+                        let val = val_of(i, step);
+                        let rev = cas_put(&store, &key, modr, &val, 0).await;
+                        live.insert(key.clone(), rev);
+                        log.push((rev, key, Some(val)));
+                        rev
+                    }
+                    None => {
+                        let val = val_of(i, step);
+                        let rev = cas_put(&store, &key, 0, &val, 0).await;
+                        live.insert(key.clone(), rev);
+                        log.push((rev, key, Some(val)));
+                        rev
+                    }
+                };
+                latest_rev.fetch_max(rev, Ordering::Release);
+                writes_done.fetch_add(1, Ordering::Release);
+                if let Some(tx) = ready_tx.take() {
+                    let _ = tx.send(());
+                }
+                step += 1;
+            }
+            log
+        })
+    };
+
+    if ready_rx.await.is_err() {
+        writer.await.unwrap();
+        panic!("writer exited before first commit");
+    }
+
+    let w_before = writes_done.load(Ordering::Acquire);
+    let (res, (range_tx_ok, splits, subranges)) =
+        observe_range_metrics(store.range(RangeQuery::List {
+            span: KeySpan::Range {
+                start: Bytes::from_static(b"/registry/pods/mw/"),
+                end: Bytes::from_static(b"/registry/pods/mw0"),
+            },
+            revision: 0,
+            keys_only: false,
+        }))
+        .await;
+    let res = res.unwrap();
+    let w_after = writes_done.load(Ordering::Acquire);
+    let rev_after = latest_rev.load(Ordering::Acquire);
+
+    stop.store(true, Ordering::Release);
+    let log = writer.await.unwrap();
+
+    assert!(range_tx_ok >= 2);
+    assert!(splits > 0 && subranges > splits);
+    assert!(w_after > w_before);
+    assert!(rev_after > res.revision);
+
+    let mut expected = base;
+    for (op_rev, key, val) in log.into_iter().filter(|(r, _, _)| *r <= res.revision) {
+        match val {
+            Some(val) => {
+                let next = match expected.get(&key) {
+                    Some((_, create, _, ver)) => (val, *create, op_rev, ver + 1),
+                    None => (val, op_rev, op_rev, 1),
+                };
+                expected.insert(key, next);
+            }
+            None => {
+                expected.remove(&key);
+            }
+        }
+    }
+    assert_eq!(res.kvs.len(), expected.len());
+    for (kv, (key, (val, create, modr, ver))) in res.kvs.iter().zip(expected) {
+        assert_eq!(kv.key.as_ref(), key.as_slice());
+        assert_eq!(kv.value.as_ref(), val.as_slice());
+        assert_eq!(kv.create_revision, create);
+        assert_eq!(kv.mod_revision, modr);
+        assert_eq!(kv.version, ver);
+    }
 }

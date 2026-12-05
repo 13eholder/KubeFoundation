@@ -13,7 +13,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::task::Poll;
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -21,99 +21,67 @@ use cache::{CommitHint, MvccCache};
 pub(crate) use compact::ReclaimStep;
 pub(crate) use lease::{ExpiredLease, ExpiredLeases, RevokeStep};
 use page_cache::PageCountCache;
-use value::{SpeculativeValue, read_value};
+use value::{Speculation, kv_from_meta, read_historical, read_value};
 
 use crate::Error;
 use crate::cluster_meta::ClusterDb;
+use crate::command::KeyValue;
 use crate::commit::CommitTracker;
 use crate::config::MvccConfig;
 use crate::election::LeaderFence;
 use crate::fdb::{Tx, TxBudget};
-use crate::layout::{KeyValueMeta, Layout, Meta, decode_i64};
-use crate::metrics::{TxOp, record_commit_hint_prefetch};
+use crate::layout::{KeyValueMeta, LatestRecord, Layout, Meta, decode_i64};
+use crate::metrics::TxOp;
 
 const BG_SCAN_CONCURRENCY: usize = 8;
-pub(super) const SCAN_TX_DURATION: Duration = Duration::from_secs(2);
 
-struct PendingSpeculative<'a, F> {
-    hint: CommitHint,
-    ready: Option<Result<SpeculativeValue, Error>>,
-    fut: Pin<&'a mut Option<F>>,
+pub(super) struct AuxFuture<'a, T> {
+    fut: Option<Pin<Box<dyn Future<Output = T> + Send + 'a>>>,
+    ready: Option<T>,
 }
 
-impl<F> Drop for PendingSpeculative<'_, F> {
-    fn drop(&mut self) {
-        self.fut.set(None);
-    }
-}
-
-impl<F> PendingSpeculative<'_, F>
-where
-    F: Future<Output = Result<SpeculativeValue, Error>>,
-{
-    fn hint(&self) -> CommitHint {
-        self.hint
-    }
-
-    fn discard(mut self, label: &'static str) {
-        self.fut.set(None);
-        record_commit_hint_prefetch(label);
-    }
-
-    async fn finish(mut self) -> Result<SpeculativeValue, Error> {
-        if let Some(res) = self.ready.take() {
-            self.fut.set(None);
-            return res;
+impl<'a, T> AuxFuture<'a, T> {
+    pub(super) fn new(fut: impl Future<Output = T> + Send + 'a) -> Self {
+        Self {
+            fut: Some(Box::pin(fut)),
+            ready: None,
         }
-        let res = self
-            .fut
-            .as_mut()
-            .as_pin_mut()
-            .expect("pending speculative future")
-            .await;
-        self.fut.set(None);
-        res
     }
-}
 
-async fn drive_with_speculative<'a, A, T, F>(
-    auth: A,
-    hint: Option<CommitHint>,
-    mut spec_slot: Pin<&'a mut Option<F>>,
-) -> Result<(T, Option<PendingSpeculative<'a, F>>), Error>
-where
-    A: Future<Output = Result<T, Error>>,
-    F: Future<Output = Result<SpeculativeValue, Error>>,
-{
-    let Some(hint) = hint else {
-        return Ok((auth.await?, None));
-    };
-    let mut auth = std::pin::pin!(auth);
-    let mut spec_ready = None;
-    let auth_val = futures::future::poll_fn(|cx| {
-        if let Some(fut) = spec_slot.as_mut().as_pin_mut()
-            && let Poll::Ready(res) = fut.poll(cx)
+    fn poll_side(&mut self, cx: &mut Context<'_>) {
+        if let Some(fut) = self.fut.as_mut()
+            && let Poll::Ready(val) = fut.as_mut().poll(cx)
         {
-            spec_ready = Some(res);
-            spec_slot.set(None);
-        }
-        auth.as_mut().poll(cx)
-    })
-    .await;
-    match auth_val {
-        Ok(val) => Ok((
-            val,
-            Some(PendingSpeculative {
-                hint,
-                ready: spec_ready,
-                fut: spec_slot,
-            }),
-        )),
-        Err(err) => {
-            spec_slot.set(None);
-            Err(err)
+            self.ready = Some(val);
+            self.fut = None;
         }
     }
+
+    pub(super) fn take_ready(&mut self) -> Option<T> {
+        self.ready.take()
+    }
+
+    pub(super) async fn finish(&mut self) -> T {
+        if let Some(val) = self.ready.take() {
+            return val;
+        }
+        self.fut.take().expect("pending aux future").await
+    }
+}
+
+pub(super) async fn race_aux<M, A>(
+    main: impl Future<Output = M>,
+    aux: Option<&mut AuxFuture<'_, A>>,
+) -> M {
+    let Some(aux) = aux else {
+        return main.await;
+    };
+    let mut main = std::pin::pin!(main);
+    std::future::poll_fn(|cx| {
+        aux.poll_side(cx);
+        main.as_mut().poll(cx)
+    })
+    .await
 }
 
 pub(crate) struct Mvcc {
@@ -187,26 +155,32 @@ impl Mvcc {
         self.fence.check(tx, &self.cluster.layout).await
     }
 
-    async fn resolve_live_value<F>(
+    fn scan_window_budget(&self) -> Duration {
+        Duration::from_millis(self.config.scan_window_ms)
+    }
+
+    fn speculate<'a>(&'a self, tx: &'a Tx, key: &'a Bytes) -> Option<Speculation<'a>> {
+        self.cache
+            .speculative_hint(key)
+            .map(|hint| Speculation::start(tx, &self.cluster.layout, key, hint))
+    }
+
+    async fn live_value(
         &self,
         tx: &Tx,
         key: &Bytes,
         meta: &KeyValueMeta,
-        speculative: Option<PendingSpeculative<'_, F>>,
-    ) -> Result<Bytes, Error>
-    where
-        F: Future<Output = Result<SpeculativeValue, Error>>,
-    {
+        speculation: Option<Speculation<'_>>,
+    ) -> Result<Bytes, Error> {
         if meta.raw_len == 0 && meta.chunks == 0 {
-            if let Some(spec) = speculative {
-                spec.discard("miss");
+            if let Some(spec) = speculation {
+                spec.miss();
             }
             self.cache.record_live_read(key, meta, Bytes::new());
             return Ok(Bytes::new());
         }
-        if let Some(spec) = speculative {
-            if spec.hint().commit == meta.commit && spec.hint().chunks == meta.chunks {
-                record_commit_hint_prefetch("hit");
+        if let Some(spec) = speculation {
+            if spec.matches(meta) {
                 let spec = spec.finish().await?;
                 if spec.raw_len != meta.raw_len || spec.value.len() != meta.raw_len as usize {
                     return Err(Error::data_loss("mismatched value header", key));
@@ -214,7 +188,7 @@ impl Mvcc {
                 self.cache.record_live_read(key, meta, spec.value.clone());
                 return Ok(spec.value);
             }
-            spec.discard("miss");
+            spec.miss();
         }
         if let Some(cached) = self
             .cache
@@ -240,6 +214,57 @@ impl Mvcc {
         .await?;
         self.cache.record_live_read(key, meta, value.clone());
         Ok(value)
+    }
+
+    async fn live_kv(
+        &self,
+        tx: &Tx,
+        key: &Bytes,
+        latest: &LatestRecord,
+        speculation: Option<Speculation<'_>>,
+    ) -> Result<KeyValue, Error> {
+        let mod_rev = self.cluster.codec.to_revision(latest.mod_commit);
+        let meta = latest
+            .view(mod_rev)
+            .ok_or_else(|| Error::data_loss("live record without view", key))?;
+        let value = self.live_value(tx, key, &meta, speculation).await?;
+        Ok(kv_from_meta(key, &meta, value))
+    }
+
+    async fn resolve_row(
+        &self,
+        tx: &Tx,
+        key: &Bytes,
+        latest: &LatestRecord,
+        read_revision: i64,
+        fetch_value: bool,
+        speculation: Option<Speculation<'_>>,
+    ) -> Result<Option<KeyValue>, Error> {
+        if latest.is_tombstone() {
+            self.cache.evict_up_to(key, latest.mod_commit);
+        }
+        let latest_rev = self.cluster.codec.to_revision(latest.mod_commit);
+        if latest_rev > read_revision {
+            return read_historical(
+                tx,
+                &self.cluster.layout,
+                self.cluster.codec,
+                key,
+                read_revision,
+                fetch_value,
+            )
+            .await;
+        }
+        if latest.is_tombstone() {
+            return Ok(None);
+        }
+        if !fetch_value {
+            let meta = latest
+                .view(latest_rev)
+                .ok_or_else(|| Error::data_loss("live record without view", key))?;
+            return Ok(Some(kv_from_meta(key, &meta, Bytes::new())));
+        }
+        self.live_kv(tx, key, latest, speculation).await.map(Some)
     }
 }
 

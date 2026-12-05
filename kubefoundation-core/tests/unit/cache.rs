@@ -9,8 +9,7 @@ use bytes::Bytes;
 use super::cache::{
     CachedMeta, CommitHint, MvccCache, SPECULATIVE_MAX_CHUNKS, VALUE_CACHE_MAX_BYTES,
 };
-use super::drive_with_speculative;
-use super::value::SpeculativeValue;
+use super::value::{Speculation, SpeculativeValue, race_speculation};
 use super::write::{DraftEvent, finalize_and_cache_events};
 use crate::Error;
 use crate::command::{Event, EventType, KeyValue};
@@ -316,39 +315,38 @@ async fn test_speculative_discard_and_error() {
         chunks: 1,
     };
     let dropped = Arc::new(AtomicBool::new(false));
-    let spec_slot = std::pin::pin!(Some(PendingSpecFuture {
-        dropped: Arc::clone(&dropped),
-    }));
-    let (auth_val, pending) =
-        drive_with_speculative(async { Ok::<_, Error>(42u32) }, Some(hint), spec_slot)
-            .await
-            .unwrap();
+    let mut pending = Some(Speculation::new(
+        hint,
+        Box::pin(PendingSpecFuture {
+            dropped: Arc::clone(&dropped),
+        }),
+    ));
+    let auth_val = race_speculation(async { Ok::<_, Error>(42u32) }, &mut pending)
+        .await
+        .unwrap();
     assert_eq!(auth_val, 42);
     assert!(!dropped.load(Ordering::Acquire));
-    pending.unwrap().discard("discard");
+    drop(pending);
     assert!(dropped.load(Ordering::Acquire));
 
-    let err_slot = std::pin::pin!(Some(async {
-        Err::<SpeculativeValue, Error>(Error::Timeout)
-    }));
-    let (auth_val, pending) =
-        drive_with_speculative(async { Ok::<_, Error>(99u32) }, Some(hint), err_slot)
-            .await
-            .unwrap();
+    let mut failed = Some(Speculation::new(
+        hint,
+        Box::pin(async { Err::<SpeculativeValue, Error>(Error::Timeout) }),
+    ));
+    let auth_val = race_speculation(async { Ok::<_, Error>(99u32) }, &mut failed)
+        .await
+        .unwrap();
     assert_eq!(auth_val, 99);
-    pending.unwrap().discard("discard");
-
-    let err_slot2 = std::pin::pin!(Some(async {
-        Err::<SpeculativeValue, Error>(Error::Timeout)
-    }));
-    let (_, pending2) =
-        drive_with_speculative(async { Ok::<_, Error>(99u32) }, Some(hint), err_slot2)
-            .await
-            .unwrap();
     assert!(matches!(
-        pending2.unwrap().finish().await,
+        failed.unwrap().finish().await,
         Err(Error::Timeout)
     ));
+
+    let mut none = None;
+    let auth_val = race_speculation(async { Ok::<_, Error>(7u32) }, &mut none)
+        .await
+        .unwrap();
+    assert_eq!(auth_val, 7);
 }
 
 #[test]

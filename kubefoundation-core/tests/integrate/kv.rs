@@ -686,3 +686,288 @@ async fn test_historical_split_scan() {
 
     srv.shutdown().await;
 }
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct WinState {
+    value: Vec<u8>,
+    create: i64,
+    modr: i64,
+    version: i64,
+}
+
+type WinLog = Vec<(i64, Vec<u8>, Option<Vec<u8>>)>;
+
+fn win_value(i: usize, step: usize) -> Vec<u8> {
+    if (i + step).is_multiple_of(5) {
+        let mut v = vec![(step % 251) as u8; 20 * 1024 + i];
+        v[0..8].copy_from_slice(&(step as u64).to_be_bytes());
+        v
+    } else {
+        format!("v-{i:02}-{step}").into_bytes()
+    }
+}
+
+fn win_apply(
+    base: &std::collections::BTreeMap<Vec<u8>, WinState>,
+    log: &WinLog,
+    rev: i64,
+) -> Vec<(Vec<u8>, WinState)> {
+    let mut state = base.clone();
+    for (op_rev, key, value) in log.iter().filter(|(r, _, _)| *r <= rev) {
+        match value {
+            Some(value) => {
+                let next = match state.get(key) {
+                    Some(prev) => WinState {
+                        value: value.clone(),
+                        create: prev.create,
+                        modr: *op_rev,
+                        version: prev.version + 1,
+                    },
+                    None => WinState {
+                        value: value.clone(),
+                        create: *op_rev,
+                        modr: *op_rev,
+                        version: 1,
+                    },
+                };
+                state.insert(key.clone(), next);
+            }
+            None => {
+                state.remove(key);
+            }
+        }
+    }
+    state.into_iter().collect()
+}
+
+fn win_assert(kvs: &[kubefoundation_proto::mvccpb::KeyValue], expected: &[(Vec<u8>, WinState)]) {
+    assert_eq!(kvs.len(), expected.len());
+    for (kv, (key, st)) in kvs.iter().zip(expected) {
+        assert_eq!(kv.key.as_ref(), key.as_slice());
+        assert_eq!(kv.value.as_ref(), st.value.as_slice());
+        assert_eq!(kv.create_revision, st.create);
+        assert_eq!(kv.mod_revision, st.modr);
+        assert_eq!(kv.version, st.version);
+    }
+}
+
+#[tokio::test]
+async fn test_range_window_snapshot() {
+    let mut cfg = test_config(random_cluster());
+    cfg.mvcc.scan_batch = 16;
+    cfg.mvcc.scan_concurrency = 4;
+    cfg.mvcc.scan_window_ms = 1;
+    cfg.mvcc.value_cache_bytes = 0;
+    cfg.mvcc.commit_cache_entries = 0;
+    let srv = std::sync::Arc::new(TestServer::start_with_config(cfg).await);
+    let prefix = b"/registry/pods/win/";
+    let end = prefix_end(prefix);
+    let total = 700usize;
+    let pad = "w".repeat(900);
+    let key_of = |i: usize| format!("/registry/pods/win/{pad}/k{i:04}").into_bytes();
+
+    let mut base = std::collections::BTreeMap::new();
+    for chunk_start in (0..total).step_by(32) {
+        let chunk_end = (chunk_start + 32).min(total);
+        let mut tasks = Vec::with_capacity(chunk_end - chunk_start);
+        for i in chunk_start..chunk_end {
+            let srv = std::sync::Arc::clone(&srv);
+            let key = key_of(i);
+            let value = win_value(i, 0);
+            tasks.push(tokio::spawn(async move {
+                let rev = srv.cas_create(&key, &value).await.unwrap();
+                (key, value, rev)
+            }));
+        }
+        for task in tasks {
+            let (key, value, rev) = task.await.unwrap();
+            base.insert(
+                key,
+                WinState {
+                    value,
+                    create: rev,
+                    modr: rev,
+                    version: 1,
+                },
+            );
+        }
+    }
+
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let writes_done = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let latest_rev = std::sync::Arc::new(std::sync::atomic::AtomicI64::new(0));
+    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<()>();
+    let writer = {
+        let srv = std::sync::Arc::clone(&srv);
+        let stop = std::sync::Arc::clone(&stop);
+        let writes_done = std::sync::Arc::clone(&writes_done);
+        let latest_rev = std::sync::Arc::clone(&latest_rev);
+        let keys: Vec<Vec<u8>> = (0..total).map(&key_of).collect();
+        let mut live: std::collections::BTreeMap<Vec<u8>, i64> =
+            base.iter().map(|(k, st)| (k.clone(), st.modr)).collect();
+        tokio::spawn(async move {
+            let mut ready_tx = Some(ready_tx);
+            let mut log: WinLog = Vec::new();
+            let mut step = 1usize;
+            while !stop.load(std::sync::atomic::Ordering::Acquire) && step <= 1500 {
+                let i = (step * 37) % total;
+                let key = keys[i].clone();
+                let rev = match live.get(&key).copied() {
+                    Some(modr) if step.is_multiple_of(3) => {
+                        let resp = srv.cas_delete(&key, modr).await.unwrap();
+                        assert!(resp.succeeded);
+                        let rev = resp.header.unwrap().revision;
+                        live.remove(&key);
+                        log.push((rev, key, None));
+                        rev
+                    }
+                    Some(modr) => {
+                        let value = win_value(i, step);
+                        let resp = srv.cas_update(&key, modr, &value, 0).await.unwrap();
+                        assert!(resp.succeeded);
+                        let rev = resp.header.unwrap().revision;
+                        live.insert(key.clone(), rev);
+                        log.push((rev, key, Some(value)));
+                        rev
+                    }
+                    None => {
+                        let value = win_value(i, step);
+                        let rev = srv.cas_create(&key, &value).await.unwrap();
+                        live.insert(key.clone(), rev);
+                        log.push((rev, key, Some(value)));
+                        rev
+                    }
+                };
+                latest_rev.fetch_max(rev, std::sync::atomic::Ordering::Release);
+                writes_done.fetch_add(1, std::sync::atomic::Ordering::Release);
+                if let Some(tx) = ready_tx.take() {
+                    let _ = tx.send(());
+                }
+                step += 1;
+            }
+            log
+        })
+    };
+
+    if ready_rx.await.is_err() {
+        writer.await.unwrap();
+        panic!("writer exited before first commit");
+    }
+
+    let mut lists = Vec::new();
+    let mut pages = Vec::new();
+    let mut interleaved_lists = 0usize;
+    for _ in 0..3 {
+        let w_before = writes_done.load(std::sync::atomic::Ordering::Acquire);
+        let started = tokio::time::Instant::now();
+        let full = srv
+            .range(RangeRequest {
+                key: Bytes::from_static(prefix),
+                range_end: Bytes::from(end.clone()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let elapsed = started.elapsed();
+        let w_after = writes_done.load(std::sync::atomic::Ordering::Acquire);
+        let rev_after = latest_rev.load(std::sync::atomic::Ordering::Acquire);
+        assert!(!full.more);
+        assert_eq!(full.count, full.kvs.len() as i64);
+        let full_rev = full.header.as_ref().unwrap().revision;
+        if elapsed >= std::time::Duration::from_millis(5)
+            && w_after > w_before
+            && rev_after > full_rev
+        {
+            interleaved_lists += 1;
+        }
+        lists.push(full);
+
+        let first = srv
+            .range(RangeRequest {
+                key: Bytes::from_static(prefix),
+                range_end: Bytes::from(end.clone()),
+                limit: 150,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let snap = first.header.as_ref().unwrap().revision;
+        let mut kvs = first.kvs.clone();
+        let mut more = first.more;
+        let mut counts = vec![(first.count, first.kvs.len())];
+        while more {
+            let mut cursor = kvs.last().unwrap().key.to_vec();
+            cursor.push(0);
+            let page = srv
+                .range(RangeRequest {
+                    key: Bytes::from(cursor),
+                    range_end: Bytes::from(end.clone()),
+                    revision: snap,
+                    limit: 150,
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            counts.push((page.count, page.kvs.len()));
+            more = page.more;
+            kvs.extend(page.kvs);
+        }
+        pages.push((snap, kvs, counts));
+    }
+
+    stop.store(true, std::sync::atomic::Ordering::Release);
+    let log = writer.await.unwrap();
+    assert!(!log.is_empty());
+    assert!(interleaved_lists > 0);
+
+    for full in &lists {
+        let rev = full.header.as_ref().unwrap().revision;
+        win_assert(&full.kvs, &win_apply(&base, &log, rev));
+    }
+    for (snap, kvs, counts) in &pages {
+        let expected = win_apply(&base, &log, *snap);
+        win_assert(kvs, &expected);
+        let mut seen = 0usize;
+        for (count, len) in counts {
+            assert_eq!(*count, (expected.len() - seen) as i64);
+            seen += len;
+        }
+    }
+
+    let mid = log[log.len() / 2].0;
+    let expected_mid = win_apply(&base, &log, mid);
+    let hist = srv
+        .range(RangeRequest {
+            key: Bytes::from_static(prefix),
+            range_end: Bytes::from(end.clone()),
+            revision: mid,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    win_assert(&hist.kvs, &expected_mid);
+    let keys_only = srv
+        .range(RangeRequest {
+            key: Bytes::from_static(prefix),
+            range_end: Bytes::from(end.clone()),
+            revision: mid,
+            keys_only: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(keys_only.kvs.len(), expected_mid.len());
+    assert!(keys_only.kvs.iter().all(|kv| kv.value.is_empty()));
+    let (_, hist_count) = srv.count(prefix, &end, mid).await.unwrap();
+    assert_eq!(hist_count, expected_mid.len() as i64);
+    for (key, st) in expected_mid.iter().step_by(23) {
+        let (_, kv) = srv.get(key, mid).await.unwrap();
+        assert_eq!(kv.unwrap().value.as_ref(), st.value.as_slice());
+    }
+
+    std::sync::Arc::try_unwrap(srv)
+        .ok()
+        .expect("server still shared")
+        .shutdown()
+        .await;
+}

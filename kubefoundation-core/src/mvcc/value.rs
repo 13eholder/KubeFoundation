@@ -1,11 +1,17 @@
-use bytes::{Bytes, BytesMut};
+use std::future::Future;
 
-use super::cache::VALUE_CACHE_MAX_BYTES;
+use bytes::{Bytes, BytesMut};
+use futures::future::BoxFuture;
+
+use super::cache::{CommitHint, VALUE_CACHE_MAX_BYTES};
+use super::{AuxFuture, race_aux};
 use crate::Error;
 use crate::command::KeyValue;
 use crate::fdb::{RangeOption, StreamingMode, Tx};
 use crate::layout::{CHUNK_SIZE, KeyValueMeta, Layout, VALUE_HEADER_LEN, ValueHeader};
-use crate::metrics::record_range_get_range;
+use crate::metrics::{
+    record_commit_hint_prefetch, record_range_get_range, record_range_historical_read,
+};
 use crate::rev::{CommitVersion, RevisionCodec};
 use crate::util::continue_key;
 
@@ -20,6 +26,68 @@ pub(super) struct SpeculativeValue {
     pub(super) value: Bytes,
 }
 
+pub(super) struct Speculation<'a> {
+    hint: CommitHint,
+    aux: AuxFuture<'a, Result<SpeculativeValue, Error>>,
+    settled: bool,
+}
+
+impl<'a> Speculation<'a> {
+    pub(super) fn new(
+        hint: CommitHint,
+        fut: BoxFuture<'a, Result<SpeculativeValue, Error>>,
+    ) -> Self {
+        Self {
+            hint,
+            aux: AuxFuture::new(fut),
+            settled: false,
+        }
+    }
+
+    pub(super) fn start(tx: &'a Tx, layout: &'a Layout, key: &'a Bytes, hint: CommitHint) -> Self {
+        Self::new(
+            hint,
+            Box::pin(read_value_speculative(
+                tx,
+                layout,
+                key,
+                hint.commit,
+                hint.chunks,
+            )),
+        )
+    }
+
+    pub(super) fn matches(&self, meta: &KeyValueMeta) -> bool {
+        self.hint.commit == meta.commit && self.hint.chunks == meta.chunks
+    }
+
+    pub(super) fn miss(mut self) {
+        self.settled = true;
+        record_commit_hint_prefetch("miss");
+    }
+
+    pub(super) async fn finish(mut self) -> Result<SpeculativeValue, Error> {
+        self.settled = true;
+        record_commit_hint_prefetch("hit");
+        self.aux.finish().await
+    }
+}
+
+impl Drop for Speculation<'_> {
+    fn drop(&mut self) {
+        if !self.settled {
+            record_commit_hint_prefetch("discard");
+        }
+    }
+}
+
+pub(super) async fn race_speculation<T>(
+    main: impl Future<Output = Result<T, Error>>,
+    spec: &mut Option<Speculation<'_>>,
+) -> Result<T, Error> {
+    race_aux(main, spec.as_mut().map(|s| &mut s.aux)).await
+}
+
 pub(super) fn kv_from_meta(key: &Bytes, meta: &KeyValueMeta, value: Bytes) -> KeyValue {
     KeyValue {
         key: key.clone(),
@@ -29,29 +97,6 @@ pub(super) fn kv_from_meta(key: &Bytes, meta: &KeyValueMeta, value: Bytes) -> Ke
         version: meta.version,
         lease: meta.lease,
     }
-}
-
-pub(super) async fn read_kv(
-    tx: &Tx,
-    layout: &Layout,
-    key: &Bytes,
-    meta: &KeyValueMeta,
-    fetch_value: bool,
-) -> Result<KeyValue, Error> {
-    let value = if fetch_value {
-        read_value(
-            tx,
-            layout,
-            key,
-            meta.commit,
-            meta.raw_len as usize,
-            meta.chunks as usize,
-        )
-        .await?
-    } else {
-        Bytes::new()
-    };
-    Ok(kv_from_meta(key, meta, value))
 }
 
 pub(super) async fn read_version_value(
@@ -69,26 +114,81 @@ pub(super) async fn read_version_value(
     Ok(kv_from_meta(key, &meta, value))
 }
 
-pub(super) async fn read_version_value_with_max_chunk(
+fn check_last_chunk(header: &ValueHeader, last_chunk: i64, key: &[u8]) -> Result<(), Error> {
+    if (header.chunks as i64) <= last_chunk {
+        return Err(Error::data_loss("unexpected value chunk", key));
+    }
+    if (header.chunks as i64) != last_chunk + 1 {
+        return Err(Error::data_loss("missing value chunk", key));
+    }
+    Ok(())
+}
+
+pub(super) async fn read_historical(
     tx: &Tx,
     layout: &Layout,
     codec: RevisionCodec,
     key: &Bytes,
-    commit: CommitVersion,
-    max_chunk: i64,
-) -> Result<KeyValue, Error> {
-    let (header, value) = read_chunks(tx, layout, key, commit, ChunkScan::NeedHeader).await?;
-    let header = header.expect("header scan produces ValueHeader");
-    if (header.chunks as i64) <= max_chunk {
-        return Err(Error::data_loss("unexpected value chunk", key));
+    revision: i64,
+    fetch_value: bool,
+) -> Result<Option<KeyValue>, Error> {
+    record_range_historical_read();
+    let (begin, _) = layout.value_range(key);
+    let (_, end) = layout.value_version_range(key, codec.to_commit(revision));
+    record_range_get_range();
+    let rows = tx
+        .get_range(
+            &RangeOption {
+                limit: Some(1),
+                reverse: true,
+                mode: StreamingMode::Exact,
+                ..RangeOption::from((begin.as_slice(), end.as_slice()))
+            },
+            1,
+            true,
+        )
+        .await?;
+    let Some(row) = rows.iter().next() else {
+        return Ok(None);
+    };
+    let (_, commit, chunk) = layout.unpack_value_key(row.key())?;
+    let mod_rev = codec.to_revision(commit);
+    if chunk < 0 {
+        return Err(Error::data_loss("invalid value chunk index", key));
     }
-    if (header.chunks as i64) != max_chunk + 1 {
-        return Err(Error::data_loss("missing value chunk", key));
+    if chunk == 0 {
+        let (header, payload) = ValueHeader::decode_chunk0(row.value(), key)?;
+        let Some(meta) = header.view(commit, mod_rev) else {
+            return Ok(None);
+        };
+        if meta.chunks > 1 {
+            return Err(Error::data_loss("missing value chunk", key));
+        }
+        let value = if fetch_value && meta.chunks == 1 {
+            Bytes::copy_from_slice(payload)
+        } else {
+            Bytes::new()
+        };
+        return Ok(Some(kv_from_meta(key, &meta, value)));
     }
+    drop(rows);
+
+    let (header, value) = if fetch_value {
+        let (header, value) = read_chunks(tx, layout, key, commit, ChunkScan::NeedHeader).await?;
+        (header.expect("header scan produces ValueHeader"), value)
+    } else {
+        let raw = tx
+            .get(&layout.pack_value_key(key, commit, 0), true)
+            .await?
+            .ok_or_else(|| Error::data_loss("missing chunk0", key))?;
+        let (header, _) = ValueHeader::decode_chunk0(&raw, key)?;
+        (header, Bytes::new())
+    };
     let meta = header
-        .view(commit, codec.to_revision(commit))
-        .expect("header scan rejects tombstones");
-    Ok(kv_from_meta(key, &meta, value))
+        .view(commit, mod_rev)
+        .ok_or_else(|| Error::data_loss("unexpected chunk for tombstone", key))?;
+    check_last_chunk(&header, chunk, key)?;
+    Ok(Some(kv_from_meta(key, &meta, value)))
 }
 
 pub(super) async fn read_value_speculative(

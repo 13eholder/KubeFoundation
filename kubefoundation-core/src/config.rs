@@ -15,6 +15,7 @@ const DEFAULT_STEP_DOWN_TIMEOUT_MS: u64 = 1000;
 
 const DEFAULT_SCAN_BATCH: usize = 1000;
 const DEFAULT_SCAN_CONCURRENCY: usize = 128;
+const DEFAULT_SCAN_WINDOW_MS: u64 = 2000;
 const DEFAULT_COMPACT_BATCH: usize = 256;
 const DEFAULT_COMMIT_CACHE_ENTRIES: usize = 500_000;
 const DEFAULT_VALUE_CACHE_BYTES: usize = 1024 * 1024 * 1024;
@@ -137,6 +138,7 @@ impl Default for ElectionConfig {
 pub struct MvccConfig {
     pub scan_batch: usize,
     pub scan_concurrency: usize,
+    pub scan_window_ms: u64,
     pub compact_batch: usize,
     pub commit_cache_entries: usize,
     pub value_cache_bytes: usize,
@@ -147,6 +149,7 @@ impl Default for MvccConfig {
         Self {
             scan_batch: DEFAULT_SCAN_BATCH,
             scan_concurrency: DEFAULT_SCAN_CONCURRENCY,
+            scan_window_ms: DEFAULT_SCAN_WINDOW_MS,
             compact_batch: DEFAULT_COMPACT_BATCH,
             commit_cache_entries: DEFAULT_COMMIT_CACHE_ENTRIES,
             value_cache_bytes: DEFAULT_VALUE_CACHE_BYTES,
@@ -336,6 +339,10 @@ impl Config {
             (
                 self.mvcc.scan_concurrency as u64,
                 "mvcc.scan_concurrency must be positive",
+            ),
+            (
+                self.mvcc.scan_window_ms,
+                "mvcc.scan_window_ms must be positive",
             ),
             (
                 self.mvcc.compact_batch as u64,

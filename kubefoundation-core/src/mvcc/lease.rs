@@ -383,7 +383,7 @@ impl Mvcc {
         refs: &[(&Bytes, &LatestRecord)],
     ) -> Result<Vec<crate::command::KeyValue>, Error> {
         stream::iter(0..refs.len())
-            .map(|i| self.read_prev_kv(tx, refs[i].0, refs[i].1))
+            .map(|i| self.live_kv(tx, refs[i].0, refs[i].1, None))
             .buffered(super::BG_SCAN_CONCURRENCY)
             .try_collect()
             .await
