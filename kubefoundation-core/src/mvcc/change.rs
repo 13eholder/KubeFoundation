@@ -43,6 +43,40 @@ struct RevisionGroup {
     changes: Vec<(CommitVersion, ChangeRecord)>,
 }
 
+#[derive(Default)]
+pub(crate) struct ChangeScanState {
+    covered_rev: i64,
+    groups: Vec<RevisionGroup>,
+    cursor: usize,
+}
+
+impl ChangeScanState {
+    pub(crate) fn clear(&mut self) {
+        self.covered_rev = 0;
+        self.groups.clear();
+        self.cursor = 0;
+    }
+
+    fn advance_to(&mut self, start: i64) {
+        while self.cursor < self.groups.len() && self.groups[self.cursor].revision < start {
+            self.cursor += 1;
+        }
+        if self.cursor >= self.groups.len() {
+            self.clear();
+        }
+    }
+}
+
+enum ScanTransition {
+    Clear,
+    AdvanceCursor(usize),
+    Replace {
+        covered_rev: i64,
+        groups: Vec<RevisionGroup>,
+        cursor: usize,
+    },
+}
+
 impl Mvcc {
     pub(crate) async fn current_revision(&self) -> Result<i64, Error> {
         let rv = self
@@ -115,19 +149,23 @@ impl Mvcc {
         filter: Option<&KeySpan>,
         need_prev_kv: bool,
         limit: ChangePageLimit,
+        state: &mut ChangeScanState,
     ) -> Result<ChangePage, Error> {
-        self.read_change_page(ChangePageRequest {
-            op: TxOp::WatchRecover,
-            start,
-            target,
-            filter,
-            need_prev_kv,
-            limit,
-            budget: PageReadBudget {
-                max_rounds: 1,
-                soft_duration: self.scan_window_budget(),
+        self.read_change_page(
+            ChangePageRequest {
+                op: TxOp::WatchRecover,
+                start,
+                target,
+                filter,
+                need_prev_kv,
+                limit,
+                budget: PageReadBudget {
+                    max_rounds: 1,
+                    soft_duration: self.scan_window_budget(),
+                },
             },
-        })
+            state,
+        )
         .await
     }
 
@@ -138,85 +176,195 @@ impl Mvcc {
         filter: &KeySpan,
         need_prev_kv: bool,
         limit: ChangePageLimit,
+        state: &mut ChangeScanState,
     ) -> Result<ChangePage, Error> {
-        self.read_change_page(ChangePageRequest {
-            op: TxOp::WatchSync,
-            start,
-            target,
-            filter: Some(filter),
-            need_prev_kv,
-            limit,
-            budget: PageReadBudget {
-                max_rounds: SCAN_TX_ROUNDS,
-                soft_duration: self.scan_window_budget(),
+        self.read_change_page(
+            ChangePageRequest {
+                op: TxOp::WatchSync,
+                start,
+                target,
+                filter: Some(filter),
+                need_prev_kv,
+                limit,
+                budget: PageReadBudget {
+                    max_rounds: SCAN_TX_ROUNDS,
+                    soft_duration: self.scan_window_budget(),
+                },
             },
-        })
+            state,
+        )
         .await
     }
 
-    async fn read_change_page(&self, req: ChangePageRequest<'_>) -> Result<ChangePage, Error> {
-        self.cluster
+    async fn read_change_page(
+        &self,
+        req: ChangePageRequest<'_>,
+        state: &mut ChangeScanState,
+    ) -> Result<ChangePage, Error> {
+        state.advance_to(req.start);
+        let (page, transition) = self
+            .cluster
             .db
             .read(
                 req.op,
                 TxBudget::batch_op(),
-                &(self, &req),
-                |tx, &(mvcc, req)| Box::pin(mvcc.read_watch_page_budgeted(tx, req)),
+                &(self, &req, &*state),
+                |tx, &(mvcc, req, cached)| Box::pin(mvcc.read_watch_page_budgeted(tx, req, cached)),
             )
-            .await
+            .await?;
+        match transition {
+            ScanTransition::Clear => state.clear(),
+            ScanTransition::AdvanceCursor(cursor) => {
+                state.cursor = cursor;
+                if state.cursor >= state.groups.len() {
+                    state.clear();
+                }
+            }
+            ScanTransition::Replace {
+                covered_rev,
+                groups,
+                cursor,
+            } => {
+                if cursor >= groups.len() {
+                    state.clear();
+                } else {
+                    state.covered_rev = covered_rev;
+                    state.groups = groups;
+                    state.cursor = cursor;
+                }
+            }
+        }
+        Ok(page)
     }
 
     async fn read_watch_page_budgeted(
         &self,
         tx: &Tx,
         req: &ChangePageRequest<'_>,
-    ) -> Result<ChangePage, Error> {
+        cached: &ChangeScanState,
+    ) -> Result<(ChangePage, ScanTransition), Error> {
         let cached_compact = self.cached_compact_revision();
         if req.start < cached_compact {
-            return Ok(ChangePage {
-                events: Vec::new(),
-                revision: cached_compact - 1,
-                compact_revision: cached_compact,
-                compacted: true,
-            });
+            return Ok((
+                ChangePage {
+                    events: Vec::new(),
+                    revision: cached_compact - 1,
+                    compact_revision: cached_compact,
+                    compacted: true,
+                    periodic_progress: false,
+                },
+                ScanTransition::Clear,
+            ));
         }
         let soft_deadline = Instant::now() + req.budget.soft_duration;
+
+        if cached.covered_rev >= req.start && cached.cursor < cached.groups.len() {
+            let compact = self.refresh_compact_revision(tx, true).await?;
+            if req.start < compact {
+                return Ok((
+                    ChangePage {
+                        events: Vec::new(),
+                        revision: compact - 1,
+                        compact_revision: compact,
+                        compacted: true,
+                        periodic_progress: false,
+                    },
+                    ScanTransition::Clear,
+                ));
+            }
+            let covered = cached.covered_rev.min(req.target);
+            if req.start > covered {
+                return Ok((
+                    ChangePage {
+                        events: Vec::new(),
+                        revision: covered,
+                        compact_revision: compact,
+                        compacted: false,
+                        periodic_progress: false,
+                    },
+                    ScanTransition::Clear,
+                ));
+            }
+            let tail = &cached.groups[cached.cursor..];
+            let end_offset = tail.partition_point(|g| g.revision <= covered);
+            let slice = &tail[..end_offset];
+            let (revision, events, consumed) = self
+                .hydrate_revision_groups(tx, req, covered, slice, soft_deadline)
+                .await?;
+            let transition = if consumed >= tail.len() {
+                ScanTransition::Clear
+            } else {
+                ScanTransition::AdvanceCursor(cached.cursor + consumed)
+            };
+            return Ok((
+                ChangePage {
+                    events,
+                    revision,
+                    compact_revision: compact,
+                    compacted: false,
+                    periodic_progress: false,
+                },
+                transition,
+            ));
+        }
+
         let (rv, compact) = futures::try_join!(
             async { tx.get_read_version().await.map_err(Error::from) },
             self.refresh_compact_revision(tx, true),
         )?;
         if req.start < compact {
-            return Ok(ChangePage {
-                events: Vec::new(),
-                revision: compact - 1,
-                compact_revision: compact,
-                compacted: true,
-            });
+            return Ok((
+                ChangePage {
+                    events: Vec::new(),
+                    revision: compact - 1,
+                    compact_revision: compact,
+                    compacted: true,
+                    periodic_progress: false,
+                },
+                ScanTransition::Clear,
+            ));
         }
 
         let current = self.cluster.codec.max_revision(rv);
         let target = req.target.min(current);
         if req.start > target {
-            return Ok(ChangePage {
-                events: Vec::new(),
-                revision: target,
-                compact_revision: compact,
-                compacted: false,
-            });
+            return Ok((
+                ChangePage {
+                    events: Vec::new(),
+                    revision: target,
+                    compact_revision: compact,
+                    compacted: false,
+                    periodic_progress: false,
+                },
+                ScanTransition::Clear,
+            ));
         }
 
         let (covered_rev, groups) = self
             .scan_complete_change_groups(tx, req, target, soft_deadline)
             .await?;
-        let (revision, events) = self
+        let (revision, events, consumed) = self
             .hydrate_revision_groups(tx, req, covered_rev, &groups, soft_deadline)
             .await?;
-        Ok(ChangePage {
-            events,
-            revision,
-            compact_revision: compact,
-            compacted: false,
-        })
+        let transition = if consumed >= groups.len() {
+            ScanTransition::Clear
+        } else {
+            ScanTransition::Replace {
+                covered_rev,
+                groups,
+                cursor: consumed,
+            }
+        };
+        Ok((
+            ChangePage {
+                events,
+                revision,
+                compact_revision: compact,
+                compacted: false,
+                periodic_progress: false,
+            },
+            transition,
+        ))
     }
 
     async fn scan_complete_change_groups(
@@ -351,19 +499,20 @@ impl Mvcc {
         covered_rev: i64,
         groups: &[RevisionGroup],
         soft_deadline: Instant,
-    ) -> Result<(i64, Vec<Event>), Error> {
+    ) -> Result<(i64, Vec<Event>, usize), Error> {
         let need_prev_kv = req.need_prev_kv;
         let page_bytes = req.limit.page_bytes;
         let mut events = Vec::new();
         let mut bytes = 0usize;
         let mut last_completed_rev = None;
+        let mut consumed = 0usize;
         let mut group_idx = 0usize;
 
         while group_idx < groups.len() {
             if let Some(rev) = last_completed_rev
                 && Instant::now() >= soft_deadline
             {
-                return Ok((rev, events));
+                return Ok((rev, events, consumed));
             }
             let window_deadline = last_completed_rev.map(|_| soft_deadline);
             let single_group_only = last_completed_rev.is_none() && Instant::now() >= soft_deadline;
@@ -391,6 +540,7 @@ impl Mvcc {
                     return Ok((
                         last_completed_rev.expect("soft deadline requires completed group"),
                         events,
+                        consumed,
                     ));
                 };
                 hydrated.extend(chunk_events);
@@ -405,14 +555,20 @@ impl Mvcc {
                     bytes += event_bytes(&event);
                     events.push(event);
                 }
+                consumed += 1;
                 last_completed_rev = Some(group.revision);
                 if bytes >= page_bytes {
-                    return Ok((group.revision, events));
+                    let rev = if consumed >= groups.len() {
+                        covered_rev
+                    } else {
+                        group.revision
+                    };
+                    return Ok((rev, events, consumed));
                 }
             }
         }
 
-        Ok((covered_rev, events))
+        Ok((covered_rev, events, consumed))
     }
 
     async fn read_bucket_page(

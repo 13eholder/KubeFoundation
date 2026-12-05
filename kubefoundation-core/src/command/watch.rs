@@ -66,4 +66,5 @@ pub(crate) struct ChangePage {
     pub(crate) revision: i64,
     pub(crate) compact_revision: i64,
     pub(crate) compacted: bool,
+    pub(crate) periodic_progress: bool,
 }

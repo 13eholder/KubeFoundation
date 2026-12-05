@@ -38,14 +38,14 @@ fn test_commit_tracker_dirty_priority() {
     g1.complete(16, make_batch(16, 400, 0));
 
     assert!(matches!(
-        tracker.poll_action(1024, 0, Duration::ZERO, Duration::from_millis(50)),
+        tracker.poll_action(1024, Duration::from_millis(50)),
         CommitAction::Recover {
             reason: DirtyReason::UnknownCommit,
             from_head: 10,
         }
     ));
     assert!(matches!(
-        tracker.poll_action(1024, 0, Duration::ZERO, Duration::from_millis(50)),
+        tracker.poll_action(1024, Duration::from_millis(50)),
         CommitAction::Wait
     ));
 }
@@ -58,7 +58,7 @@ fn test_commit_tracker_failed_attempt() {
     ready.complete(10, make_batch(10, 16, 0));
 
     failed.release();
-    match tracker.poll_action(1024, 0, Duration::ZERO, Duration::from_millis(50)) {
+    match tracker.poll_action(1024, Duration::from_millis(50)) {
         CommitAction::Publish { batches } => {
             assert_eq!(batches.len(), 1);
             assert_eq!(batches[0].revision, 10);
@@ -67,8 +67,9 @@ fn test_commit_tracker_failed_attempt() {
         _ => panic!("expected publication after failed attempt release"),
     }
 
+    tracker.request_manual_progress(10);
     assert!(matches!(
-        tracker.poll_action(1024, 10, Duration::ZERO, Duration::from_millis(50)),
+        tracker.poll_action(1024, Duration::from_millis(50)),
         CommitAction::Wait
     ));
 }
@@ -83,14 +84,14 @@ fn test_commit_tracker_buffer_offload() {
 
     assert_eq!(tracker.metrics_snapshot().0, 0);
     assert!(matches!(
-        tracker.poll_action(1024, 0, Duration::ZERO, Duration::from_millis(50)),
+        tracker.poll_action(1024, Duration::from_millis(50)),
         CommitAction::Recover {
             reason: DirtyReason::BufferOffload,
             from_head: 0,
         }
     ));
     assert!(matches!(
-        tracker.poll_action(1024, 0, Duration::ZERO, Duration::from_millis(50)),
+        tracker.poll_action(1024, Duration::from_millis(50)),
         CommitAction::Wait
     ));
 }
@@ -103,13 +104,13 @@ async fn test_commit_tracker_stall_recovery() {
     fast_clean.complete(10, make_batch(10, 16, 0));
 
     assert!(matches!(
-        clean.poll_action(1024, 0, Duration::ZERO, Duration::from_millis(50)),
+        clean.poll_action(1024, Duration::from_millis(50)),
         CommitAction::WaitUntil(_)
     ));
 
     tokio::time::advance(Duration::from_millis(60)).await;
     assert!(matches!(
-        clean.poll_action(1024, 0, Duration::ZERO, Duration::from_millis(50)),
+        clean.poll_action(1024, Duration::from_millis(50)),
         CommitAction::Recover {
             reason: DirtyReason::Stall,
             from_head: 5,
@@ -118,11 +119,11 @@ async fn test_commit_tracker_stall_recovery() {
 
     clean.finish_recovery(8, 8);
     assert!(matches!(
-        clean.poll_action(1024, 0, Duration::ZERO, Duration::from_millis(50)),
+        clean.poll_action(1024, Duration::from_millis(50)),
         CommitAction::WaitUntil(_)
     ));
     slow_clean.release();
-    match clean.poll_action(1024, 0, Duration::ZERO, Duration::from_millis(50)) {
+    match clean.poll_action(1024, Duration::from_millis(50)) {
         CommitAction::Publish { batches } => {
             assert_eq!(batches.len(), 1);
             assert_eq!(batches[0].revision, 10);
@@ -138,7 +139,7 @@ async fn test_commit_tracker_stall_recovery() {
 
     tokio::time::advance(Duration::from_millis(60)).await;
     assert!(matches!(
-        dirty.poll_action(1024, 0, Duration::ZERO, Duration::from_millis(50)),
+        dirty.poll_action(1024, Duration::from_millis(50)),
         CommitAction::Recover {
             reason: DirtyReason::Stall,
             from_head: 5,
@@ -148,7 +149,7 @@ async fn test_commit_tracker_stall_recovery() {
     drop(slow_dirty);
     dirty.finish_recovery(8, 8);
     assert!(matches!(
-        dirty.poll_action(1024, 0, Duration::ZERO, Duration::from_millis(50)),
+        dirty.poll_action(1024, Duration::from_millis(50)),
         CommitAction::Recover {
             reason: DirtyReason::UnknownCommit,
             from_head: 8,
@@ -156,7 +157,7 @@ async fn test_commit_tracker_stall_recovery() {
     ));
 
     dirty.finish_recovery(8, 8);
-    match dirty.poll_action(1024, 0, Duration::ZERO, Duration::from_millis(50)) {
+    match dirty.poll_action(1024, Duration::from_millis(50)) {
         CommitAction::Publish { batches } => {
             assert_eq!(batches.len(), 1);
             assert_eq!(batches[0].revision, 10);
@@ -173,7 +174,7 @@ fn test_commit_tracker_prev_bytes_budget() {
         g.complete(rev, make_batch(rev, 32, 1024 * 1024));
     }
 
-    match tracker.poll_action(1024 * 1024, 0, Duration::ZERO, Duration::from_millis(50)) {
+    match tracker.poll_action(1024 * 1024, Duration::from_millis(50)) {
         CommitAction::Publish { batches } => {
             assert_eq!(batches.len(), 1);
             assert_eq!(batches[0].revision, 1);
@@ -192,7 +193,7 @@ fn test_commit_tracker_prev_bytes_budget() {
     }
     assert_eq!(tight.metrics_snapshot().0, 0);
     assert!(matches!(
-        tight.poll_action(600, 0, Duration::ZERO, Duration::from_millis(50)),
+        tight.poll_action(600, Duration::from_millis(50)),
         CommitAction::Recover {
             reason: DirtyReason::BufferOffload,
             from_head: 0,
@@ -204,7 +205,7 @@ fn test_commit_tracker_prev_bytes_budget() {
     g.complete(1, make_batch(1, 40, 804));
     assert_eq!(huge_prev.metrics_snapshot().0, 0);
     assert!(matches!(
-        huge_prev.poll_action(600, 0, Duration::ZERO, Duration::from_millis(50)),
+        huge_prev.poll_action(600, Duration::from_millis(50)),
         CommitAction::Recover {
             reason: DirtyReason::BufferOffload,
             from_head: 0,
@@ -213,14 +214,15 @@ fn test_commit_tracker_prev_bytes_budget() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn test_commit_tracker_progress_and_batch_window() {
+async fn test_commit_tracker_progress() {
     let tracker = Arc::new(CommitTracker::new(10, 1024 * 1024));
+    tracker.request_manual_progress(15);
     assert!(matches!(
-        tracker.poll_action(1024, 15, Duration::ZERO, Duration::from_millis(50)),
+        tracker.poll_action(1024, Duration::from_millis(50)),
         CommitAction::AdvanceProgress { target: 15 }
     ));
     assert!(matches!(
-        tracker.poll_action(1024, 15, Duration::ZERO, Duration::from_millis(50)),
+        tracker.poll_action(1024, Duration::from_millis(50)),
         CommitAction::AdvanceProgress { target: 15 }
     ));
     tracker.advance_head(15, true);
@@ -229,42 +231,26 @@ async fn test_commit_tracker_progress_and_batch_window() {
     g_late.complete(12, make_batch(12, 16, 0));
     assert_eq!(tracker.metrics_snapshot().0, 0);
     assert!(matches!(
-        tracker.poll_action(1024, 15, Duration::ZERO, Duration::from_millis(50)),
+        tracker.poll_action(1024, Duration::from_millis(50)),
         CommitAction::Wait
     ));
 
-    let t0 = Instant::now();
-    let g_live = tracker.register_inflight(16);
-    g_live.complete(18, make_batch(18, 32, 0));
-    tokio::time::advance(Duration::from_millis(3)).await;
+    tracker.request_periodic_progress(15);
     assert!(matches!(
-        tracker.poll_action(4096, 15, Duration::from_millis(10), Duration::from_millis(50)),
-        CommitAction::WaitUntil(deadline) if deadline == t0 + Duration::from_millis(10)
+        tracker.poll_action(1024, Duration::from_millis(50)),
+        CommitAction::AdvanceProgress { target: 15 }
     ));
-    tokio::time::advance(Duration::from_millis(7)).await;
+    assert!(tracker.take_periodic_if_reached(15));
+    assert!(!tracker.take_periodic_if_reached(15));
     assert!(matches!(
-        tracker.poll_action(
-            4096,
-            15,
-            Duration::from_millis(10),
-            Duration::from_millis(50)
-        ),
-        CommitAction::Publish { .. }
+        tracker.poll_action(1024, Duration::from_millis(50)),
+        CommitAction::Wait
     ));
-    tracker.finish_drain(18);
 
-    let g_prog = tracker.register_inflight(19);
-    g_prog.complete(19, make_batch(19, 32, 0));
-    tokio::time::advance(Duration::from_millis(1)).await;
-    assert!(matches!(
-        tracker.poll_action(
-            4096,
-            20,
-            Duration::from_millis(10),
-            Duration::from_millis(50)
-        ),
-        CommitAction::Publish { .. }
-    ));
+    tracker.request_periodic_progress(20);
+    tracker.advance_head(22, false);
+    assert!(tracker.take_periodic_if_reached(22));
+    assert!(!tracker.take_periodic_if_reached(25));
 }
 
 #[tokio::test(start_paused = true)]
@@ -278,14 +264,13 @@ async fn test_commit_tracker_draining_lag_and_recovery() {
     assert!(bytes > 0);
     assert_eq!(lag, Duration::from_millis(12));
 
-    let drained_bytes =
-        match tracker.poll_action(4096, 0, Duration::ZERO, Duration::from_millis(50)) {
-            CommitAction::Publish { batches } => {
-                assert_eq!(batches.len(), 1);
-                batches[0].bytes
-            }
-            _ => panic!("expected Publish"),
-        };
+    let drained_bytes = match tracker.poll_action(4096, Duration::from_millis(50)) {
+        CommitAction::Publish { batches } => {
+            assert_eq!(batches.len(), 1);
+            batches[0].bytes
+        }
+        _ => panic!("expected Publish"),
+    };
 
     tokio::time::advance(Duration::from_millis(33)).await;
     let (during_bytes, during_lag) = tracker.metrics_snapshot();
@@ -304,14 +289,14 @@ async fn test_commit_tracker_draining_lag_and_recovery() {
     drop(g_bad);
 
     assert!(matches!(
-        tracker.poll_action(4096, 0, Duration::ZERO, Duration::from_millis(50)),
+        tracker.poll_action(4096, Duration::from_millis(50)),
         CommitAction::Recover {
             reason: DirtyReason::UnknownCommit,
             from_head: 6,
         }
     ));
     tracker.finish_recovery(8, 8);
-    match tracker.poll_action(4096, 0, Duration::ZERO, Duration::from_millis(50)) {
+    match tracker.poll_action(4096, Duration::from_millis(50)) {
         CommitAction::Publish { batches } => {
             assert_eq!(batches.len(), 1);
             assert_eq!(batches[0].revision, 10);
@@ -337,14 +322,14 @@ fn test_commit_tracker_advance_head() {
     tracker.advance_head(8, false);
 
     assert!(matches!(
-        tracker.poll_action(4096, 0, Duration::ZERO, Duration::from_millis(50)),
+        tracker.poll_action(4096, Duration::from_millis(50)),
         CommitAction::Recover {
             reason: DirtyReason::UnknownCommit,
             from_head: 8,
         }
     ));
     tracker.finish_recovery(8, 8);
-    match tracker.poll_action(4096, 0, Duration::ZERO, Duration::from_millis(50)) {
+    match tracker.poll_action(4096, Duration::from_millis(50)) {
         CommitAction::Publish { batches } => {
             assert_eq!(batches.len(), 1);
             assert_eq!(batches[0].revision, 12);

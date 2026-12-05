@@ -102,7 +102,6 @@ impl Mvcc {
             StampedWrite::Done(()) => Err(Error::Internal("lease grant did not commit".into())),
             StampedWrite::Committed { commit, .. } => {
                 let rev = self.cluster.codec.to_revision(commit);
-                self.commit_tracker.observe_committed(rev);
                 record_revision_current(rev);
                 Ok(rev)
             }

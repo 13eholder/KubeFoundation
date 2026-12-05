@@ -18,6 +18,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use cache::{CommitHint, MvccCache};
+pub(crate) use change::ChangeScanState;
 pub(crate) use compact::ReclaimStep;
 pub(crate) use lease::{ExpiredLease, ExpiredLeases, RevokeStep};
 use page_cache::PageCountCache;

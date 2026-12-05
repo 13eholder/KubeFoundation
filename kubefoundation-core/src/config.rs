@@ -26,7 +26,6 @@ const DEFAULT_REVOKE_BATCH: usize = 1000;
 const DEFAULT_REVOKE_PAGE_BYTES: usize = 1024 * 1024;
 const DEFAULT_SCAN_INTERVAL_MS: u64 = 60_000;
 
-const DEFAULT_WATCH_BROADCAST_CAPACITY: usize = 64;
 const DEFAULT_WATCH_PAGE_BYTES: usize = 1024 * 1024;
 const DEFAULT_WATCH_BUCKET_PAGE: usize = 16;
 const DEFAULT_WATCH_SYNC_BUCKET_PAGE: usize = 128;
@@ -34,9 +33,7 @@ const DEFAULT_WATCH_METRICS_INTERVAL_MS: u64 = 1000;
 const DEFAULT_WATCH_PROGRESS_INTERVAL_MS: u64 = 10_000;
 const DEFAULT_WATCH_EVENT_QUEUE: usize = 64;
 const DEFAULT_WATCH_PUBLISH_BUFFER_BYTES: usize = 128 * 1024 * 1024;
-const DEFAULT_WATCH_RECENT_BYTES: usize = 32 * 1024 * 1024;
-const DEFAULT_WATCH_RECENT_MAX_PAGES: usize = 8192;
-const DEFAULT_WATCH_PUBLISH_BATCH_MS: u64 = 0;
+const DEFAULT_WATCH_RECENT_BYTES: usize = 256 * 1024 * 1024;
 const DEFAULT_WATCH_PUBLISH_STALL_MS: u64 = 1000;
 
 const DEFAULT_LOSS_DRAIN_TIMEOUT_MS: u64 = 250;
@@ -196,7 +193,6 @@ impl Default for LeaseConfig {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct WatchConfig {
-    pub broadcast_capacity: usize,
     pub page_bytes: usize,
     pub bucket_page: usize,
     pub sync_bucket_page: usize,
@@ -205,15 +201,12 @@ pub struct WatchConfig {
     pub event_queue: usize,
     pub publish_buffer_bytes: usize,
     pub recent_bytes: usize,
-    pub recent_max_pages: usize,
-    pub publish_batch_ms: u64,
     pub publish_stall_ms: u64,
 }
 
 impl Default for WatchConfig {
     fn default() -> Self {
         Self {
-            broadcast_capacity: DEFAULT_WATCH_BROADCAST_CAPACITY,
             page_bytes: DEFAULT_WATCH_PAGE_BYTES,
             bucket_page: DEFAULT_WATCH_BUCKET_PAGE,
             sync_bucket_page: DEFAULT_WATCH_SYNC_BUCKET_PAGE,
@@ -222,8 +215,6 @@ impl Default for WatchConfig {
             event_queue: DEFAULT_WATCH_EVENT_QUEUE,
             publish_buffer_bytes: DEFAULT_WATCH_PUBLISH_BUFFER_BYTES,
             recent_bytes: DEFAULT_WATCH_RECENT_BYTES,
-            recent_max_pages: DEFAULT_WATCH_RECENT_MAX_PAGES,
-            publish_batch_ms: DEFAULT_WATCH_PUBLISH_BATCH_MS,
             publish_stall_ms: DEFAULT_WATCH_PUBLISH_STALL_MS,
         }
     }
@@ -371,10 +362,6 @@ impl Config {
             (
                 self.lease.scan_interval_ms,
                 "lease.scan_interval_ms must be positive",
-            ),
-            (
-                self.watch.broadcast_capacity as u64,
-                "watch.broadcast_capacity must be positive",
             ),
             (
                 self.watch.page_bytes as u64,

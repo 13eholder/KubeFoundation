@@ -73,6 +73,8 @@ struct InflightSlot {
 struct Inner {
     ordered_head: i64,
     barrier_floor: i64,
+    manual_target: i64,
+    periodic_target: Option<i64>,
     next_id: u64,
     inflight: BTreeMap<u64, InflightSlot>,
     buffered: BTreeMap<i64, CommitBatch>,
@@ -87,6 +89,8 @@ impl Inner {
         Self {
             ordered_head: initial_head,
             barrier_floor: initial_head + 1,
+            manual_target: initial_head,
+            periodic_target: None,
             next_id: 1,
             inflight: BTreeMap::new(),
             buffered: BTreeMap::new(),
@@ -191,8 +195,6 @@ impl Inner {
     fn poll_action(
         &mut self,
         page_bytes: usize,
-        progress_target: i64,
-        batch_window: Duration,
         stall_delay: Duration,
         now: Instant,
     ) -> CommitAction {
@@ -208,55 +210,31 @@ impl Inner {
         let has_ready = first_buffered.is_some_and(|rev| rev <= safe);
 
         if has_ready {
-            if !batch_window.is_zero() && progress_target <= self.ordered_head {
-                let first_at = self
-                    .buffered
-                    .values()
-                    .next()
-                    .expect("ready batch exists")
-                    .committed_at;
-                let deadline = first_at + batch_window;
-                if now < deadline {
-                    let drain_limit = page_bytes.min(self.max_buffered_bytes);
-                    if self.buffered_bytes < drain_limit {
-                        return CommitAction::WaitUntil(deadline);
-                    }
-                    let mut ready_bytes = 0usize;
-                    for (&rev, batch) in &self.buffered {
-                        if rev > safe {
-                            break;
-                        }
-                        ready_bytes += batch.bytes;
-                        if ready_bytes >= drain_limit {
-                            break;
-                        }
-                    }
-                    if ready_bytes < drain_limit {
-                        return CommitAction::WaitUntil(deadline);
-                    }
-                }
-            }
-
             let batches = self.drain_ready(page_bytes);
             debug_assert!(!batches.is_empty());
             return CommitAction::Publish { batches };
         }
 
         let inflight_min = self.inflight_min();
-        if progress_target > self.ordered_head
-            && inflight_min.is_none_or(|rev| rev > progress_target)
-            && first_buffered.is_none_or(|rev| rev > progress_target)
+        let want_manual = (self.manual_target > self.ordered_head).then_some(self.manual_target);
+        let want_periodic = self
+            .periodic_target
+            .map(|target| target.max(self.ordered_head));
+        let progress_target = match (want_manual, want_periodic) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        };
+
+        if let Some(target) = progress_target
+            && inflight_min.is_none_or(|rev| rev > target)
+            && first_buffered.is_none_or(|rev| rev > target)
         {
-            return CommitAction::AdvanceProgress {
-                target: progress_target,
-            };
+            return CommitAction::AdvanceProgress { target };
         }
 
-        let blocked_rev = match (first_buffered, progress_target > self.ordered_head) {
-            (Some(buf), true) => Some(buf.min(progress_target)),
-            (Some(buf), false) => Some(buf),
-            (None, true) => Some(progress_target),
-            (None, false) => None,
+        let blocked_rev = match (first_buffered, progress_target) {
+            (Some(buf), Some(prog)) => Some(buf.min(prog)),
+            (a, b) => a.or(b),
         };
         if let Some(blocked) = blocked_rev
             && let Some(earliest_stall) = self
@@ -325,8 +303,37 @@ impl CommitTracker {
         &self.notify
     }
 
-    pub(crate) fn observe_committed(&self, rev: i64) {
+    fn observe_committed(&self, rev: i64) {
         self.local_committed_max.fetch_max(rev, Ordering::Release);
+    }
+
+    pub(crate) fn request_manual_progress(&self, target: i64) {
+        let mut inner = self.inner.lock().expect("commit tracker lock poisoned");
+        if target > inner.manual_target {
+            inner.manual_target = target;
+            drop(inner);
+            self.notify.notify_one();
+        }
+    }
+
+    pub(crate) fn request_periodic_progress(&self, target: i64) {
+        let mut inner = self.inner.lock().expect("commit tracker lock poisoned");
+        let effective = target.max(inner.ordered_head);
+        if inner.periodic_target.is_none_or(|cur| effective > cur) {
+            inner.periodic_target = Some(effective);
+            drop(inner);
+            self.notify.notify_one();
+        }
+    }
+
+    pub(crate) fn take_periodic_if_reached(&self, rev: i64) -> bool {
+        let mut inner = self.inner.lock().expect("commit tracker lock poisoned");
+        if inner.periodic_target.is_some_and(|target| rev >= target) {
+            inner.periodic_target = None;
+            true
+        } else {
+            false
+        }
     }
 
     pub(crate) fn register_inflight(self: &Arc<Self>, raw_min_rev: i64) -> CommitGuard {
@@ -375,21 +382,9 @@ impl CommitTracker {
         self.notify.notify_one();
     }
 
-    pub(crate) fn poll_action(
-        &self,
-        page_bytes: usize,
-        progress_target: i64,
-        batch_window: Duration,
-        stall_delay: Duration,
-    ) -> CommitAction {
+    pub(crate) fn poll_action(&self, page_bytes: usize, stall_delay: Duration) -> CommitAction {
         let mut inner = self.inner.lock().expect("commit tracker lock poisoned");
-        inner.poll_action(
-            page_bytes,
-            progress_target,
-            batch_window,
-            stall_delay,
-            Instant::now(),
-        )
+        inner.poll_action(page_bytes, stall_delay, Instant::now())
     }
 
     pub(crate) fn finish_drain(&self, head_rev: i64) {

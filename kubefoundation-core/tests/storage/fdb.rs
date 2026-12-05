@@ -395,6 +395,7 @@ async fn test_corrupt_storage_data_loss() {
     assert_eq!(rows.len(), 1);
     tx.set(rows[0].key(), b"corrupt");
     tx.commit().await.unwrap();
+    let mut scan_state = crate::mvcc::ChangeScanState::default();
     assert!(matches!(
         store
             .change_page(
@@ -406,6 +407,7 @@ async fn test_corrupt_storage_data_loss() {
                     page_bytes: 1024 * 1024,
                     bucket_page: 16,
                 },
+                &mut scan_state,
             )
             .await,
         Err(Error::DataLoss(_))

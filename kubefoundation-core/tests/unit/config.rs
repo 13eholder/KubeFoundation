@@ -17,7 +17,7 @@ fn test_config_load() {
          [listen]\nclient = '127.0.0.1:12379'\nadmin = '127.0.0.1:12380'\n\
          [fdb]\ncluster_file = 'var/fdb.cluster'\nclient_threads = 2\nexternal_client_library = '/usr/lib/libfdb_c.so'\nclient_tmp_dir = '/tmp'\n\
          [mvcc]\ncommit_cache_entries = 0\nvalue_cache_bytes = 0\n\
-         [watch]\npublish_batch_ms = 0",
+         [watch]\nrecent_bytes = 0",
     )
     .unwrap();
     assert_eq!(custom.listen_admin.unwrap().to_string(), "127.0.0.1:12380");
@@ -29,7 +29,7 @@ fn test_config_load() {
     assert_eq!(custom.fdb.client_tmp_dir.as_deref(), Some("/tmp"));
     assert_eq!(custom.mvcc.commit_cache_entries, 0);
     assert_eq!(custom.mvcc.value_cache_bytes, 0);
-    assert_eq!(custom.watch.publish_batch_ms, 0);
+    assert_eq!(custom.watch.recent_bytes, 0);
 
     let bundled = Config::load(include_str!(
         "../../../kubefoundation/config/kubefoundation.toml"

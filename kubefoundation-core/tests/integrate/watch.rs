@@ -323,10 +323,8 @@ async fn test_watch_progress() {
 #[tokio::test]
 async fn test_watch_backpressure_lagged_and_half_close() {
     let mut cfg = test_config(random_cluster());
-    cfg.watch.broadcast_capacity = 2;
     cfg.watch.event_queue = 2;
     cfg.watch.recent_bytes = 256;
-    cfg.watch.recent_max_pages = 2;
     let srv = TestServer::start_with_config(cfg).await;
     let prefix = b"/registry/pods/lag/";
     let end = prefix_end(prefix);
@@ -383,12 +381,10 @@ async fn test_watch_backpressure_lagged_and_half_close() {
 #[tokio::test]
 async fn test_watch_lagged_compacted() {
     let mut cfg = test_config(random_cluster());
-    cfg.watch.broadcast_capacity = 2;
     cfg.watch.event_queue = 1;
     cfg.watch.page_bytes = 16 * 1024;
     cfg.watch.publish_buffer_bytes = 64 * 1024;
     cfg.watch.recent_bytes = 64;
-    cfg.watch.recent_max_pages = 1;
     let srv = TestServer::start_with_config(cfg).await;
     let prefix = b"/registry/pods/lagcmp/";
     let end = prefix_end(prefix);
