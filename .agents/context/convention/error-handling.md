@@ -10,7 +10,7 @@
 | --------------------------------------------------- | -------------------------------------- | ------------------------------------------------------------------------------------------------------------ |
 | `Compacted` / `FutureRevision` / `LeaseTtlTooLarge` | `OutOfRange`                           | 固定 etcdserver 错误字符串                                                                                   |
 | `LeaseNotFound`                                     | `NotFound`                             | 固定 etcdserver 错误字符串                                                                                   |
-| `Invalid(&'static str)` / `Config(String)`          | `InvalidArgument`                      | 校验错误携带静态原因描述；TOML 解析失败经 `Config(String)` 保留行列与字段详情                                |
+| `RequestTooLarge` / `Invalid(&'static str)` / `Config(String)` | `InvalidArgument`           | `RequestTooLarge` 固定映射 `"etcdserver: request is too large"`；校验错误携带静态原因描述；TOML 解析失败经 `Config(String)` 保留行列与字段详情 |
 | `Timeout` / `LeadershipLost`                        | `Unavailable`                          | `FDB TRANSACTION_TIMED_OUT (1031)` 经 `From<FdbError>` 自动转为 `Error::Timeout`                             |
 | `Unsupported(&'static str)`                         | `Unimplemented`                        | 明确标示未实现的 etcd API 子集字段                                                                           |
 | `DataLoss(String)`                                  | `DataLoss`                             | 必须使用 `Error::data_loss(context, key)` 构造，仅输出 `fnv1a32(key)` 8 位十六进制摘要，禁止泄露原始用户 key |
@@ -46,7 +46,7 @@
 
 ### 2.4 选主与自围栏错误传播
 
-- `campaign_until_leader` / `confirm_leader` / `run_renewer`（[election.rs](../../../kubefoundation-core/src/election.rs)）及 `compactor`、`lessor/reaper`、`watcher/publisher` 统一通过 `Error::is_transient()` 识别瞬态错误并退避重试；选主直至 `self_fence_ms` 耗尽或发现 `epoch`/`owner`/`state` 被抢占，随后调用 `leadership.fence.mark_lost()` 返回 `Error::LeadershipLost`。`Mvcc::range` 在入口及跨窗口续扫边界检查本地 `fence.is_lost()` 快速拒绝旧任期新读窗口。
+- `campaign_until_leader` / `confirm_leader` / `run_renewer`（[election.rs](../../../kubefoundation-core/src/election.rs)）及 `compactor`、`lessor/reaper`、`watcher/publisher` 统一通过 `Error::is_transient()` 识别瞬态错误并退避重试；选主直至 `self_fence_ms` 耗尽或发现 `epoch`/`owner`/`state` 被抢占，随后调用 `leadership.fence.mark_lost()` 返回 `Error::LeadershipLost`。`Mvcc::range`、`Mvcc::status` 与 Watch 水位/创建快照读取均在读事务内通过 `LeaderFence::check_read`（`snapshot = true`）校验 FDB `LeaderEpoch` 并在失主时立即 `mark_lost()` 返回 `Error::LeadershipLost`；`Mvcc::range` 同时在入口及跨窗口续扫边界检查本地 `fence.is_lost()` 快速拒绝旧任期新读窗口。
 - `Backend::wait`（[backend.rs](../../../kubefoundation-core/src/backend.rs)）通过 fail-closed `util::wait_flag` 监听 `leadership.lost` 与四个后台任务句柄；任一后台任务返回 `Err` 或意外 `Ok(())` 均触发 `request_shutdown()` 并向上返回错误促使进程退出。`Compactor::compact(..., physical = true)` 在停机或失主触发 `stop` 时亦立即中断等待并返回 `Error::LeadershipLost`。
 
 ## 3. 日志责任（现有实践）
