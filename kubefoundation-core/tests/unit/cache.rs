@@ -4,11 +4,17 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll};
 
-use super::cache::{CommitHint, MvccCache, SPECULATIVE_MAX_CHUNKS, VALUE_CACHE_MAX_BYTES};
+use bytes::Bytes;
+
+use super::cache::{
+    CachedMeta, CommitHint, MvccCache, SPECULATIVE_MAX_CHUNKS, VALUE_CACHE_MAX_BYTES,
+};
 use super::drive_with_speculative;
 use super::value::SpeculativeValue;
+use super::write::{DraftEvent, finalize_and_cache_events};
 use crate::Error;
-use crate::layout::CHUNK_SIZE;
+use crate::command::{Event, EventType, KeyValue};
+use crate::layout::{CHUNK_SIZE, KeyValueMeta};
 use crate::rev::CommitVersion;
 
 fn commit(ver: i64, batch: u16) -> CommitVersion {
@@ -18,17 +24,39 @@ fn commit(ver: i64, batch: u16) -> CommitVersion {
     CommitVersion::from_vs10(&vs)
 }
 
+fn put_slice(cache: &MvccCache, key: &[u8], commit: CommitVersion, value: &[u8], chunks: u16) {
+    cache.record_put_compact(
+        Bytes::copy_from_slice(key),
+        commit,
+        CachedMeta {
+            create_rev: 1,
+            version: 1,
+            lease: 0,
+        },
+        Bytes::copy_from_slice(value),
+        chunks,
+    );
+}
+
 #[test]
 fn test_cache_disabled() {
     let both_off = MvccCache::new(0, 0);
     let key = b"/registry/pods/a";
     let c1 = commit(10, 0);
-    both_off.record_put(key, c1, b"v1", 1);
+    both_off.record_commit_hint(
+        key,
+        CommitHint {
+            commit: c1,
+            chunks: 1,
+        },
+    );
+    put_slice(&both_off, key, c1, b"v1", 1);
     assert!(both_off.speculative_hint(key).is_none());
     assert!(both_off.lookup_value(key, c1, 2, 1).is_none());
+    assert!(both_off.lookup_version_kv(key, c1, 10).is_none());
 
     let hints_only = MvccCache::new(64, 0);
-    hints_only.record_put(key, c1, b"v1", 1);
+    put_slice(&hints_only, key, c1, b"v1", 1);
     assert_eq!(
         hints_only.speculative_hint(key),
         Some(CommitHint {
@@ -37,9 +65,10 @@ fn test_cache_disabled() {
         })
     );
     assert!(hints_only.lookup_value(key, c1, 2, 1).is_none());
+    assert!(hints_only.lookup_version_kv(key, c1, 10).is_none());
 
     let values_only = MvccCache::new(0, 64 * 1024);
-    values_only.record_put(key, c1, b"v1", 1);
+    put_slice(&values_only, key, c1, b"v1", 1);
     assert!(values_only.speculative_hint(key).is_none());
     assert_eq!(
         values_only.lookup_value(key, c1, 2, 1).as_deref(),
@@ -56,7 +85,7 @@ fn test_cache_bounds() {
     let c3 = commit(3, 0);
     let c4 = commit(4, 0);
 
-    cache.record_put(key, c1, b"a", 1);
+    put_slice(&cache, key, c1, b"a", 1);
     assert_eq!(
         cache.lookup_value(key, c1, 1, 1).as_deref(),
         Some(b"a".as_slice())
@@ -75,16 +104,16 @@ fn test_cache_bounds() {
 
     let max_val = vec![0x5a; VALUE_CACHE_MAX_BYTES];
     let max_chunks = max_val.len().div_ceil(CHUNK_SIZE) as u16;
-    cache.record_put(key, c2, &max_val, max_chunks);
+    put_slice(&cache, key, c2, &max_val, max_chunks);
     assert_eq!(
         cache.lookup_value(key, c2, max_val.len() as u32, max_chunks),
-        Some(bytes::Bytes::from(max_val.clone()))
+        Some(Bytes::from(max_val.clone()))
     );
     assert!(cache.speculative_hint(key).is_none());
 
     let over_val = vec![0x7b; VALUE_CACHE_MAX_BYTES + 1];
     let over_chunks = over_val.len().div_ceil(CHUNK_SIZE) as u16;
-    cache.record_put(key, c3, &over_val, over_chunks);
+    put_slice(&cache, key, c3, &over_val, over_chunks);
     assert!(
         cache
             .lookup_value(key, c2, max_val.len() as u32, max_chunks)
@@ -97,17 +126,17 @@ fn test_cache_bounds() {
     );
     assert!(cache.speculative_hint(key).is_none());
 
-    cache.record_put(key, c3, b"x", 1);
+    put_slice(&cache, key, c3, b"x", 1);
     assert_eq!(
         cache.lookup_value(key, c3, 1, 1).as_deref(),
         Some(b"x".as_slice())
     );
-    cache.record_put(key, c4, b"", 0);
+    put_slice(&cache, key, c4, b"", 0);
     assert!(cache.lookup_value(key, c3, 1, 1).is_none());
     assert!(cache.speculative_hint(key).is_none());
 
     let key2 = b"/registry/pods/stale";
-    cache.record_put(key2, c1, b"old", 1);
+    put_slice(&cache, key2, c1, b"old", 1);
     assert!(cache.lookup_value(key2, c2, 3, 1).is_none());
     assert!(cache.lookup_value(key2, c1, 3, 1).is_none());
 
@@ -153,14 +182,14 @@ fn test_cache_monotonic_order() {
     let c2 = commit(20, 0);
     let c3 = commit(30, 0);
 
-    cache.record_put(key, c2, b"newer", 1);
-    cache.record_put(key, c1, b"older", 1);
+    put_slice(&cache, key, c2, b"newer", 1);
+    put_slice(&cache, key, c1, b"older", 1);
     assert_eq!(
         cache.lookup_value(key, c2, 5, 1).as_deref(),
         Some(b"newer".as_slice())
     );
-    hints.record_put(key, c2, b"newer", 2);
-    hints.record_put(key, c1, b"older", 1);
+    put_slice(&hints, key, c2, b"newer", 2);
+    put_slice(&hints, key, c1, b"older", 1);
     assert_eq!(
         hints.speculative_hint(key),
         Some(CommitHint {
@@ -188,8 +217,8 @@ fn test_cache_monotonic_order() {
     hints.record_delete(key, c2);
     assert!(hints.speculative_hint(key).is_none());
 
-    cache.record_put(key, c3, b"recreated", 1);
-    hints.record_put(key, c3, b"recreated", 1);
+    put_slice(&cache, key, c3, b"recreated", 1);
+    put_slice(&hints, key, c3, b"recreated", 1);
     cache.evict_up_to(key, c2);
     hints.evict_up_to(key, c2);
     assert_eq!(
@@ -221,9 +250,9 @@ fn test_cache_budget_eviction() {
     let c4 = commit(4, 0);
 
     let v_small = vec![1u8; 512];
-    cache.record_put(k1, c1, &v_small, 1);
+    put_slice(&cache, k1, c1, &v_small, 1);
     let v_grow = vec![2u8; 1500];
-    cache.record_put(k1, c2, &v_grow, 1);
+    put_slice(&cache, k1, c2, &v_grow, 1);
     assert_eq!(
         cache
             .lookup_value(k1, c2, v_grow.len() as u32, 1)
@@ -232,7 +261,7 @@ fn test_cache_budget_eviction() {
     );
 
     let v_second = vec![3u8; 1500];
-    cache.record_put(k2, c2, &v_second, 1);
+    put_slice(&cache, k2, c2, &v_second, 1);
     let both_present = cache.lookup_value(k1, c2, v_grow.len() as u32, 1).is_some()
         && cache
             .lookup_value(k2, c2, v_second.len() as u32, 1)
@@ -240,7 +269,7 @@ fn test_cache_budget_eviction() {
     assert!(!both_present);
 
     let v_shrink = vec![4u8; 100];
-    cache.record_put(k2, c3, &v_shrink, 1);
+    put_slice(&cache, k2, c3, &v_shrink, 1);
     assert_eq!(
         cache
             .lookup_value(k2, c3, v_shrink.len() as u32, 1)
@@ -249,7 +278,7 @@ fn test_cache_budget_eviction() {
     );
 
     let v_too_big = vec![5u8; budget + 128];
-    cache.record_put(k2, c4, &v_too_big, 1);
+    put_slice(&cache, k2, c4, &v_too_big, 1);
     assert!(
         cache
             .lookup_value(k2, c3, v_shrink.len() as u32, 1)
@@ -320,4 +349,156 @@ async fn test_speculative_discard_and_error() {
         pending2.unwrap().finish().await,
         Err(Error::Timeout)
     ));
+}
+
+#[test]
+fn test_cache_version_kv_and_compact_sharing() {
+    let cache = MvccCache::new(64, 2 * 1024 * 1024);
+    let mut backing = vec![0xab_u8; 64 * 1024];
+    let key_bytes = b"/registry/pods/default/agent-pod-01";
+    let key_del_bytes = b"/registry/pods/default/agent-pod-02";
+    backing[100..100 + key_bytes.len()].copy_from_slice(key_bytes);
+    backing[300..300 + key_del_bytes.len()].copy_from_slice(key_del_bytes);
+    let pod_len = 24 * 1024;
+    for (i, b) in backing[1024..1024 + pod_len].iter_mut().enumerate() {
+        *b = (i % 251) as u8;
+    }
+    let req_buf = Bytes::from(backing);
+    let buf_range = req_buf.as_ptr_range();
+
+    let key_slice = req_buf.slice(100..100 + key_bytes.len());
+    let key_del_slice = req_buf.slice(300..300 + key_del_bytes.len());
+    let val_slice = req_buf.slice(1024..1024 + pod_len);
+    let chunks = pod_len.div_ceil(CHUNK_SIZE) as u16;
+
+    let c2 = commit(20, 0);
+    let drafts = vec![
+        DraftEvent {
+            event: Event {
+                kind: EventType::Put,
+                kv: KeyValue {
+                    key: key_slice.clone(),
+                    create_revision: 0,
+                    mod_revision: 0,
+                    version: 1,
+                    value: val_slice,
+                    lease: 77,
+                },
+                prev_kv: Some(KeyValue {
+                    key: key_slice.clone(),
+                    create_revision: 5,
+                    mod_revision: 9,
+                    version: 2,
+                    value: Bytes::from_static(b"prev"),
+                    lease: 0,
+                }),
+            },
+            create_self: true,
+            chunks,
+        },
+        DraftEvent {
+            event: Event {
+                kind: EventType::Delete,
+                kv: KeyValue {
+                    key: key_del_slice.clone(),
+                    create_revision: 0,
+                    mod_revision: 0,
+                    version: 0,
+                    value: Bytes::new(),
+                    lease: 0,
+                },
+                prev_kv: Some(KeyValue {
+                    key: key_del_slice.clone(),
+                    create_revision: 3,
+                    mod_revision: 8,
+                    version: 1,
+                    value: Bytes::from_static(b"gone"),
+                    lease: 0,
+                }),
+            },
+            create_self: false,
+            chunks: 0,
+        },
+    ];
+
+    put_slice(&cache, key_del_bytes, commit(8, 0), b"gone", 1);
+    let (events, _) = finalize_and_cache_events(&cache, c2, 200, drafts);
+    assert_eq!(events.len(), 2);
+
+    let put_ev = &events[0];
+    assert_eq!(put_ev.kv.create_revision, 200);
+    assert_eq!(put_ev.kv.mod_revision, 200);
+    assert!(!buf_range.contains(&put_ev.kv.key.as_ptr()));
+    assert!(!buf_range.contains(&put_ev.prev_kv.as_ref().unwrap().key.as_ptr()));
+    assert!(!buf_range.contains(&put_ev.kv.value.as_ptr()));
+
+    let del_ev = &events[1];
+    assert!(!buf_range.contains(&del_ev.kv.key.as_ptr()));
+    assert!(!buf_range.contains(&del_ev.prev_kv.as_ref().unwrap().key.as_ptr()));
+    assert!(
+        cache
+            .lookup_value(key_del_bytes, commit(8, 0), 4, 1)
+            .is_none()
+    );
+
+    let cached = cache
+        .lookup_value(key_bytes, c2, pod_len as u32, chunks)
+        .unwrap();
+    assert_eq!(put_ev.kv.value.as_ptr(), cached.as_ptr());
+
+    assert!(
+        cache
+            .lookup_version_kv(&key_slice, commit(10, 0), 100)
+            .is_none()
+    );
+    let hit_kv = cache.lookup_version_kv(&key_slice, c2, 200).unwrap();
+    assert!(!buf_range.contains(&hit_kv.key.as_ptr()));
+    assert_eq!(hit_kv.key.as_ref(), key_bytes);
+    assert_eq!(hit_kv.create_revision, 200);
+    assert_eq!(hit_kv.mod_revision, 200);
+    assert_eq!(hit_kv.version, 1);
+    assert_eq!(hit_kv.lease, 77);
+    assert_eq!(hit_kv.value.as_ptr(), put_ev.kv.value.as_ptr());
+
+    assert!(
+        cache
+            .lookup_version_kv(&key_slice, commit(30, 0), 300)
+            .is_none()
+    );
+    assert!(cache.lookup_version_kv(&key_slice, c2, 200).is_none());
+
+    let live_val = Bytes::from(vec![0x33_u8; 20 * 1024]);
+    let live_ptr = live_val.as_ptr();
+    let live_chunks = live_val.len().div_ceil(CHUNK_SIZE) as u16;
+    let c4 = commit(40, 0);
+    let meta = KeyValueMeta {
+        commit: c4,
+        mod_rev: 400,
+        create_rev: 150,
+        version: 4,
+        raw_len: live_val.len() as u32,
+        chunks: live_chunks,
+        lease: 9,
+    };
+    cache.record_live_read(&key_slice, &meta, live_val);
+    let backfilled = cache.lookup_version_kv(key_bytes, c4, 400).unwrap();
+    assert_eq!(backfilled.create_revision, 150);
+    assert_eq!(backfilled.version, 4);
+    assert_eq!(backfilled.lease, 9);
+    assert_eq!(backfilled.value.as_ptr(), live_ptr);
+
+    let single_chunk_src = req_buf.slice(0..128);
+    let c5 = commit(50, 0);
+    let small_meta = KeyValueMeta {
+        commit: c5,
+        mod_rev: 500,
+        create_rev: 150,
+        version: 5,
+        raw_len: 128,
+        chunks: 1,
+        lease: 0,
+    };
+    cache.record_live_read(&key_slice, &small_meta, single_chunk_src);
+    let small_cached = cache.lookup_value(key_bytes, c5, 128, 1).unwrap();
+    assert!(!buf_range.contains(&small_cached.as_ptr()));
 }

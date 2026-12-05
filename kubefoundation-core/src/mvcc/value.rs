@@ -1,5 +1,6 @@
 use bytes::{Bytes, BytesMut};
 
+use super::cache::VALUE_CACHE_MAX_BYTES;
 use crate::Error;
 use crate::command::KeyValue;
 use crate::fdb::{RangeOption, StreamingMode, Tx};
@@ -248,6 +249,10 @@ async fn read_chunks(
                     }
                 }
                 if decoded.chunks > 0 {
+                    let raw_len = decoded.raw_len as usize;
+                    if raw_len <= VALUE_CACHE_MAX_BYTES {
+                        buffer.reserve(raw_len);
+                    }
                     buffer.extend_from_slice(payload);
                     received_chunks += 1;
                 }

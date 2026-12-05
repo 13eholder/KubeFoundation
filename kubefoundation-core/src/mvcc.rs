@@ -201,13 +201,7 @@ impl Mvcc {
             if let Some(spec) = speculative {
                 spec.discard("miss");
             }
-            self.cache.record_commit_hint(
-                key,
-                CommitHint {
-                    commit: meta.commit,
-                    chunks: 0,
-                },
-            );
+            self.cache.record_live_read(key, meta, Bytes::new());
             return Ok(Bytes::new());
         }
         if let Some(spec) = speculative {
@@ -217,6 +211,7 @@ impl Mvcc {
                 if spec.raw_len != meta.raw_len || spec.value.len() != meta.raw_len as usize {
                     return Err(Error::data_loss("mismatched value header", key));
                 }
+                self.cache.record_live_read(key, meta, spec.value.clone());
                 return Ok(spec.value);
             }
             spec.discard("miss");
@@ -243,13 +238,7 @@ impl Mvcc {
             meta.chunks as usize,
         )
         .await?;
-        self.cache.record_commit_hint(
-            key,
-            CommitHint {
-                commit: meta.commit,
-                chunks: meta.chunks,
-            },
-        );
+        self.cache.record_live_read(key, meta, value.clone());
         Ok(value)
     }
 }

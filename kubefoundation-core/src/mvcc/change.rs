@@ -493,14 +493,18 @@ impl Mvcc {
         let revision = self.cluster.codec.to_revision(commit);
         let current = async {
             if change.op == OP_PUT {
-                read_version_value(
-                    tx,
-                    &self.cluster.layout,
-                    self.cluster.codec,
-                    &change.key,
-                    commit,
-                )
-                .await
+                if let Some(kv) = self.cache.lookup_version_kv(&change.key, commit, revision) {
+                    Ok(kv)
+                } else {
+                    read_version_value(
+                        tx,
+                        &self.cluster.layout,
+                        self.cluster.codec,
+                        &change.key,
+                        commit,
+                    )
+                    .await
+                }
             } else {
                 Ok(KeyValue {
                     key: change.key.clone(),
@@ -516,15 +520,23 @@ impl Mvcc {
             if !need_prev_kv || change.prev_commit == CommitVersion::ZERO || change.prev_tombstone {
                 Ok(None)
             } else {
-                read_version_value(
-                    tx,
-                    &self.cluster.layout,
-                    self.cluster.codec,
-                    &change.key,
-                    change.prev_commit,
-                )
-                .await
-                .map(Some)
+                let prev_rev = self.cluster.codec.to_revision(change.prev_commit);
+                if let Some(kv) =
+                    self.cache
+                        .lookup_version_kv(&change.key, change.prev_commit, prev_rev)
+                {
+                    Ok(Some(kv))
+                } else {
+                    read_version_value(
+                        tx,
+                        &self.cluster.layout,
+                        self.cluster.codec,
+                        &change.key,
+                        change.prev_commit,
+                    )
+                    .await
+                    .map(Some)
+                }
             }
         };
         let (kv, prev_kv) = futures::try_join!(current, previous)?;

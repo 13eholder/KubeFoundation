@@ -1739,13 +1739,7 @@ impl Mvcc {
                         kv: kv_from_meta(&key, &meta, Bytes::new()),
                     });
                 } else if meta.raw_len == 0 && meta.chunks == 0 {
-                    self.cache.record_commit_hint(
-                        &key,
-                        CommitHint {
-                            commit: meta.commit,
-                            chunks: 0,
-                        },
-                    );
+                    self.cache.record_live_read(&key, &meta, Bytes::new());
                     candidates.push(BatchCandidate::Ready {
                         index,
                         kv: kv_from_meta(&key, &meta, Bytes::new()),
@@ -1834,13 +1828,7 @@ impl Mvcc {
                     let _permit = ctx.io_sem.acquire().await.expect("scan semaphore open");
                     let kv = read_kv(ctx.tx, &self.cluster.layout, &key, &meta, true).await?;
                     if is_latest {
-                        self.cache.record_commit_hint(
-                            &key,
-                            CommitHint {
-                                commit: meta.commit,
-                                chunks: meta.chunks,
-                            },
-                        );
+                        self.cache.record_live_read(&key, &meta, kv.value.clone());
                     }
                     Ok::<_, Error>((pos, kv))
                 })

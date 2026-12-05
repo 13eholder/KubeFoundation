@@ -2,7 +2,8 @@ use bytes::Bytes;
 use quick_cache::sync::{Cache, DefaultLifecycle, EntryAction, EntryResult};
 use quick_cache::{DefaultHashBuilder, OptionsBuilder, Weighter};
 
-use crate::layout::CHUNK_SIZE;
+use crate::command::KeyValue;
+use crate::layout::{CHUNK_SIZE, KeyValueMeta};
 use crate::metrics::record_value_cache_lookup;
 use crate::rev::CommitVersion;
 
@@ -24,9 +25,27 @@ impl CommitHint {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct CachedMeta {
+    pub(super) create_rev: i64,
+    pub(super) version: i64,
+    pub(super) lease: i64,
+}
+
+impl CachedMeta {
+    pub(super) fn from_kv_meta(meta: &KeyValueMeta) -> Self {
+        Self {
+            create_rev: meta.create_rev,
+            version: meta.version,
+            lease: meta.lease,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct CachedValue {
     commit: CommitVersion,
+    meta: CachedMeta,
     value: Bytes,
 }
 
@@ -111,6 +130,35 @@ impl MvccCache {
         None
     }
 
+    pub(super) fn lookup_version_kv(
+        &self,
+        key: &[u8],
+        commit: CommitVersion,
+        mod_rev: i64,
+    ) -> Option<KeyValue> {
+        let values = self.value_cache.as_ref()?;
+        let Some(entry) = values.get(key) else {
+            record_value_cache_lookup(false);
+            return None;
+        };
+        if entry.commit == commit {
+            record_value_cache_lookup(true);
+            return Some(KeyValue {
+                key: Bytes::copy_from_slice(key),
+                value: entry.value,
+                create_revision: entry.meta.create_rev,
+                mod_revision: mod_rev,
+                version: entry.meta.version,
+                lease: entry.meta.lease,
+            });
+        }
+        if entry.commit < commit {
+            values.remove_if(key, |cur| cur.commit < commit);
+        }
+        record_value_cache_lookup(false);
+        None
+    }
+
     pub(super) fn record_commit_hint(&self, key: &[u8], hint: CommitHint) {
         let Some(hints) = &self.commit_hints else {
             return;
@@ -122,7 +170,20 @@ impl MvccCache {
             return;
         }
         let owned = Bytes::copy_from_slice(key);
-        if let EntryResult::Vacant(guard) = hints.entry(&owned, None, |_k, cur| {
+        self.upsert_commit_hint(&owned, hint);
+    }
+
+    fn upsert_commit_hint(&self, compact_key: &Bytes, hint: CommitHint) {
+        let Some(hints) = &self.commit_hints else {
+            return;
+        };
+        if hints
+            .peek(compact_key.as_ref())
+            .is_some_and(|cur| cur.commit > hint.commit || cur == hint)
+        {
+            return;
+        }
+        if let EntryResult::Vacant(guard) = hints.entry(compact_key, None, |_k, cur| {
             if hint.commit >= cur.commit {
                 *cur = hint;
             }
@@ -132,25 +193,80 @@ impl MvccCache {
         }
     }
 
-    pub(super) fn record_put(&self, key: &[u8], commit: CommitVersion, value: &[u8], chunks: u16) {
-        self.record_commit_hint(key, CommitHint { commit, chunks });
+    pub(super) fn record_put_compact(
+        &self,
+        compact_key: Bytes,
+        commit: CommitVersion,
+        meta: CachedMeta,
+        compact_value: Bytes,
+        chunks: u16,
+    ) {
+        self.upsert_commit_hint(&compact_key, CommitHint { commit, chunks });
+        self.upsert_value_compact(compact_key, commit, meta, compact_value);
+    }
+
+    pub(super) fn record_live_read(&self, key: &[u8], meta: &KeyValueMeta, value: Bytes) {
+        self.record_commit_hint(
+            key,
+            CommitHint {
+                commit: meta.commit,
+                chunks: meta.chunks,
+            },
+        );
         let Some(values) = &self.value_cache else {
             return;
         };
         if value.is_empty() || value.len() > VALUE_CACHE_MAX_BYTES {
-            values.remove_if(key, |cur| cur.commit <= commit);
+            values.remove_if(key, |cur| cur.commit <= meta.commit);
             return;
         }
-        if values.peek(key).is_some_and(|cur| cur.commit > commit) {
+        if values.peek(key).is_some_and(|cur| {
+            cur.commit > meta.commit
+                || (cur.commit == meta.commit && cur.value.len() == meta.raw_len as usize)
+        }) {
             return;
         }
-        let owned_key = Bytes::copy_from_slice(key);
-        let new_len = value.len();
+        let compact_key = Bytes::copy_from_slice(key);
+        let compact_value = if meta.chunks <= 1 {
+            Bytes::copy_from_slice(&value)
+        } else {
+            value
+        };
+        self.upsert_value_compact(
+            compact_key,
+            meta.commit,
+            CachedMeta::from_kv_meta(meta),
+            compact_value,
+        );
+    }
+
+    fn upsert_value_compact(
+        &self,
+        compact_key: Bytes,
+        commit: CommitVersion,
+        meta: CachedMeta,
+        compact_value: Bytes,
+    ) {
+        let Some(values) = &self.value_cache else {
+            return;
+        };
+        if compact_value.is_empty() || compact_value.len() > VALUE_CACHE_MAX_BYTES {
+            values.remove_if(compact_key.as_ref(), |cur| cur.commit <= commit);
+            return;
+        }
+        if values
+            .peek(compact_key.as_ref())
+            .is_some_and(|cur| cur.commit > commit)
+        {
+            return;
+        }
+        let new_len = compact_value.len();
         let mut entry = Some(CachedValue {
             commit,
-            value: Bytes::copy_from_slice(value),
+            meta,
+            value: compact_value,
         });
-        match values.entry(&owned_key, None, |_k, cur| {
+        match values.entry(&compact_key, None, |_k, cur| {
             if commit < cur.commit {
                 EntryAction::Retain(())
             } else if new_len <= cur.value.len() {

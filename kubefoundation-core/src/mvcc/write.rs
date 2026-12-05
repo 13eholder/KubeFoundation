@@ -5,6 +5,7 @@ use futures::future::BoxFuture;
 use tokio::time::Instant;
 
 use super::Mvcc;
+use super::cache::{CachedMeta, MvccCache};
 use super::counter::counter_add;
 use crate::Error;
 use crate::command::{BATCH_OVERHEAD_BYTES, Event, EventType, KeyValue, event_bytes};
@@ -16,10 +17,10 @@ use crate::layout::{
 use crate::metrics::{TxOp, record_revision_current};
 use crate::rev::{CommitVersion, RevisionCodec};
 
-struct DraftEvent {
-    event: Event,
-    create_self: bool,
-    chunks: u16,
+pub(super) struct DraftEvent {
+    pub(super) event: Event,
+    pub(super) create_self: bool,
+    pub(super) chunks: u16,
 }
 
 struct PreparedWrite<T> {
@@ -47,13 +48,47 @@ impl<T> CommitHook<PreparedWrite<T>> for EventCommitHook<'_> {
     }
 }
 
-fn finalize_events(rev: i64, drafts: Vec<DraftEvent>) -> (Vec<Event>, usize) {
+pub(super) fn finalize_and_cache_events(
+    cache: &MvccCache,
+    commit: CommitVersion,
+    rev: i64,
+    drafts: Vec<DraftEvent>,
+) -> (Vec<Event>, usize) {
     let mut events = Vec::with_capacity(drafts.len());
     let mut buf_bytes = BATCH_OVERHEAD_BYTES;
     for mut draft in drafts {
+        let compact_key = Bytes::copy_from_slice(&draft.event.kv.key);
+        draft.event.kv.key = compact_key.clone();
+        if let Some(prev) = draft.event.prev_kv.as_mut() {
+            prev.key = compact_key.clone();
+        }
         draft.event.kv.mod_revision = rev;
         if draft.create_self {
             draft.event.kv.create_revision = rev;
+        }
+        match draft.event.kind {
+            EventType::Put => {
+                let compact_val = if draft.event.kv.value.is_empty() {
+                    Bytes::new()
+                } else {
+                    Bytes::copy_from_slice(&draft.event.kv.value)
+                };
+                draft.event.kv.value = compact_val.clone();
+                cache.record_put_compact(
+                    compact_key,
+                    commit,
+                    CachedMeta {
+                        create_rev: draft.event.kv.create_revision,
+                        version: draft.event.kv.version,
+                        lease: draft.event.kv.lease,
+                    },
+                    compact_val,
+                    draft.chunks,
+                );
+            }
+            EventType::Delete => {
+                cache.record_delete(&compact_key, commit);
+            }
         }
         buf_bytes = buf_bytes.saturating_add(event_bytes(&draft.event));
         events.push(draft.event);
@@ -352,25 +387,11 @@ impl Mvcc {
                 value: prepared,
                 commit,
             } => {
-                for draft in &prepared.drafts {
-                    match draft.event.kind {
-                        EventType::Put => {
-                            self.cache.record_put(
-                                &draft.event.kv.key,
-                                commit,
-                                &draft.event.kv.value,
-                                draft.chunks,
-                            );
-                        }
-                        EventType::Delete => {
-                            self.cache.record_delete(&draft.event.kv.key, commit);
-                        }
-                    }
-                }
+                let rev = self.cluster.codec.to_revision(commit);
+                let (events, buf_bytes) =
+                    finalize_and_cache_events(&self.cache, commit, rev, prepared.drafts);
                 let revision = if let Some(guard) = hook.guard.take() {
-                    let rev = self.cluster.codec.to_revision(commit);
                     record_revision_current(rev);
-                    let (events, buf_bytes) = finalize_events(rev, prepared.drafts);
                     guard.complete(
                         rev,
                         CommitBatch::new(rev, Instant::now(), buf_bytes, events),
