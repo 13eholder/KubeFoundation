@@ -28,7 +28,7 @@ use crate::rev::CommitVersion;
 pub(crate) const SINGLE_OP_TIMEOUT: Duration = Duration::from_secs(5);
 pub(crate) const BATCH_OP_TIMEOUT: Duration = Duration::from_secs(10);
 const VERSIONSTAMP_TIMEOUT: Duration = Duration::from_secs(1);
-const FDB_MAX_TX_BYTES: i64 = 9_500_000;
+pub(crate) const FDB_MAX_TX_BYTES: i64 = 9_500_000;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TxBudget {

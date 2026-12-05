@@ -11,8 +11,8 @@ mod write;
 
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
-use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -23,6 +23,7 @@ pub(crate) use compact::ReclaimStep;
 pub(crate) use lease::{ExpiredLease, ExpiredLeases, RevokeStep};
 use page_cache::PageCountCache;
 use value::{LivePrefetch, Speculation, kv_from_meta, read_historical, read_value};
+pub(crate) use write::exceeds_put_budget;
 
 use crate::Error;
 use crate::cluster_meta::ClusterDb;
@@ -91,7 +92,7 @@ pub(crate) struct Mvcc {
     config: MvccConfig,
     commit_tracker: Arc<CommitTracker>,
     compact_rev: AtomicI64,
-    page_counts: Mutex<PageCountCache>,
+    page_counts: PageCountCache,
     cache: MvccCache,
 }
 
@@ -129,7 +130,7 @@ impl Mvcc {
             config,
             commit_tracker,
             compact_rev: AtomicI64::new(compact),
-            page_counts: Mutex::new(PageCountCache::new()),
+            page_counts: PageCountCache::new(),
             cache: MvccCache::new(config.commit_cache_entries, config.value_cache_bytes),
         }
     }

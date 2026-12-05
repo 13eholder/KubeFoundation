@@ -1131,26 +1131,19 @@ impl Mvcc {
             end: end.cloned(),
             revision,
         };
-        let hit = self
-            .page_counts
-            .lock()
-            .expect("page count cache poisoned")
-            .get(&key);
+        let hit = self.page_counts.get(&key);
         record_page_count_lookup(hit.is_some());
         hit
     }
 
     fn record_page_count(&self, start: Bytes, end: Option<Bytes>, revision: i64, remaining: i64) {
-        self.page_counts
-            .lock()
-            .expect("page count cache poisoned")
-            .insert(
-                PageCountKey {
-                    start,
-                    end,
-                    revision,
-                },
-                remaining,
-            );
+        self.page_counts.insert(
+            PageCountKey {
+                start,
+                end,
+                revision,
+            },
+            remaining,
+        );
     }
 }

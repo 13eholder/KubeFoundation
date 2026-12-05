@@ -14,13 +14,9 @@ pub use watch::WatchService;
 
 use crate::Error;
 use crate::command::KeyValue;
+use crate::util::encoded_key_len;
 
 pub(super) const MAX_KEY_BYTES: usize = 8192;
-
-pub(super) fn encoded_key_len(bytes: &[u8]) -> usize {
-    let nul_bytes = bytes.iter().filter(|&&b| b == 0).count();
-    bytes.len().saturating_add(nul_bytes)
-}
 
 pub(super) fn check_key_len(key: &[u8]) -> Result<(), Error> {
     if encoded_key_len(key) > MAX_KEY_BYTES {

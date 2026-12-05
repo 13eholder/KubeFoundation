@@ -14,17 +14,12 @@ use kubefoundation_proto::etcdserverpb::{
 use tokio::time::Instant;
 use tonic::{Request, Response, Status};
 
-use super::{
-    HeaderCtx, check_bound_len, check_key_len, encoded_key_len, into_proto_kv, into_status,
-};
+use super::{HeaderCtx, check_bound_len, check_key_len, into_proto_kv, into_status};
 use crate::Error;
 use crate::command::{CasTxn, Compare, KeySpan, Mutation, RangeQuery};
 use crate::compactor::Compactor;
-use crate::layout::CHUNK_SIZE;
 use crate::metrics::{record_grpc_request, record_txn_cas};
-use crate::mvcc::Mvcc;
-
-const FDB_SAFE_TX_BYTES: usize = 9_000_000;
+use crate::mvcc::{Mvcc, exceeds_put_budget};
 
 pub struct KvService {
     mvcc: Arc<Mvcc>,
@@ -121,18 +116,6 @@ pub(super) fn to_query(req: &RangeRequest) -> Result<RangeQuery, Error> {
             keys_only: req.keys_only,
         })
     }
-}
-
-fn exceeds_fdb_put_budget(key: &[u8], value_len: usize) -> bool {
-    let ekey = encoded_key_len(key).saturating_add(64);
-    let chunks = value_len.div_ceil(CHUNK_SIZE).max(1);
-    let per_chunk = ekey.saturating_mul(3).saturating_add(128);
-    let fixed = ekey.saturating_mul(12).saturating_add(4096);
-    chunks
-        .saturating_mul(per_chunk)
-        .saturating_add(value_len)
-        .saturating_add(fixed)
-        > FDB_SAFE_TX_BYTES
 }
 
 pub(super) fn to_cas(req: &TxnRequest, max_request_bytes: usize) -> Result<CasTxn, Error> {
@@ -242,7 +225,7 @@ fn check_put(put: &PutRequest, max_request_bytes: usize) -> Result<(), Error> {
         return Err(Error::Invalid("key is not provided"));
     }
     check_key_len(&put.key)?;
-    if put.value.len() > max_request_bytes || exceeds_fdb_put_budget(&put.key, put.value.len()) {
+    if put.value.len() > max_request_bytes || exceeds_put_budget(&put.key, put.value.len()) {
         return Err(Error::RequestTooLarge);
     }
     Ok(())

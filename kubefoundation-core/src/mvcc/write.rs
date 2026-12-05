@@ -10,12 +10,27 @@ use super::counter::counter_add;
 use crate::Error;
 use crate::command::{BATCH_OVERHEAD_BYTES, Event, EventType, KeyValue, event_bytes};
 use crate::commit::{CommitBatch, CommitGuard, CommitTracker};
-use crate::fdb::{CommitHook, MutationType, StampedWrite, Tx, TxBudget, WritePolicy, WriteStep};
+use crate::fdb::{
+    CommitHook, FDB_MAX_TX_BYTES, MutationType, StampedWrite, Tx, TxBudget, WritePolicy, WriteStep,
+};
 use crate::layout::{
     CHUNK_SIZE, ChangeRecord, LatestRecord, Layout, OP_DELETE, OP_PUT, ValueHeader, change_bucket,
 };
 use crate::metrics::{TxOp, record_revision_current};
 use crate::rev::{CommitVersion, RevisionCodec};
+use crate::util::encoded_key_len;
+
+pub(crate) fn exceeds_put_budget(key: &[u8], value_len: usize) -> bool {
+    let ekey = encoded_key_len(key).saturating_add(64);
+    let chunks = value_len.div_ceil(CHUNK_SIZE).max(1);
+    let per_chunk = ekey.saturating_mul(3).saturating_add(128);
+    let fixed = ekey.saturating_mul(12).saturating_add(4096);
+    chunks
+        .saturating_mul(per_chunk)
+        .saturating_add(value_len)
+        .saturating_add(fixed)
+        > FDB_MAX_TX_BYTES as usize
+}
 
 pub(super) struct DraftEvent {
     pub(super) event: Event,
