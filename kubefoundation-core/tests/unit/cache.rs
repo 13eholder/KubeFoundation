@@ -7,7 +7,7 @@ use std::task::{Context, Poll};
 use bytes::Bytes;
 
 use super::cache::{
-    CachePrefetch, CacheWritePolicy, CachedMeta, CommitHint, MvccCache, SPECULATIVE_MAX_CHUNKS,
+    CachePrefetch, CacheWritePolicy, CachedMeta, CommitHint, MvccCache, SPECULATIVE_MAX_BYTES,
     VALUE_CACHE_MAX_BYTES,
 };
 use super::value::{LivePrefetch, Speculation, SpeculativeValue, race_prefetch};
@@ -47,6 +47,7 @@ fn test_cache_disabled() {
         key,
         CommitHint {
             commit: c1,
+            raw_len: 2,
             chunks: 1,
         },
     );
@@ -61,6 +62,7 @@ fn test_cache_disabled() {
         hints_only.prefetch(key),
         Some(CachePrefetch::Speculate(CommitHint {
             commit: c1,
+            raw_len: 2,
             chunks: 1,
         }))
     );
@@ -156,25 +158,30 @@ fn test_cache_bounds() {
     assert!(cache.lookup_value(key2, c1, 3, 1).is_none());
 
     let key3 = b"/registry/pods/spec";
+    let max_spec_chunks = SPECULATIVE_MAX_BYTES.div_ceil(CHUNK_SIZE) as u16;
     cache.record_commit_hint(
         key3,
         CommitHint {
             commit: c1,
-            chunks: SPECULATIVE_MAX_CHUNKS,
+            raw_len: SPECULATIVE_MAX_BYTES as u32,
+            chunks: max_spec_chunks,
         },
     );
     assert_eq!(
         cache.prefetch(key3),
         Some(CachePrefetch::Speculate(CommitHint {
             commit: c1,
-            chunks: SPECULATIVE_MAX_CHUNKS,
+            raw_len: SPECULATIVE_MAX_BYTES as u32,
+            chunks: max_spec_chunks,
         }))
     );
+    let over_spec_len = SPECULATIVE_MAX_BYTES + 1;
     cache.record_commit_hint(
         key3,
         CommitHint {
             commit: c2,
-            chunks: SPECULATIVE_MAX_CHUNKS + 1,
+            raw_len: over_spec_len as u32,
+            chunks: over_spec_len.div_ceil(CHUNK_SIZE) as u16,
         },
     );
     assert!(cache.prefetch(key3).is_none());
@@ -182,7 +189,17 @@ fn test_cache_bounds() {
         key3,
         CommitHint {
             commit: c3,
+            raw_len: 0,
             chunks: 0,
+        },
+    );
+    assert!(cache.prefetch(key3).is_none());
+    cache.record_commit_hint(
+        key3,
+        CommitHint {
+            commit: c4,
+            raw_len: 10,
+            chunks: 2,
         },
     );
     assert!(cache.prefetch(key3).is_none());
@@ -203,12 +220,14 @@ fn test_cache_monotonic_order() {
         cache.lookup_value(key, c2, 5, 1).as_deref(),
         Some(b"newer".as_slice())
     );
-    put_slice(&hints, key, c2, b"newer", 2);
+    let newer_multi = vec![0xaa; CHUNK_SIZE + 1];
+    put_slice(&hints, key, c2, &newer_multi, 2);
     put_slice(&hints, key, c1, b"older", 1);
     assert_eq!(
         hints.prefetch(key),
         Some(CachePrefetch::Speculate(CommitHint {
             commit: c2,
+            raw_len: newer_multi.len() as u32,
             chunks: 2,
         }))
     );
@@ -223,6 +242,7 @@ fn test_cache_monotonic_order() {
         hints.prefetch(key),
         Some(CachePrefetch::Speculate(CommitHint {
             commit: c2,
+            raw_len: newer_multi.len() as u32,
             chunks: 2,
         }))
     );
@@ -244,6 +264,7 @@ fn test_cache_monotonic_order() {
         hints.prefetch(key),
         Some(CachePrefetch::Speculate(CommitHint {
             commit: c3,
+            raw_len: 9,
             chunks: 1,
         }))
     );
@@ -328,6 +349,7 @@ impl Drop for PendingSpecFuture {
 async fn test_speculative_discard_and_error() {
     let hint = CommitHint {
         commit: commit(7, 0),
+        raw_len: 10,
         chunks: 1,
     };
     let dropped = Arc::new(AtomicBool::new(false));
@@ -490,7 +512,7 @@ fn test_cache_version_kv_and_compact_sharing() {
     );
     assert!(cache.lookup_version_kv(&key_slice, c2, 200).is_none());
 
-    let live_val = Bytes::from(vec![0x33_u8; 20 * 1024]);
+    let live_val = Bytes::from(vec![0x33_u8; CHUNK_SIZE + 1024]);
     let live_ptr = live_val.as_ptr();
     let live_chunks = live_val.len().div_ceil(CHUNK_SIZE) as u16;
     let c4 = commit(40, 0);
@@ -567,6 +589,7 @@ fn test_cache_write_policy_and_atomic_prefetch() {
         cache.prefetch(cold),
         Some(CachePrefetch::Speculate(CommitHint {
             commit: c1,
+            raw_len: 800,
             chunks: 1,
         }))
     );
@@ -592,6 +615,7 @@ fn test_cache_write_policy_and_atomic_prefetch() {
         cache.prefetch(hot),
         Some(CachePrefetch::Speculate(CommitHint {
             commit: c2,
+            raw_len: 600,
             chunks: 1,
         }))
     );

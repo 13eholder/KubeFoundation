@@ -113,6 +113,7 @@ impl Mvcc {
                         &cas.key,
                         CommitHint {
                             commit: record.mod_commit,
+                            raw_len: record.header.raw_len,
                             chunks: record.header.chunks,
                         },
                     ),

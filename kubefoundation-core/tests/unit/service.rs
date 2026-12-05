@@ -389,9 +389,9 @@ fn test_request_size_guardrails() {
     ));
 
     let mut fdb_budget_over = cas_request(&max_key, 0);
-    fdb_budget_over.success[0] = put_op(&max_key, &vec![b'v'; 3 * 1024 * 1024]);
+    fdb_budget_over.success[0] = put_op(&max_key, &vec![b'v'; 7 * 1024 * 1024]);
     assert!(matches!(
-        to_cas(&fdb_budget_over, 4 * 1024 * 1024),
+        to_cas(&fdb_budget_over, 8 * 1024 * 1024),
         Err(Error::RequestTooLarge)
     ));
 }

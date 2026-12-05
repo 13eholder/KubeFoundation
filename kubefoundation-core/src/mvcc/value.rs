@@ -58,7 +58,9 @@ impl<'a> Speculation<'a> {
     }
 
     pub(super) fn matches(&self, meta: &KeyValueMeta) -> bool {
-        self.hint.commit == meta.commit && self.hint.chunks == meta.chunks
+        self.hint.commit == meta.commit
+            && self.hint.raw_len == meta.raw_len
+            && self.hint.chunks == meta.chunks
     }
 
     pub(super) fn miss(mut self) {

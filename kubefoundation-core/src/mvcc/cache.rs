@@ -7,9 +7,9 @@ use crate::layout::{CHUNK_SIZE, KeyValueMeta};
 use crate::metrics::record_value_cache_lookup;
 use crate::rev::CommitVersion;
 
-pub(super) const SPECULATIVE_MAX_CHUNKS: u16 = 8;
+pub(super) const SPECULATIVE_MAX_BYTES: usize = 128 * 1024;
 pub(super) const VALUE_CACHE_MAX_BYTES: usize = 256 * 1024;
-const VALUE_CACHE_ESTIMATED_ENTRY_BYTES: usize = 4096;
+const VALUE_CACHE_ESTIMATED_ENTRY_BYTES: usize = 32 * 1024;
 const VALUE_CACHE_MAX_SHARDS: usize = 64;
 const VALUE_CACHE_MIN_SHARD_BYTES: usize = VALUE_CACHE_MAX_BYTES * 2;
 
@@ -29,12 +29,25 @@ pub(super) enum CachePrefetch {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct CommitHint {
     pub(super) commit: CommitVersion,
+    pub(super) raw_len: u32,
     pub(super) chunks: u16,
 }
 
 impl CommitHint {
+    pub(super) fn from_meta(meta: &KeyValueMeta) -> Self {
+        Self {
+            commit: meta.commit,
+            raw_len: meta.raw_len,
+            chunks: meta.chunks,
+        }
+    }
+
     pub(super) fn can_speculate(self) -> bool {
-        self.chunks > 0 && self.chunks <= SPECULATIVE_MAX_CHUNKS
+        let len = self.raw_len as usize;
+        self.chunks > 0
+            && len > 0
+            && len <= SPECULATIVE_MAX_BYTES
+            && (self.chunks as usize) == len.div_ceil(CHUNK_SIZE)
     }
 }
 
@@ -183,6 +196,10 @@ impl MvccCache {
         let Some(hints) = &self.commit_hints else {
             return;
         };
+        if !hint.can_speculate() {
+            hints.remove_if(key, |cur| cur.commit <= hint.commit);
+            return;
+        }
         if hints
             .peek(key)
             .is_some_and(|cur| cur.commit > hint.commit || cur == hint)
@@ -197,6 +214,10 @@ impl MvccCache {
         let Some(hints) = &self.commit_hints else {
             return;
         };
+        if !hint.can_speculate() {
+            hints.remove_if(compact_key.as_ref(), |cur| cur.commit <= hint.commit);
+            return;
+        }
         if hints
             .peek(compact_key.as_ref())
             .is_some_and(|cur| cur.commit > hint.commit || cur == hint)
@@ -221,7 +242,15 @@ impl MvccCache {
         compact_value: Bytes,
         chunks: u16,
     ) {
-        self.upsert_commit_hint(&compact_key, CommitHint { commit, chunks });
+        let raw_len = u32::try_from(compact_value.len()).unwrap_or(u32::MAX);
+        self.upsert_commit_hint(
+            &compact_key,
+            CommitHint {
+                commit,
+                raw_len,
+                chunks,
+            },
+        );
         self.upsert_value_compact(compact_key, commit, meta, compact_value);
     }
 
@@ -246,13 +275,7 @@ impl MvccCache {
                 }
             }
             CacheWritePolicy::HintOnly => {
-                self.record_commit_hint(
-                    key,
-                    CommitHint {
-                        commit: meta.commit,
-                        chunks: meta.chunks,
-                    },
-                );
+                self.record_commit_hint(key, CommitHint::from_meta(meta));
                 if value.is_empty()
                     && let Some(values) = &self.value_cache
                 {
@@ -260,13 +283,7 @@ impl MvccCache {
                 }
             }
             CacheWritePolicy::FillValue => {
-                self.record_commit_hint(
-                    key,
-                    CommitHint {
-                        commit: meta.commit,
-                        chunks: meta.chunks,
-                    },
-                );
+                self.record_commit_hint(key, CommitHint::from_meta(meta));
                 let Some(values) = &self.value_cache else {
                     return;
                 };

@@ -533,7 +533,7 @@ impl Fdb {
                     }
                 },
                 Err(error) => {
-                    if error.is_retryable_not_committed() {
+                    if !error.is_maybe_committed() {
                         hook.on_not_committed();
                     }
                     let can_retry = match spec.policy {

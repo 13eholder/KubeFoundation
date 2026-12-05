@@ -234,13 +234,8 @@ impl Mvcc {
                 if valid_shape && commit == meta.commit && value.len() == meta.raw_len as usize {
                     record_value_cache_lookup(true);
                     if policy != CacheWritePolicy::NoWrite {
-                        self.cache.record_commit_hint(
-                            key,
-                            CommitHint {
-                                commit: meta.commit,
-                                chunks: meta.chunks,
-                            },
-                        );
+                        self.cache
+                            .record_commit_hint(key, CommitHint::from_meta(meta));
                     }
                     return Ok(value);
                 }
@@ -264,13 +259,8 @@ impl Mvcc {
             .lookup_value(key, meta.commit, meta.raw_len, meta.chunks)
         {
             if policy != CacheWritePolicy::NoWrite {
-                self.cache.record_commit_hint(
-                    key,
-                    CommitHint {
-                        commit: meta.commit,
-                        chunks: meta.chunks,
-                    },
-                );
+                self.cache
+                    .record_commit_hint(key, CommitHint::from_meta(meta));
             }
             return Ok(cached);
         }
