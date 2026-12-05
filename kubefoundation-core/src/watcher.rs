@@ -42,6 +42,7 @@ pub(crate) struct Watcher {
     mvcc: Arc<Mvcc>,
     commit_tracker: Arc<CommitTracker>,
     stop: watch::Receiver<bool>,
+    drain: watch::Receiver<bool>,
     config: WatchConfig,
     ring: PageRing,
     active_sessions: AtomicUsize,
@@ -56,12 +57,14 @@ impl Watcher {
         commit_tracker: Arc<CommitTracker>,
         initial_head: i64,
         stop: watch::Receiver<bool>,
+        drain: watch::Receiver<bool>,
         config: WatchConfig,
     ) -> Self {
         Self {
             mvcc,
             commit_tracker,
             stop,
+            drain,
             ring: PageRing::new(initial_head, config.recent_bytes),
             config,
             active_sessions: AtomicUsize::new(0),
@@ -97,8 +100,12 @@ impl Watcher {
         }
     }
 
-    pub(crate) fn is_stopped(&self) -> bool {
-        *self.stop.borrow()
+    pub(crate) fn is_draining(&self) -> bool {
+        *self.drain.borrow()
+    }
+
+    pub(crate) fn subscribe_drain(&self) -> watch::Receiver<bool> {
+        self.drain.clone()
     }
 
     pub(crate) fn subscribe_stop(&self) -> watch::Receiver<bool> {

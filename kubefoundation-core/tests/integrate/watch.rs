@@ -469,3 +469,32 @@ async fn test_watch_failover_recovery() {
 
     second.shutdown().await;
 }
+
+#[tokio::test]
+async fn test_watch_drain() {
+    let srv = TestServer::start().await;
+    let (tx, mut rx) = srv.watch_stream().await;
+    tx.send(watch_create(b"/registry/pods/d1", b"", 0, false))
+        .await
+        .unwrap();
+    let created = recv_watch(&mut rx).await;
+    assert!(created.created);
+
+    srv.backend.as_ref().unwrap().start_drain();
+
+    let err = tokio::time::timeout(Duration::from_secs(5), rx.message())
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(err.code(), Code::Unavailable);
+
+    let rev = srv
+        .cas_create(b"/registry/pods/d1", b"still-writable")
+        .await
+        .unwrap();
+    assert!(rev > 0);
+    let (_, kv) = srv.get(b"/registry/pods/d1", 0).await.unwrap();
+    assert_eq!(kv.unwrap().value, b"still-writable".as_slice());
+
+    srv.shutdown().await;
+}

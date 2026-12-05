@@ -113,13 +113,15 @@ impl ClusterSession {
 
 struct TaskGroup {
     stop: watch::Sender<bool>,
+    drain: watch::Sender<bool>,
     tasks: JoinSet<(&'static str, Result<(), Error>)>,
 }
 
 impl TaskGroup {
-    fn new(stop: watch::Sender<bool>) -> Self {
+    fn new(stop: watch::Sender<bool>, drain: watch::Sender<bool>) -> Self {
         Self {
             stop,
+            drain,
             tasks: JoinSet::new(),
         }
     }
@@ -129,14 +131,21 @@ impl TaskGroup {
         F: Future<Output = Result<(), Error>> + Send + 'static,
     {
         let stop = self.stop.clone();
+        let drain = self.drain.clone();
         self.tasks.spawn(async move {
             let result = fut.await;
+            drain.send_replace(true);
             stop.send_replace(true);
             (name, result)
         });
     }
 
+    fn start_drain(&self) {
+        self.drain.send_replace(true);
+    }
+
     fn request_stop(&self) {
+        self.drain.send_replace(true);
         self.stop.send_replace(true);
     }
 
@@ -207,6 +216,7 @@ impl Backend {
         let remaining = leadership.remaining_or_lost(self_fence)?;
 
         let (stop, receiver) = watch::channel(false);
+        let (drain, drain_rx) = watch::channel(false);
         let (head, compact) = match tokio::time::timeout(remaining, Mvcc::read_head(&cluster)).await
         {
             Ok(Ok(pair)) => pair,
@@ -235,6 +245,7 @@ impl Backend {
             commit_tracker,
             head,
             receiver.clone(),
+            drain_rx,
             config.watch,
         ));
 
@@ -242,7 +253,7 @@ impl Backend {
             election::confirm_leader(&cluster.db, &cluster.layout, &leadership, self_fence).await?;
         leadership.lease_anchor = anchor;
 
-        let mut tasks = TaskGroup::new(stop);
+        let mut tasks = TaskGroup::new(stop, drain);
         tasks.spawn(
             "publisher",
             crate::watcher::run_publisher(Arc::clone(&watcher)),
@@ -299,6 +310,10 @@ impl Backend {
 
     pub fn maintenance_service(&self) -> MaintenanceService {
         MaintenanceService::new(self.storage.clone(), self.header)
+    }
+
+    pub fn start_drain(&self) {
+        self.tasks.start_drain();
     }
 
     pub fn request_shutdown(&self) {

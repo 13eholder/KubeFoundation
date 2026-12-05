@@ -287,7 +287,7 @@ impl TestServer {
 
     async fn shutdown(mut self) {
         if let Some(backend) = self.backend.as_ref() {
-            backend.request_shutdown();
+            backend.start_drain();
         }
         if let Some(stop) = self.stop.take() {
             let _ = stop.send(());

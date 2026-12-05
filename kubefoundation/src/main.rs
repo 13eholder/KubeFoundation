@@ -206,6 +206,7 @@ async fn serve(config: Config, metrics_handle: PrometheusHandle) -> Result<(), S
                     let server_result = drain_server(
                         &ready,
                         &backend,
+                        true,
                         stop,
                         &mut server,
                         loss_drain_timeout,
@@ -220,6 +221,7 @@ async fn serve(config: Config, metrics_handle: PrometheusHandle) -> Result<(), S
                     drain_server(
                         &ready,
                         &backend,
+                        false,
                         stop,
                         &mut server,
                         graceful_drain_timeout,
@@ -246,6 +248,7 @@ async fn serve(config: Config, metrics_handle: PrometheusHandle) -> Result<(), S
 async fn drain_server<F, E>(
     ready: &AtomicBool,
     backend: &Backend,
+    stop_backend: bool,
     stop: tokio::sync::oneshot::Sender<()>,
     server: &mut F,
     timeout: Duration,
@@ -256,7 +259,11 @@ where
     E: Display,
 {
     ready.store(false, Ordering::Release);
-    backend.request_shutdown();
+    if stop_backend {
+        backend.request_shutdown();
+    } else {
+        backend.start_drain();
+    }
     let _ = stop.send(());
     match tokio::time::timeout(timeout, server).await {
         Ok(res) => res.map_err(|e| format!("server error: {e}")),

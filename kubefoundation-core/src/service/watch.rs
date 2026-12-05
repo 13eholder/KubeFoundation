@@ -33,7 +33,7 @@ impl Watch for WatchService {
         &self,
         request: Request<Streaming<WatchRequest>>,
     ) -> Result<Response<Self::WatchStream>, Status> {
-        if self.watcher.is_stopped() {
+        if self.watcher.is_draining() {
             return Err(stopped());
         }
 
@@ -42,8 +42,8 @@ impl Watch for WatchService {
         let watch_req_stream = request.into_inner();
 
         let output_stream = try_stream! {
-            let mut stop = watcher.subscribe_stop();
-            if *stop.borrow() {
+            let mut drain = watcher.subscribe_drain();
+            if *drain.borrow() {
                 Err(stopped())?;
             }
             let inbound = Box::pin(futures::stream::try_unfold(
@@ -72,12 +72,12 @@ impl Watch for WatchService {
             loop {
                 let msg = tokio::select! {
                     biased;
-                    _ = wait_flag(&mut stop) => Err(stopped()),
+                    _ = wait_flag(&mut drain) => Err(stopped()),
                     msg = events.recv() => msg.map_err(map_session_error),
                 }?;
                 match msg {
                     Some(msg) => yield response(header, msg),
-                    None if *stop.borrow() => Err(stopped())?,
+                    None if *drain.borrow() => Err(stopped())?,
                     None => break,
                 }
             }

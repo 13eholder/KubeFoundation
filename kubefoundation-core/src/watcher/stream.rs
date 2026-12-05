@@ -543,7 +543,7 @@ struct WatchSession<S, E> {
     out_tx: OutQueueSender,
     seq_rx: watch::Receiver<u64>,
     cursor_seq: u64,
-    stop: watch::Receiver<bool>,
+    drain: watch::Receiver<bool>,
 }
 
 impl<S, E> WatchSession<S, E>
@@ -552,7 +552,7 @@ where
     E: Send + 'static,
 {
     fn new(watcher: Arc<Watcher>, inbound: S, out_tx: OutQueueSender) -> Self {
-        let stop = watcher.subscribe_stop();
+        let drain = watcher.subscribe_drain();
         let (seq_rx, cursor_seq, local_head) = watcher.ring().subscribe();
         let state = StreamState::new(watcher, local_head);
         Self {
@@ -566,16 +566,16 @@ where
             out_tx,
             seq_rx,
             cursor_seq,
-            stop,
+            drain,
         }
     }
 
     async fn run(&mut self) -> Result<(), SessionError<E>> {
-        if *self.stop.borrow() {
+        if *self.drain.borrow() {
             return Ok(());
         }
         loop {
-            if *self.stop.borrow() {
+            if *self.drain.borrow() {
                 return Ok(());
             }
             if let Some(cmd) = self.ready_cmd.take() {
@@ -616,7 +616,7 @@ where
             }
 
             tokio::select! {
-                _ = wait_flag(&mut self.stop) => return Ok(()),
+                _ = wait_flag(&mut self.drain) => return Ok(()),
                 _ = self.out_tx.0.closed() => return Ok(()),
                 res = self.inbound.next(),
                     if !self.inbound_eof && self.pending_cmd.is_none() && self.ready_cmd.is_none() => {
@@ -751,7 +751,7 @@ where
             }
             tokio::select! {
                 biased;
-                _ = wait_flag(&mut self.stop) => return Ok(false),
+                _ = wait_flag(&mut self.drain) => return Ok(false),
                 _ = &mut space => {}
                 _ = &mut stall => {
                     record_watch_session_killed("slow_consumer");
