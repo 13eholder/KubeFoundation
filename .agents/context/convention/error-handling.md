@@ -25,8 +25,8 @@
 
 - 单次存储/选主操作重试上限默认为 `max_attempts = 6`（[fdb.rs](../../../kubefoundation-core/src/fdb.rs)）；所有 FDB 调用均使用二变体 `TxBudget` 有界预算：
   - `TxBudget::Op`：固定 `SINGLE_OP_TIMEOUT = 5s` 整体墙钟预算（覆盖单点读写、范围扫描单次读事务、CAS、选主观察/竞选、`LeaseGrant`、`Compact`、`CompactRevision`、`WatchHead`、`WatchBarrier`、`StorageStatus`、`ClusterMeta`）；
-  - `TxBudget::Deadline(TokioInstant)`：对齐上层绝对截止（`renew_once`、`step_down`），或经 `TxBudget::batch_op()` 设 `BATCH_OP_TIMEOUT = 10s` 硬护栏（`reclaim_step`、`revoke_lease_step`、`change_page`、`sync_change_page`）。
-- FDB `TransactionOption::Timeout` 仅在事务创建时一次性设置（跨 `on_error()` 保留，以 `creationTime` 计时），绝不在重试循环内重设。外部 Future 取消落入 `TxOutcome::Cancelled`；一旦 `tx.commit()` 与所需 `get_versionstamp()` 均已返回成功，立即以成功返回，绝不再因墙钟越线改判 `Error::Timeout`。
+  - `TxBudget::Deadline(tokio::time::Instant)`：对齐上层绝对截止（`renew_once`、`step_down`），或经 `TxBudget::batch_op()` 设 `BATCH_OP_TIMEOUT = 10s` 硬护栏（`reclaim_step`、`revoke_lease_step`、`change_page`、`sync_change_page`）。
+- FDB `TransactionOption::Timeout` 仅在事务创建时一次性设置（跨 `on_error()` 保留，以 `creationTime` 计时），绝不在重试循环内重设。`fdb::run_at` 对已在截止时刻完成的 `Err(err)` 原样透传确定性业务错误（不将其覆盖为可重试 `Error::Timeout`；可重试 `Error::Fdb` 由后续 `drive_retry` 统一按 `deadline` 截断为 `Error::Timeout`）。外部 Future 取消落入 `TxOutcome::Cancelled`；一旦 `tx.commit()` 与所需 `get_versionstamp()` 均已返回成功，立即以成功返回，绝不再因墙钟越线改判 `Error::Timeout`。
 - 所有重试判断**必须**使用 `FdbError` 原生 predicate（`is_retryable()`、`is_retryable_not_committed()`、`is_maybe_committed()`），严禁自建可重试错误码白名单（[foundationdb.md](../domain/foundationdb.md) §4.1）；后台任务的瞬态重试统一经 `Error::is_transient()` 判定并配合 `util::BG_RETRY_BACKOFF`（100ms），由外层 `util::run_until_stop` 统一响应停服（竞选循环 `election/campaign.rs` 使用 `sleep_or_stop`）。
 
 ### 2.2 读写两类重试路径
@@ -46,8 +46,8 @@
 
 ### 2.4 选主与自围栏错误传播
 
-- `campaign_until_leader` / `confirm_leader` / `run_renewer`（[election.rs](../../../kubefoundation-core/src/election.rs)）及 `compactor`、`lessor/reaper`、`watcher/publisher` 统一通过 `Error::is_transient()` 识别瞬态错误并退避重试；选主直至 `self_fence_ms` 耗尽或发现 `epoch`/`owner`/`state` 被抢占，随后调用 `leadership.fence.mark_lost()` 返回 `Error::LeadershipLost`。
-- `Backend::wait`（[backend.rs](../../../kubefoundation-core/src/backend.rs)）通过 `LeaderFence::wait_lost` 监听 `leadership.lost` 与四个后台任务句柄；任一后台任务返回 `Err` 或意外 `Ok(())` 均触发 `request_shutdown()` 并向上返回错误促使进程退出。
+- `campaign_until_leader` / `confirm_leader` / `run_renewer`（[election.rs](../../../kubefoundation-core/src/election.rs)）及 `compactor`、`lessor/reaper`、`watcher/publisher` 统一通过 `Error::is_transient()` 识别瞬态错误并退避重试；选主直至 `self_fence_ms` 耗尽或发现 `epoch`/`owner`/`state` 被抢占，随后调用 `leadership.fence.mark_lost()` 返回 `Error::LeadershipLost`。`Mvcc::range` 在入口及跨窗口续扫边界检查本地 `fence.is_lost()` 快速拒绝旧任期新读窗口。
+- `Backend::wait`（[backend.rs](../../../kubefoundation-core/src/backend.rs)）通过 fail-closed `util::wait_flag` 监听 `leadership.lost` 与四个后台任务句柄；任一后台任务返回 `Err` 或意外 `Ok(())` 均触发 `request_shutdown()` 并向上返回错误促使进程退出。`Compactor::compact(..., physical = true)` 在停机或失主触发 `stop` 时亦立即中断等待并返回 `Error::LeadershipLost`。
 
 ## 3. 日志责任（现有实践）
 
@@ -59,7 +59,7 @@
 - **进程级 Abort**：`NetworkAutoStop::drop` 停止 FDB 网络线程失败时由底层绑定 `abort()`（[foundationdb-rust.md](../domain/foundationdb-rust.md) §1.2）。
 - **Panic 传播**：`Backend::wait` / `shutdown` 与 `WatchStreamReceiver::recv` 遇到后台 Tokio 任务 panic 时通过 `std::panic::resume_unwind` 显式向上传播（[backend.rs](../../../kubefoundation-core/src/backend.rs)、[stream.rs](../../../kubefoundation-core/src/watcher/stream.rs)）；所有互斥锁（`CommitTracker`、`Watcher`、`Mvcc::page_counts`）在 poisoned 时直接 `.expect(...)`。
 - **Fail-fast 不变量检查**：
-  - 系统时钟早于 Unix epoch 或超过 `i64` 毫秒上限时在 `now_ms()` 中 `expect` 崩溃（[util.rs](../../../kubefoundation-core/src/util.rs)）；`RevisionCodec::shift()` 在 `commit_version < base` 或 47-bit 版本差（含 `+1` 余量）耗尽时直接 `assert!` 停服（[rev.rs](../../../kubefoundation-core/src/rev.rs)）；`Fdb::write_stamped` 在 `get_versionstamp()` 失败或超时时返回 `Error::Timeout`（不 panic）。
+  - 系统时钟早于 Unix epoch 或超过 `i64` 毫秒上限时在 `now_ms()` 中 `expect` 崩溃（[util.rs](../../../kubefoundation-core/src/util.rs)）；`RevisionCodec::to_commit()` 对负 `revision`、`RevisionCodec::shift()` 在 `commit_version < base` 或 47-bit 版本差（含 `+1` 余量）耗尽时直接 `assert!` 停服（[rev.rs](../../../kubefoundation-core/src/rev.rs)）；`Fdb::write_stamped` 在 `get_versionstamp()` 失败或超时时返回 `Error::Timeout`（不 panic）。
 
 ## 5. 持久化损坏规范
 

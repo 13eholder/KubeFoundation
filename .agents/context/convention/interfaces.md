@@ -19,8 +19,8 @@
      - gRPC 服务：`KvService`、`LeaseService`、`MaintenanceService`、`WatchService`
 3. **测试隔离边界**（[testing.md](./testing.md)）：
    - `tests/unit/main.rs` 仅保留通过 `kubefoundation_core` 公开门面进行黑盒测试的模块（如 `config.rs`），禁止为单元测试扩大公开 API。
-   - 需要访问 `pub(crate)` 或模块私有项的纯逻辑单元测试（`tests/unit/{commit_status,error,layout,range,service,watch_progress,watch_stream}.rs`）通过 `#[cfg(test)] #[path = "..."]` 挂载在所属模块下；需要独立 `#[cfg(test)]` 辅助入口时须写在独立的 `#[cfg(test)] impl ...` 块中。
-   - 需要访问 `Mvcc`、`Lessor`、`Layout`、`RevisionCodec` 等内部项的集成测试，统一挂载在 `mvcc.rs` 的 `#[cfg(all(test, feature = "fdb-tests"))] #[path = "../tests/integrate/fdb.rs"] mod fdb_tests;` 下。
+   - 需要访问 `pub(crate)` 或模块私有项的纯逻辑单元测试（`tests/unit/{cache,commit_status,election,error,fdb,layout,range,service,watch_progress,watch_stream}.rs`）通过 `#[cfg(test)] #[path = "..."]` 挂载在所属模块下；需要独立 `#[cfg(test)]` 辅助入口时须写在独立的 `#[cfg(test)] impl ...` 块中。
+   - 端到端集成测试位于独立黑盒测试目标 `tests/integrate/main.rs`（仅访问 `kubefoundation_core` 公开门面）；需要访问 `Mvcc`、`Layout`、`RevisionCodec` 等内部项的极瘦持久层契约测试挂载在 `mvcc.rs` 的 `#[cfg(all(test, feature = "fdb-tests"))] #[path = "../tests/storage/fdb.rs"] mod storage_tests;` 下。
 4. **最小直接依赖原则（已确立规范）**：
    - 各 crate 的 `Cargo.toml` 仅保留自身源码直接使用的依赖；不直接使用的依赖必须清理，禁止保留冗余传递声明。
 
@@ -29,18 +29,18 @@
 | 模块 | 访问范围与允许的依赖方向 |
 |---|---|
 | `rev` | 纯值类型与算术转换（`CommitVersion`、`RevisionCodec`），不依赖 `fdb`、`mvcc`、`service` 或 Tokio |
-| `util` | 无业务状态纯工具（`continue_key`、`fnv1a32`、`now_ms`、`BG_RETRY_BACKOFF`、`wait_stop`、`sleep_or_stop`、`run_until_stop`），供各层共用 |
+| `util` | 无业务状态纯工具（`continue_key`、`fnv1a32`、`now_ms`、`BG_RETRY_BACKOFF`、`wait_flag`、`sleep_or_stop`、`run_until_stop`），供各层共用 |
 | `error` | 定义领域错误 `Error`、`Error::is_transient`、FDB 错误转换与错误码判定（`FdbError`）及 key 摘要脱敏；不依赖 `tonic::Status` |
 | `layout` | 只依赖 `rev`、`util`、`Error`、`bytes`、`serde`、`bincode` 与 `foundationdb::tuple::{Subspace, Versionstamp}`；内部通过私有 `encode_fixed`/`decode_fixed`/`unpack_vs10` 收口编码并保留全部语义校验；不持有 `Database`/`Transaction`，不执行异步 I/O |
 | `command` | 仅定义 `service`、`commit` 与 `mvcc`/`watcher` 之间的纯内部领域 DTO（`KeyValue`、`Event`、`EventType`、`RangeQuery`、`CasTxn`、`ChangePage`、`ChangePageLimit`、`WatchCreate`、`WatchFilter`、`KeySpan` 等）及事件字节估算常量与辅助，不依赖 `kubefoundation-proto` |
 | `commit` | 仅依赖 `command` 与 Tokio 同步原语；`CommitTracker` 维护写方与 `watcher::publisher` 之间的提交序、单一预留计费 `bytes`、`in_publish`、二态 `CommitGuard`、水位、`local_committed_max` 与单消费者 `pending_dirty` 恢复状态机，不依赖 `fdb`、`mvcc` 或 `watcher` |
 | `metrics` | 集中定义 Prometheus 指标名、固定基数标签枚举（含 `TxCounters`、`TxOp`、`TxOutcome`、`RetryReason`、`ReclaimOutcome`、`ReapOutcome`）及类型化 `DirtyReason` 预注册上报辅助；不依赖 `fdb` 或 `foundationdb` |
 | `fdb` | 唯一封装 `foundationdb` 网络启动、`Database` 持有、`Tx` / 私有 `TxGuard` / `TxBudget`（`Op` 5s 与 `Deadline` + `batch_op()` 10s）/ `WritePolicy` / `StampedWrite` / `CommitHook` 与统一读写驱动 `Fdb::read` / `Fdb::write` / `Fdb::write_stamped` / `Fdb::write_stamped_with_hook`、原生 `on_error()` 重试、客户端健康/忙碌度采样并重导出查询选项 |
-| `cluster_meta` | 依赖 `fdb`、`layout`、`rev`、`metrics`、`Error`，负责 `Base` / `Schema` / `CompactRevision` 引导，并封装共享的 `ClusterDb`（`db`、`layout`、`codec`） |
-| `election` | 依赖 `fdb`、`layout`、`metrics`、`config`、`util`、`Error`（不直接导入 `foundationdb`）；内部包含 `fence`（`LeaderFence` 单一围栏事实源与 fail-closed `wait_lost`）、`campaign`（幂等 `ReplaySafe` `try_campaign`）、`observe`（含孤儿任期立即回收）与 `renew`（`confirm_leader` 与 `run` 续期循环合并）；不依赖 `mvcc` 及以上层 |
-| `mvcc` | 纯存储层；依赖 `cluster_meta`、`commit`、`election::LeaderFence`、`fdb`、`layout`、`metrics`、`rev`、`command`、`config::MvccConfig`、`util`、`Error`（不依赖 `LeaseConfig`、`WatchConfig`、`watcher`、`foundationdb` 或 `kubefoundation-proto`）；包含 `write`（`write_events` 与 `MvccTxn`）、`kv`、`range`（`range_point` / `range_list` / `range_page` / `range_count` 及 `collect_range` / `count_range`）、`page_cache`、`value`、`counter`、`lease`（`put_lease`、`find_expired_leases`、接收不透明 `&mut ExpiredLease` 的单步合并 `revoke_lease_step`）、`change`、`compact` 与 `status`（`StorageStatus`），通过中立 `command::{ChangePage, ChangePageLimit}` 向 `watcher` 暴露历史回读 |
+| `cluster_meta` | 依赖 `fdb`、`layout`、`rev`、`metrics`、`Error`，负责 `Base` / `Schema` / `CompactRevision` 引导，并封装共享的 `ClusterDb`（`db`、`layout`、`codec`）与只读探针 `StorageStatus` |
+| `election` | 依赖 `fdb`、`layout`、`metrics`、`config`、`util`、`Error`（不直接导入 `foundationdb`）；内部包含 `fence`（`LeaderFence` 单一围栏事实源）、`campaign`（幂等 `ReplaySafe` `try_campaign`）、`observe`（含孤儿任期立即回收）与 `renew`（`confirm_leader` 与 `run` 续期循环合并）；不依赖 `mvcc` 及以上层 |
+| `mvcc` | 纯存储层；依赖 `cluster_meta`、`commit`、`election::LeaderFence`、`fdb`、`layout`、`metrics`、`rev`、`command`、`config::MvccConfig`、`util`、`Error`（不依赖 `LeaseConfig`、`WatchConfig`、`watcher`、`foundationdb` 或 `kubefoundation-proto`）；包含 `cache`（`MvccCache`）、`write`（`write_events` 与 `MvccTxn`）、`kv`、`range`（`range_point` / `range_list` / `range_page` / `range_count` 及 `collect_range` / `count_range`）、`page_cache`、`value`、`counter`、`lease`（`put_lease`、`find_expired_leases`、接收不透明 `&mut ExpiredLease` 的单步合并 `revoke_lease_step`）、`change` 与 `compact`，通过中立 `command::{ChangePage, ChangePageLimit}` 向 `watcher` 暴露历史回读 |
 | `lessor` | 租约调度层；仅依赖 `mvcc` 公开门面、`metrics`、`config`、`util`、`Error`（禁止直接访问 `fdb`、`layout`、`compactor` 或 `watcher`）；无内存租约表，仅通过 `reaper` 与 `Notify` 驱动到期扫描与单步回收 |
-| `compactor` | 物理回收调度层（`Compactor` 结构体）；仅依赖 `mvcc` 公开门面、`metrics`、`config`、`util`、`Error`（禁止直接访问 `fdb`、`layout`、`rev`、`lessor` 或 `watcher`） |
+| `compactor` | 物理回收调度层（`Compactor` 结构体）；仅依赖 `mvcc` 公开门面、`metrics`、`config`、`util`、`Error`（禁止直接访问 `fdb`、`layout`、`rev`、`lessor` 或 `watcher`），维护 `reclaimed` 进度通道支撑 `physical = true` 阻塞等待 |
 | `watcher` | Watch 调度与广播层；仅依赖 `mvcc` 公开门面、`commit`、`command`、`metrics`、`config`、`util`、`Error`（禁止直接访问 `fdb`、`layout`、`rev`、`kubefoundation-proto`、`tonic`、`lessor` 或 `compactor`）；`watcher.rs` 持有广播通道、`RecentPage` 滑窗与 `AtomicI64` `head`，内部划分为 `stream`（每流单任务 `WatchSession` + 有界 8 槽 `SyncPool`、`WatcherEntry`/`WatcherMode`、取消安全的 `WatchStreamReceiver`）、`progress`（`ProgressTracker`）与 `publisher`（同步串行 `publish_loop` + 常驻 `periodic_progress_loop` + `snapshot_loop`） |
-| `service` | gRPC 协议适配层，向 `kubefoundation` 暴露四个 `pub` Service 结构体：`KvService` 持有 `Arc<Mvcc>` 与 `Arc<Compactor>`，`LeaseService` 持有 `Arc<Lessor>`，`WatchService` 持有 `Arc<Watcher>`，`MaintenanceService` 持有 `mvcc::StorageStatus`；禁止直接访问 `fdb`、`layout` 或 `rev` |
+| `service` | gRPC 协议适配层，向 `kubefoundation` 暴露四个 `pub` Service 结构体：`KvService` 持有 `Arc<Mvcc>` 与 `Arc<Compactor>`，`LeaseService` 持有 `Arc<Lessor>`，`WatchService` 持有 `Arc<Watcher>`，`MaintenanceService` 持有 `cluster_meta::StorageStatus`；禁止直接访问 `fdb`、`layout` 或 `rev` |
 | `backend` | 唯一协调校验配置并启动 `Fdb`、`cluster_meta`（`ClusterDb`）、`election`、`Mvcc`、`Lessor`、`Compactor`、`Watcher` 与 `TaskGroup` 后台任务（`publisher`、`reaper`、`compactor`、`renewer`）的装配模块 |
