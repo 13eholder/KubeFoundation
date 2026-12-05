@@ -249,6 +249,7 @@ pub(crate) fn start(config: &FdbConfig) -> Result<(Arc<NetworkAutoStop>, Vec<Dat
                         builder.set_option(NetworkOption::ClientTmpDir(tmp_dir.to_string()))?;
                 }
                 builder = builder
+                    .set_option(NetworkOption::DisableLocalClient)?
                     .set_option(NetworkOption::ExternalClientLibrary(lib_path))?
                     .set_option(NetworkOption::ClientThreadsPerVersion(
                         config.client_threads as i32,
