@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 use bytes::Bytes;
-use tokio::time::Instant as TokioInstant;
+use tokio::time::Instant;
 
 use super::*;
 use crate::command::{KeySpan, WatchFilter};
@@ -39,7 +39,7 @@ fn watchers_from(entries: &[(i64, i64, i64)]) -> HashMap<i64, WatcherEntry> {
 
 #[test]
 fn test_progress_manual_broadcast_and_future_boundary() {
-    let now = TokioInstant::now();
+    let now = Instant::now();
     let interval = Duration::from_secs(60);
 
     let run_manual = |target: i64, entries: &[(i64, i64, i64)]| -> Option<Vec<(i64, i64)>> {
@@ -88,7 +88,7 @@ fn test_progress_manual_broadcast_and_future_boundary() {
 #[tokio::test(start_paused = true)]
 async fn test_progress_periodic_and_manual_queue() {
     let interval = Duration::from_millis(100);
-    let t0 = TokioInstant::now();
+    let t0 = Instant::now();
     let mut tracker = ProgressTracker::new(interval);
 
     let mut watchers = HashMap::new();

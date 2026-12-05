@@ -13,14 +13,22 @@ use crate::{Error, util};
 pub(crate) struct Compactor {
     mvcc: Arc<Mvcc>,
     wake: Notify,
+    reclaimed: watch::Sender<i64>,
+    stop: watch::Receiver<bool>,
     config: CompactorConfig,
 }
 
 impl Compactor {
-    pub(crate) fn new(mvcc: Arc<Mvcc>, config: CompactorConfig) -> Self {
+    pub(crate) fn new(
+        mvcc: Arc<Mvcc>,
+        stop: watch::Receiver<bool>,
+        config: CompactorConfig,
+    ) -> Self {
         Self {
             mvcc,
             wake: Notify::new(),
+            reclaimed: watch::channel(0).0,
+            stop,
             config,
         }
     }
@@ -28,7 +36,20 @@ impl Compactor {
     pub(crate) async fn compact(&self, revision: i64, physical: bool) -> Result<i64, Error> {
         let rev = self.mvcc.compact(revision).await?;
         if physical {
+            let mut rx = self.reclaimed.subscribe();
+            let mut stop = self.stop.clone();
             self.wake.notify_one();
+            while *rx.borrow_and_update() < revision {
+                tokio::select! {
+                    biased;
+                    _ = util::wait_flag(&mut stop) => return Err(Error::LeadershipLost),
+                    res = rx.changed() => {
+                        if res.is_err() {
+                            return Err(Error::LeadershipLost);
+                        }
+                    }
+                }
+            }
         }
         Ok(rev)
     }
@@ -62,7 +83,7 @@ async fn compact_loop(compactor: &Compactor) -> Result<(), Error> {
         tokio::pin!(notified);
         notified.as_mut().enable();
 
-        let compact = match compactor.mvcc.compact_revision().await {
+        let target_compact = match compactor.mvcc.compact_revision().await {
             Ok(compact) => compact,
             Err(err) if err.is_transient() => {
                 tracing::warn!("compactor read compact revision failed, retrying: {err}");
@@ -71,12 +92,20 @@ async fn compact_loop(compactor: &Compactor) -> Result<(), Error> {
             }
             Err(err) => return Err(err),
         };
-        record_compact_revisions(compact, last_reclaimed);
-        if compact > last_reclaimed {
-            match reclaim_compacted(&compactor.mvcc, compact, concurrency, &pacer).await {
+        record_compact_revisions(target_compact, last_reclaimed);
+        if target_compact > last_reclaimed {
+            match reclaim_compacted(&compactor.mvcc, target_compact, concurrency, &pacer).await {
                 Ok(()) => {
-                    last_reclaimed = compact;
-                    record_compact_revisions(compact, last_reclaimed);
+                    last_reclaimed = target_compact;
+                    compactor.reclaimed.send_if_modified(|cur| {
+                        if target_compact > *cur {
+                            *cur = target_compact;
+                            true
+                        } else {
+                            false
+                        }
+                    });
+                    record_compact_revisions(target_compact, last_reclaimed);
                     continue;
                 }
                 Err(err) if err.is_transient() => {

@@ -1,5 +1,4 @@
 use std::sync::Arc;
-use std::time::Instant;
 
 use kubefoundation_proto::etcdserverpb::compare::{CompareResult, CompareTarget, TargetUnion};
 use kubefoundation_proto::etcdserverpb::kv_server::Kv;
@@ -11,6 +10,7 @@ use kubefoundation_proto::etcdserverpb::{
     DeleteRangeResponse, PutRequest, PutResponse, RangeRequest, RangeResponse, ResponseOp,
     TxnRequest, TxnResponse,
 };
+use tokio::time::Instant;
 use tonic::{Request, Response, Status};
 
 use super::{HeaderCtx, into_proto_kv, into_status};

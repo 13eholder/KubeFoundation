@@ -6,7 +6,6 @@ mod kv;
 mod lease;
 mod page_cache;
 mod range;
-mod status;
 mod value;
 mod write;
 
@@ -22,7 +21,6 @@ use cache::{CommitHint, MvccCache};
 pub(crate) use compact::ReclaimStep;
 pub(crate) use lease::{ExpiredLease, ExpiredLeases, RevokeStep};
 use page_cache::PageCountCache;
-pub(crate) use status::StorageStatus;
 use value::{SpeculativeValue, read_value};
 
 use crate::Error;

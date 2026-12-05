@@ -1,12 +1,11 @@
 use std::fmt;
 use std::ops::Deref;
-use std::time::Instant;
 
 use foundationdb::options::{ConflictRangeType, TransactionOption};
 use foundationdb::{
     FdbError, Transaction, TransactionCommitError, TransactionCommitted, TransactionMetrics,
 };
-use tokio::time::Instant as TokioInstant;
+use tokio::time::Instant;
 
 use super::error::outcome_from_error;
 use crate::Error;
@@ -114,8 +113,8 @@ impl TxGuard {
     }
 }
 
-pub(super) fn apply_tx_timeout(tx: &Transaction, deadline: TokioInstant) -> Result<(), Error> {
-    let remaining = deadline.saturating_duration_since(TokioInstant::now());
+pub(super) fn apply_tx_timeout(tx: &Transaction, deadline: Instant) -> Result<(), Error> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
     if remaining.is_zero() {
         return Err(Error::Timeout);
     }

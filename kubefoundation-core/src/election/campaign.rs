@@ -14,7 +14,7 @@ use crate::layout::{
     Meta,
 };
 use crate::metrics::{LeaderTransition, TxOp, record_leader_state, record_leader_transition};
-use crate::util::{BG_RETRY_BACKOFF, sleep_or_stop, wait_stop};
+use crate::util::{BG_RETRY_BACKOFF, fnv1a32, sleep_or_stop, wait_flag};
 
 const WATCH_ERROR_BACKOFF: Duration = Duration::from_millis(50);
 
@@ -38,6 +38,7 @@ pub(crate) async fn campaign_until_leader(
 
     let mut observed: Option<(u64, u64)> = None;
     let mut last_progress = Instant::now();
+    let mut attempt: u32 = 0;
     record_leader_state(false, 0);
 
     loop {
@@ -49,7 +50,7 @@ pub(crate) async fn campaign_until_leader(
             let mut stop_obs = stop.clone();
             tokio::select! {
                 biased;
-                _ = wait_stop(&mut stop_obs) => return Ok(None),
+                _ = wait_flag(&mut stop_obs) => return Ok(None),
                 res = observe_and_watch(db, layout, cfg, owner, &mut observed, &mut last_progress) => res,
             }
         };
@@ -74,7 +75,7 @@ pub(crate) async fn campaign_until_leader(
             } => {
                 let watch_err = tokio::select! {
                     biased;
-                    _ = wait_stop(&mut stop) => return Ok(None),
+                    _ = wait_flag(&mut stop) => return Ok(None),
                     res = w_epoch => res.is_err(),
                     res = w_hb => res.is_err(),
                     _ = tokio::time::sleep_until(deadline) => false,
@@ -91,7 +92,7 @@ pub(crate) async fn campaign_until_leader(
                     let mut stop_camp = stop.clone();
                     tokio::select! {
                         biased;
-                        _ = wait_stop(&mut stop_camp) => return Ok(None),
+                        _ = wait_flag(&mut stop_camp) => return Ok(None),
                         res = try_campaign(db, layout, cfg, owner, prev_epoch, prev_seq) => res,
                     }
                 };
@@ -103,7 +104,12 @@ pub(crate) async fn campaign_until_leader(
                     }
                     Ok(None) => {
                         observed = None;
-                        let jitter = Duration::from_millis(5 + u64::from(owner[0] % 32));
+                        let mut seed = [0u8; 28];
+                        seed[..16].copy_from_slice(&owner);
+                        seed[16..24].copy_from_slice(&prev_epoch.to_le_bytes());
+                        seed[24..].copy_from_slice(&attempt.to_le_bytes());
+                        attempt = attempt.wrapping_add(1);
+                        let jitter = Duration::from_millis(5 + u64::from(fnv1a32(&seed) % 32));
                         if sleep_or_stop(jitter, &mut stop).await {
                             return Ok(None);
                         }

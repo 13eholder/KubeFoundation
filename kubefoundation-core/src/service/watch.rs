@@ -11,7 +11,7 @@ use tonic::{Request, Response, Status, Streaming};
 use super::{HeaderCtx, into_proto_kv, into_status};
 use crate::Error;
 use crate::command::{Event, EventType, KeySpan, WatchCreate, WatchFilter};
-use crate::util::wait_stop;
+use crate::util::wait_flag;
 use crate::watcher::{SessionError, StreamCmd, StreamMsg, Watcher};
 
 pub struct WatchService {
@@ -72,7 +72,7 @@ impl Watch for WatchService {
             loop {
                 let msg = tokio::select! {
                     biased;
-                    _ = wait_stop(&mut stop) => Err(stopped()),
+                    _ = wait_flag(&mut stop) => Err(stopped()),
                     msg = events.recv() => msg.map_err(map_session_error),
                 }?;
                 match msg {

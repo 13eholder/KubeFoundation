@@ -5,7 +5,7 @@ use std::future::Future;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use error::retry_reason_from_fdb;
 use foundationdb::api::{FdbApiBuilder, NetworkAutoStop};
@@ -16,7 +16,7 @@ pub(crate) use foundationdb::options::{
 use foundationdb::{Database, Transaction, TransactionMetrics};
 pub(crate) use foundationdb::{FdbError, RangeOption};
 use futures::future::{BoxFuture, try_join_all};
-use tokio::time::{Instant as TokioInstant, timeout, timeout_at};
+use tokio::time::{Instant, timeout, timeout_at};
 pub(crate) use tx::Tx;
 use tx::{TxGuard, apply_tx_timeout};
 
@@ -32,17 +32,17 @@ const VERSIONSTAMP_TIMEOUT: Duration = Duration::from_secs(1);
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TxBudget {
     Op,
-    Deadline(TokioInstant),
+    Deadline(Instant),
 }
 
 impl TxBudget {
     pub(crate) fn batch_op() -> Self {
-        Self::Deadline(TokioInstant::now() + BATCH_OP_TIMEOUT)
+        Self::Deadline(Instant::now() + BATCH_OP_TIMEOUT)
     }
 
-    fn deadline(self) -> TokioInstant {
+    fn deadline(self) -> Instant {
         match self {
-            TxBudget::Op => TokioInstant::now() + SINGLE_OP_TIMEOUT,
+            TxBudget::Op => Instant::now() + SINGLE_OP_TIMEOUT,
             TxBudget::Deadline(deadline) => deadline,
         }
     }
@@ -89,15 +89,15 @@ struct WriteSpec {
     budget: TxBudget,
 }
 
-fn check_budget(deadline: TokioInstant, guard: &mut TxGuard) -> Result<(), Error> {
-    if TokioInstant::now() >= deadline {
+fn check_budget(deadline: Instant, guard: &mut TxGuard) -> Result<(), Error> {
+    if Instant::now() >= deadline {
         guard.fail(&Error::Timeout);
         return Err(Error::Timeout);
     }
     Ok(())
 }
 
-pub(crate) async fn timeout_opt<F>(deadline: Option<TokioInstant>, fut: F) -> Option<F::Output>
+pub(crate) async fn timeout_opt<F>(deadline: Option<Instant>, fut: F) -> Option<F::Output>
 where
     F: Future,
 {
@@ -108,23 +108,24 @@ where
 }
 
 async fn run_at<T>(
-    deadline: TokioInstant,
+    deadline: Instant,
     fut: impl Future<Output = Result<T, Error>>,
 ) -> Result<T, Error> {
     match timeout_at(deadline, fut).await {
-        Ok(res) if TokioInstant::now() < deadline => res,
-        _ => Err(Error::Timeout),
+        Ok(Ok(val)) if Instant::now() < deadline => Ok(val),
+        Ok(Err(err)) => Err(err),
+        Ok(Ok(_)) | Err(_) => Err(Error::Timeout),
     }
 }
 
 async fn drive_retry(
     db: &Fdb,
     guard: &mut TxGuard,
-    deadline: TokioInstant,
+    deadline: Instant,
     reason: RetryReason,
     on_error: impl Future<Output = Result<Tx, FdbError>>,
 ) -> Result<Tx, Error> {
-    if guard.attempts() as usize >= db.max_attempts || TokioInstant::now() >= deadline {
+    if guard.attempts() as usize >= db.max_attempts || Instant::now() >= deadline {
         guard.fail(&Error::Timeout);
         return Err(Error::Timeout);
     }
@@ -298,7 +299,7 @@ impl Fdb {
             })
     }
 
-    fn init_tx(&self, op: TxOp, budget: TxBudget) -> Result<(Tx, TxGuard, TokioInstant), Error> {
+    fn init_tx(&self, op: TxOp, budget: TxBudget) -> Result<(Tx, TxGuard, Instant), Error> {
         let mut guard = TxGuard::new(op);
         let deadline = budget.deadline();
         let inner = match self.create_instrumented_trx(guard.metrics()) {
@@ -549,3 +550,7 @@ impl Fdb {
         Ok(Tx { inner })
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/fdb.rs"]
+mod tests;

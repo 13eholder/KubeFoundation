@@ -8,7 +8,7 @@ use tonic::{Request, Response, Status};
 
 use super::{HeaderCtx, into_status};
 use crate::Error;
-use crate::mvcc::StorageStatus;
+use crate::cluster_meta::StorageStatus;
 
 pub struct MaintenanceService {
     storage: StorageStatus,

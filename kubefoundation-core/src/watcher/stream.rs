@@ -8,7 +8,7 @@ use futures::{Stream, StreamExt};
 use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::{Notify, broadcast, watch};
 use tokio::task::JoinHandle;
-use tokio::time::Instant as TokioInstant;
+use tokio::time::Instant;
 
 use super::progress::ProgressTracker;
 use super::{StreamMsg, Watcher};
@@ -18,7 +18,7 @@ use crate::metrics::{
     record_watch_events_sent, record_watch_lagged_resync, record_watch_recent_lookup,
     record_watch_session_killed,
 };
-use crate::util::wait_stop;
+use crate::util::wait_flag;
 
 const SYNC_CONCURRENCY: usize = 8;
 const MAX_WATCHERS_PER_SESSION: usize = 1024;
@@ -593,7 +593,7 @@ where
                 .progress
                 .next_periodic_deadline(self.state.has_progress_notify());
             tokio::select! {
-                _ = wait_stop(&mut self.stop) => return Ok(()),
+                _ = wait_flag(&mut self.stop) => return Ok(()),
                 _ = self.out_tx.0.closed() => return Ok(()),
                 res = self.inbound.next(),
                     if !self.inbound_eof && self.pending_cmd.is_none() && self.ready_cmd.is_none() => {
@@ -603,25 +603,7 @@ where
                         None => self.inbound_eof = true,
                     }
                 }
-                res = poll_pending_cmd(&mut self.pending_cmd),
-                    if self.pending_cmd.is_some() && self.ready_cmd.is_none() => {
-                    self.pending_cmd = None;
-                    match res {
-                        Ok(cmd) => self.ready_cmd = Some(cmd),
-                        Err(err) => {
-                            if matches!(err, SessionError::Core(_)) {
-                                record_watch_session_killed("snapshot_error");
-                            }
-                            return Err(err);
-                        }
-                    }
-                }
-                slot_err = self.sync_pool.poll_pending(), if self.sync_pool.has_pending() => {
-                    if let Some(err) = slot_err {
-                        record_watch_session_killed("sync_error");
-                        return Err(SessionError::Core(err));
-                    }
-                }
+                bg = step_background(&mut self.pending_cmd, &mut self.ready_cmd, &mut self.sync_pool) => bg?,
                 page = self.page_rx.recv() => {
                     match page {
                         Ok(page) => {
@@ -734,31 +716,13 @@ where
             }
             tokio::select! {
                 biased;
-                _ = wait_stop(&mut self.stop) => return Ok(false),
+                _ = wait_flag(&mut self.stop) => return Ok(false),
                 _ = &mut space => {}
                 _ = &mut stall => {
                     record_watch_session_killed("slow_consumer");
                     return Err(SessionError::Core(Error::Timeout));
                 }
-                res = poll_pending_cmd(&mut self.pending_cmd),
-                    if self.pending_cmd.is_some() && self.ready_cmd.is_none() => {
-                    self.pending_cmd = None;
-                    match res {
-                        Ok(cmd) => self.ready_cmd = Some(cmd),
-                        Err(err) => {
-                            if matches!(err, SessionError::Core(_)) {
-                                record_watch_session_killed("snapshot_error");
-                            }
-                            return Err(err);
-                        }
-                    }
-                }
-                slot_err = self.sync_pool.poll_pending(), if self.sync_pool.has_pending() => {
-                    if let Some(err) = slot_err {
-                        record_watch_session_killed("sync_error");
-                        return Err(SessionError::Core(err));
-                    }
-                }
+                bg = step_background(&mut self.pending_cmd, &mut self.ready_cmd, &mut self.sync_pool) => bg?,
             }
         }
     }
@@ -766,7 +730,7 @@ where
     async fn flush_progress(&mut self) -> Result<bool, SessionError<E>> {
         let msgs = self.progress.collect_ready(
             self.state.local_head,
-            TokioInstant::now(),
+            Instant::now(),
             &self.state.watchers,
         );
         for msg in msgs {
@@ -1097,6 +1061,44 @@ where
         }
         record_watch_lagged_resync(lagged_resync_count);
         Ok(true)
+    }
+}
+
+async fn step_background<E>(
+    pending_cmd: &mut Option<BoxFuture<'static, Result<ReadyCmd, SessionError<E>>>>,
+    ready_cmd: &mut Option<ReadyCmd>,
+    sync_pool: &mut SyncPool,
+) -> Result<(), SessionError<E>> {
+    let poll_cmd = pending_cmd.is_some() && ready_cmd.is_none();
+    let poll_sync = sync_pool.has_pending();
+    if !poll_cmd && !poll_sync {
+        return std::future::pending().await;
+    }
+    tokio::select! {
+        res = poll_pending_cmd(pending_cmd), if poll_cmd => {
+            *pending_cmd = None;
+            match res {
+                Ok(cmd) => {
+                    *ready_cmd = Some(cmd);
+                    Ok(())
+                }
+                Err(err) => {
+                    if matches!(err, SessionError::Core(_)) {
+                        record_watch_session_killed("snapshot_error");
+                    }
+                    Err(err)
+                }
+            }
+        }
+        slot_err = sync_pool.poll_pending(), if poll_sync => {
+            match slot_err {
+                Some(err) => {
+                    record_watch_session_killed("sync_error");
+                    Err(SessionError::Core(err))
+                }
+                None => Ok(()),
+            }
+        }
     }
 }
 

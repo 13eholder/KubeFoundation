@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::time::Duration;
 
-use tokio::time::Instant as TokioInstant;
+use tokio::time::Instant;
 
 use super::StreamMsg;
 use super::stream::WatcherEntry;
@@ -10,7 +10,7 @@ pub(super) struct ProgressTracker {
     manual_target: Option<i64>,
     queued_manual_target: Option<i64>,
     interval: Duration,
-    last_periodic: TokioInstant,
+    last_periodic: Instant,
     periodic_pending: bool,
 }
 
@@ -20,7 +20,7 @@ impl ProgressTracker {
             manual_target: None,
             queued_manual_target: None,
             interval,
-            last_periodic: TokioInstant::now(),
+            last_periodic: Instant::now(),
             periodic_pending: false,
         }
     }
@@ -42,14 +42,14 @@ impl ProgressTracker {
         self.manual_target.is_some()
     }
 
-    pub(super) fn next_periodic_deadline(&self, has_progress_notify: bool) -> Option<TokioInstant> {
+    pub(super) fn next_periodic_deadline(&self, has_progress_notify: bool) -> Option<Instant> {
         has_progress_notify.then_some(self.last_periodic + self.interval)
     }
 
     pub(super) fn collect_ready(
         &mut self,
         local_head: i64,
-        now: TokioInstant,
+        now: Instant,
         watchers: &HashMap<i64, WatcherEntry>,
     ) -> Vec<StreamMsg> {
         let mut msgs = Vec::new();

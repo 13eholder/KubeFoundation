@@ -5,15 +5,15 @@ use std::time::Duration;
 use tokio::sync::watch;
 use tokio::task::{JoinError, JoinSet};
 
-use crate::cluster_meta::ClusterDb;
+use crate::cluster_meta::{ClusterDb, StorageStatus};
 use crate::commit::CommitTracker;
 use crate::compactor::{self, Compactor};
 use crate::config::{CompactorConfig, ElectionConfig, LeaseConfig, MvccConfig, WatchConfig};
-use crate::election::{self, LeaderFence, Leadership};
+use crate::election::{self, Leadership};
 use crate::fdb::{self, Fdb};
 use crate::lessor::{self, Lessor};
 use crate::metrics::record_main_thread_busyness;
-use crate::mvcc::{Mvcc, StorageStatus};
+use crate::mvcc::Mvcc;
 use crate::service::{HeaderCtx, KvService, LeaseService, MaintenanceService, WatchService};
 use crate::watcher::Watcher;
 use crate::{Config, Error, util};
@@ -91,7 +91,7 @@ impl ClusterSession {
         let step_down_timeout = Duration::from_millis(self.config.election.step_down_timeout_ms);
         tokio::select! {
             biased;
-            _ = util::wait_stop(&mut stop) => {
+            _ = util::wait_flag(&mut stop) => {
                 let _ = election::step_down(
                     &cluster.db,
                     &cluster.layout,
@@ -143,7 +143,7 @@ impl TaskGroup {
     async fn wait(&mut self, lost: &mut watch::Receiver<bool>) -> Result<(), Error> {
         let joined = tokio::select! {
             Some(joined) = self.tasks.join_next() => joined,
-            _ = LeaderFence::wait_lost(lost) => {
+            _ = util::wait_flag(lost) => {
                 self.request_stop();
                 return Err(Error::LeadershipLost);
             }
@@ -225,7 +225,11 @@ impl Backend {
             compact,
         ));
         let lessor = Arc::new(Lessor::new(Arc::clone(&mvcc), config.lease));
-        let compactor = Arc::new(Compactor::new(Arc::clone(&mvcc), config.compactor));
+        let compactor = Arc::new(Compactor::new(
+            Arc::clone(&mvcc),
+            receiver.clone(),
+            config.compactor,
+        ));
         let watcher = Arc::new(Watcher::new(
             Arc::clone(&mvcc),
             commit_tracker,

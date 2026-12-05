@@ -31,7 +31,7 @@ pub(crate) fn now_ms() -> i64 {
         .expect("Unix milliseconds fit i64")
 }
 
-pub(crate) async fn wait_stop(rx: &mut watch::Receiver<bool>) {
+pub(crate) async fn wait_flag(rx: &mut watch::Receiver<bool>) {
     if *rx.borrow() {
         return;
     }
@@ -51,7 +51,7 @@ pub(crate) async fn run_until_stop<E>(
     }
     tokio::select! {
         biased;
-        _ = wait_stop(&mut stop) => Ok(()),
+        _ = wait_flag(&mut stop) => Ok(()),
         result = fut => result,
     }
 }
@@ -59,7 +59,7 @@ pub(crate) async fn run_until_stop<E>(
 pub(crate) async fn sleep_or_stop(duration: Duration, stop: &mut watch::Receiver<bool>) -> bool {
     tokio::select! {
         biased;
-        _ = wait_stop(stop) => true,
+        _ = wait_flag(stop) => true,
         _ = tokio::time::sleep(duration) => false,
     }
 }

@@ -3,13 +3,13 @@ use std::time::Duration;
 use tokio::sync::watch;
 use tokio::time::Instant;
 
-use super::{LeaderFence, Leadership, heartbeat_seq, remaining_lease, remaining_lease_or_lost};
+use super::{Leadership, heartbeat_seq, remaining_lease, remaining_lease_or_lost};
 use crate::Error;
 use crate::config::ElectionConfig;
 use crate::fdb::{Fdb, SINGLE_OP_TIMEOUT, Tx, TxBudget, WritePolicy, WriteStep};
 use crate::layout::{Layout, LeaderHeartbeatRecord, Meta};
 use crate::metrics::{RenewOutcome, TxOp, record_leader_renew};
-use crate::util::{BG_RETRY_BACKOFF, run_until_stop};
+use crate::util::{BG_RETRY_BACKOFF, run_until_stop, wait_flag};
 
 pub(crate) async fn confirm_leader(
     db: &Fdb,
@@ -71,7 +71,7 @@ async fn renew_loop(
         if Instant::now() < deadline {
             tokio::select! {
                 biased;
-                _ = LeaderFence::wait_lost(&mut lost_rx) => return Err(Error::LeadershipLost),
+                _ = wait_flag(&mut lost_rx) => return Err(Error::LeadershipLost),
                 _ = tokio::time::sleep_until(deadline) => {}
             }
         }
@@ -81,7 +81,7 @@ async fn renew_loop(
         let attempt_started = Instant::now();
         let renew_res = tokio::select! {
             biased;
-            _ = LeaderFence::wait_lost(&mut lost_rx) => return Err(Error::LeadershipLost),
+            _ = wait_flag(&mut lost_rx) => return Err(Error::LeadershipLost),
             res = renew_once(&db, &layout, &leadership, lease_deadline) => res,
         };
 

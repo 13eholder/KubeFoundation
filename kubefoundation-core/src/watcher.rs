@@ -5,11 +5,12 @@ mod stream;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 pub(crate) use publisher::run as run_publisher;
 pub(crate) use stream::{SessionError, StreamCmd};
 use tokio::sync::{broadcast, watch};
+use tokio::time::Instant;
 
 use crate::command::{ChangePage, ChangePageLimit, ENTRY_OVERHEAD_BYTES, Event, event_bytes};
 use crate::commit::CommitTracker;
