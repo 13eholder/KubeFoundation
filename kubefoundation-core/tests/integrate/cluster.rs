@@ -180,6 +180,15 @@ async fn test_election_lease_expiry_and_fencing() {
         .unwrap_err();
     assert_eq!(cas_err.code(), Code::Unavailable);
 
+    let range_err = old_kv_client
+        .range(kubefoundation_proto::etcdserverpb::RangeRequest {
+            key: bytes::Bytes::from_static(b"/registry/pods/f1"),
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(range_err.code(), Code::Unavailable);
+
     let compact_err = old_kv_client
         .compact(kubefoundation_proto::etcdserverpb::CompactionRequest {
             revision: r1,

@@ -12,6 +12,8 @@ use crate::layout::{LEASE_REVOKING_EXPIRY_MS, LatestRecord, LeaseRecord};
 use crate::metrics::{TxOp, record_revision_current};
 use crate::rev::CommitVersion;
 
+const REVOKE_LATEST_WINDOW: usize = 32;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RevokeStep {
     Continue,
@@ -183,7 +185,7 @@ impl Mvcc {
     ) -> Result<RevokeStep, Error> {
         let args = RevokeArgs {
             id: lease.id,
-            commit: self.cluster.codec.versionstamp(lease.id),
+            commit: self.cluster.codec.to_commit(lease.id),
             expiry_ms: lease.expiry_ms,
             batch,
             page_bytes,
@@ -282,44 +284,52 @@ impl Mvcc {
                         .unpack_lease_attachment_key(commit, row.key())?,
                 );
             }
-            let records = stream::iter(keys)
-                .map(|key| async move {
-                    let raw = tx
-                        .get(&self.cluster.layout.pack_latest_key(&key), false)
-                        .await?;
-                    let latest = raw
-                        .as_deref()
-                        .map(|raw| LatestRecord::decode(raw, &key))
-                        .transpose()?;
-                    Ok::<_, Error>((key, latest))
-                })
-                .buffered(super::BG_SCAN_CONCURRENCY)
-                .try_collect::<Vec<_>>()
-                .await?;
+            drop(rows);
 
             let mut deleted = 0usize;
             let mut est_bytes = 0usize;
             let mut truncated = false;
-            let mut actions = Vec::with_capacity(records.len());
-            for (key, current) in records {
-                if let Some(latest) = current
-                    && !latest.is_tombstone()
-                    && latest.header.lease == id
-                {
-                    let est = key
-                        .len()
-                        .saturating_mul(2)
-                        .saturating_add(latest.header.raw_len as usize)
-                        .saturating_add(REVOKE_EVENT_OVERHEAD_BYTES);
-                    if deleted > 0 && est_bytes.saturating_add(est) > page_bytes {
-                        truncated = true;
-                        break;
+            let mut actions = Vec::new();
+            'windows: for window in keys.chunks(REVOKE_LATEST_WINDOW) {
+                if deleted > 0 && est_bytes >= page_bytes {
+                    truncated = true;
+                    break;
+                }
+                let records = stream::iter(window.iter().cloned())
+                    .map(|key| async move {
+                        let raw = tx
+                            .get(&self.cluster.layout.pack_latest_key(&key), false)
+                            .await?;
+                        let latest = raw
+                            .as_deref()
+                            .map(|raw| LatestRecord::decode(raw, &key))
+                            .transpose()?;
+                        Ok::<_, Error>((key, latest))
+                    })
+                    .buffered(super::BG_SCAN_CONCURRENCY)
+                    .try_collect::<Vec<_>>()
+                    .await?;
+
+                for (key, current) in records {
+                    if let Some(latest) = current
+                        && !latest.is_tombstone()
+                        && latest.header.lease == id
+                    {
+                        let est = key
+                            .len()
+                            .saturating_mul(2)
+                            .saturating_add(latest.header.raw_len as usize)
+                            .saturating_add(REVOKE_EVENT_OVERHEAD_BYTES);
+                        if deleted > 0 && est_bytes.saturating_add(est) > page_bytes {
+                            truncated = true;
+                            break 'windows;
+                        }
+                        est_bytes = est_bytes.saturating_add(est);
+                        deleted += 1;
+                        actions.push(RevokeAction::Delete(key, latest));
+                    } else {
+                        actions.push(RevokeAction::Detach(key));
                     }
-                    est_bytes = est_bytes.saturating_add(est);
-                    deleted += 1;
-                    actions.push(RevokeAction::Delete(key, latest));
-                } else {
-                    actions.push(RevokeAction::Detach(key));
                 }
             }
 

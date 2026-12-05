@@ -227,7 +227,7 @@ impl<'a> MvccTxn<'a> {
         self.tx.set(
             &self
                 .layout
-                .pack_lease_attachment_key(self.codec.versionstamp(lease), key),
+                .pack_lease_attachment_key(self.codec.to_commit(lease), key),
             &[],
         );
     }
@@ -236,7 +236,7 @@ impl<'a> MvccTxn<'a> {
         self.tx.clear(
             &self
                 .layout
-                .pack_lease_attachment_key(self.codec.versionstamp(lease), key),
+                .pack_lease_attachment_key(self.codec.to_commit(lease), key),
         );
     }
 

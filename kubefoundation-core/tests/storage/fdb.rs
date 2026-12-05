@@ -3,18 +3,16 @@ use std::sync::Arc;
 use bytes::Bytes;
 
 use super::Mvcc;
-use super::compact::ReclaimStep;
 use super::lease::{ExpiredLease, RevokeStep};
 use crate::Error;
 use crate::cluster_meta::ClusterDb;
 use crate::command::{CasTxn, ChangePageLimit, Compare, KeySpan, Mutation, RangeQuery};
 use crate::commit::CommitTracker;
-use crate::config::{ElectionConfig, FdbConfig, MvccConfig, WatchConfig};
+use crate::compactor::{Compactor, run_compactor};
+use crate::config::{CompactorConfig, ElectionConfig, FdbConfig, MvccConfig, WatchConfig};
 use crate::error::NOT_COMMITTED;
 use crate::fdb::{Fdb, RangeOption, StreamingMode, TxBudget, WritePolicy, WriteStep, start};
-use crate::layout::{
-    CHANGE_BUCKETS, CHUNK_SIZE, Layout, Meta, change_bucket, encode_i64, encode_u64,
-};
+use crate::layout::{CHUNK_SIZE, Layout, Meta, change_bucket, encode_i64, encode_u64};
 use crate::metrics::TxOp;
 use crate::util::now_ms;
 
@@ -144,7 +142,7 @@ async fn test_corrupt_storage_data_loss() {
     let chunked_key = b"/registry/pods/default/chunked";
     let payload = vec![0x55u8; CHUNK_SIZE * 2 + 17];
     let r1 = cas_put(&store, chunked_key, 0, &payload, 0).await;
-    let commit1 = store.cluster.codec.versionstamp(r1);
+    let commit1 = store.cluster.codec.to_commit(r1);
     let tx = store.cluster.db.tx(TxOp::TxnCas).unwrap();
     tx.clear(&store.cluster.layout.pack_value_key(chunked_key, commit1, 1));
     tx.commit().await.unwrap();
@@ -167,7 +165,7 @@ async fn test_corrupt_storage_data_loss() {
         &store
             .cluster
             .layout
-            .pack_value_key(tomb_key, store.cluster.codec.versionstamp(rt2), 1),
+            .pack_value_key(tomb_key, store.cluster.codec.to_commit(rt2), 1),
         b"orphan",
     );
     tx.commit().await.unwrap();
@@ -229,7 +227,7 @@ async fn test_corrupt_storage_data_loss() {
         &store
             .cluster
             .layout
-            .pack_lease_record_key(store.cluster.codec.versionstamp(dangling_id)),
+            .pack_lease_record_key(store.cluster.codec.to_commit(dangling_id)),
     );
     tx.commit().await.unwrap();
     let mut dangling = ExpiredLease::for_test(dangling_id, expiry);
@@ -243,7 +241,7 @@ async fn test_corrupt_storage_data_loss() {
     let bad_key = b"/registry/pods/default/corrupt-change";
     let rc = cas_put(&store, bad_key, 0, b"v", 0).await;
     let bucket = change_bucket(bad_key);
-    let commit_c = store.cluster.codec.versionstamp(rc);
+    let commit_c = store.cluster.codec.to_commit(rc);
     let (begin, end) = store
         .cluster
         .layout
@@ -284,53 +282,88 @@ async fn test_corrupt_storage_data_loss() {
 
 #[tokio::test]
 async fn test_physical_compact_reclaims_fdb_bytes() {
-    let store = bootstrap_store(MvccConfig {
-        compact_batch: 16,
-        ..MvccConfig::default()
-    })
-    .await;
+    let store = Arc::new(
+        bootstrap_store(MvccConfig {
+            compact_batch: 4,
+            ..MvccConfig::default()
+        })
+        .await,
+    );
+    let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    let compactor = Arc::new(Compactor::new(
+        Arc::clone(&store),
+        stop_rx.clone(),
+        CompactorConfig {
+            interval_ms: 300_000,
+            concurrency: 2,
+            max_batches_per_sec: 20,
+        },
+    ));
+    let worker = tokio::spawn(run_compactor(Arc::clone(&compactor), stop_rx));
 
     let live_key = b"/registry/pods/default/live";
     let dead_key = b"/registry/pods/default/dead";
     let mut live_rev = cas_put(&store, live_key, 0, &vec![0x11u8; CHUNK_SIZE + 5], 0).await;
     let first_live_rev = live_rev;
-    for idx in 1..40u8 {
+    for idx in 1..48u8 {
         live_rev = cas_put(&store, live_key, live_rev, &[idx; 32], 0).await;
     }
     let dead_create = cas_put(&store, dead_key, 0, b"bye", 0).await;
-    let dead_del = cas_del(&store, dead_key, dead_create).await;
-    let after_rev = cas_put(&store, live_key, live_rev, b"final", 0).await;
-
-    store.compact(after_rev).await.unwrap();
-
-    let mut total_steps = 0usize;
-    for bucket in 0..CHANGE_BUCKETS as i64 {
-        let mut cursor: Option<Vec<u8>> = None;
-        loop {
-            match store
-                .reclaim_step(bucket, cursor.as_deref(), after_rev)
-                .await
-                .unwrap()
-            {
-                ReclaimStep::Empty => break,
-                ReclaimStep::Done => {
-                    total_steps += 1;
-                    break;
-                }
-                ReclaimStep::More(next) => {
-                    total_steps += 1;
-                    cursor = Some(next);
-                }
-            }
-        }
+    let _dead_del = cas_del(&store, dead_key, dead_create).await;
+    let r1_rev = cas_put(&store, live_key, live_rev, &vec![0x22u8; CHUNK_SIZE + 9], 0).await;
+    live_rev = r1_rev;
+    for idx in 48..56u8 {
+        live_rev = cas_put(&store, live_key, live_rev, &[idx; 32], 0).await;
     }
-    assert!(total_steps >= 2);
+    let after_rev = cas_put(&store, live_key, live_rev, b"final", 0).await;
 
     let (old_v_begin, old_v_end) = store
         .cluster
         .layout
-        .value_version_range(live_key, store.cluster.codec.versionstamp(first_live_rev));
+        .value_version_range(live_key, store.cluster.codec.to_commit(first_live_rev));
+
+    let c1_compactor = Arc::clone(&compactor);
+    let c1_task = tokio::spawn(async move { c1_compactor.compact(r1_rev, true).await });
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while !range_empty(&store, old_v_begin.clone(), old_v_end.clone()).await {
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(!c1_task.is_finished());
+
+    let c2_compactor = Arc::clone(&compactor);
+    let c2_task = tokio::spawn(async move { c2_compactor.compact(after_rev, true).await });
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while store.cached_compact_revision() < after_rev {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(!c1_task.is_finished());
+
+    let header1 = tokio::time::timeout(std::time::Duration::from_secs(5), c1_task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let header2 = tokio::time::timeout(std::time::Duration::from_secs(5), c2_task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(header1 >= after_rev);
+    assert!(header2 >= after_rev);
+
     assert!(range_empty(&store, old_v_begin, old_v_end).await);
+
+    let (r1_v_begin, r1_v_end) = store
+        .cluster
+        .layout
+        .value_version_range(live_key, store.cluster.codec.to_commit(r1_rev));
+    assert!(range_empty(&store, r1_v_begin, r1_v_end).await);
 
     let tx = store.cluster.db.tx(TxOp::Range).unwrap();
     assert!(
@@ -339,14 +372,13 @@ async fn test_physical_compact_reclaims_fdb_bytes() {
             .unwrap()
             .is_none()
     );
-    let _ = dead_del;
 
     let (c_begin, c_end) = store.cluster.layout.change_range();
     let changes = tx
         .get_range(
             &RangeOption {
-                begin: foundationdb::KeySelector::first_greater_or_equal(c_begin),
-                end: foundationdb::KeySelector::first_greater_or_equal(c_end),
+                begin: foundationdb::KeySelector::first_greater_or_equal(c_begin.clone()),
+                end: foundationdb::KeySelector::first_greater_or_equal(c_end.clone()),
                 mode: StreamingMode::WantAll,
                 ..RangeOption::default()
             },
@@ -368,6 +400,49 @@ async fn test_physical_compact_reclaims_fdb_bytes() {
         .await
         .unwrap();
     assert_eq!(live_res.kvs[0].value, Bytes::from_static(b"final"));
+
+    let drain_last_rev = store.put_lease(30, now_ms() + 30_000).await.unwrap();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        compactor.compact(drain_last_rev, true),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(range_empty(&store, c_begin, c_end).await);
+
+    let all_empty_rev = store.put_lease(30, now_ms() + 30_000).await.unwrap();
+    let empty_header = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        compactor.compact(all_empty_rev, true),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(empty_header >= all_empty_rev);
+
+    worker.abort();
+    let _ = worker.await;
+
+    let stop_rev = store.put_lease(30, now_ms() + 30_000).await.unwrap();
+    let wait_compactor = Arc::clone(&compactor);
+    let wait_task = tokio::spawn(async move { wait_compactor.compact(stop_rev, true).await });
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while store.cached_compact_revision() < stop_rev {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    tokio::task::yield_now().await;
+    assert!(!wait_task.is_finished());
+
+    stop_tx.send_replace(true);
+    let stop_res = tokio::time::timeout(std::time::Duration::from_secs(2), wait_task)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(stop_res, Err(Error::LeadershipLost)));
 }
 
 #[tokio::test]
@@ -383,7 +458,7 @@ async fn test_stale_lease_attachment_preserved() {
         &store
             .cluster
             .layout
-            .pack_lease_attachment_key(store.cluster.codec.versionstamp(lease_id), key),
+            .pack_lease_attachment_key(store.cluster.codec.to_commit(lease_id), key),
         &[],
     );
     tx.commit().await.unwrap();

@@ -6,7 +6,7 @@ use kubefoundation_proto::etcdserverpb::LeaseGrantRequest;
 use kubefoundation_proto::mvccpb::event::EventType;
 use tonic::Code;
 
-use crate::{TestServer, prefix_end, recv_watch, watch_create};
+use crate::{TestServer, prefix_end, random_cluster, recv_watch, test_config, watch_create};
 
 #[tokio::test]
 async fn test_lease_grant_and_attachment() {
@@ -65,8 +65,17 @@ async fn test_lease_grant_and_attachment() {
         .unwrap_err();
     assert_eq!(bad_lease_err.code(), Code::NotFound);
 
+    let neg_lease_err = srv
+        .cas_create_with_lease(b"/registry/events/default/neg", b"v", -1)
+        .await
+        .unwrap_err();
+    assert_eq!(neg_lease_err.code(), Code::NotFound);
+
     let compare_fail_first = srv.cas_update(k2, 0, b"nope", 999_999_999).await.unwrap();
     assert!(!compare_fail_first.succeeded);
+
+    let compare_fail_neg = srv.cas_update(k2, 0, b"nope", -1).await.unwrap();
+    assert!(!compare_fail_neg.succeeded);
 
     let unbind = srv
         .cas_update(k1, rebind.header.unwrap().revision, b"v1-free", 0)
@@ -80,7 +89,9 @@ async fn test_lease_grant_and_attachment() {
 
 #[tokio::test]
 async fn test_lease_expiry_and_watch_events() {
-    let srv = TestServer::start().await;
+    let mut cfg = test_config(random_cluster());
+    cfg.lease.revoke_page_bytes = 4096;
+    let srv = TestServer::start_with_config(cfg).await;
     let lease_id = srv.grant(5).await.unwrap();
     let prefix = b"/registry/events/exp/";
     let end = prefix_end(prefix);
@@ -143,6 +154,44 @@ async fn test_lease_expiry_and_watch_events() {
             .1
             .is_none()
     );
+
+    let paged_lease = srv.grant(5).await.unwrap();
+    let paged_prefix = b"/registry/events/paged/";
+    let paged_end = prefix_end(paged_prefix);
+    let paged_val = vec![b'p'; 256];
+    for i in 0..40usize {
+        let key = format!("/registry/events/paged/e{i:02}");
+        srv.cas_create_with_lease(key.as_bytes(), &paged_val, paged_lease)
+            .await
+            .unwrap();
+    }
+    wtx.send(watch_create(paged_prefix, &paged_end, 0, true))
+        .await
+        .unwrap();
+    let paged_watch = recv_watch(&mut wrx).await;
+    assert!(paged_watch.created);
+
+    let paged_revs = tokio::time::timeout(Duration::from_secs(12), async {
+        let mut revs = Vec::new();
+        while revs.len() < 40 {
+            let msg = wrx.message().await.unwrap().unwrap();
+            if msg.watch_id != paged_watch.watch_id {
+                continue;
+            }
+            for ev in msg.events {
+                if ev.r#type == EventType::Delete as i32 {
+                    assert_eq!(ev.prev_kv.unwrap().value, paged_val.as_slice());
+                    revs.push(ev.kv.unwrap().mod_revision);
+                }
+            }
+        }
+        revs
+    })
+    .await
+    .unwrap();
+    assert_eq!(paged_revs.len(), 40);
+    assert!(paged_revs.first().unwrap() < paged_revs.last().unwrap());
+    assert_eq!(srv.count(paged_prefix, &paged_end, 0).await.unwrap().1, 0);
 
     srv.shutdown().await;
 }

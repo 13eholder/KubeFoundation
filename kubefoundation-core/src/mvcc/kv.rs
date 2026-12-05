@@ -34,7 +34,7 @@ impl Mvcc {
                 Mutation::Put { lease, .. } if *lease > 0 => Some(
                     self.cluster
                         .layout
-                        .pack_lease_record_key(self.cluster.codec.versionstamp(*lease)),
+                        .pack_lease_record_key(self.cluster.codec.to_commit(*lease)),
                 ),
                 _ => None,
             };
@@ -77,7 +77,7 @@ impl Mvcc {
             match &latest {
                 None => self
                     .cache
-                    .evict_up_to(&cas.key, self.cluster.codec.versionstamp(current)),
+                    .evict_up_to(&cas.key, self.cluster.codec.to_commit(current)),
                 Some(record) if record.is_tombstone() => {
                     self.cache.evict_up_to(&cas.key, record.mod_commit);
                 }
@@ -144,8 +144,14 @@ impl Mvcc {
                     )
                 }
                 Mutation::Put { lease, .. } => {
-                    if *lease != 0 {
-                        let lease_key = lease_key.as_deref().unwrap_or(&cas.key);
+                    if *lease < 0 {
+                        if let Some(spec) = speculative {
+                            spec.discard("discard");
+                        }
+                        return Err(Error::LeaseNotFound);
+                    }
+                    if *lease > 0 {
+                        let lease_key = lease_key.as_deref().expect("positive lease key packed");
                         let record = lease_raw
                             .as_deref()
                             .map(|raw| LeaseRecord::decode(raw, lease_key))

@@ -1,12 +1,11 @@
 use std::future::Future;
 use std::sync::Arc;
 use std::task::Poll;
-use std::time::Instant;
 
 use bytes::Bytes;
 use futures::{StreamExt, TryStreamExt, stream};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
-use tokio::time::{Instant as TokioInstant, timeout_at};
+use tokio::time::{Instant, timeout_at};
 
 use super::cache::CommitHint;
 use super::counter::{counter_target, read_counter};
@@ -56,6 +55,30 @@ impl SnapshotSource<'_> {
             Self::Fixed(snapshot) => Some(snapshot.read_revision),
             Self::Latest | Self::LatestWithCounter(_) => None,
         }
+    }
+}
+
+fn span_source(revision: i64) -> SnapshotSource<'static> {
+    if revision > 0 {
+        SnapshotSource::Historical(revision)
+    } else {
+        SnapshotSource::Latest
+    }
+}
+
+fn remaining_batch_cap(effective_limit: Option<i64>, collected: usize) -> Option<usize> {
+    effective_limit
+        .map(|cap| usize::try_from((cap - collected as i64).max(0)).unwrap_or(usize::MAX))
+}
+
+fn next_batch_cursor(begin: &[u8], batch: &FdbValues) -> Result<Option<Vec<u8>>, Error> {
+    if batch.more() {
+        let last = batch
+            .last()
+            .ok_or_else(|| Error::data_loss("empty scan batch with more", begin))?;
+        Ok(Some(continue_key(last.key()).to_vec()))
+    } else {
+        Ok(None)
     }
 }
 
@@ -277,7 +300,7 @@ async fn historical_visible_at(
 ) -> Result<Option<VisibleRecord>, Error> {
     record_range_historical_read();
     let (begin, _) = layout.value_range(key);
-    let (_, end) = layout.value_version_range(key, codec.versionstamp(revision));
+    let (_, end) = layout.value_version_range(key, codec.to_commit(revision));
 
     record_range_get_range();
     let rows = tx
@@ -397,7 +420,7 @@ struct CollectWindowInput<'a> {
     snapshot: SnapshotSource<'a>,
     limit: Option<i64>,
     fetch_value: bool,
-    deadline: TokioInstant,
+    deadline: Instant,
 }
 
 struct ScanCtx<'a> {
@@ -424,7 +447,7 @@ pub(super) fn open_subrange_streams<B, F, Fut>(
     subranges: Vec<(Vec<u8>, Vec<u8>)>,
     prefetch_conc: usize,
     batch_queue: usize,
-    deadline: TokioInstant,
+    deadline: Instant,
     fetch_batch: F,
 ) -> (Vec<SubrangeReceiver<B>>, impl Future<Output = ()>)
 where
@@ -457,7 +480,7 @@ where
 
 async fn stream_subrange_batches<B, F, Fut>(
     subrange: (Vec<u8>, Vec<u8>),
-    deadline: TokioInstant,
+    deadline: Instant,
     batch_sem: Arc<Semaphore>,
     out: mpsc::Sender<Result<SubrangeBatch<B>, Error>>,
     fetch_batch: F,
@@ -467,7 +490,7 @@ async fn stream_subrange_batches<B, F, Fut>(
 {
     let (mut cur, sub_end) = subrange;
     loop {
-        if TokioInstant::now() >= deadline {
+        if Instant::now() >= deadline {
             return;
         }
         let Ok(Ok(tx_permit)) = timeout_at(deadline, out.reserve()).await else {
@@ -530,6 +553,9 @@ struct CountWindow {
 
 impl Mvcc {
     pub(crate) async fn range(&self, query: RangeQuery) -> Result<RangeResult, Error> {
+        if self.fence.is_lost() {
+            return Err(Error::LeadershipLost);
+        }
         match query {
             RangeQuery::Point { key, revision } => {
                 let started = Instant::now();
@@ -604,7 +630,7 @@ impl Mvcc {
                     spec.discard("discard");
                 }
                 self.cache
-                    .evict_up_to(key, self.cluster.codec.versionstamp(current));
+                    .evict_up_to(key, self.cluster.codec.to_commit(current));
                 Vec::new()
             }
             Some(raw) => {
@@ -673,12 +699,7 @@ impl Mvcc {
             .cluster
             .layout
             .latest_range(span.start(), end.as_deref());
-        let source = if revision > 0 {
-            SnapshotSource::Historical(revision)
-        } else {
-            SnapshotSource::Latest
-        };
-        let (snapshot, count) = self.count_range(begin, stop, source).await?;
+        let (snapshot, count) = self.count_range(begin, stop, span_source(revision)).await?;
         record_range_scan(RangeScanMode::Unbounded, started.elapsed());
         Ok(RangeResult {
             kvs: Vec::new(),
@@ -727,13 +748,8 @@ impl Mvcc {
             .cluster
             .layout
             .latest_range(span.start(), end.as_deref());
-        let source = if revision > 0 {
-            SnapshotSource::Historical(revision)
-        } else {
-            SnapshotSource::Latest
-        };
         let out = self
-            .collect_range(begin, stop, source, None, !keys_only)
+            .collect_range(begin, stop, span_source(revision), None, !keys_only)
             .await?;
         let count = out.kvs.len() as i64;
         record_range_scan(RangeScanMode::Unbounded, started.elapsed());
@@ -838,6 +854,9 @@ impl Mvcc {
         let mut kvs = Vec::new();
 
         loop {
+            if self.fence.is_lost() {
+                return Err(Error::LeadershipLost);
+            }
             let window = self
                 .cluster
                 .db
@@ -853,7 +872,7 @@ impl Mvcc {
                                 snapshot: source,
                                 limit: remaining,
                                 fetch_value,
-                                deadline: TokioInstant::now() + SCAN_TX_DURATION,
+                                deadline: Instant::now() + SCAN_TX_DURATION,
                             },
                         ))
                     },
@@ -947,8 +966,7 @@ impl Mvcc {
             fetch_value: input.fetch_value,
         };
 
-        let first_cap =
-            effective_limit.map(|cap| usize::try_from(cap.max(0)).unwrap_or(usize::MAX));
+        let first_cap = remaining_batch_cap(effective_limit, 0);
         let first_page = timeout_at(
             deadline,
             self.materialize_batch(&ctx, input.bounds, &first_batch, first_cap),
@@ -970,7 +988,7 @@ impl Mvcc {
             }
         };
 
-        if TokioInstant::now() >= deadline {
+        if Instant::now() >= deadline {
             return Ok(CollectWindow {
                 snapshot,
                 counter,
@@ -987,17 +1005,18 @@ impl Mvcc {
             };
             for _ in 0..max_probes {
                 let rem =
-                    usize::try_from((cap - local_kvs.len() as i64).max(0)).unwrap_or(usize::MAX);
+                    remaining_batch_cap(Some(cap), local_kvs.len()).expect("bounded probe cap");
                 if rem > self.config.scan_batch {
                     break;
                 }
-                let next_page = match timeout_at(deadline, async {
-                    let batch = self
-                        .fetch_latest_only(tx, (&local_cursor, input.bounds.1))
-                        .await?;
-                    self.materialize_batch(&ctx, (&local_cursor, input.bounds.1), &batch, Some(rem))
-                        .await
-                })
+                let next_page = match timeout_at(
+                    deadline,
+                    self.fetch_and_materialize_batch(
+                        &ctx,
+                        (&local_cursor, input.bounds.1),
+                        Some(rem),
+                    ),
+                )
                 .await
                 {
                     Ok(Ok(page)) => page,
@@ -1023,7 +1042,7 @@ impl Mvcc {
                         });
                     }
                 }
-                if TokioInstant::now() >= deadline {
+                if Instant::now() >= deadline {
                     return Ok(CollectWindow {
                         snapshot,
                         counter,
@@ -1066,13 +1085,9 @@ impl Mvcc {
                 .await;
         }
 
-        let prefetch_conc = match effective_limit {
+        let prefetch_conc = match remaining_batch_cap(effective_limit, local_kvs.len()) {
             None => SPLIT_CONCURRENCY,
-            Some(cap) => {
-                let rem =
-                    usize::try_from((cap - local_kvs.len() as i64).max(0)).unwrap_or(usize::MAX);
-                rem.div_ceil(EST_ROWS_PER_SPLIT).clamp(2, SPLIT_CONCURRENCY)
-            }
+            Some(rem) => rem.div_ceil(EST_ROWS_PER_SPLIT).clamp(2, SPLIT_CONCURRENCY),
         }
         .min(subranges.len());
 
@@ -1083,14 +1098,7 @@ impl Mvcc {
             deadline,
             |cur, sub_end| async move {
                 let batch = self.fetch_latest_only(tx, (&cur, &sub_end)).await?;
-                let next = if batch.more() {
-                    let last = batch
-                        .last()
-                        .ok_or_else(|| Error::data_loss("empty scan batch with more", &cur))?;
-                    Some(continue_key(last.key()).to_vec())
-                } else {
-                    None
-                };
+                let next = next_batch_cursor(&cur, &batch)?;
                 Ok((batch, next))
             },
         );
@@ -1105,7 +1113,7 @@ impl Mvcc {
                         batch: item_batch,
                         permit: item_permit,
                     } = item_res?;
-                    if TokioInstant::now() >= deadline {
+                    if Instant::now() >= deadline {
                         return Ok(CollectWindow {
                             snapshot,
                             counter,
@@ -1114,9 +1122,7 @@ impl Mvcc {
                         });
                     }
                     let batch_more = item_batch.more();
-                    let batch_limit = effective_limit.map(|cap| {
-                        usize::try_from((cap - local_kvs.len() as i64).max(0)).unwrap_or(usize::MAX)
-                    });
+                    let batch_limit = remaining_batch_cap(effective_limit, local_kvs.len());
                     let page = match timeout_at(
                         deadline,
                         self.materialize_batch(
@@ -1190,10 +1196,10 @@ impl Mvcc {
         mut local_kvs: Vec<KeyValue>,
         mut local_cursor: Vec<u8>,
         effective_limit: Option<i64>,
-        deadline: TokioInstant,
+        deadline: Instant,
     ) -> Result<CollectWindow, Error> {
         loop {
-            if TokioInstant::now() >= deadline {
+            if Instant::now() >= deadline {
                 return Ok(CollectWindow {
                     snapshot,
                     counter,
@@ -1201,16 +1207,15 @@ impl Mvcc {
                     status: WindowStatus::Continue(local_cursor),
                 });
             }
-            let batch_limit = effective_limit.map(|cap| {
-                usize::try_from((cap - local_kvs.len() as i64).max(0)).unwrap_or(usize::MAX)
-            });
-            let page = match timeout_at(deadline, async {
-                let batch = self
-                    .fetch_latest_only(ctx.tx, (&local_cursor, ctx.window_stop))
-                    .await?;
-                self.materialize_batch(ctx, (&local_cursor, ctx.window_stop), &batch, batch_limit)
-                    .await
-            })
+            let batch_limit = remaining_batch_cap(effective_limit, local_kvs.len());
+            let page = match timeout_at(
+                deadline,
+                self.fetch_and_materialize_batch(
+                    ctx,
+                    (&local_cursor, ctx.window_stop),
+                    batch_limit,
+                ),
+            )
             .await
             {
                 Ok(Ok(page)) => page,
@@ -1253,6 +1258,9 @@ impl Mvcc {
 
         let mut total = 0i64;
         loop {
+            if self.fence.is_lost() {
+                return Err(Error::LeadershipLost);
+            }
             let window = self
                 .cluster
                 .db
@@ -1265,7 +1273,7 @@ impl Mvcc {
                             tx,
                             (cursor.as_slice(), stop.as_slice()),
                             source,
-                            TokioInstant::now() + SCAN_TX_DURATION,
+                            Instant::now() + SCAN_TX_DURATION,
                         ))
                     },
                 )
@@ -1288,7 +1296,7 @@ impl Mvcc {
         tx: &Tx,
         bounds: (&[u8], &[u8]),
         source: SnapshotSource<'_>,
-        deadline: TokioInstant,
+        deadline: Instant,
     ) -> Result<CountWindow, Error> {
         if bounds.0 >= bounds.1 {
             let (snapshot, _) = timeout_at(deadline, self.open_empty_window(tx, source))
@@ -1325,7 +1333,7 @@ impl Mvcc {
         };
 
         let mut total_live = first_live;
-        if TokioInstant::now() >= deadline {
+        if Instant::now() >= deadline {
             return Ok(CountWindow {
                 snapshot,
                 live_count: total_live,
@@ -1333,17 +1341,15 @@ impl Mvcc {
             });
         }
 
-        let (second_live, second_next) = match timeout_at(deadline, async {
-            let batch = self.fetch_latest_only(tx, (&rest_start, bounds.1)).await?;
-            self.count_decoded_batch(
+        let (second_live, second_next) = match timeout_at(
+            deadline,
+            self.fetch_and_count_batch(
                 tx,
                 &io_sem,
                 (&rest_start, bounds.1),
-                &batch,
                 snapshot.read_revision,
-            )
-            .await
-        })
+            ),
+        )
         .await
         {
             Ok(Ok(res)) => res,
@@ -1366,7 +1372,7 @@ impl Mvcc {
         };
         rest_start = next_after_second;
 
-        if TokioInstant::now() >= deadline {
+        if Instant::now() >= deadline {
             return Ok(CountWindow {
                 snapshot,
                 live_count: total_live,
@@ -1443,19 +1449,18 @@ impl Mvcc {
         io_sem: &Semaphore,
         bounds: (&[u8], &[u8]),
         read_revision: i64,
-        deadline: TokioInstant,
+        deadline: Instant,
     ) -> Result<(i64, Option<Vec<u8>>), Error> {
         let mut cur = bounds.0.to_vec();
         let mut live = 0i64;
         loop {
-            if TokioInstant::now() >= deadline {
+            if Instant::now() >= deadline {
                 return Ok((live, Some(cur)));
             }
-            let (batch_live, next_cur) = match timeout_at(deadline, async {
-                let batch = self.fetch_latest_only(tx, (&cur, bounds.1)).await?;
-                self.count_decoded_batch(tx, io_sem, (&cur, bounds.1), &batch, read_revision)
-                    .await
-            })
+            let (batch_live, next_cur) = match timeout_at(
+                deadline,
+                self.fetch_and_count_batch(tx, io_sem, (&cur, bounds.1), read_revision),
+            )
             .await
             {
                 Ok(Ok(res)) => res,
@@ -1659,6 +1664,28 @@ impl Mvcc {
         )
         .await
         .map_err(Error::from)
+    }
+
+    async fn fetch_and_materialize_batch(
+        &self,
+        ctx: &ScanCtx<'_>,
+        bounds: (&[u8], &[u8]),
+        limit: Option<usize>,
+    ) -> Result<CollectBatch, Error> {
+        let batch = self.fetch_latest_only(ctx.tx, bounds).await?;
+        self.materialize_batch(ctx, bounds, &batch, limit).await
+    }
+
+    async fn fetch_and_count_batch(
+        &self,
+        tx: &Tx,
+        io_sem: &Semaphore,
+        bounds: (&[u8], &[u8]),
+        read_revision: i64,
+    ) -> Result<(i64, Option<Vec<u8>>), Error> {
+        let batch = self.fetch_latest_only(tx, bounds).await?;
+        self.count_decoded_batch(tx, io_sem, bounds, &batch, read_revision)
+            .await
     }
 
     async fn materialize_batch(
@@ -1894,14 +1921,7 @@ impl Mvcc {
             }
         }
 
-        let next_cursor = if batch.more() {
-            let last = batch
-                .last()
-                .ok_or_else(|| Error::data_loss("empty scan batch with more", bounds.0))?;
-            Some(continue_key(last.key()).to_vec())
-        } else {
-            None
-        };
+        let next_cursor = next_batch_cursor(bounds.0, batch)?;
         Ok((live_count, next_cursor))
     }
 }

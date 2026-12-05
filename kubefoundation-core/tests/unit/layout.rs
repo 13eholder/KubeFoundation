@@ -191,8 +191,15 @@ fn test_revision_codec_bounds() {
     let max_rev = codec.max_revision(base + max_delta);
     assert!(max_rev > 0);
     assert!(max_rev.checked_add(1).is_some());
-    let vs = codec.versionstamp(max_rev);
+    let vs = codec.to_commit(max_rev);
     assert_eq!(codec.to_revision(vs), max_rev);
+}
+
+#[test]
+#[should_panic(expected = "revision must be non-negative")]
+fn test_revision_codec_negative() {
+    let codec = RevisionCodec::new(1_000_000);
+    let _ = codec.to_commit(-1);
 }
 
 #[test]

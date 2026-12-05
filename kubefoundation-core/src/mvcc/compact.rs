@@ -68,7 +68,7 @@ impl Mvcc {
         if compact <= 0 {
             return Ok(ReclaimStep::Empty);
         }
-        let end_commit = self.cluster.codec.versionstamp(compact);
+        let end_commit = self.cluster.codec.to_commit(compact);
         let (begin, end) = self
             .cluster
             .layout

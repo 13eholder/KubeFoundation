@@ -58,7 +58,8 @@ impl RevisionCodec {
         self.shift(commit.commit_version(), commit.batch())
     }
 
-    pub(crate) fn versionstamp(&self, revision: i64) -> CommitVersion {
+    pub(crate) fn to_commit(self, revision: i64) -> CommitVersion {
+        assert!(revision >= 0, "revision must be non-negative");
         let commit_version = self.base + (revision >> 16);
         let mut vs = [0u8; COMMIT_VERSION_LEN];
         vs[..8].copy_from_slice(&commit_version.to_be_bytes());

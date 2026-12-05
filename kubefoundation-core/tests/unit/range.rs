@@ -6,7 +6,7 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use bytes::Bytes;
-use tokio::time::Instant as TokioInstant;
+use tokio::time::Instant;
 
 use super::counter::counter_target;
 use super::range::{
@@ -344,7 +344,7 @@ async fn test_subrange_prefetch_backpressure() {
     let live_ref = &live_batches;
     let peak_ref = &peak_live;
 
-    let deadline = TokioInstant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(10);
     let (mut receivers, producer) =
         open_subrange_streams(subranges, 2, 4, deadline, move |cur, sub_end| async move {
             if cur.len() == 1 {

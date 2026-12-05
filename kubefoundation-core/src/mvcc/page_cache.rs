@@ -1,7 +1,8 @@
 use std::collections::HashMap;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use bytes::Bytes;
+use tokio::time::Instant;
 
 const PAGE_COUNT_CACHE_CAPACITY: usize = 1024;
 const PAGE_COUNT_CACHE_TTL: Duration = Duration::from_secs(300);

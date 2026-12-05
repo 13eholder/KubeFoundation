@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use futures::{StreamExt, TryStreamExt, stream};
-use tokio::time::Instant as TokioInstant;
+use tokio::time::Instant;
 
 use super::value::read_version_value;
 use super::{Mvcc, SCAN_TX_DURATION};
@@ -180,7 +180,7 @@ impl Mvcc {
                 compacted: true,
             });
         }
-        let soft_deadline = TokioInstant::now() + req.budget.soft_duration;
+        let soft_deadline = Instant::now() + req.budget.soft_duration;
         let (rv, compact) = futures::try_join!(
             async { tx.get_read_version().await.map_err(Error::from) },
             self.refresh_compact_revision(tx, true),
@@ -224,7 +224,7 @@ impl Mvcc {
         tx: &Tx,
         req: &ChangePageRequest<'_>,
         target: i64,
-        soft_deadline: TokioInstant,
+        soft_deadline: Instant,
     ) -> Result<(i64, Vec<RevisionGroup>), Error> {
         let point = req.filter.and_then(KeySpan::point_key).map(change_bucket);
         let buckets: Vec<i64> = point
@@ -236,7 +236,7 @@ impl Mvcc {
         let max_change_bytes = req.limit.page_bytes.saturating_mul(4).max(4 * 1024 * 1024);
 
         for round in 0..req.budget.max_rounds.max(1) {
-            if round > 0 && TokioInstant::now() >= soft_deadline {
+            if round > 0 && Instant::now() >= soft_deadline {
                 break;
             }
             let active: Vec<(usize, i64, i64)> = buckets
@@ -325,7 +325,7 @@ impl Mvcc {
         tx: &Tx,
         refs: &[(CommitVersion, &ChangeRecord)],
         need_prev_kv: bool,
-        window_deadline: Option<TokioInstant>,
+        window_deadline: Option<Instant>,
     ) -> Result<Option<Vec<Event>>, Error> {
         let Some(res) = timeout_opt(window_deadline, async {
             stream::iter(0..refs.len())
@@ -350,7 +350,7 @@ impl Mvcc {
         req: &ChangePageRequest<'_>,
         covered_rev: i64,
         groups: &[RevisionGroup],
-        soft_deadline: TokioInstant,
+        soft_deadline: Instant,
     ) -> Result<(i64, Vec<Event>), Error> {
         let need_prev_kv = req.need_prev_kv;
         let page_bytes = req.limit.page_bytes;
@@ -361,13 +361,12 @@ impl Mvcc {
 
         while group_idx < groups.len() {
             if let Some(rev) = last_completed_rev
-                && TokioInstant::now() >= soft_deadline
+                && Instant::now() >= soft_deadline
             {
                 return Ok((rev, events));
             }
             let window_deadline = last_completed_rev.map(|_| soft_deadline);
-            let single_group_only =
-                last_completed_rev.is_none() && TokioInstant::now() >= soft_deadline;
+            let single_group_only = last_completed_rev.is_none() && Instant::now() >= soft_deadline;
             let batch_start = group_idx;
             let mut flat_refs: Vec<(CommitVersion, &ChangeRecord)> = Vec::new();
             while group_idx < groups.len() {
@@ -426,8 +425,8 @@ impl Mvcc {
     ) -> Result<(Vec<(CommitVersion, u16, ChangeRecord)>, i64), Error> {
         let (begin, end) = self.cluster.layout.change_bucket_range(
             bucket,
-            self.cluster.codec.versionstamp(start),
-            self.cluster.codec.versionstamp(target),
+            self.cluster.codec.to_commit(start),
+            self.cluster.codec.to_commit(target),
         );
         let mut batch = tx
             .get_range(
