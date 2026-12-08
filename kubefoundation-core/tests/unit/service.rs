@@ -6,11 +6,11 @@ use kubefoundation_proto::etcdserverpb::{
     WatchCreateRequest, range_request,
 };
 
-use super::MAX_KEY_BYTES;
 use super::kv::{to_cas, to_query};
 use super::watch::to_watch;
 use crate::Error;
 use crate::command::{Compare, KeySpan, Mutation, RangeQuery};
+use crate::mvcc::MAX_KEY_BYTES;
 
 const TEST_MAX_REQUEST_BYTES: usize = 1_572_864;
 

@@ -660,7 +660,7 @@ impl Mvcc {
                 }
             };
 
-            match plan {
+            let (rows, range) = match plan {
                 RoundPlan::Cached(seg) => {
                     let seg_frontier = seg.end_rev.min(target);
                     let start_commit = self.cluster.codec.to_commit(next_start);
@@ -671,31 +671,8 @@ impl Mvcc {
                         let end_commit = self.cluster.codec.to_commit(target);
                         seg.rows.partition_point(|(c, _, _)| *c <= end_commit)
                     };
-                    for &(commit, seq, ref change) in &seg.rows[start_idx..end_idx] {
-                        if let Some(prev) = prev_key_order
-                            && (commit, seq) <= prev
-                        {
-                            return Err(Error::data_loss("out-of-order change key", &change.key));
-                        }
-                        prev_key_order = Some((commit, seq));
-                        scanned_rows += 1;
-                        let revision = self.cluster.codec.to_revision(commit);
-                        if req.filter.is_none_or(|f| f.matches(&change.key)) {
-                            change_bytes += change.key.len() + KV_OVERHEAD_BYTES;
-                            matched_count += 1;
-                            if let Some(last) = groups.last_mut()
-                                && last.revision == revision
-                            {
-                                last.changes.push((commit, change.clone()));
-                            } else {
-                                groups.push(RevisionGroup {
-                                    revision,
-                                    changes: vec![(commit, change.clone())],
-                                });
-                            }
-                        }
-                    }
                     covered_rev = seg_frontier;
+                    (seg.rows, start_idx..end_idx)
                 }
                 RoundPlan::Fetch(grant_end) => {
                     let step_target = target.min(grant_end);
@@ -712,35 +689,37 @@ impl Mvcc {
                     };
                     let (rows, frontier) = step?;
                     let rows_arc: Arc<[RawChangeRow]> = Arc::from(rows);
+                    let len = rows_arc.len();
                     self.change_log
                         .insert(next_start, frontier, Arc::clone(&rows_arc), compact);
                     covered_rev = frontier;
                     if frontier >= grant_end {
                         flight_slot.finish();
                     }
-                    for &(commit, seq, ref change) in rows_arc.iter() {
-                        if let Some(prev) = prev_key_order
-                            && (commit, seq) <= prev
-                        {
-                            return Err(Error::data_loss("out-of-order change key", &change.key));
-                        }
-                        prev_key_order = Some((commit, seq));
-                        scanned_rows += 1;
-                        let revision = self.cluster.codec.to_revision(commit);
-                        if req.filter.is_none_or(|f| f.matches(&change.key)) {
-                            change_bytes += change.key.len() + KV_OVERHEAD_BYTES;
-                            matched_count += 1;
-                            if let Some(last) = groups.last_mut()
-                                && last.revision == revision
-                            {
-                                last.changes.push((commit, change.clone()));
-                            } else {
-                                groups.push(RevisionGroup {
-                                    revision,
-                                    changes: vec![(commit, change.clone())],
-                                });
-                            }
-                        }
+                    (rows_arc, 0..len)
+                }
+            };
+            for &(commit, seq, ref change) in &rows[range] {
+                if let Some(prev) = prev_key_order
+                    && (commit, seq) <= prev
+                {
+                    return Err(Error::data_loss("out-of-order change key", &change.key));
+                }
+                prev_key_order = Some((commit, seq));
+                scanned_rows += 1;
+                let revision = self.cluster.codec.to_revision(commit);
+                if req.filter.is_none_or(|f| f.matches(&change.key)) {
+                    change_bytes += change.key.len() + KV_OVERHEAD_BYTES;
+                    matched_count += 1;
+                    if let Some(last) = groups.last_mut()
+                        && last.revision == revision
+                    {
+                        last.changes.push((commit, change.clone()));
+                    } else {
+                        groups.push(RevisionGroup {
+                            revision,
+                            changes: vec![(commit, change.clone())],
+                        });
                     }
                 }
             }

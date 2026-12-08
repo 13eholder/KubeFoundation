@@ -52,10 +52,20 @@ impl Mvcc {
     }
 
     pub(crate) async fn compact_revision(&self) -> Result<i64, Error> {
+        if self.fence.is_lost() {
+            return Err(Error::LeadershipLost);
+        }
         self.cluster
             .db
             .read(TxOp::CompactRevision, TxBudget::Op, self, |tx, mvcc| {
-                Box::pin(mvcc.refresh_compact_revision(tx, true))
+                Box::pin(async move {
+                    let ((), compact) = futures::try_join!(
+                        mvcc.fence_read(tx),
+                        super::read_meta(tx, &mvcc.cluster.layout, Meta::CompactRevision, true),
+                    )?;
+                    mvcc.advance_compact_revision(compact);
+                    Ok(compact)
+                })
             })
             .await
     }

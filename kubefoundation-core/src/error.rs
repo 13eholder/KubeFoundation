@@ -34,7 +34,7 @@ pub enum Error {
 }
 
 impl Error {
-    pub fn data_loss(context: &str, key: &[u8]) -> Self {
+    pub(crate) fn data_loss(context: &str, key: &[u8]) -> Self {
         Error::DataLoss(format!("{context}: key digest {:08x}", fnv1a32(key)))
     }
 

@@ -130,6 +130,9 @@ impl Mvcc {
         now_ms: i64,
         limit: usize,
     ) -> Result<ExpiredLeases, Error> {
+        if self.fence.is_lost() {
+            return Err(Error::LeadershipLost);
+        }
         let (expired_begin, expired_end) = self.cluster.layout.lease_expired_range(now_ms);
         let (unexpired_begin, unexpired_end) = self.cluster.layout.lease_unexpired_range(now_ms);
         let bounds = ExpiredScanBounds {
@@ -142,8 +145,8 @@ impl Mvcc {
             .db
             .read(TxOp::LeaseFindExpired, TxBudget::Op, &bounds, |tx, args| {
                 Box::pin(async move {
-                    let rows = tx
-                        .get_range(
+                    let ((), rows) = futures::try_join!(args.mvcc.fence_read(tx), async {
+                        tx.get_range(
                             &RangeOption {
                                 limit: Some(args.limit),
                                 mode: StreamingMode::WantAll,
@@ -152,7 +155,9 @@ impl Mvcc {
                             1,
                             true,
                         )
-                        .await?;
+                        .await
+                        .map_err(Error::from)
+                    })?;
                     if !rows.is_empty() {
                         let mut expired = Vec::with_capacity(rows.len());
                         for row in rows.iter() {

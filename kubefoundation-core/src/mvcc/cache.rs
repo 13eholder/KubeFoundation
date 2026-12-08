@@ -189,41 +189,21 @@ impl MvccCache {
         None
     }
 
-    pub(super) fn record_commit_hint(&self, key: &[u8], hint: CommitHint) {
-        if let Some(values) = &self.value_cache {
-            values.remove_if(key, |cur| cur.commit < hint.commit);
-        }
-        let Some(hints) = &self.commit_hints else {
-            return;
-        };
+    fn should_upsert_hint(hints: &Cache<Bytes, CommitHint>, key: &[u8], hint: CommitHint) -> bool {
         if !hint.can_speculate() {
             hints.remove_if(key, |cur| cur.commit <= hint.commit);
-            return;
+            return false;
         }
-        if hints
+        !hints
             .peek(key)
             .is_some_and(|cur| cur.commit > hint.commit || cur == hint)
-        {
-            return;
-        }
-        let owned = Bytes::copy_from_slice(key);
-        self.upsert_commit_hint(&owned, hint);
     }
 
-    fn upsert_commit_hint(&self, compact_key: &Bytes, hint: CommitHint) {
-        let Some(hints) = &self.commit_hints else {
-            return;
-        };
-        if !hint.can_speculate() {
-            hints.remove_if(compact_key.as_ref(), |cur| cur.commit <= hint.commit);
-            return;
-        }
-        if hints
-            .peek(compact_key.as_ref())
-            .is_some_and(|cur| cur.commit > hint.commit || cur == hint)
-        {
-            return;
-        }
+    fn insert_hint_unchecked(
+        hints: &Cache<Bytes, CommitHint>,
+        compact_key: &Bytes,
+        hint: CommitHint,
+    ) {
         if let EntryResult::Vacant(guard) = hints.entry(compact_key, None, |_k, cur| {
             if hint.commit >= cur.commit {
                 *cur = hint;
@@ -232,6 +212,20 @@ impl MvccCache {
         }) {
             let _ = guard.insert(hint);
         }
+    }
+
+    pub(super) fn record_commit_hint(&self, key: &[u8], hint: CommitHint) {
+        if let Some(values) = &self.value_cache {
+            values.remove_if(key, |cur| cur.commit < hint.commit);
+        }
+        let Some(hints) = &self.commit_hints else {
+            return;
+        };
+        if !Self::should_upsert_hint(hints, key, hint) {
+            return;
+        }
+        let owned = Bytes::copy_from_slice(key);
+        Self::insert_hint_unchecked(hints, &owned, hint);
     }
 
     pub(super) fn record_put_compact(
@@ -243,15 +237,30 @@ impl MvccCache {
         chunks: u16,
     ) {
         let raw_len = u32::try_from(compact_value.len()).unwrap_or(u32::MAX);
-        self.upsert_commit_hint(
-            &compact_key,
-            CommitHint {
-                commit,
-                raw_len,
-                chunks,
-            },
-        );
-        self.upsert_value_compact(compact_key, commit, meta, compact_value);
+        let hint = CommitHint {
+            commit,
+            raw_len,
+            chunks,
+        };
+        if let Some(hints) = &self.commit_hints
+            && Self::should_upsert_hint(hints, &compact_key, hint)
+        {
+            Self::insert_hint_unchecked(hints, &compact_key, hint);
+        }
+        let Some(values) = &self.value_cache else {
+            return;
+        };
+        if compact_value.is_empty() || compact_value.len() > VALUE_CACHE_MAX_BYTES {
+            values.remove_if(compact_key.as_ref(), |cur| cur.commit <= commit);
+            return;
+        }
+        if values
+            .peek(compact_key.as_ref())
+            .is_some_and(|cur| cur.commit > commit)
+        {
+            return;
+        }
+        Self::insert_value_unchecked(values, compact_key, commit, meta, compact_value);
     }
 
     pub(super) fn record_live_read(
@@ -276,10 +285,8 @@ impl MvccCache {
             }
             CacheWritePolicy::HintOnly => {
                 self.record_commit_hint(key, CommitHint::from_meta(meta));
-                if value.is_empty()
-                    && let Some(values) = &self.value_cache
-                {
-                    values.remove_if(key, |cur| cur.commit <= meta.commit);
+                if value.is_empty() {
+                    self.evict_stale_value(key, meta.commit);
                 }
             }
             CacheWritePolicy::FillValue => {
@@ -303,7 +310,8 @@ impl MvccCache {
                 } else {
                     value
                 };
-                self.upsert_value_compact(
+                Self::insert_value_unchecked(
+                    values,
                     compact_key,
                     meta.commit,
                     CachedMeta::from_kv_meta(meta),
@@ -313,26 +321,13 @@ impl MvccCache {
         }
     }
 
-    fn upsert_value_compact(
-        &self,
+    fn insert_value_unchecked(
+        values: &Cache<Bytes, CachedValue, ValueWeighter>,
         compact_key: Bytes,
         commit: CommitVersion,
         meta: CachedMeta,
         compact_value: Bytes,
     ) {
-        let Some(values) = &self.value_cache else {
-            return;
-        };
-        if compact_value.is_empty() || compact_value.len() > VALUE_CACHE_MAX_BYTES {
-            values.remove_if(compact_key.as_ref(), |cur| cur.commit <= commit);
-            return;
-        }
-        if values
-            .peek(compact_key.as_ref())
-            .is_some_and(|cur| cur.commit > commit)
-        {
-            return;
-        }
         let new_len = compact_value.len();
         let mut entry = Some(CachedValue {
             commit,
@@ -356,6 +351,12 @@ impl MvccCache {
         }
     }
 
+    pub(super) fn evict_stale_value(&self, key: &[u8], max_commit: CommitVersion) {
+        if let Some(values) = &self.value_cache {
+            values.remove_if(key, |cur| cur.commit <= max_commit);
+        }
+    }
+
     pub(super) fn record_delete(&self, key: &[u8], commit: CommitVersion) {
         self.evict_up_to(key, commit);
     }
@@ -364,8 +365,6 @@ impl MvccCache {
         if let Some(hints) = &self.commit_hints {
             hints.remove_if(key, |cur| cur.commit <= max_commit);
         }
-        if let Some(values) = &self.value_cache {
-            values.remove_if(key, |cur| cur.commit <= max_commit);
-        }
+        self.evict_stale_value(key, max_commit);
     }
 }

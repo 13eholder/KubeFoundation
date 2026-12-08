@@ -15,22 +15,14 @@ use crate::fdb::{
 };
 use crate::layout::{
     CHUNK_SIZE, ChangeRecord, LatestRecord, Layout, OP_DELETE, OP_PUT, ValueHeader,
-    WRITE_BARRIER_SLOTS,
+    WRITE_BARRIER_SLOTS, check_key_len, estimate_put_tx_bytes,
 };
 use crate::metrics::{TxOp, record_revision_current};
 use crate::rev::{CommitVersion, RevisionCodec};
-use crate::util::{encoded_key_len, fnv1a32};
+use crate::util::fnv1a32;
 
 pub(crate) fn exceeds_put_budget(key: &[u8], value_len: usize) -> bool {
-    let ekey = encoded_key_len(key).saturating_add(64);
-    let chunks = value_len.div_ceil(CHUNK_SIZE).max(1);
-    let per_chunk = ekey.saturating_mul(3).saturating_add(128);
-    let fixed = ekey.saturating_mul(12).saturating_add(4096);
-    chunks
-        .saturating_mul(per_chunk)
-        .saturating_add(value_len)
-        .saturating_add(fixed)
-        > FDB_MAX_TX_BYTES as usize
+    estimate_put_tx_bytes(key, value_len) > FDB_MAX_TX_BYTES as usize
 }
 
 pub(super) struct DraftEvent {
@@ -158,6 +150,10 @@ impl<'a> MvccTxn<'a> {
         old: Option<&LatestRecord>,
         prev_kv: Option<KeyValue>,
     ) -> Result<(), Error> {
+        check_key_len(key)?;
+        if exceeds_put_budget(key, value.len()) {
+            return Err(Error::RequestTooLarge);
+        }
         let prev_live = old.filter(|prev| !prev.is_tombstone());
         if prev_kv.is_some() != prev_live.is_some() {
             return Err(Error::Internal(
@@ -241,6 +237,7 @@ impl<'a> MvccTxn<'a> {
         old: &LatestRecord,
         prev_kv: KeyValue,
     ) -> Result<(), Error> {
+        check_key_len(key)?;
         if old.is_tombstone() {
             return Err(Error::Internal("delete requires live old record".into()));
         }

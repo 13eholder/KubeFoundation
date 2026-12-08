@@ -35,7 +35,7 @@ impl CommitVersion {
 /// base为系统第一次启动时获取的读时间戳
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct RevisionCodec {
-    pub(crate) base: i64,
+    base: i64,
 }
 
 impl RevisionCodec {

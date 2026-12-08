@@ -2,8 +2,9 @@ use bytes::Bytes;
 use foundationdb::tuple::Versionstamp;
 
 use super::{
-    ChangeRecord, LEADER_STATE_ACTIVE, LEADER_STATE_VACANT, LatestRecord, Layout,
-    LeaderEpochRecord, LeaseRecord, Meta, OP_DELETE, OP_PUT, ValueHeader, WRITE_BARRIER_SLOTS,
+    CHUNK_SIZE, ChangeRecord, LEADER_STATE_ACTIVE, LEADER_STATE_VACANT, LatestRecord, Layout,
+    LeaderEpochRecord, LeaseRecord, MAX_KEY_BYTES, Meta, OP_DELETE, OP_PUT, ValueHeader,
+    WRITE_BARRIER_SLOTS, check_bound_len, check_key_len, estimate_put_tx_bytes,
 };
 use crate::Error;
 use crate::rev::{CommitVersion, RevisionCodec};
@@ -229,4 +230,30 @@ fn test_revision_codec_exhausted() {
 fn test_revision_codec_precedes_base() {
     let codec = RevisionCodec::new(1_000_000);
     let _ = codec.max_revision(999_999);
+}
+
+#[test]
+fn test_key_and_put_budget_bounds() {
+    let exact_key = vec![b'k'; MAX_KEY_BYTES];
+    assert!(check_key_len(&exact_key).is_ok());
+    assert!(matches!(
+        check_key_len(&vec![b'k'; MAX_KEY_BYTES + 1]),
+        Err(Error::Invalid("key is too large"))
+    ));
+    assert!(matches!(
+        check_key_len(&vec![0u8; MAX_KEY_BYTES / 2 + 1]),
+        Err(Error::Invalid("key is too large"))
+    ));
+
+    let mut cursor_bound = exact_key.clone();
+    cursor_bound.push(0);
+    assert!(check_bound_len(&cursor_bound).is_ok());
+    cursor_bound.push(b'a');
+    assert!(matches!(
+        check_bound_len(&cursor_bound),
+        Err(Error::Invalid("key is too large"))
+    ));
+
+    assert!(estimate_put_tx_bytes(b"k", CHUNK_SIZE * 2) > CHUNK_SIZE * 2);
+    assert!(estimate_put_tx_bytes(&exact_key, 1024) > estimate_put_tx_bytes(b"k", 1024));
 }

@@ -12,25 +12,7 @@ pub use lease::LeaseService;
 pub use maintenance::MaintenanceService;
 pub use watch::WatchService;
 
-use crate::Error;
 use crate::command::KeyValue;
-use crate::util::encoded_key_len;
-
-pub(super) const MAX_KEY_BYTES: usize = 8192;
-
-pub(super) fn check_key_len(key: &[u8]) -> Result<(), Error> {
-    if encoded_key_len(key) > MAX_KEY_BYTES {
-        return Err(Error::Invalid("key is too large"));
-    }
-    Ok(())
-}
-
-pub(super) fn check_bound_len(bound: &[u8]) -> Result<(), Error> {
-    if encoded_key_len(bound) > MAX_KEY_BYTES + 2 {
-        return Err(Error::Invalid("key is too large"));
-    }
-    Ok(())
-}
 
 #[derive(Clone, Copy)]
 pub(crate) struct HeaderCtx {

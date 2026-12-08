@@ -2,8 +2,28 @@ use std::time::Duration;
 
 use tokio::time::Instant;
 
-use super::run_at;
+use super::{run_at, start};
 use crate::Error;
+use crate::config::FdbConfig;
+
+#[test]
+fn test_start_single_thread_options() {
+    let missing_lib = FdbConfig {
+        cluster_file: "var/fdb.cluster".into(),
+        client_threads: 1,
+        external_client_library: Some("/nonexistent/libfdb_c.so".into()),
+        ..FdbConfig::default()
+    };
+    assert!(matches!(start(&missing_lib), Err(Error::Config(_))));
+
+    let missing_tmp = FdbConfig {
+        cluster_file: "var/fdb.cluster".into(),
+        client_threads: 1,
+        client_tmp_dir: Some("/nonexistent/fdb-tmp".into()),
+        ..FdbConfig::default()
+    };
+    assert!(matches!(start(&missing_tmp), Err(Error::Config(_))));
+}
 
 #[tokio::test(start_paused = true)]
 async fn test_run_at_deadline_error_fidelity() {

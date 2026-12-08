@@ -202,6 +202,29 @@ pub(super) async fn read_historical(
     Ok(Some(kv_from_meta(key, &meta, value)))
 }
 
+async fn read_single_chunk(
+    tx: &Tx,
+    layout: &Layout,
+    key: &Bytes,
+    commit: CommitVersion,
+) -> Result<(u32, Bytes), Error> {
+    let raw = tx
+        .get(&layout.pack_value_key(key, commit, 0), true)
+        .await?
+        .ok_or_else(|| Error::data_loss("missing value chunk", key))?;
+    let (header, _) = ValueHeader::decode_chunk0(&raw, key)?;
+    if header.version == 0 {
+        return Err(Error::data_loss("unexpected tombstone in value", key));
+    }
+    if header.chunks != 1 {
+        return Err(Error::data_loss("mismatched value header", key));
+    }
+    Ok((
+        header.raw_len,
+        Bytes::from_owner(raw).slice(VALUE_HEADER_LEN..),
+    ))
+}
+
 pub(super) async fn read_value_speculative(
     tx: &Tx,
     layout: &Layout,
@@ -213,21 +236,8 @@ pub(super) async fn read_value_speculative(
         return Err(Error::data_loss("invalid speculative chunk count", key));
     }
     if chunks == 1 {
-        let raw = tx
-            .get(&layout.pack_value_key(key, commit, 0), true)
-            .await?
-            .ok_or_else(|| Error::data_loss("missing value chunk", key))?;
-        let (header, _) = ValueHeader::decode_chunk0(&raw, key)?;
-        if header.version == 0 {
-            return Err(Error::data_loss("unexpected tombstone in value", key));
-        }
-        if header.chunks != 1 {
-            return Err(Error::data_loss("mismatched value header", key));
-        }
-        return Ok(SpeculativeValue {
-            raw_len: header.raw_len,
-            value: Bytes::from_owner(raw).slice(VALUE_HEADER_LEN..),
-        });
+        let (raw_len, value) = read_single_chunk(tx, layout, key, commit).await?;
+        return Ok(SpeculativeValue { raw_len, value });
     }
 
     let (header, value) = read_chunks(
@@ -263,18 +273,11 @@ pub(super) async fn read_value(
     }
 
     if chunks == 1 {
-        let raw = tx
-            .get(&layout.pack_value_key(key, commit, 0), true)
-            .await?
-            .ok_or_else(|| Error::data_loss("missing value chunk", key))?;
-        let (header, _) = ValueHeader::decode_chunk0(&raw, key)?;
-        if header.version == 0 {
-            return Err(Error::data_loss("unexpected tombstone in value", key));
-        }
-        if header.chunks != 1 || header.raw_len as usize != raw_len {
+        let (actual_len, value) = read_single_chunk(tx, layout, key, commit).await?;
+        if actual_len as usize != raw_len {
             return Err(Error::data_loss("mismatched value header", key));
         }
-        return Ok(Bytes::from_owner(raw).slice(VALUE_HEADER_LEN..));
+        return Ok(value);
     }
 
     let (_, value) = read_chunks(

@@ -33,7 +33,10 @@ use crate::commit::CommitTracker;
 use crate::config::MvccConfig;
 use crate::election::LeaderFence;
 use crate::fdb::{Tx, TxBudget};
+#[cfg(test)]
+pub(crate) use crate::layout::MAX_KEY_BYTES;
 use crate::layout::{CHUNK_SIZE, KeyValueMeta, LatestRecord, Layout, Meta, decode_i64};
+pub(crate) use crate::layout::{check_bound_len, check_key_len};
 use crate::metrics::{TxOp, record_storage_status, record_value_cache_lookup};
 
 const BG_SCAN_CONCURRENCY: usize = 8;
@@ -225,19 +228,28 @@ impl Mvcc {
             self.cache.record_live_read(key, meta, Bytes::new(), policy);
             return Ok(Bytes::new());
         }
-        match prefetch {
+        let check_value_cache = match prefetch {
             Some(LivePrefetch::Cached { commit, value }) => {
                 let valid_shape = meta.chunks > 0
                     && meta.raw_len > 0
                     && (meta.chunks as usize) == (meta.raw_len as usize).div_ceil(CHUNK_SIZE);
-                if valid_shape && commit == meta.commit && value.len() == meta.raw_len as usize {
-                    record_value_cache_lookup(true);
-                    if policy != CacheWritePolicy::NoWrite {
-                        self.cache
-                            .record_commit_hint(key, CommitHint::from_meta(meta));
+                if valid_shape {
+                    if commit == meta.commit && value.len() == meta.raw_len as usize {
+                        record_value_cache_lookup(true);
+                        if policy != CacheWritePolicy::NoWrite {
+                            self.cache
+                                .record_commit_hint(key, CommitHint::from_meta(meta));
+                        }
+                        return Ok(value);
                     }
-                    return Ok(value);
+                    if commit < meta.commit
+                        || (commit == meta.commit && value.len() != meta.raw_len as usize)
+                    {
+                        self.cache.evict_stale_value(key, commit);
+                    }
+                    record_value_cache_lookup(false);
                 }
+                false
             }
             Some(LivePrefetch::Speculate(spec)) => {
                 if spec.matches(meta) {
@@ -250,12 +262,14 @@ impl Mvcc {
                     return Ok(spec.value);
                 }
                 spec.miss();
+                true
             }
-            None => {}
-        }
-        if let Some(cached) = self
-            .cache
-            .lookup_value(key, meta.commit, meta.raw_len, meta.chunks)
+            None => true,
+        };
+        if check_value_cache
+            && let Some(cached) =
+                self.cache
+                    .lookup_value(key, meta.commit, meta.raw_len, meta.chunks)
         {
             if policy != CacheWritePolicy::NoWrite {
                 self.cache

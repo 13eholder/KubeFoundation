@@ -209,14 +209,14 @@ struct FdbNetworkKey {
 
 pub(crate) fn start(config: &FdbConfig) -> Result<(Arc<NetworkAutoStop>, Vec<Database>), Error> {
     static NET: Mutex<Option<(FdbNetworkKey, Arc<NetworkAutoStop>)>> = Mutex::new(None);
-    let ext_lib = if config.client_threads > 1 {
-        if let Some(tmp_dir) = config.client_tmp_dir.as_deref()
-            && !Path::new(tmp_dir).is_dir()
-        {
-            return Err(Error::Config(format!(
-                "fdb client_tmp_dir not found: {tmp_dir}"
-            )));
-        }
+    if let Some(tmp_dir) = config.client_tmp_dir.as_deref()
+        && !Path::new(tmp_dir).is_dir()
+    {
+        return Err(Error::Config(format!(
+            "fdb client_tmp_dir not found: {tmp_dir}"
+        )));
+    }
+    let ext_lib = if config.client_threads > 1 || config.external_client_library.is_some() {
         Some(resolve_client_library(
             config.external_client_library.as_deref(),
         )?)
@@ -226,11 +226,7 @@ pub(crate) fn start(config: &FdbConfig) -> Result<(Arc<NetworkAutoStop>, Vec<Dat
     let desired = FdbNetworkKey {
         client_threads: config.client_threads,
         external_client_library: ext_lib.clone(),
-        client_tmp_dir: if config.client_threads > 1 {
-            config.client_tmp_dir.clone()
-        } else {
-            None
-        },
+        client_tmp_dir: config.client_tmp_dir.clone(),
     };
     let network = {
         let mut slot = NET.lock().expect("fdb network lock poisoned");
@@ -243,11 +239,10 @@ pub(crate) fn start(config: &FdbConfig) -> Result<(Arc<NetworkAutoStop>, Vec<Dat
             Arc::clone(net)
         } else {
             let mut builder = FdbApiBuilder::default().build()?;
+            if let Some(tmp_dir) = config.client_tmp_dir.as_deref() {
+                builder = builder.set_option(NetworkOption::ClientTmpDir(tmp_dir.to_string()))?;
+            }
             if let Some(lib_path) = ext_lib {
-                if let Some(tmp_dir) = config.client_tmp_dir.as_deref() {
-                    builder =
-                        builder.set_option(NetworkOption::ClientTmpDir(tmp_dir.to_string()))?;
-                }
                 builder = builder
                     .set_option(NetworkOption::DisableLocalClient)?
                     .set_option(NetworkOption::ExternalClientLibrary(lib_path))?

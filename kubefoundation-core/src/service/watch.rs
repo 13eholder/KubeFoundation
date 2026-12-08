@@ -8,9 +8,10 @@ use kubefoundation_proto::etcdserverpb::{WatchCreateRequest, WatchRequest, Watch
 use kubefoundation_proto::mvccpb;
 use tonic::{Request, Response, Status, Streaming};
 
-use super::{HeaderCtx, check_bound_len, into_proto_kv, into_status};
+use super::{HeaderCtx, into_proto_kv, into_status};
 use crate::Error;
 use crate::command::{Event, EventType, KeySpan, WatchCreate, WatchFilter};
+use crate::mvcc::check_bound_len;
 use crate::util::wait_flag;
 use crate::watcher::{SessionError, StreamCmd, StreamMsg, Watcher};
 

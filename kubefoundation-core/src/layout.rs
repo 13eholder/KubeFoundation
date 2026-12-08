@@ -28,6 +28,38 @@ const SUB_META: i64 = 5;
 const SUB_LEASE: i64 = 6;
 
 const VERSIONSTAMP_USER_VERSION: u16 = 0;
+pub(crate) const MAX_KEY_BYTES: usize = 8192;
+const MAX_BOUND_BYTES: usize = MAX_KEY_BYTES + 2;
+
+fn encoded_key_len(bytes: &[u8]) -> usize {
+    let nul_bytes = bytes.iter().filter(|&&b| b == 0).count();
+    bytes.len().saturating_add(nul_bytes)
+}
+
+pub(crate) fn check_key_len(key: &[u8]) -> Result<(), Error> {
+    if encoded_key_len(key) > MAX_KEY_BYTES {
+        return Err(Error::Invalid("key is too large"));
+    }
+    Ok(())
+}
+
+pub(crate) fn check_bound_len(bound: &[u8]) -> Result<(), Error> {
+    if encoded_key_len(bound) > MAX_BOUND_BYTES {
+        return Err(Error::Invalid("key is too large"));
+    }
+    Ok(())
+}
+
+pub(crate) fn estimate_put_tx_bytes(key: &[u8], value_len: usize) -> usize {
+    let ekey = encoded_key_len(key).saturating_add(64);
+    let chunks = value_len.div_ceil(CHUNK_SIZE).max(1);
+    let per_chunk = ekey.saturating_mul(3).saturating_add(128);
+    let fixed = ekey.saturating_mul(12).saturating_add(4096);
+    chunks
+        .saturating_mul(per_chunk)
+        .saturating_add(value_len)
+        .saturating_add(fixed)
+}
 
 const VALUE_CODEC: bincode::config::Configuration<
     bincode::config::LittleEndian,

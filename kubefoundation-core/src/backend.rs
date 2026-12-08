@@ -8,9 +8,7 @@ use tokio::task::{JoinError, JoinSet};
 use crate::cluster_meta::ClusterDb;
 use crate::commit::CommitTracker;
 use crate::compactor::{self, Compactor};
-use crate::config::{
-    CompactorConfig, ElectionConfig, LeaseConfig, MvccConfig, ServerConfig, WatchConfig,
-};
+use crate::config::{CompactorConfig, ElectionConfig, LeaseConfig, MvccConfig, WatchConfig};
 use crate::election::{self, Leadership};
 use crate::fdb::{self, Fdb};
 use crate::lessor::{self, Lessor};
@@ -20,14 +18,14 @@ use crate::service::{HeaderCtx, KvService, LeaseService, MaintenanceService, Wat
 use crate::watcher::Watcher;
 use crate::{Config, Error, util};
 
-#[derive(Clone, Copy, Default)]
-pub(crate) struct BackendConfig {
-    pub(crate) election: ElectionConfig,
-    pub(crate) mvcc: MvccConfig,
-    pub(crate) compactor: CompactorConfig,
-    pub(crate) lease: LeaseConfig,
-    pub(crate) watch: WatchConfig,
-    pub(crate) server: ServerConfig,
+#[derive(Clone, Copy)]
+struct BackendConfig {
+    election: ElectionConfig,
+    mvcc: MvccConfig,
+    compactor: CompactorConfig,
+    lease: LeaseConfig,
+    watch: WatchConfig,
+    max_request_bytes: usize,
 }
 
 #[derive(Clone)]
@@ -74,7 +72,7 @@ impl ClusterSession {
                 compactor: config.compactor,
                 lease: config.lease,
                 watch: config.watch,
-                server: config.server,
+                max_request_bytes: config.server.max_request_bytes,
             },
         })
     }
@@ -93,16 +91,19 @@ impl ClusterSession {
         let cluster = self.cluster.clone();
         let fence = Arc::clone(&leadership.fence);
         let step_down_timeout = Duration::from_millis(self.config.election.step_down_timeout_ms);
+        let release_leadership = || async {
+            if !fence.is_lost()
+                && election::step_down(&cluster.db, &cluster.layout, &fence, step_down_timeout)
+                    .await
+                    .is_err()
+            {
+                fence.mark_lost();
+            }
+        };
         tokio::select! {
             biased;
             _ = util::wait_flag(&mut stop) => {
-                let _ = election::step_down(
-                    &cluster.db,
-                    &cluster.layout,
-                    &fence,
-                    step_down_timeout,
-                )
-                .await;
+                release_leadership().await;
                 Ok(None)
             }
             res = Backend::open_leader(
@@ -110,7 +111,12 @@ impl ClusterSession {
                 self.cluster_id,
                 leadership,
                 self.config,
-            ) => res.map(Some),
+            ) => {
+                if res.is_err() {
+                    release_leadership().await;
+                }
+                res.map(Some)
+            }
         }
     }
 }
@@ -195,8 +201,8 @@ impl Drop for TaskGroup {
 }
 
 pub struct Backend {
-    pub(crate) mvcc: Arc<Mvcc>,
-    pub(crate) lessor: Arc<Lessor>,
+    mvcc: Arc<Mvcc>,
+    lessor: Arc<Lessor>,
     compactor: Arc<Compactor>,
     cluster: ClusterDb,
     header: HeaderCtx,
@@ -208,7 +214,7 @@ pub struct Backend {
 }
 
 impl Backend {
-    pub(crate) async fn open_leader(
+    async fn open_leader(
         cluster: ClusterDb,
         cluster_id: u64,
         mut leadership: Leadership,
@@ -287,7 +293,7 @@ impl Backend {
             compactor,
             cluster,
             header,
-            max_request_bytes: config.server.max_request_bytes,
+            max_request_bytes: config.max_request_bytes,
             leadership,
             step_down_timeout: Duration::from_millis(config.election.step_down_timeout_ms),
             watcher,

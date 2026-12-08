@@ -128,7 +128,7 @@ pub(crate) async fn campaign_until_leader(
     }
 }
 
-pub(crate) async fn try_campaign(
+async fn try_campaign(
     db: &Fdb,
     layout: &Layout,
     cfg: ElectionConfig,

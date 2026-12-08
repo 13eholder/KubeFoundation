@@ -23,7 +23,7 @@ impl ClusterDb {
     }
 }
 
-pub(crate) async fn ensure_cluster_meta(db: &Fdb, layout: &Layout) -> Result<i64, Error> {
+async fn ensure_cluster_meta(db: &Fdb, layout: &Layout) -> Result<i64, Error> {
     db.write(
         TxOp::ClusterMeta,
         WritePolicy::ReplaySafe,

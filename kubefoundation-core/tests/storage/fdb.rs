@@ -13,7 +13,6 @@ use metrics::{
 use super::ChangeCursor;
 use super::Mvcc;
 use super::lease::{ExpiredLease, RevokeStep};
-use crate::Error;
 use crate::cluster_meta::ClusterDb;
 use crate::command::{CasTxn, Compare, KeySpan, Mutation, RangeQuery};
 use crate::commit::CommitTracker;
@@ -21,9 +20,13 @@ use crate::compactor::{Compactor, run_compactor};
 use crate::config::{CompactorConfig, ElectionConfig, FdbConfig, MvccConfig, WatchConfig};
 use crate::error::NOT_COMMITTED;
 use crate::fdb::{Fdb, RangeOption, StreamingMode, TxBudget, WritePolicy, WriteStep, start};
-use crate::layout::{CHUNK_SIZE, Layout, Meta, WRITE_BARRIER_SLOTS, encode_i64, encode_u64};
+use crate::layout::{
+    CHUNK_SIZE, LEADER_STATE_VACANT, Layout, LeaderEpochRecord, Meta, WRITE_BARRIER_SLOTS,
+    encode_i64, encode_u64,
+};
 use crate::metrics::TxOp;
 use crate::util::{fnv1a32, now_ms};
+use crate::{ClusterSession, Config, Error};
 
 const CLUSTER_FILE: &str = "../var/fdb.cluster";
 
@@ -397,6 +400,116 @@ async fn test_corrupt_storage_data_loss() {
             .change_page(rc, rc, 1024 * 1024, &mut ChangeCursor::default())
             .await,
         Err(Error::DataLoss(_))
+    ));
+
+    let broken_cluster = random_cluster();
+    let cfg_text = format!(
+        "cluster_id = {broken_cluster}\n\
+         [listen]\nclient = '127.0.0.1:12379'\n\
+         [fdb]\ncluster_file = '{CLUSTER_FILE}'\n"
+    );
+    let broken_cfg = Config::load(&cfg_text).unwrap();
+    let broken_session = ClusterSession::open(&broken_cfg).await.unwrap();
+    let broken_layout = Layout::new(broken_cluster);
+    let clear_tx = store.cluster.db.tx(TxOp::ClusterMeta).unwrap();
+    clear_tx.clear(&broken_layout.pack_meta_key(Meta::CompactRevision));
+    clear_tx.commit().await.unwrap();
+
+    let (_stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    assert!(matches!(
+        broken_session.campaign(stop_rx).await,
+        Err(Error::DataLoss(_))
+    ));
+    let verify_tx = store.cluster.db.tx(TxOp::Range).unwrap();
+    let epoch_raw = verify_tx
+        .get(&broken_layout.pack_meta_key(Meta::LeaderEpoch), true)
+        .await
+        .unwrap()
+        .expect("leader epoch written before open_leader failed");
+    let epoch_rec =
+        LeaderEpochRecord::decode(&epoch_raw, Meta::LeaderEpoch.name().as_bytes()).unwrap();
+    assert_eq!(epoch_rec.state, LEADER_STATE_VACANT);
+}
+
+#[tokio::test]
+async fn test_deposed_leader_background_reads() {
+    let db = open_fdb();
+    let cluster_id = random_cluster();
+    let cluster = ClusterDb::open(db, cluster_id).await.unwrap();
+    let election_cfg = ElectionConfig {
+        lease_ms: 450,
+        renew_interval_ms: 100,
+        self_fence_ms: 300,
+        step_down_timeout_ms: 500,
+    };
+    let (_stop1, stop_rx1) = tokio::sync::watch::channel(false);
+    let lead1 = crate::election::campaign_until_leader(
+        &cluster.db,
+        &cluster.layout,
+        election_cfg,
+        stop_rx1,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let (head1, compact1) = Mvcc::read_head(&cluster).await.unwrap();
+    let store1 = Mvcc::open_leader(
+        cluster.clone(),
+        Arc::clone(&lead1.fence),
+        MvccConfig::default(),
+        Arc::new(CommitTracker::new(
+            head1,
+            WatchConfig::default().publish_buffer_bytes,
+        )),
+        compact1,
+    );
+    let r1 = cas_put(&store1, b"/registry/pods/default/fenced", 0, b"v1", 0).await;
+
+    let (_stop2, stop_rx2) = tokio::sync::watch::channel(false);
+    let lead2 = crate::election::campaign_until_leader(
+        &cluster.db,
+        &cluster.layout,
+        election_cfg,
+        stop_rx2,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let (head2, compact2) = Mvcc::read_head(&cluster).await.unwrap();
+    let store2 = Mvcc::open_leader(
+        cluster,
+        Arc::clone(&lead2.fence),
+        MvccConfig::default(),
+        Arc::new(CommitTracker::new(
+            head2,
+            WatchConfig::default().publish_buffer_bytes,
+        )),
+        compact2,
+    );
+    store2.compact(r1).await.unwrap();
+
+    assert!(matches!(
+        store1.compact_revision().await,
+        Err(Error::LeadershipLost)
+    ));
+    assert_eq!(store1.cached_compact_revision(), 0);
+
+    let store1_fresh_fence = Mvcc::open_leader(
+        store1.cluster.clone(),
+        Arc::new(crate::election::LeaderFence::new(
+            lead1.fence.epoch(),
+            [0u8; 16],
+        )),
+        MvccConfig::default(),
+        Arc::new(CommitTracker::new(
+            head1,
+            WatchConfig::default().publish_buffer_bytes,
+        )),
+        0,
+    );
+    assert!(matches!(
+        store1_fresh_fence.find_expired_leases(now_ms(), 16).await,
+        Err(Error::LeadershipLost)
     ));
 }
 

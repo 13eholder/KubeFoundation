@@ -13,7 +13,7 @@ use super::{AuxFuture, Mvcc, race_aux};
 use crate::Error;
 use crate::command::{KeySpan, KeyValue, RangeQuery, RangeResult};
 use crate::fdb::{FdbValues, RangeOption, StreamingMode, Tx, TxBudget};
-use crate::layout::{KeyValueMeta, LatestRecord};
+use crate::layout::{KeyValueMeta, LatestRecord, check_bound_len};
 use crate::metrics::{
     RangeScanMode, TxOp, record_page_count_lookup, record_range_get_range, record_range_scan,
     record_range_split, record_range_tombstone,
@@ -219,19 +219,19 @@ impl<'a> RowFeed<'a> {
     fn new(
         mvcc: &'a Mvcc,
         tx: &'a Tx,
-        stop: &'a [u8],
+        bounds: (&'a [u8], &'a [u8]),
         first: Option<FdbValues>,
     ) -> Result<Self, Error> {
         let mut feed = Self {
             mvcc,
             tx,
-            stop,
+            stop: bounds.1,
             rows: VecDeque::new(),
             next: FeedNext::Done,
         };
         if let Some(batch) = first {
             feed.next = mvcc
-                .decode_rows(&batch, &mut feed.rows)?
+                .decode_rows(&batch, bounds.0, &mut feed.rows)?
                 .map_or(FeedNext::Done, FeedNext::Undecided);
         }
         Ok(feed)
@@ -252,7 +252,7 @@ impl<'a> RowFeed<'a> {
                         .await?;
                     self.next = self
                         .mvcc
-                        .decode_rows(&batch, &mut self.rows)?
+                        .decode_rows(&batch, &cursor, &mut self.rows)?
                         .map_or(FeedNext::Done, FeedNext::Sequential);
                 }
                 FeedNext::Segments {
@@ -263,7 +263,7 @@ impl<'a> RowFeed<'a> {
                     let next_tail = if let Some((cur, end)) = tail {
                         let batch = self.mvcc.fetch_latest_batch(self.tx, (&cur, &end)).await?;
                         self.mvcc
-                            .decode_rows(&batch, &mut self.rows)?
+                            .decode_rows(&batch, &cur, &mut self.rows)?
                             .map(|next| (next, end))
                     } else if remaining > 0 {
                         let Some(page) = stream.next().await else {
@@ -378,6 +378,14 @@ async fn split_subranges(
     Ok(subranges)
 }
 
+fn check_span_bounds(span: &KeySpan) -> Result<(), Error> {
+    check_bound_len(span.start())?;
+    if let KeySpan::Range { end, .. } = span {
+        check_bound_len(end)?;
+    }
+    Ok(())
+}
+
 impl Mvcc {
     pub(crate) async fn range(&self, query: RangeQuery) -> Result<RangeResult, Error> {
         if self.fence.is_lost() {
@@ -385,6 +393,7 @@ impl Mvcc {
         }
         match query {
             RangeQuery::Point { key, revision } => {
+                check_bound_len(&key)?;
                 let started = Instant::now();
                 let res = self.range_point(&key, revision).await;
                 if res.is_ok() {
@@ -392,18 +401,27 @@ impl Mvcc {
                 }
                 res
             }
-            RangeQuery::Count { span, revision } => self.range_count(&span, revision).await,
+            RangeQuery::Count { span, revision } => {
+                check_span_bounds(&span)?;
+                self.range_count(&span, revision).await
+            }
             RangeQuery::List {
                 span,
                 revision,
                 keys_only,
-            } => self.range_list(&span, revision, keys_only).await,
+            } => {
+                check_span_bounds(&span)?;
+                self.range_list(&span, revision, keys_only).await
+            }
             RangeQuery::Page {
                 span,
                 revision,
                 limit,
                 keys_only,
-            } => self.range_page(&span, revision, limit, keys_only).await,
+            } => {
+                check_span_bounds(&span)?;
+                self.range_page(&span, revision, limit, keys_only).await
+            }
         }
     }
 
@@ -734,7 +752,7 @@ impl Mvcc {
             return Ok(window(rows, WindowEnd::Exhausted));
         }
 
-        let mut feed = RowFeed::new(self, tx, args.bounds.1, first)?;
+        let mut feed = RowFeed::new(self, tx, args.bounds, first)?;
         let mut cursor = args.bounds.0.to_vec();
         let mut consumed = false;
         loop {
@@ -1076,7 +1094,7 @@ impl Mvcc {
         let mut rows = Vec::new();
         for _ in 0..SEGMENT_MAX_BATCHES {
             let batch = self.fetch_latest_batch(tx, (&cursor, &end)).await?;
-            match self.decode_rows(&batch, &mut rows)? {
+            match self.decode_rows(&batch, &cursor, &mut rows)? {
                 Some(next) => cursor = next,
                 None => return Ok(SegmentPage { rows, tail: None }),
             }
@@ -1090,6 +1108,7 @@ impl Mvcc {
     fn decode_rows(
         &self,
         batch: &FdbValues,
+        cursor: &[u8],
         out: &mut impl Extend<Row>,
     ) -> Result<Option<Vec<u8>>, Error> {
         for kv in batch.iter() {
@@ -1102,7 +1121,7 @@ impl Mvcc {
         }
         let last = batch
             .last()
-            .ok_or_else(|| Error::data_loss("empty scan batch with more", b""))?;
+            .ok_or_else(|| Error::data_loss("empty scan batch with more", cursor))?;
         Ok(Some(continue_key(last.key()).to_vec()))
     }
 

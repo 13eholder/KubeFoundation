@@ -14,12 +14,12 @@ use kubefoundation_proto::etcdserverpb::{
 use tokio::time::Instant;
 use tonic::{Request, Response, Status};
 
-use super::{HeaderCtx, check_bound_len, check_key_len, into_proto_kv, into_status};
+use super::{HeaderCtx, into_proto_kv, into_status};
 use crate::Error;
 use crate::command::{CasTxn, Compare, KeySpan, Mutation, RangeQuery};
 use crate::compactor::Compactor;
 use crate::metrics::{record_grpc_request, record_txn_cas};
-use crate::mvcc::{Mvcc, exceeds_put_budget};
+use crate::mvcc::{Mvcc, check_bound_len, check_key_len, exceeds_put_budget};
 
 pub struct KvService {
     mvcc: Arc<Mvcc>,

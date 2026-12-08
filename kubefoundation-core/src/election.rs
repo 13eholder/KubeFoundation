@@ -61,6 +61,8 @@ pub(crate) async fn step_down(
     if stepped_down {
         record_leader_state(false, fence.epoch());
         record_leader_transition(LeaderTransition::StepDown);
+    } else {
+        fence.mark_lost();
     }
     Ok(())
 }
