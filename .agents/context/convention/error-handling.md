@@ -46,7 +46,7 @@
 
 ### 2.4 选主与自围栏错误传播
 
-- `campaign_until_leader` / `confirm_leader` / `run_renewer`（[election.rs](../../../kubefoundation-core/src/election.rs)）及 `compactor`、`lessor/reaper`、`watcher/publisher` 统一通过 `Error::is_transient()` 识别瞬态错误并退避重试；选主直至 `self_fence_ms` 耗尽或发现 `epoch`/`owner`/`state` 被抢占，随后调用 `leadership.fence.mark_lost()` 返回 `Error::LeadershipLost`。`Mvcc::range`、`Mvcc::status` 与 Watch 水位/创建快照读取均在读事务内通过 `LeaderFence::check_read`（`snapshot = true`）校验 FDB `LeaderEpoch` 并在失主时立即 `mark_lost()` 返回 `Error::LeadershipLost`；`Mvcc::range` 同时在入口及跨窗口续扫边界检查本地 `fence.is_lost()` 快速拒绝旧任期新读窗口。
+- `campaign_until_leader` / `confirm_leader` / `run_renewer`（[election.rs](../../../kubefoundation-core/src/election.rs)）及 `compactor`、`lessor/reaper`、`watcher/publisher` 统一通过 `Error::is_transient()` 识别瞬态错误并退避重试；选主直至 `self_fence_ms` 耗尽或发现 `epoch`/`owner`/`state` 被抢占，随后调用 `leadership.fence.mark_lost()` 返回 `Error::LeadershipLost`（`ClusterSession::campaign` 在 `Backend::open_leader` 启动期间被取消或报错退出且围栏未失主时，亦主动调用 `election::step_down` 释放主任期并收敛指标）。`Mvcc::range`、`Mvcc::status`、`Mvcc::compact_revision`、`Mvcc::find_expired_leases` 与 Watch 水位/创建快照读取均在读事务内通过 `LeaderFence::check_read`（`snapshot = true`）校验 FDB `LeaderEpoch` 并在失主时立即 `mark_lost()` 返回 `Error::LeadershipLost`；`Mvcc::range` 同时在入口及跨窗口续扫边界检查本地 `fence.is_lost()` 快速拒绝旧任期新读窗口。
 - `Backend::wait`（[backend.rs](../../../kubefoundation-core/src/backend.rs)）通过 fail-closed `util::wait_flag` 监听 `leadership.lost` 与四个后台任务句柄；任一后台任务返回 `Err` 或意外 `Ok(())` 均触发 `request_shutdown()` 并向上返回错误促使进程退出。`Compactor::compact(..., physical = true)` 在停机或失主触发 `stop` 时亦立即中断等待并返回 `Error::LeadershipLost`。
 
 ## 3. 日志责任（现有实践）
