@@ -114,6 +114,10 @@ impl MvccCache {
         }
     }
 
+    pub(super) fn value_cache_bytes(&self) -> u64 {
+        self.value_cache.as_ref().map_or(0, Cache::weight)
+    }
+
     pub(super) fn prefetch(&self, key: &[u8]) -> Option<CachePrefetch> {
         let hint = self.commit_hints.as_ref().and_then(|hints| hints.get(key));
         if let Some(values) = &self.value_cache

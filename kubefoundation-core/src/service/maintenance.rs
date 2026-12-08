@@ -6,10 +6,12 @@ use kubefoundation_proto::etcdserverpb::{
     DowngradeResponse, HashKvRequest, HashKvResponse, HashRequest, HashResponse, MoveLeaderRequest,
     MoveLeaderResponse, SnapshotRequest, SnapshotResponse, StatusRequest, StatusResponse,
 };
+use tokio::time::Instant;
 use tonic::{Request, Response, Status};
 
-use super::{HeaderCtx, into_status};
+use super::{HeaderCtx, into_status, status_code_label};
 use crate::Error;
+use crate::metrics::record_grpc_request;
 use crate::mvcc::Mvcc;
 
 pub struct MaintenanceService {
@@ -28,17 +30,30 @@ impl Maintenance for MaintenanceService {
     type SnapshotStream = futures::stream::Empty<Result<SnapshotResponse, Status>>;
 
     async fn status(&self, _: Request<StatusRequest>) -> Result<Response<StatusResponse>, Status> {
-        let (revision, size) = self.mvcc.status().await.map_err(into_status)?;
-        let header = self.header.header(revision);
-        Ok(Response::new(StatusResponse {
-            leader: header.member_id,
-            raft_term: header.raft_term,
-            raft_index: revision.max(0) as u64,
-            header: Some(header),
-            version: "3.6.5".into(),
-            db_size: size,
-            ..Default::default()
-        }))
+        let started = Instant::now();
+        let res = self
+            .mvcc
+            .status()
+            .await
+            .map(|(revision, size)| {
+                let header = self.header.header(revision);
+                StatusResponse {
+                    leader: header.member_id,
+                    raft_term: header.raft_term,
+                    raft_index: revision.max(0) as u64,
+                    header: Some(header),
+                    version: "3.6.5".into(),
+                    db_size: size,
+                    ..Default::default()
+                }
+            })
+            .map_err(into_status);
+        let code = match &res {
+            Ok(_) => "ok",
+            Err(status) => status_code_label(status.code()),
+        };
+        record_grpc_request("status", code, started.elapsed());
+        res.map(Response::new)
     }
 
     async fn alarm(&self, _: Request<AlarmRequest>) -> Result<Response<AlarmResponse>, Status> {

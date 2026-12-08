@@ -1,6 +1,6 @@
 use tonic::Code;
 
-use super::into_status;
+use super::{into_status, status_code_label};
 use crate::Error;
 
 #[test]
@@ -80,4 +80,17 @@ fn test_data_loss_redacts_key() {
     let e = Error::data_loss("bad record", b"/registry/pods/secret-name");
     let status = into_status(e);
     assert!(!status.message().contains("secret-name"));
+}
+
+#[test]
+fn test_status_code_label() {
+    assert_eq!(status_code_label(Code::Ok), "ok");
+    assert_eq!(status_code_label(Code::InvalidArgument), "invalid_argument");
+    assert_eq!(status_code_label(Code::OutOfRange), "out_of_range");
+    assert_eq!(status_code_label(Code::NotFound), "not_found");
+    assert_eq!(status_code_label(Code::Aborted), "aborted");
+    assert_eq!(status_code_label(Code::Unavailable), "unavailable");
+    assert_eq!(status_code_label(Code::DataLoss), "data_loss");
+    assert_eq!(status_code_label(Code::Unimplemented), "unimplemented");
+    assert_eq!(status_code_label(Code::Internal), "internal");
 }

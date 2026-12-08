@@ -10,12 +10,12 @@ pub(super) fn register_descriptions() {
     describe_counter!(
         GRPC_REQUESTS_TOTAL,
         Unit::Count,
-        "Total KV gRPC requests by method and status code"
+        "Total gRPC requests by method and status code"
     );
     describe_histogram!(
         GRPC_REQUEST_DURATION_SECONDS,
         Unit::Seconds,
-        "KV gRPC request duration by method"
+        "gRPC request duration by method"
     );
     describe_counter!(
         TXN_CAS_TOTAL,

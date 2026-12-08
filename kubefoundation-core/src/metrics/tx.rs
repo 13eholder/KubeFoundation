@@ -20,8 +20,8 @@ const TX_PHASE_DURATION_SECONDS: &str = "kubefoundation_tx_phase_duration_second
 const FDB_GRV_DURATION_SECONDS: &str = "kubefoundation_fdb_grv_duration_seconds";
 const TX_ATTEMPTS: &str = "kubefoundation_tx_attempts";
 const TX_RETRIES_TOTAL: &str = "kubefoundation_tx_retries_total";
-const TX_BYTES_READ: &str = "kubefoundation_tx_bytes_read";
-const TX_BYTES_WRITTEN: &str = "kubefoundation_tx_bytes_written";
+const TX_READ_BYTES: &str = "kubefoundation_tx_read_bytes";
+const TX_WRITTEN_BYTES: &str = "kubefoundation_tx_written_bytes";
 const TX_KEYS_FETCHED_TOTAL: &str = "kubefoundation_tx_keys_fetched_total";
 const TX_APPROX_SIZE_BYTES: &str = "kubefoundation_tx_approx_size_bytes";
 const TX_FDB_OPS_TOTAL: &str = "kubefoundation_tx_fdb_ops_total";
@@ -159,12 +159,12 @@ pub(super) fn register_descriptions() {
         "Total number of FDB transaction retries"
     );
     describe_histogram!(
-        TX_BYTES_READ,
+        TX_READ_BYTES,
         Unit::Bytes,
         "Total bytes read across all attempts of a logical transaction operation"
     );
     describe_histogram!(
-        TX_BYTES_WRITTEN,
+        TX_WRITTEN_BYTES,
         Unit::Bytes,
         "Total bytes written across all attempts of a logical transaction operation"
     );
@@ -201,8 +201,8 @@ pub(crate) fn record_tx_finish(
     histogram!(TX_DURATION_SECONDS, "op" => op_str, "outcome" => outcome.as_str())
         .record(duration.as_secs_f64());
     histogram!(TX_ATTEMPTS, "op" => op_str).record(f64::from(attempts));
-    histogram!(TX_BYTES_READ, "op" => op_str).record(totals.bytes_read as f64);
-    histogram!(TX_BYTES_WRITTEN, "op" => op_str).record(totals.bytes_written as f64);
+    histogram!(TX_READ_BYTES, "op" => op_str).record(totals.bytes_read as f64);
+    histogram!(TX_WRITTEN_BYTES, "op" => op_str).record(totals.bytes_written as f64);
     if let Some(size) = approx_size_bytes.filter(|&s| s >= 0) {
         histogram!(TX_APPROX_SIZE_BYTES, "op" => op_str).record(size as f64);
     }

@@ -214,13 +214,13 @@ impl PageRing {
         ReplayStep::Page(Arc::clone(&entry.page))
     }
 
-    pub(super) fn window(&self) -> Duration {
-        self.inner
-            .read()
-            .expect("page ring lock poisoned")
+    pub(super) fn stats(&self) -> (usize, Duration) {
+        let inner = self.inner.read().expect("page ring lock poisoned");
+        let window = inner
             .pages
             .front()
-            .map_or(Duration::ZERO, |entry| entry.published_at.elapsed())
+            .map_or(Duration::ZERO, |entry| entry.published_at.elapsed());
+        (inner.total_bytes, window)
     }
 }
 

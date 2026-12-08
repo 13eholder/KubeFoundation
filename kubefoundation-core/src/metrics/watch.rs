@@ -35,7 +35,11 @@ const WATCH_BARRIER_TOTAL: &str = "kubefoundation_watch_barrier_total";
 const WATCH_BUFFER_BYTES: &str = "kubefoundation_watch_buffer_bytes";
 const WATCH_BUFFER_LAG_SECONDS: &str = "kubefoundation_watch_buffer_lag_seconds";
 const WATCH_RECENT_LOOKUPS_TOTAL: &str = "kubefoundation_watch_recent_lookups_total";
+const WATCH_RECENT_BYTES: &str = "kubefoundation_watch_recent_bytes";
 const WATCH_RECENT_WINDOW_SECONDS: &str = "kubefoundation_watch_recent_window_seconds";
+const WATCH_CHANGE_LOG_BYTES: &str = "kubefoundation_watch_change_log_bytes";
+const WATCH_CHANGE_LOG_LOOKUPS_TOTAL: &str = "kubefoundation_watch_change_log_lookups_total";
+const WATCH_SYNC_INFLIGHT: &str = "kubefoundation_watch_sync_inflight";
 
 pub(super) fn register_descriptions() {
     describe_gauge!(
@@ -102,9 +106,29 @@ pub(super) fn register_descriptions() {
         "Total watch recent page buffer lookups by result"
     );
     describe_gauge!(
+        WATCH_RECENT_BYTES,
+        Unit::Bytes,
+        "Current bytes occupied by watch recent page ring"
+    );
+    describe_gauge!(
         WATCH_RECENT_WINDOW_SECONDS,
         Unit::Seconds,
         "Age window covered by watch recent page buffer"
+    );
+    describe_gauge!(
+        WATCH_CHANGE_LOG_BYTES,
+        Unit::Bytes,
+        "Current bytes occupied by watch change log cache"
+    );
+    describe_counter!(
+        WATCH_CHANGE_LOG_LOOKUPS_TOTAL,
+        Unit::Count,
+        "Total watch change log cache lookups by result"
+    );
+    describe_gauge!(
+        WATCH_SYNC_INFLIGHT,
+        Unit::Count,
+        "Number of watch historical sync requests currently holding global concurrency permits"
     );
 }
 
@@ -116,7 +140,10 @@ pub(crate) struct WatchSnapshot {
     pub(crate) compact: i64,
     pub(crate) buffer_bytes: usize,
     pub(crate) buffer_lag: Duration,
+    pub(crate) recent_bytes: usize,
     pub(crate) recent_window: Duration,
+    pub(crate) change_log_bytes: usize,
+    pub(crate) sync_inflight: usize,
 }
 
 pub(crate) fn record_watch_snapshot(snapshot: WatchSnapshot) {
@@ -127,7 +154,10 @@ pub(crate) fn record_watch_snapshot(snapshot: WatchSnapshot) {
     gauge!(WATCH_COMPACT_REVISION).set(snapshot.compact as f64);
     gauge!(WATCH_BUFFER_BYTES).set(snapshot.buffer_bytes as f64);
     gauge!(WATCH_BUFFER_LAG_SECONDS).set(snapshot.buffer_lag.as_secs_f64());
+    gauge!(WATCH_RECENT_BYTES).set(snapshot.recent_bytes as f64);
     gauge!(WATCH_RECENT_WINDOW_SECONDS).set(snapshot.recent_window.as_secs_f64());
+    gauge!(WATCH_CHANGE_LOG_BYTES).set(snapshot.change_log_bytes as f64);
+    gauge!(WATCH_SYNC_INFLIGHT).set(snapshot.sync_inflight as f64);
 }
 
 pub(crate) fn record_watch_events_sent(count: usize) {
@@ -157,4 +187,8 @@ pub(crate) fn record_watch_barrier(reason: DirtyReason) {
 pub(crate) fn record_watch_recent_lookup(hit: bool) {
     let result = if hit { "hit" } else { "miss" };
     counter!(WATCH_RECENT_LOOKUPS_TOTAL, "result" => result).increment(1);
+}
+
+pub(crate) fn record_watch_change_log_lookup(result: &'static str) {
+    counter!(WATCH_CHANGE_LOG_LOOKUPS_TOTAL, "result" => result).increment(1);
 }

@@ -4,7 +4,7 @@ mod lease;
 mod maintenance;
 mod watch;
 
-use error::into_status;
+use error::{into_status, status_code_label};
 use kubefoundation_proto::etcdserverpb::ResponseHeader;
 use kubefoundation_proto::mvccpb;
 pub use kv::KvService;

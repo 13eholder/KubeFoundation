@@ -1,6 +1,8 @@
 use std::time::Duration;
 
-use metrics::{Unit, counter, describe_counter, describe_histogram, histogram};
+use metrics::{
+    Unit, counter, describe_counter, describe_gauge, describe_histogram, gauge, histogram,
+};
 
 const RANGE_PAGE_COUNT_CACHE_LOOKUPS_TOTAL: &str =
     "kubefoundation_range_page_count_cache_lookups_total";
@@ -12,6 +14,7 @@ const RANGE_GET_RANGE_CALLS_TOTAL: &str = "kubefoundation_range_get_range_calls_
 const RANGE_SPLITS_TOTAL: &str = "kubefoundation_range_splits_total";
 const RANGE_SPLIT_SUBRANGES_TOTAL: &str = "kubefoundation_range_split_subranges_total";
 const VALUE_CACHE_LOOKUPS_TOTAL: &str = "kubefoundation_value_cache_lookups_total";
+const VALUE_CACHE_BYTES: &str = "kubefoundation_value_cache_bytes";
 const COMMIT_HINT_PREFETCHES_TOTAL: &str = "kubefoundation_commit_hint_prefetches_total";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -81,6 +84,11 @@ pub(super) fn register_descriptions() {
         Unit::Count,
         "Total MVCC value cache lookups by result"
     );
+    describe_gauge!(
+        VALUE_CACHE_BYTES,
+        Unit::Bytes,
+        "Current byte weight occupied by MVCC value cache"
+    );
     describe_counter!(
         COMMIT_HINT_PREFETCHES_TOTAL,
         Unit::Count,
@@ -119,6 +127,10 @@ pub(crate) fn record_range_split(subranges: usize) {
 pub(crate) fn record_value_cache_lookup(hit: bool) {
     let result = if hit { "hit" } else { "miss" };
     counter!(VALUE_CACHE_LOOKUPS_TOTAL, "result" => result).increment(1);
+}
+
+pub(crate) fn record_value_cache_bytes(bytes: u64) {
+    gauge!(VALUE_CACHE_BYTES).set(bytes as f64);
 }
 
 pub(crate) fn record_commit_hint_prefetch(result: &'static str) {

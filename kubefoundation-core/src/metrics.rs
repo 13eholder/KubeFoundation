@@ -15,20 +15,20 @@ pub(crate) use lease::{ReapOutcome, record_lessor_reap};
 pub(crate) use range::{
     RangeScanMode, record_commit_hint_prefetch, record_page_count_lookup, record_range_get_range,
     record_range_historical_read, record_range_scan, record_range_split, record_range_tombstone,
-    record_value_cache_lookup,
+    record_value_cache_bytes, record_value_cache_lookup,
 };
 pub(crate) use storage::{
-    ReclaimOutcome, record_compact_revisions, record_compactor_batch, record_revision_current,
-    record_storage_status,
+    ReclaimOutcome, record_compact_revisions, record_compactor_batch,
+    record_compactor_pacer_bypass, record_revision_current, record_storage_status,
 };
 pub(crate) use tx::{
     RetryReason, TxCounters, TxOp, TxOutcome, record_fdb_grv, record_main_thread_busyness,
     record_tx_finish, record_tx_phase, record_tx_retry,
 };
 pub(crate) use watch::{
-    DirtyReason, WatchSnapshot, record_watch_barrier, record_watch_commit_to_publish,
-    record_watch_events_sent, record_watch_lagged_resync, record_watch_recent_lookup,
-    record_watch_session_killed, record_watch_snapshot,
+    DirtyReason, WatchSnapshot, record_watch_barrier, record_watch_change_log_lookup,
+    record_watch_commit_to_publish, record_watch_events_sent, record_watch_lagged_resync,
+    record_watch_recent_lookup, record_watch_session_killed, record_watch_snapshot,
 };
 
 pub fn register_metric_descriptions() {

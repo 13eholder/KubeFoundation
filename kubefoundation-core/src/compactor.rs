@@ -6,7 +6,7 @@ use tokio::sync::{Mutex, Notify, watch};
 use tokio::time::{Instant, Interval, MissedTickBehavior};
 
 use crate::config::CompactorConfig;
-use crate::metrics::record_compact_revisions;
+use crate::metrics::{record_compact_revisions, record_compactor_pacer_bypass};
 use crate::mvcc::{Mvcc, ReclaimStep};
 use crate::{Error, util};
 
@@ -107,6 +107,7 @@ async fn compact_loop(compactor: &Compactor) -> Result<(), Error> {
     );
     let mut last_reclaimed = 0;
     let mut bypass_pacer = false;
+    record_compactor_pacer_bypass(bypass_pacer);
     loop {
         let notified = compactor.wake.notified();
         tokio::pin!(notified);
@@ -135,6 +136,7 @@ async fn compact_loop(compactor: &Compactor) -> Result<(), Error> {
             {
                 Ok(()) => {
                     bypass_pacer = !lag_threshold.is_zero() && started.elapsed() > lag_threshold;
+                    record_compactor_pacer_bypass(bypass_pacer);
                     last_reclaimed = target_compact;
                     compactor.reclaimed.send_if_modified(|cur| {
                         if target_compact > *cur {

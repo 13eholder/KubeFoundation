@@ -16,7 +16,7 @@ const GLOBAL_SYNC_CONCURRENCY: usize = 32;
 use crate::command::{ChangePage, Event};
 use crate::commit::CommitTracker;
 use crate::config::WatchConfig;
-use crate::metrics::{WatchSnapshot, record_watch_snapshot};
+use crate::metrics::{WatchSnapshot, record_value_cache_bytes, record_watch_snapshot};
 use crate::mvcc::Mvcc;
 
 pub(crate) enum StreamMsg {
@@ -152,6 +152,10 @@ impl Watcher {
 
     pub(crate) fn record_snapshot(&self) {
         let (buffer_bytes, buffer_lag) = self.commit_tracker.metrics_snapshot();
+        let (recent_bytes, recent_window) = self.ring.stats();
+        let sync_inflight =
+            GLOBAL_SYNC_CONCURRENCY.saturating_sub(self.sync_sem.available_permits());
+        record_value_cache_bytes(self.mvcc.value_cache_bytes());
         record_watch_snapshot(WatchSnapshot {
             sessions: self.active_sessions.load(Ordering::Relaxed),
             syncing: self.syncing_watchers.load(Ordering::Relaxed),
@@ -160,7 +164,10 @@ impl Watcher {
             compact: self.mvcc.cached_compact_revision(),
             buffer_bytes,
             buffer_lag,
-            recent_window: self.ring.window(),
+            recent_bytes,
+            recent_window,
+            change_log_bytes: self.mvcc.change_log_bytes(),
+            sync_inflight,
         });
     }
 

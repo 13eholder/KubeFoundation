@@ -145,6 +145,14 @@ impl Mvcc {
         self.compact_rev.load(Ordering::Acquire)
     }
 
+    pub(crate) fn value_cache_bytes(&self) -> u64 {
+        self.cache.value_cache_bytes()
+    }
+
+    pub(crate) fn change_log_bytes(&self) -> usize {
+        self.change_log.total_bytes()
+    }
+
     pub(super) fn advance_compact_revision(&self, revision: i64) {
         self.compact_rev.fetch_max(revision, Ordering::AcqRel);
         self.change_log.evict_compacted(revision);

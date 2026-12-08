@@ -17,7 +17,7 @@ use crate::fdb::{
     WriteStep, timeout_opt,
 };
 use crate::layout::{ChangeRecord, OP_PUT};
-use crate::metrics::TxOp;
+use crate::metrics::{TxOp, record_watch_change_log_lookup};
 use crate::rev::CommitVersion;
 use crate::util::{continue_key, wait_flag};
 
@@ -208,6 +208,13 @@ impl ChangeLogCache {
     pub(super) fn evict_compacted(&self, compact_rev: i64) {
         let mut inner = self.inner.lock().expect("change log cache poisoned");
         inner.evict_compacted(compact_rev);
+    }
+
+    pub(super) fn total_bytes(&self) -> usize {
+        self.inner
+            .lock()
+            .expect("change log cache poisoned")
+            .total_bytes
     }
 
     fn resolve_step(&self, start_rev: i64, target_rev: i64, compact_rev: i64) -> StepAccess<'_> {
@@ -476,6 +483,7 @@ impl Mvcc {
                             break;
                         }
                         StepAccess::Wait(mut rx) => {
+                            record_watch_change_log_lookup("wait");
                             timeout_at(deadline, wait_flag(&mut rx))
                                 .await
                                 .map_err(|_| Error::Timeout)?;
@@ -652,6 +660,7 @@ impl Mvcc {
                         RoundPlan::Fetch(grant_end)
                     }
                     StepAccess::Wait(rx) => {
+                        record_watch_change_log_lookup("wait");
                         if covered_rev >= req.start {
                             break;
                         }
@@ -662,6 +671,7 @@ impl Mvcc {
 
             let (rows, range) = match plan {
                 RoundPlan::Cached(seg) => {
+                    record_watch_change_log_lookup("hit");
                     let seg_frontier = seg.end_rev.min(target);
                     let start_commit = self.cluster.codec.to_commit(next_start);
                     let start_idx = seg.rows.partition_point(|(c, _, _)| *c < start_commit);
@@ -675,6 +685,7 @@ impl Mvcc {
                     (seg.rows, start_idx..end_idx)
                 }
                 RoundPlan::Fetch(grant_end) => {
+                    record_watch_change_log_lookup("miss");
                     let step_target = target.min(grant_end);
                     let step_limit =
                         batch_limit.min(MAX_SCAN_ROWS_PER_PAGE.saturating_sub(scanned_rows).max(1));

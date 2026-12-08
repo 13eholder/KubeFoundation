@@ -14,7 +14,7 @@ use kubefoundation_proto::etcdserverpb::{
 use tokio::time::Instant;
 use tonic::{Request, Response, Status};
 
-use super::{HeaderCtx, into_proto_kv, into_status};
+use super::{HeaderCtx, into_proto_kv, into_status, status_code_label};
 use crate::Error;
 use crate::command::{CasTxn, Compare, KeySpan, Mutation, RangeQuery};
 use crate::compactor::Compactor;
@@ -255,7 +255,7 @@ impl Kv for KvService {
         let res = self.range_inner(request.into_inner()).await;
         let code = match &res {
             Ok(_) => "ok",
-            Err(status) => status.code().description(),
+            Err(status) => status_code_label(status.code()),
         };
         record_grpc_request("range", code, started.elapsed());
         res.map(Response::new)
@@ -281,7 +281,7 @@ impl Kv for KvService {
         let res = self.txn_inner(request.into_inner()).await;
         let code = match &res {
             Ok(_) => "ok",
-            Err(status) => status.code().description(),
+            Err(status) => status_code_label(status.code()),
         };
         record_grpc_request("txn", code, started.elapsed());
         res.map(Response::new)
@@ -303,7 +303,7 @@ impl Kv for KvService {
             .map_err(into_status);
         let code = match &res {
             Ok(_) => "ok",
-            Err(status) => status.code().description(),
+            Err(status) => status_code_label(status.code()),
         };
         record_grpc_request("compact", code, started.elapsed());
         res.map(Response::new)
