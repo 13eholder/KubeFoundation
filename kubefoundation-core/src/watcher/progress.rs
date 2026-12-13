@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
 use super::StreamMsg;
-use super::stream::WatcherEntry;
+use super::state::WatcherEntry;
 
 #[derive(Default)]
 pub(super) struct ProgressTracker {

@@ -1,23 +1,38 @@
+mod output;
 mod progress;
 mod publisher;
 mod ring;
+mod state;
 mod stream;
+mod sync;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 pub(crate) use publisher::run as run_publisher;
 use ring::PageRing;
-pub(crate) use stream::{SessionError, StreamCmd};
 use tokio::sync::{Semaphore, watch};
 
 const GLOBAL_SYNC_CONCURRENCY: usize = 32;
 
-use crate::command::{ChangePage, Event};
+use crate::Error;
+use crate::command::{ChangePage, Event, WatchCreate};
 use crate::commit::CommitTracker;
 use crate::config::{WATCH_PAGE_BYTES, WatchConfig};
 use crate::metrics::{WatchSnapshot, record_value_cache_bytes, record_watch_snapshot};
 use crate::mvcc::Mvcc;
+
+#[derive(Debug)]
+pub(crate) enum SessionError<E> {
+    Core(Error),
+    Inbound(E),
+}
+
+pub(crate) enum StreamCmd {
+    Create(WatchCreate),
+    Cancel(i64),
+    Progress,
+}
 
 pub(crate) enum StreamMsg {
     Created {

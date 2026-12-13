@@ -106,6 +106,7 @@ impl PageRing {
             .sum::<usize>()
             .saturating_add(ENTRY_OVERHEAD_BYTES);
         let page = Arc::new(page);
+        let mut evicted = Vec::new();
         let next_seq = {
             let mut inner = self.inner.write().expect("page ring lock poisoned");
             if page.compacted {
@@ -126,6 +127,7 @@ impl PageRing {
                     let old = inner.pages.pop_front().expect("ring has multiple pages");
                     inner.total_bytes -= old.bytes;
                     inner.base_seq += 1;
+                    evicted.push(old);
                 }
             } else {
                 inner.base_seq = inner.next_seq;
@@ -136,6 +138,7 @@ impl PageRing {
             inner.next_seq
         };
         self.seq_tx.send_replace(next_seq);
+        drop(evicted);
     }
 
     pub(super) fn poll_seq(&self, cursor_seq: u64) -> RingPoll {

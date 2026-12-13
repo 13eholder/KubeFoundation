@@ -1,16 +1,17 @@
-use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::task::Poll;
 use std::time::Duration;
 
 use futures::future::BoxFuture;
 use futures::{Stream, StreamExt};
-use tokio::sync::{Notify, watch};
-use tokio::task::JoinHandle;
+use tokio::sync::watch;
 
+use super::output::{OutQueue, OutQueueSender, TryPush, WatchStreamReceiver};
 use super::progress::ProgressTracker;
 use super::ring::{ReplayStart, ReplayStep, RingPoll};
-use super::{StreamMsg, Watcher};
+use super::state::{StreamState, WatcherEntry, WatcherMode};
+use super::sync::{ReadyCmd, ReplayQueue, SyncPool, poll_background_cx, step_background};
+use super::{SessionError, StreamCmd, StreamMsg, Watcher};
 use crate::Error;
 use crate::command::{ChangePage, Event, WatchCreate, WatchFilter};
 use crate::metrics::{
@@ -20,181 +21,9 @@ use crate::metrics::{
 use crate::mvcc::ChangeCursor;
 use crate::util::wait_flag;
 
-const SYNC_CONCURRENCY: usize = 8;
 const RING_TURN_BUDGET: usize = 16;
 const MAX_WATCHERS_PER_SESSION: usize = 1024;
 const SEND_OUT_STALL_TIMEOUT: Duration = Duration::from_secs(30);
-
-#[derive(Debug)]
-pub(crate) enum SessionError<E> {
-    Core(Error),
-    Inbound(E),
-}
-
-pub(super) enum WatcherMode {
-    Synced,
-    Replaying { seq: u64, cancel_rev: i64 },
-    Syncing,
-}
-
-pub(super) struct WatcherEntry {
-    pub(super) min_rev: i64,
-    pub(super) cur_rev: i64,
-    pub(super) filter: WatchFilter,
-    pub(super) progress_notify: bool,
-    pub(super) min_periodic_seq: u64,
-    pub(super) notified_in_window: bool,
-    pub(super) mode: WatcherMode,
-    pub(super) change_cursor: ChangeCursor,
-}
-
-impl WatcherEntry {
-    pub(super) fn next_rev(&self) -> i64 {
-        self.cur_rev.saturating_add(1).max(self.min_rev)
-    }
-
-    pub(super) fn is_synced(&self) -> bool {
-        matches!(self.mode, WatcherMode::Synced)
-    }
-
-    pub(super) fn is_syncing(&self) -> bool {
-        matches!(self.mode, WatcherMode::Syncing)
-    }
-}
-
-pub(crate) enum StreamCmd {
-    Create(WatchCreate),
-    Cancel(i64),
-    Progress,
-}
-
-enum ReadyCmd {
-    Create {
-        request: WatchCreate,
-        current: i64,
-        compact: i64,
-    },
-    Cancel(i64),
-    Progress(i64),
-}
-
-struct OutQueueInner {
-    queue: VecDeque<StreamMsg>,
-    closed: bool,
-    aborted: bool,
-}
-
-struct OutQueue {
-    capacity: usize,
-    inner: Mutex<OutQueueInner>,
-    space: Notify,
-    data: Notify,
-}
-
-enum TryPush {
-    Pushed,
-    Full(StreamMsg),
-    Closed,
-}
-
-impl OutQueue {
-    fn new(capacity: usize) -> Arc<Self> {
-        Arc::new(Self {
-            capacity,
-            inner: Mutex::new(OutQueueInner {
-                queue: VecDeque::with_capacity(capacity.min(64)),
-                closed: false,
-                aborted: false,
-            }),
-            space: Notify::new(),
-            data: Notify::new(),
-        })
-    }
-
-    fn try_push(&self, msg: StreamMsg) -> TryPush {
-        let mut inner = self.inner.lock().expect("watch out queue poisoned");
-        if inner.closed {
-            return TryPush::Closed;
-        }
-        if inner.queue.len() >= self.capacity {
-            return TryPush::Full(msg);
-        }
-        inner.queue.push_back(msg);
-        drop(inner);
-        self.data.notify_one();
-        TryPush::Pushed
-    }
-
-    fn close(&self) {
-        let mut inner = self.inner.lock().expect("watch out queue poisoned");
-        inner.closed = true;
-        drop(inner);
-        self.data.notify_waiters();
-        self.space.notify_waiters();
-    }
-
-    fn abort(&self) {
-        let mut inner = self.inner.lock().expect("watch out queue poisoned");
-        inner.queue.clear();
-        inner.closed = true;
-        inner.aborted = true;
-        drop(inner);
-        self.data.notify_waiters();
-        self.space.notify_waiters();
-    }
-
-    fn close_and_clear(&self) {
-        let mut inner = self.inner.lock().expect("watch out queue poisoned");
-        inner.queue.clear();
-        inner.closed = true;
-        drop(inner);
-        self.space.notify_waiters();
-    }
-
-    async fn closed(&self) {
-        loop {
-            let notified = self.space.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-            if self.inner.lock().expect("watch out queue poisoned").closed {
-                return;
-            }
-            notified.await;
-        }
-    }
-
-    async fn pop(&self) -> Option<StreamMsg> {
-        loop {
-            let notified = self.data.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-            {
-                let mut inner = self.inner.lock().expect("watch out queue poisoned");
-                if inner.aborted {
-                    inner.queue.clear();
-                    return None;
-                }
-                if let Some(msg) = inner.queue.pop_front() {
-                    drop(inner);
-                    self.space.notify_one();
-                    return Some(msg);
-                }
-                if inner.closed {
-                    return None;
-                }
-            }
-            notified.await;
-        }
-    }
-}
-
-struct OutQueueSender(Arc<OutQueue>);
-
-impl Drop for OutQueueSender {
-    fn drop(&mut self) {
-        self.0.close();
-    }
-}
 
 impl Watcher {
     pub(crate) fn stream_with<S, E>(self: &Arc<Self>, inbound: S) -> WatchStreamReceiver<E>
@@ -214,349 +43,16 @@ impl Watcher {
         let mut session = WatchSession::new(
             Arc::clone(self),
             inbound,
-            OutQueueSender(Arc::clone(&queue)),
+            OutQueueSender::new(Arc::clone(&queue)),
         );
         let task = tokio::spawn(async move {
             let res = session.run().await;
             if res.is_err() {
-                session.out_tx.0.abort();
+                session.out_tx.close_and_clear();
             }
             res
         });
-        WatchStreamReceiver {
-            queue,
-            task: Some(task),
-        }
-    }
-}
-
-pub(crate) struct WatchStreamReceiver<E> {
-    queue: Arc<OutQueue>,
-    task: Option<JoinHandle<Result<(), SessionError<E>>>>,
-}
-
-impl<E> WatchStreamReceiver<E> {
-    pub(crate) async fn recv(&mut self) -> Result<Option<StreamMsg>, SessionError<E>> {
-        if let Some(msg) = self.queue.pop().await {
-            return Ok(Some(msg));
-        }
-        let Some(task) = self.task.as_mut() else {
-            return Ok(None);
-        };
-        let res = task.await;
-        self.task = None;
-        match res {
-            Ok(Ok(())) => Ok(None),
-            Ok(Err(err)) => Err(err),
-            Err(err) if err.is_panic() => std::panic::resume_unwind(err.into_panic()),
-            Err(err) => Err(SessionError::Core(Error::Internal(format!(
-                "watch stream task failed: {err}"
-            )))),
-        }
-    }
-}
-
-impl<E> Drop for WatchStreamReceiver<E> {
-    fn drop(&mut self) {
-        self.queue.close_and_clear();
-        if let Some(task) = &self.task {
-            task.abort();
-        }
-    }
-}
-
-struct StreamState {
-    watcher: Arc<Watcher>,
-    watchers: HashMap<i64, WatcherEntry>,
-    next_watch_id: i64,
-    local_head: i64,
-    progress_notify_count: usize,
-}
-
-impl StreamState {
-    fn new(watcher: Arc<Watcher>, local_head: i64) -> Self {
-        watcher.enter_session();
-        Self {
-            watcher,
-            watchers: HashMap::new(),
-            next_watch_id: 0,
-            local_head,
-            progress_notify_count: 0,
-        }
-    }
-
-    fn insert(&mut self, watch_id: i64, entry: WatcherEntry) {
-        let (syncing, synced) = if entry.is_synced() { (0, 1) } else { (1, 0) };
-        if entry.progress_notify {
-            self.progress_notify_count += 1;
-        }
-        self.watcher
-            .adjust_watchers(syncing, synced, isize::from(entry.progress_notify));
-        if let Some(prev) = self.watchers.insert(watch_id, entry) {
-            if prev.progress_notify {
-                self.progress_notify_count -= 1;
-            }
-            account_removed(&self.watcher, prev);
-        }
-    }
-
-    fn set_mode(&mut self, watch_id: i64, mode: WatcherMode) {
-        let Some(entry) = self.watchers.get_mut(&watch_id) else {
-            return;
-        };
-        if !matches!(mode, WatcherMode::Syncing) {
-            entry.change_cursor = ChangeCursor::default();
-        }
-        let prev = std::mem::replace(&mut entry.mode, mode);
-        match (
-            matches!(prev, WatcherMode::Synced),
-            matches!(entry.mode, WatcherMode::Synced),
-        ) {
-            (false, true) => self.watcher.adjust_watchers(-1, 1, 0),
-            (true, false) => self.watcher.adjust_watchers(1, -1, 0),
-            (true, true) | (false, false) => {}
-        }
-    }
-
-    fn remove(&mut self, watch_id: i64) -> bool {
-        if let Some(entry) = self.watchers.remove(&watch_id) {
-            if entry.progress_notify {
-                self.progress_notify_count -= 1;
-            }
-            account_removed(&self.watcher, entry);
-            true
-        } else {
-            false
-        }
-    }
-}
-
-impl Drop for StreamState {
-    fn drop(&mut self) {
-        for (_, entry) in self.watchers.drain() {
-            account_removed(&self.watcher, entry);
-        }
-        self.watcher.exit_session();
-    }
-}
-
-fn account_removed(watcher: &Watcher, entry: WatcherEntry) {
-    let progress_notify = -isize::from(entry.progress_notify);
-    if entry.is_synced() {
-        watcher.adjust_watchers(0, -1, progress_notify);
-    } else {
-        watcher.adjust_watchers(-1, 0, progress_notify);
-    }
-}
-
-#[derive(Default)]
-struct ReplayQueue {
-    queue: VecDeque<i64>,
-    set: HashSet<i64>,
-}
-
-impl ReplayQueue {
-    fn enqueue(&mut self, watch_id: i64) {
-        if self.set.insert(watch_id) {
-            self.queue.push_back(watch_id);
-        }
-    }
-
-    fn pop(&mut self) -> Option<i64> {
-        let id = self.queue.pop_front()?;
-        self.set.remove(&id);
-        Some(id)
-    }
-
-    fn remove(&mut self, watch_id: i64) {
-        if self.set.remove(&watch_id) {
-            self.queue.retain(|&id| id != watch_id);
-        }
-    }
-
-    fn is_empty(&self) -> bool {
-        self.queue.is_empty()
-    }
-}
-
-enum SyncSlotState {
-    Pending(BoxFuture<'static, Result<(ChangePage, ChangeCursor), Error>>),
-    Ready(ChangePage, ChangeCursor),
-}
-
-struct SyncSlot {
-    watch_id: i64,
-    start_rev: i64,
-    state: SyncSlotState,
-}
-
-struct SyncPool {
-    slots: [Option<SyncSlot>; SYNC_CONCURRENCY],
-    wait_queue: VecDeque<i64>,
-    wait_set: HashSet<i64>,
-    poll_cursor: usize,
-}
-
-impl SyncPool {
-    fn new() -> Self {
-        Self {
-            slots: [const { None }; SYNC_CONCURRENCY],
-            wait_queue: VecDeque::new(),
-            wait_set: HashSet::new(),
-            poll_cursor: 0,
-        }
-    }
-
-    fn enqueue(&mut self, watch_id: i64) {
-        if self.wait_set.contains(&watch_id)
-            || self
-                .slots
-                .iter()
-                .any(|slot| slot.as_ref().is_some_and(|s| s.watch_id == watch_id))
-        {
-            return;
-        }
-        self.wait_set.insert(watch_id);
-        self.wait_queue.push_back(watch_id);
-    }
-
-    fn remove(&mut self, watch_id: i64) {
-        if self.wait_set.remove(&watch_id) {
-            self.wait_queue.retain(|&id| id != watch_id);
-        }
-        for slot in &mut self.slots {
-            if slot.as_ref().is_some_and(|s| s.watch_id == watch_id) {
-                *slot = None;
-            }
-        }
-    }
-
-    fn has_pending(&self) -> bool {
-        self.slots.iter().any(|slot| {
-            matches!(
-                slot,
-                Some(SyncSlot {
-                    state: SyncSlotState::Pending(_),
-                    ..
-                })
-            )
-        })
-    }
-
-    fn has_ready(&self) -> bool {
-        self.slots.iter().any(|slot| {
-            matches!(
-                slot,
-                Some(SyncSlot {
-                    state: SyncSlotState::Ready(..),
-                    ..
-                })
-            )
-        })
-    }
-
-    fn take_ready(&mut self) -> Option<(i64, i64, ChangePage, ChangeCursor)> {
-        for slot in &mut self.slots {
-            if matches!(
-                slot,
-                Some(SyncSlot {
-                    state: SyncSlotState::Ready(..),
-                    ..
-                })
-            ) {
-                let entry = slot.take().expect("ready sync slot missing");
-                let SyncSlotState::Ready(page, cursor) = entry.state else {
-                    unreachable!("checked ready state");
-                };
-                return Some((entry.watch_id, entry.start_rev, page, cursor));
-            }
-        }
-        None
-    }
-
-    fn poll_slots_cx(&mut self, cx: &mut std::task::Context<'_>) -> Result<bool, Error> {
-        let start = self.poll_cursor;
-        let mut progressed = false;
-        let mut next_cursor = start;
-        for offset in 0..SYNC_CONCURRENCY {
-            let idx = (start + offset) % SYNC_CONCURRENCY;
-            let Some(entry) = &mut self.slots[idx] else {
-                continue;
-            };
-            let SyncSlotState::Pending(fut) = &mut entry.state else {
-                continue;
-            };
-            if let Poll::Ready(res) = fut.as_mut().poll(cx) {
-                next_cursor = (idx + 1) % SYNC_CONCURRENCY;
-                match res {
-                    Ok((page, cursor)) => {
-                        entry.state = SyncSlotState::Ready(page, cursor);
-                        progressed = true;
-                    }
-                    Err(err) => {
-                        self.slots[idx] = None;
-                        return Err(err);
-                    }
-                }
-            }
-        }
-        self.poll_cursor = next_cursor;
-        Ok(progressed)
-    }
-
-    fn pump(&mut self, state: &mut StreamState) {
-        while let Some(free) = self.slots.iter_mut().find(|slot| slot.is_none()) {
-            let Some(watch_id) = self.wait_queue.pop_front() else {
-                break;
-            };
-            self.wait_set.remove(&watch_id);
-            let Some(entry) = state.watchers.get_mut(&watch_id) else {
-                continue;
-            };
-            if !entry.is_syncing() {
-                continue;
-            }
-            let start_rev = entry.next_rev();
-            if start_rev > state.local_head {
-                state.set_mode(watch_id, WatcherMode::Synced);
-                continue;
-            }
-            let head = state.watcher.head().max(state.local_head);
-            let ring_start = state.watcher.ring().start_rev();
-            let scan_target = if start_rev < ring_start && ring_start <= head {
-                (ring_start - 1).max(start_rev)
-            } else {
-                head
-            };
-            let mut cursor = std::mem::take(&mut entry.change_cursor);
-            let watcher = Arc::clone(&state.watcher);
-            let sem = Arc::clone(watcher.sync_semaphore());
-            let keys = entry.filter.keys.clone();
-            let need_prev_kv = entry.filter.prev_kv;
-            let fut = Box::pin(async move {
-                let _permit = sem
-                    .acquire_owned()
-                    .await
-                    .expect("watcher sync semaphore never closed");
-                let page = watcher
-                    .mvcc
-                    .sync_change_page(
-                        start_rev,
-                        scan_target,
-                        &keys,
-                        need_prev_kv,
-                        super::WATCH_PAGE_BYTES,
-                        &mut cursor,
-                    )
-                    .await?;
-                Ok((page, cursor))
-            });
-            *free = Some(SyncSlot {
-                watch_id,
-                start_rev,
-                state: SyncSlotState::Pending(fut),
-            });
-        }
+        WatchStreamReceiver::new(queue, task)
     }
 }
 
@@ -566,17 +62,6 @@ enum CatchUpOutcome {
     Syncing,
     Canceled,
     Closed,
-}
-
-struct CatchUpSpec {
-    watch_id: i64,
-    min_rev: i64,
-    next_rev: i64,
-    handoff_head: i64,
-    filter: WatchFilter,
-    progress_notify: bool,
-    cancel_rev: i64,
-    existing: bool,
 }
 
 struct WatchSession<S, E> {
@@ -733,7 +218,7 @@ where
                 || self.sync_pool.has_ready()
                 || !self.replay_queue.is_empty()
                 || *self.seq_rx.borrow_and_update() > self.cursor_seq
-                || (self.state.progress_notify_count > 0 && self.has_ready_periodic())
+                || (self.state.progress_notify_count() > 0 && self.has_ready_periodic())
             {
                 self.checkpoint_turn(&mut turn_steps).await?;
                 continue;
@@ -750,7 +235,7 @@ where
 
             tokio::select! {
                 _ = wait_flag(&mut self.drain) => return Ok(()),
-                _ = self.out_tx.0.closed() => return Ok(()),
+                _ = self.out_tx.closed() => return Ok(()),
                 res = self.inbound.next(),
                     if !self.inbound_eof && self.pending_cmd.is_none() && self.ready_cmd.is_none() => {
                     match res {
@@ -765,7 +250,7 @@ where
                         return Ok(());
                     }
                 }
-                changed = self.periodic_rx.changed(), if self.state.progress_notify_count > 0 => {
+                changed = self.periodic_rx.changed(), if self.state.progress_notify_count() > 0 => {
                     if changed.is_err() {
                         return Ok(());
                     }
@@ -787,17 +272,14 @@ where
                 let Some(entry) = self.state.watchers.get(&watch_id) else {
                     continue;
                 };
-                let WatcherMode::Replaying { seq, cancel_rev } = entry.mode else {
+                let Some((seq, cancel_rev)) = entry.replay_state() else {
                     continue;
                 };
                 (seq, cancel_rev, entry.next_rev())
             };
             let handoff_head = self.state.local_head;
             if next_rev > handoff_head {
-                if let Some(entry) = self.state.watchers.get_mut(&watch_id) {
-                    entry.cur_rev = entry.cur_rev.max(handoff_head);
-                }
-                self.state.set_mode(watch_id, WatcherMode::Synced);
+                self.state.sync_to_head(watch_id, handoff_head);
                 continue;
             }
             let cached_compact = self.state.watcher.mvcc.cached_compact_revision();
@@ -822,10 +304,7 @@ where
                     }
                 }
                 ReplayStep::Done => {
-                    if let Some(entry) = self.state.watchers.get_mut(&watch_id) {
-                        entry.cur_rev = entry.cur_rev.max(handoff_head);
-                    }
-                    self.state.set_mode(watch_id, WatcherMode::Synced);
+                    self.state.sync_to_head(watch_id, handoff_head);
                 }
                 ReplayStep::Evicted => {
                     steps += 1;
@@ -863,28 +342,15 @@ where
                         }
                         record_watch_events_sent(count);
                     }
-                    let done = if let Some(entry) = self.state.watchers.get_mut(&watch_id)
-                        && matches!(entry.mode, WatcherMode::Replaying { .. })
-                    {
-                        if sent {
-                            entry.notified_in_window = true;
-                        }
-                        entry.cur_rev = entry.cur_rev.max(page.revision.min(handoff_head));
-                        if entry.next_rev() > handoff_head {
-                            true
-                        } else {
-                            entry.mode = WatcherMode::Replaying {
-                                seq: seq + 1,
-                                cancel_rev,
-                            };
-                            self.replay_queue.enqueue(watch_id);
-                            false
-                        }
-                    } else {
-                        false
-                    };
-                    if done {
-                        self.state.set_mode(watch_id, WatcherMode::Synced);
+                    if self.state.finish_replay_page(
+                        watch_id,
+                        page.revision,
+                        handoff_head,
+                        sent,
+                        seq + 1,
+                        cancel_rev,
+                    ) {
+                        self.replay_queue.enqueue(watch_id);
                     }
                 }
             }
@@ -1005,10 +471,10 @@ where
         tokio::pin!(stall);
         loop {
             let new_cmd = {
-                let space = self.out_tx.0.space.notified();
+                let space = self.out_tx.space_notified();
                 tokio::pin!(space);
                 space.as_mut().enable();
-                match self.out_tx.0.try_push(msg) {
+                match self.out_tx.try_push(msg) {
                     TryPush::Pushed => return Ok(true),
                     TryPush::Closed => return Ok(false),
                     TryPush::Full(pending) => msg = pending,
@@ -1054,10 +520,10 @@ where
         let (tick_seq, target) = *self.periodic_rx.borrow_and_update();
         if tick_seq > self.completed_periodic_seq && self.state.local_head >= target {
             self.completed_periodic_seq = tick_seq;
-            if self.state.progress_notify_count > 0 {
+            if self.state.progress_notify_count() > 0 {
                 let mut periodic = Vec::new();
                 for (&watch_id, entry) in &mut self.state.watchers {
-                    if !entry.progress_notify || tick_seq < entry.min_periodic_seq {
+                    if !entry.progress_notify() || tick_seq < entry.min_periodic_seq {
                         continue;
                     }
                     if !entry.is_synced()
@@ -1086,66 +552,62 @@ where
         Ok(true)
     }
 
-    fn apply_catch_up_state(
+    fn register_watcher(
         &mut self,
-        spec: CatchUpSpec,
-        cur_rev: i64,
-        notified_in_window: bool,
-        mode: WatcherMode,
+        watch_id: i64,
+        min_rev: i64,
+        handoff_head: i64,
+        filter: WatchFilter,
+        progress_notify: bool,
     ) {
-        if spec.existing {
-            if let Some(entry) = self.state.watchers.get_mut(&spec.watch_id) {
-                entry.cur_rev = match mode {
-                    WatcherMode::Synced => entry.cur_rev.max(cur_rev),
-                    WatcherMode::Replaying { .. } | WatcherMode::Syncing => cur_rev,
-                };
-                if notified_in_window {
-                    entry.notified_in_window = true;
-                }
-            }
-            self.state.set_mode(spec.watch_id, mode);
-        } else {
-            let (cur_periodic_seq, _) = *self.periodic_rx.borrow_and_update();
-            if self.state.progress_notify_count == 0 && spec.progress_notify {
-                self.completed_periodic_seq = self.completed_periodic_seq.max(cur_periodic_seq);
-            }
-            self.state.insert(
-                spec.watch_id,
-                WatcherEntry {
-                    min_rev: spec.min_rev,
-                    cur_rev,
-                    filter: spec.filter,
-                    progress_notify: spec.progress_notify,
-                    min_periodic_seq: cur_periodic_seq.saturating_add(1),
-                    notified_in_window,
-                    mode,
-                    change_cursor: ChangeCursor::default(),
-                },
-            );
+        let (cur_periodic_seq, _) = *self.periodic_rx.borrow_and_update();
+        if self.state.progress_notify_count() == 0 && progress_notify {
+            self.completed_periodic_seq = self.completed_periodic_seq.max(cur_periodic_seq);
         }
+        self.state.insert(
+            watch_id,
+            WatcherEntry::new(
+                min_rev,
+                min_rev.saturating_sub(1).min(handoff_head),
+                filter,
+                progress_notify,
+                cur_periodic_seq.saturating_add(1),
+                WatcherMode::Syncing,
+            ),
+        );
     }
 
-    async fn catch_up_or_sync(
+    async fn catch_up_watcher(
         &mut self,
-        spec: CatchUpSpec,
+        watch_id: i64,
+        handoff_head: i64,
+        cancel_rev: i64,
     ) -> Result<CatchUpOutcome, SessionError<E>> {
-        if spec.next_rev > spec.handoff_head {
-            let cur_rev = spec.handoff_head;
-            self.apply_catch_up_state(spec, cur_rev, false, WatcherMode::Synced);
+        let Some(next_rev) = self
+            .state
+            .watchers
+            .get(&watch_id)
+            .map(WatcherEntry::next_rev)
+        else {
+            return Ok(CatchUpOutcome::Synced);
+        };
+        if next_rev > handoff_head {
+            self.state.sync_to_head(watch_id, handoff_head);
             return Ok(CatchUpOutcome::Synced);
         }
         let cached_compact = self.state.watcher.mvcc.cached_compact_revision();
-        match self.state.watcher.ring().locate_replay(
-            spec.next_rev,
-            spec.handoff_head,
-            cached_compact,
-        ) {
+        match self
+            .state
+            .watcher
+            .ring()
+            .locate_replay(next_rev, handoff_head, cached_compact)
+        {
             ReplayStart::Compacted(compact_revision) => {
-                self.remove_watcher(spec.watch_id);
+                self.remove_watcher(watch_id);
                 if !self
                     .send_out(StreamMsg::Canceled {
-                        watch_id: spec.watch_id,
-                        revision: spec.cancel_rev.max(spec.handoff_head),
+                        watch_id,
+                        revision: cancel_rev.max(handoff_head),
                         compact_revision,
                     })
                     .await?
@@ -1156,19 +618,14 @@ where
             }
             ReplayStart::Done => {
                 record_watch_recent_lookup(true);
-                let cur_rev = spec.handoff_head;
-                self.apply_catch_up_state(spec, cur_rev, false, WatcherMode::Synced);
+                self.state.sync_to_head(watch_id, handoff_head);
                 Ok(CatchUpOutcome::Synced)
             }
             ReplayStart::FromSeq(seq) => {
                 record_watch_recent_lookup(true);
-                let watch_id = spec.watch_id;
-                let cancel_rev = spec.cancel_rev;
-                let cur_rev = spec.next_rev.saturating_sub(1);
-                self.apply_catch_up_state(
-                    spec,
-                    cur_rev,
-                    false,
+                self.state.set_mode_at(
+                    watch_id,
+                    next_rev.saturating_sub(1),
                     WatcherMode::Replaying { seq, cancel_rev },
                 );
                 self.replay_queue.enqueue(watch_id);
@@ -1176,9 +633,8 @@ where
             }
             ReplayStart::Miss => {
                 record_watch_recent_lookup(false);
-                let watch_id = spec.watch_id;
-                let cur_rev = spec.next_rev.saturating_sub(1);
-                self.apply_catch_up_state(spec, cur_rev, false, WatcherMode::Syncing);
+                self.state
+                    .set_mode_at(watch_id, next_rev.saturating_sub(1), WatcherMode::Syncing);
                 self.sync_pool.enqueue(watch_id);
                 Ok(CatchUpOutcome::Syncing)
             }
@@ -1196,8 +652,7 @@ where
         } else {
             request.start_revision
         };
-        let watch_id = self.state.next_watch_id;
-        self.state.next_watch_id += 1;
+        let watch_id = self.state.alloc_watch_id();
         if !self
             .send_out(StreamMsg::Created {
                 watch_id,
@@ -1216,17 +671,16 @@ where
                 })
                 .await;
         }
+        let handoff_head = self.state.local_head;
+        self.register_watcher(
+            watch_id,
+            min_rev,
+            handoff_head,
+            request.filter,
+            request.progress_notify,
+        );
         let outcome = self
-            .catch_up_or_sync(CatchUpSpec {
-                watch_id,
-                min_rev,
-                next_rev: min_rev,
-                handoff_head: self.state.local_head,
-                filter: request.filter,
-                progress_notify: request.progress_notify,
-                cancel_rev: current,
-                existing: false,
-            })
+            .catch_up_watcher(watch_id, handoff_head, current)
             .await?;
         Ok(!matches!(outcome, CatchUpOutcome::Closed))
     }
@@ -1298,17 +752,10 @@ where
             return Ok(true);
         }
         if next_rev >= self.state.watcher.ring().start_rev() {
-            let spec = CatchUpSpec {
-                watch_id,
-                min_rev: entry.min_rev,
-                next_rev,
-                handoff_head: self.state.local_head,
-                filter: entry.filter.clone(),
-                progress_notify: entry.progress_notify,
-                cancel_rev: self.state.local_head,
-                existing: true,
-            };
-            let outcome = self.catch_up_or_sync(spec).await?;
+            let handoff_head = self.state.local_head;
+            let outcome = self
+                .catch_up_watcher(watch_id, handoff_head, handoff_head)
+                .await?;
             return Ok(!matches!(outcome, CatchUpOutcome::Closed));
         }
         self.sync_pool.enqueue(watch_id);
@@ -1316,6 +763,16 @@ where
     }
 
     async fn handle_page(&mut self, page: &ChangePage) -> Result<bool, SessionError<E>> {
+        if page.events.is_empty() && !page.compacted {
+            for entry in self.state.watchers.values_mut() {
+                if entry.is_synced() {
+                    entry.cur_rev = entry.cur_rev.max(page.revision);
+                }
+            }
+            self.state.local_head = self.state.local_head.max(page.revision);
+            return Ok(true);
+        }
+
         let mut compacted = Vec::new();
         let mut targets = Vec::new();
 
@@ -1409,13 +866,7 @@ where
             if next_rev > handoff_head {
                 entry.cur_rev = entry.cur_rev.max(handoff_head);
             } else if next_rev >= ring_start_rev {
-                from_ring.push((
-                    watch_id,
-                    entry.min_rev,
-                    next_rev,
-                    entry.filter.clone(),
-                    entry.progress_notify,
-                ));
+                from_ring.push(watch_id);
             } else {
                 entry.cur_rev = next_rev.saturating_sub(1);
                 to_sync.push(watch_id);
@@ -1428,18 +879,9 @@ where
             self.sync_pool.enqueue(watch_id);
         }
 
-        for (watch_id, min_rev, next_rev, filter, progress_notify) in from_ring {
+        for watch_id in from_ring {
             match self
-                .catch_up_or_sync(CatchUpSpec {
-                    watch_id,
-                    min_rev,
-                    next_rev,
-                    handoff_head,
-                    filter,
-                    progress_notify,
-                    cancel_rev: handoff_head,
-                    existing: true,
-                })
+                .catch_up_watcher(watch_id, handoff_head, handoff_head)
                 .await?
             {
                 CatchUpOutcome::Synced | CatchUpOutcome::Replaying | CatchUpOutcome::Canceled => {}
@@ -1453,62 +895,6 @@ where
         record_watch_lagged_resync(lagged_resync_count);
         Ok(true)
     }
-}
-
-fn poll_background_cx<E>(
-    cx: &mut std::task::Context<'_>,
-    pending_cmd: &mut Option<BoxFuture<'static, Result<ReadyCmd, SessionError<E>>>>,
-    ready_cmd: &mut Option<ReadyCmd>,
-    sync_pool: &mut SyncPool,
-) -> Poll<Result<(), SessionError<E>>> {
-    let mut ready = false;
-    if ready_cmd.is_none()
-        && let Some(fut) = pending_cmd.as_mut()
-        && let Poll::Ready(res) = fut.as_mut().poll(cx)
-    {
-        *pending_cmd = None;
-        match res {
-            Ok(cmd) => {
-                *ready_cmd = Some(cmd);
-                ready = true;
-            }
-            Err(err) => {
-                if matches!(err, SessionError::Core(_)) {
-                    record_watch_session_killed("snapshot_error");
-                }
-                return Poll::Ready(Err(err));
-            }
-        }
-    }
-    match sync_pool.poll_slots_cx(cx) {
-        Ok(progressed) => {
-            if progressed {
-                ready = true;
-            }
-        }
-        Err(err) => {
-            record_watch_session_killed("sync_error");
-            return Poll::Ready(Err(SessionError::Core(err)));
-        }
-    }
-    if ready {
-        Poll::Ready(Ok(()))
-    } else {
-        Poll::Pending
-    }
-}
-
-async fn step_background<E>(
-    pending_cmd: &mut Option<BoxFuture<'static, Result<ReadyCmd, SessionError<E>>>>,
-    ready_cmd: &mut Option<ReadyCmd>,
-    sync_pool: &mut SyncPool,
-) -> Result<(), SessionError<E>> {
-    let poll_cmd = pending_cmd.is_some() && ready_cmd.is_none();
-    let poll_sync = sync_pool.has_pending();
-    if !poll_cmd && !poll_sync {
-        return std::future::pending().await;
-    }
-    std::future::poll_fn(|cx| poll_background_cx(cx, pending_cmd, ready_cmd, sync_pool)).await
 }
 
 #[cfg(test)]
