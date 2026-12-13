@@ -36,13 +36,13 @@
 
 ### 3.2 FDB 子空间布局（[layout.rs](../../../kubefoundation-core/src/layout.rs) 与 `layout/*.rs`）
 
-全部键位于 `Subspace::from(cluster_id)` 下，当前 `SCHEMA_VERSION = 17`：
+全部键位于 `Subspace::from(cluster_id)` 下，当前 `SCHEMA_VERSION = 18`：
 
 | 子空间常量    | ID  | Key Tuple 结构                     | Value / 用途                                                                                                                     |
 | ------------- | --- | ---------------------------------- | -------------------------------------------------------------------------------------------------------------------------------- |
 | `SUB_LATEST`  | `1` | `(key,)`                           | `LatestRecord`（41B 定长 `bincode`，内嵌 `mod_commit` Versionstamp 占位并由 FDB 原子回填与 `ValueHeader`），记录最新状态与墓碑标记 |
 | `SUB_VALUE`   | `2` | `(key, Versionstamp, chunk_idx)`   | `chunk_idx = 0` 存 `ValueHeader`（31B 定长 `bincode`）+ 首块最多 `CHUNK_SIZE = 65_024` 字节切片；`chunk_idx >= 1` 存后续每块最多 `65_024` 字节切片 |
-| `SUB_CHANGE`  | `3` | `(Versionstamp,)`                  | 单一全局按提交版本严格定序的 `ChangeRecord`（`op`、`prev_tombstone`、`prev_commit`、`key`），`Versionstamp.user_version` 为事务内递增事件序号（`0..u16::MAX`），支撑同事务多事件有序 Watch 与分片物理压缩 |
+| `SUB_CHANGE`  | `3` | `(Versionstamp,)`                  | 单一全局按提交版本严格定序的 `ChangeRecord`（`op`、`prev_tombstone`、`prev_commit`、`value_len`、`prev_value_len`、`key`），`Versionstamp.user_version` 为事务内递增事件序号（`0..u16::MAX`），支撑水合前按字节装箱的同事务多事件有序 Watch 与分片物理压缩 |
 | `SUB_COUNTER` | `4` | `(suffix: &[u8],)`                 | 针对 `/registry/` 下全部键（保留首尾 `/` 的原始字节后缀，根键为 `b"/"`，有界深度 `MAX_COUNTER_DEPTH = 4` 属 Schema 契约）使用 FDB `MutationType::Add` 维护计数，支撑根与深度 ≤ 4 前缀 O(1) 单键快照点查 |
 | `SUB_META`    | `5` | `(name,)` / `("write_barrier", slot)` | `schema`、`base`、`compact_revision`、`leader_epoch`（33B）、`leader_heartbeat`（16B）以及 `WRITE_BARRIER_SLOTS = 64` 个纯冲突槽位键（正常 KV/租约写仅加读冲突不加写冲突，`UnknownCommit` 恢复仅对脏槽加写冲突） |
 | `SUB_LEASE`   | `6` | `(kind, ...)`                      | `1`: `(vs,)` → 租约记录 `LeaseRecord`（17B 定长 `{ ttl_secs, expire_at_ms, revoking }`）；`2`: `(expiry_ms, vs)` → 持久到期索引（Active 存 `expire_at_ms`，Revoking 迁移至 `0` 置顶）；`3`: `(vs, key)` 绑定键集合 |
@@ -54,4 +54,4 @@
 - **Watch 共享字节环扇出与读写解耦（[watcher.rs](../../../kubefoundation-core/src/watcher.rs)、[commit.rs](../../../kubefoundation-core/src/commit.rs)）**：写路径 `Mvcc::cas_txn` / `Mvcc::revoke_lease_step` 在事务内对存活前置记录以 `snapshot = true` 内联物化 `prev_kv` 并对触及键的 `WriteBarrier` 槽添加读冲突，于 FDB 提交与写入 `CommitTracker` 后立即返回，不阻塞等待 Watch 发布；`watcher::run_publisher` 由单一串行 `publish_loop`（微批同步推入按字节限额的 `PageRing` 并按 `DirtyReason` 分流只读快照与 64 槽 `WriteBarrier` 写冲突恢复，不打断 `renewer`）、常驻 `periodic_progress_loop`（经单一 `request_progress` 推进发布水位并通过旁路 `periodic_tx: watch::Sender<(u64, i64)>` 广播周期目标，不污染 `ChangePage`）和 `snapshot_loop` 驱动；各 `WatchSession` 在统一工作步数预算下公平处理控制命令、按 `seq` 单步推进的历史环回放（`WatcherMode::Replaying`）、实时环消费与带全局信号量 `sync_sem` 的 8 槽有界 `SyncPool`，追赶路径跨分页持 `ChangeCursor` 并共享 `64 MiB` 互斥授权区间 singleflight `ChangeLogCache` 直读单流 `SUB_CHANGE`，仅在真实压实水位越界时发送带 `compact_revision` 的 `Canceled`。
 - **不追踪历史设计文档（已确立规范）**：`.agents/docs/` 保留在 [.gitignore](../../../.gitignore) 中不纳入版本追踪；设计基线以本文件及当前源码实现为准。
 - **待确认**：
-  - 当前单个 `revoke_batch = 1000` 事务已受 `revoke_page_bytes = 1 MiB` 截断保护，但若单键挂载极大 value 且开启 `prev_kv` 推送 Watch 暂未支持 `WatchResponse.fragment` 分片。
+  - 当前单个 `revoke_batch = 1000` 事务已同时受 `revoke_page_bytes = 1 MiB` 与 `FDB_BATCH_TX_BYTES = 4 MiB` 截断保护，但若单键挂载极大 value 且开启 `prev_kv` 推送 Watch 暂未支持 `WatchResponse.fragment` 分片。
