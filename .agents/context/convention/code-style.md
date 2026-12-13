@@ -33,7 +33,7 @@
 
 具体规则见 [foundationdb-rust.md](../domain/foundationdb-rust.md)，核心包括：
 
-- 同一进程内 `foundationdb::boot()` 只调用一次；通过 `Arc<NetworkAutoStop>` 随 `Database` 存活，释放前确保在途 `FdbFuture` / `Transaction` / `Database` 已销毁。
+- 同一进程内 `foundationdb::boot()` 只调用一次；`NetworkAutoStop` 托管在进程级 `static` 单例中随进程存活（不随 `Fdb` 句柄克隆或析构），避免重复启动或释放顺序错误。
 - 利用 `Transaction` 所有权消费模型（`commit` / `on_error` / `reset`），不在重试循环中丢弃事务重建。
 - 避免将 `&FdbKeyValue` 借用跨 `.await` 持有；单块完整 `FdbSlice` 优先使用 `Bytes::from_owner` 零拷贝转换。
 

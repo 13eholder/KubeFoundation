@@ -14,7 +14,7 @@
 - `NetworkBuilder::boot()`（`unsafe`）启动专用 OS 线程运行 `fdb_run_network()` 事件循环，并返回 `NetworkAutoStop` 守卫。
 - **网络循环一旦停止，同一进程内不能再次启动**。不应把启动入口封装成可反复关闭重建的连接池工厂。
 - `NetworkAutoStop::drop()` 会调用 `fdb_stop_network()` 并 `join` 网络线程；若停止失败会打印错误并直接 `std::process::abort()`。
-- **退出顺序约束**：FDB 网络线程不属于 Tokio runtime。正常退出时，必须保证所有在途 `FdbFuture`、未销毁的 `Transaction` 与 `Database` 均已释放后，才释放最后的 `NetworkAutoStop`；建议用 `Arc<NetworkAutoStop>` 随 `Database` 句柄一起存活。
+- **退出顺序约束**：FDB 网络线程不属于 Tokio runtime。若主动释放 `NetworkAutoStop`，必须保证所有在途 `FdbFuture`、未销毁的 `Transaction` 与 `Database` 均已释放；本仓库选择将 `NetworkAutoStop` 保存在进程级 `static` 单例中随进程生命周期存活（由进程退出回收），避免与多测例/后台句柄析构顺序耦合。
 
 ## 2. `Database`、`Transaction` 所有权与生命周期
 
