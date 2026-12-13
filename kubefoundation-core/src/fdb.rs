@@ -27,6 +27,7 @@ use crate::rev::CommitVersion;
 
 pub(crate) const SINGLE_OP_TIMEOUT: Duration = Duration::from_secs(5);
 pub(crate) const BATCH_OP_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_ATTEMPTS: u32 = 6;
 const VERSIONSTAMP_TIMEOUT: Duration = Duration::from_secs(1);
 pub(crate) const FDB_MAX_TX_BYTES: i64 = 9_500_000;
 
@@ -126,13 +127,12 @@ async fn run_at<T>(
 }
 
 async fn drive_retry(
-    db: &Fdb,
     guard: &mut TxGuard,
     deadline: Instant,
     reason: RetryReason,
     on_error: impl Future<Output = Result<Tx, FdbError>>,
 ) -> Result<Tx, Error> {
-    if guard.attempts() as usize >= db.max_attempts || Instant::now() >= deadline {
+    if guard.attempts() >= MAX_ATTEMPTS || Instant::now() >= deadline {
         guard.fail(&Error::Timeout);
         return Err(Error::Timeout);
     }
@@ -267,17 +267,15 @@ pub(crate) struct Fdb {
     dbs: Arc<[Database]>,
     next: Arc<AtomicUsize>,
     _net: Arc<NetworkAutoStop>,
-    max_attempts: usize,
 }
 
 impl Fdb {
-    pub(crate) fn new(dbs: Vec<Database>, net: Arc<NetworkAutoStop>, max_attempts: usize) -> Self {
+    pub(crate) fn new(dbs: Vec<Database>, net: Arc<NetworkAutoStop>) -> Self {
         assert!(!dbs.is_empty(), "fdb requires at least one database");
         Self {
             dbs: dbs.into(),
             next: Arc::new(AtomicUsize::new(0)),
             _net: net,
-            max_attempts,
         }
     }
 
@@ -343,8 +341,7 @@ impl Fdb {
                 }
                 Err(Error::Fdb(fdb_err)) if fdb_err.is_retryable() => {
                     let reason = retry_reason_from_fdb(&fdb_err);
-                    tx = drive_retry(self, &mut guard, deadline, reason, tx.on_error(fdb_err))
-                        .await?;
+                    tx = drive_retry(&mut guard, deadline, reason, tx.on_error(fdb_err)).await?;
                 }
                 Err(error) => {
                     guard.fail(&error);
@@ -464,8 +461,7 @@ impl Fdb {
                 Ok(WriteStep::Commit(value)) => value,
                 Err(Error::Fdb(fdb_err)) if fdb_err.is_retryable() => {
                     let reason = retry_reason_from_fdb(&fdb_err);
-                    tx = drive_retry(self, &mut guard, deadline, reason, tx.on_error(fdb_err))
-                        .await?;
+                    tx = drive_retry(&mut guard, deadline, reason, tx.on_error(fdb_err)).await?;
                     continue;
                 }
                 Err(error) => {
@@ -546,7 +542,7 @@ impl Fdb {
                         return Err(err);
                     }
                     let reason = retry_reason_from_fdb(&error);
-                    tx = drive_retry(self, &mut guard, deadline, reason, error.on_error()).await?;
+                    tx = drive_retry(&mut guard, deadline, reason, error.on_error()).await?;
                 }
             }
         }

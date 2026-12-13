@@ -44,7 +44,6 @@ fn test_config(cluster_id: u64) -> Config {
          [listen]\nclient = '127.0.0.1:12379'\n\
          [fdb]\ncluster_file = '{CLUSTER_FILE}'\n\
          [watch]\nprogress_interval_ms = 200\n\
-         [lease]\nscan_interval_ms = 50\n\
          [compactor]\ninterval_ms = 500\n"
     );
     Config::load(&text).unwrap()

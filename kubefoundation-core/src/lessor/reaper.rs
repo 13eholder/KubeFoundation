@@ -8,6 +8,7 @@ use crate::Error;
 use crate::mvcc::ExpiredLeases;
 use crate::util::{BG_RETRY_BACKOFF, now_ms, run_until_stop};
 
+const SCAN_INTERVAL: Duration = Duration::from_secs(60);
 const EXPIRED_SCAN_BATCH: usize = 64;
 
 pub(crate) async fn run_reaper(
@@ -54,10 +55,10 @@ async fn reap_loop(lessor: &Lessor) -> Result<(), Error> {
             ExpiredLeases::NextExpiry(next_expiry_ms) => {
                 let wait = match next_expiry_ms {
                     Some(deadline) => {
-                        let delay_ms = deadline.saturating_sub(now_ms()) as u64;
-                        Duration::from_millis(delay_ms).min(lessor.scan_interval())
+                        let delay_ms = deadline.saturating_sub(now_ms()).max(0) as u64;
+                        Duration::from_millis(delay_ms).min(SCAN_INTERVAL)
                     }
-                    None => lessor.scan_interval(),
+                    None => SCAN_INTERVAL,
                 };
                 if wait.is_zero() {
                     continue;

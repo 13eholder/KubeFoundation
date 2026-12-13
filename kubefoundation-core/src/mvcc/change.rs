@@ -539,7 +539,7 @@ impl Mvcc {
             flight_slot.finish();
             return Err(Error::LeadershipLost);
         }
-        let soft_deadline = Instant::now() + self.scan_window_budget();
+        let soft_deadline = Instant::now() + super::SCAN_WINDOW;
         let ((), rv, compact) = futures::try_join!(
             self.fence_read(tx),
             async { tx.get_read_version().await.map_err(Error::from) },

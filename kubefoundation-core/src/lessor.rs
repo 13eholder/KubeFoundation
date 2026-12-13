@@ -1,32 +1,30 @@
 mod reaper;
 
 use std::sync::Arc;
-use std::time::Duration;
 
 pub(crate) use reaper::run_reaper;
 use tokio::sync::Notify;
 
 use crate::Error;
-use crate::config::LeaseConfig;
 use crate::metrics::{ReapOutcome, record_lessor_reap};
 use crate::mvcc::{ExpiredLease, Mvcc, RevokeStep};
 use crate::util::now_ms;
 
+const REVOKE_BATCH: usize = 1000;
+const REVOKE_PAGE_BYTES: usize = 1024 * 1024;
 const MIN_LEASE_TTL_SECS: i64 = 5;
 const MAX_LEASE_TTL_SECS: i64 = 9_000_000_000;
 
 pub(crate) struct Lessor {
     mvcc: Arc<Mvcc>,
     wake: Notify,
-    config: LeaseConfig,
 }
 
 impl Lessor {
-    pub(crate) fn new(mvcc: Arc<Mvcc>, config: LeaseConfig) -> Self {
+    pub(crate) fn new(mvcc: Arc<Mvcc>) -> Self {
         Self {
             mvcc,
             wake: Notify::new(),
-            config,
         }
     }
 
@@ -48,11 +46,7 @@ impl Lessor {
         loop {
             match self
                 .mvcc
-                .revoke_lease_step(
-                    &mut lease,
-                    self.config.revoke_batch,
-                    self.config.revoke_page_bytes,
-                )
+                .revoke_lease_step(&mut lease, REVOKE_BATCH, REVOKE_PAGE_BYTES)
                 .await
             {
                 Ok(RevokeStep::Continue) => {}
@@ -66,9 +60,5 @@ impl Lessor {
                 }
             }
         }
-    }
-
-    fn scan_interval(&self) -> Duration {
-        Duration::from_millis(self.config.scan_interval_ms)
     }
 }

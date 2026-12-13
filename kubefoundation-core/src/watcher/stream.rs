@@ -533,7 +533,6 @@ impl SyncPool {
             let sem = Arc::clone(watcher.sync_semaphore());
             let keys = entry.filter.keys.clone();
             let need_prev_kv = entry.filter.prev_kv;
-            let page_bytes = watcher.page_bytes();
             let fut = Box::pin(async move {
                 let _permit = sem
                     .acquire_owned()
@@ -546,7 +545,7 @@ impl SyncPool {
                         scan_target,
                         &keys,
                         need_prev_kv,
-                        page_bytes,
+                        super::WATCH_PAGE_BYTES,
                         &mut cursor,
                     )
                     .await?;

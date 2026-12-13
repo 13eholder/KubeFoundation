@@ -126,7 +126,7 @@ fn open_fdb() -> Fdb {
         ..FdbConfig::default()
     };
     let (net, dbs) = start(&cfg).expect("var/fdb.cluster unreachable; run scripts/start-fdb.sh");
-    Fdb::new(dbs, net, cfg.max_attempts)
+    Fdb::new(dbs, net)
 }
 
 async fn bootstrap_store(mvcc: MvccConfig) -> Mvcc {
@@ -440,7 +440,6 @@ async fn test_deposed_leader_background_reads() {
         lease_ms: 450,
         renew_interval_ms: 100,
         self_fence_ms: 300,
-        step_down_timeout_ms: 500,
     };
     let (_stop1, stop_rx1) = tokio::sync::watch::channel(false);
     let lead1 = crate::election::campaign_until_leader(
@@ -515,13 +514,7 @@ async fn test_deposed_leader_background_reads() {
 
 #[tokio::test]
 async fn test_physical_compact_reclaims_fdb_bytes() {
-    let store = Arc::new(
-        bootstrap_store(MvccConfig {
-            compact_batch: 4,
-            ..MvccConfig::default()
-        })
-        .await,
-    );
+    let store = Arc::new(bootstrap_store(MvccConfig::default()).await);
     let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
     let compactor = Arc::new(Compactor::new(
         Arc::clone(&store),
@@ -538,8 +531,8 @@ async fn test_physical_compact_reclaims_fdb_bytes() {
     let dead_key = b"/registry/pods/default/dead";
     let mut live_rev = cas_put(&store, live_key, 0, &vec![0x11u8; CHUNK_SIZE + 5], 0).await;
     let first_live_rev = live_rev;
-    for idx in 1..48u8 {
-        live_rev = cas_put(&store, live_key, live_rev, &[idx; 32], 0).await;
+    for idx in 1..=2 * Mvcc::COMPACT_BATCH {
+        live_rev = cas_put(&store, live_key, live_rev, &[idx as u8; 32], 0).await;
     }
     let dead_create = cas_put(&store, dead_key, 0, b"bye", 0).await;
     let _dead_del = cas_del(&store, dead_key, dead_create).await;
@@ -915,10 +908,8 @@ async fn test_range_multi_window_split() {
         bootstrap_store(MvccConfig {
             scan_batch: 16,
             scan_concurrency: 4,
-            scan_window_ms: 1,
             commit_cache_entries: 0,
             value_cache_bytes: 0,
-            ..MvccConfig::default()
         })
         .await,
     );
@@ -1011,16 +1002,20 @@ async fn test_range_multi_window_split() {
     }
 
     let w_before = writes_done.load(Ordering::Acquire);
-    let (res, (range_tx_ok, splits, subranges)) =
-        observe_range_metrics(store.range(RangeQuery::List {
-            span: KeySpan::Range {
-                start: Bytes::from_static(b"/registry/pods/mw/"),
-                end: Bytes::from_static(b"/registry/pods/mw0"),
-            },
-            revision: 0,
-            keys_only: false,
-        }))
-        .await;
+    let scan = observe_range_metrics(store.range(RangeQuery::List {
+        span: KeySpan::Range {
+            start: Bytes::from_static(b"/registry/pods/mw/"),
+            end: Bytes::from_static(b"/registry/pods/mw0"),
+        },
+        revision: 0,
+        keys_only: false,
+    }));
+    tokio::pin!(scan);
+    tokio::time::pause();
+    assert!(futures::poll!(&mut scan).is_pending());
+    tokio::time::advance(super::SCAN_WINDOW).await;
+    tokio::time::resume();
+    let (res, (range_tx_ok, splits, subranges)) = scan.await;
     let res = res.unwrap();
     let w_after = writes_done.load(Ordering::Acquire);
     let rev_after = latest_rev.load(Ordering::Acquire);

@@ -39,6 +39,7 @@ use crate::layout::{CHUNK_SIZE, KeyValueMeta, LatestRecord, Layout, Meta, decode
 pub(crate) use crate::layout::{check_bound_len, check_key_len};
 use crate::metrics::{TxOp, record_storage_status, record_value_cache_lookup};
 
+const SCAN_WINDOW: Duration = Duration::from_secs(2);
 const BG_SCAN_CONCURRENCY: usize = 8;
 
 pub(super) struct AuxFuture<'a, T> {
@@ -203,10 +204,6 @@ impl Mvcc {
             .await?;
         record_storage_status(revision, size);
         Ok((revision, size))
-    }
-
-    fn scan_window_budget(&self) -> Duration {
-        Duration::from_millis(self.config.scan_window_ms)
     }
 
     fn prefetch_live<'a>(&'a self, tx: &'a Tx, key: &'a Bytes) -> Option<LivePrefetch<'a>> {

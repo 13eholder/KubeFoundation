@@ -101,10 +101,7 @@ async fn compact_loop(compactor: &Compactor) -> Result<(), Error> {
     let interval = Duration::from_millis(compactor.config.interval_ms);
     let lag_threshold = interval / 2;
     let concurrency = compactor.config.concurrency;
-    let pacer = RowPacer::new(
-        compactor.mvcc.compact_batch(),
-        compactor.config.max_batches_per_sec,
-    );
+    let pacer = RowPacer::new(Mvcc::COMPACT_BATCH, compactor.config.max_batches_per_sec);
     let mut last_reclaimed = 0;
     let mut bypass_pacer = false;
     record_compactor_pacer_bypass(bypass_pacer);

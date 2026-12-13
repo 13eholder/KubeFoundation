@@ -28,18 +28,15 @@ impl Leadership {
     }
 }
 
-pub(crate) async fn step_down(
-    db: &Fdb,
-    layout: &Layout,
-    fence: &LeaderFence,
-    timeout: Duration,
-) -> Result<(), Error> {
+const STEP_DOWN_TIMEOUT: Duration = Duration::from_secs(1);
+
+pub(crate) async fn step_down(db: &Fdb, layout: &Layout, fence: &LeaderFence) -> Result<(), Error> {
     let epoch_key = layout.pack_meta_key(Meta::LeaderEpoch);
     let stepped_down = db
         .write(
             TxOp::ElectionStepDown,
             WritePolicy::ReplaySafe,
-            TxBudget::Deadline(Instant::now() + timeout),
+            TxBudget::Deadline(Instant::now() + STEP_DOWN_TIMEOUT),
             &(epoch_key.as_slice(), fence),
             |tx, &(epoch_key, fence)| {
                 Box::pin(async move {

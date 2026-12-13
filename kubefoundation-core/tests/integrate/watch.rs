@@ -403,8 +403,6 @@ async fn test_watch_backpressure_lagged_and_half_close() {
 async fn test_watch_lagged_compacted() {
     let mut cfg = test_config(random_cluster());
     cfg.watch.event_queue = 1;
-    cfg.watch.page_bytes = 16 * 1024;
-    cfg.watch.publish_buffer_bytes = 64 * 1024;
     cfg.watch.recent_bytes = 64;
     let srv = TestServer::start_with_config(cfg).await;
     let prefix = b"/registry/pods/lagcmp/";
@@ -568,7 +566,6 @@ async fn test_watch_physical_compact_prev_kv() {
 async fn test_watch_backlog_cancel_fairness() {
     let mut cfg = test_config(random_cluster());
     cfg.watch.event_queue = 2;
-    cfg.watch.page_bytes = 1024;
     let srv = TestServer::start_with_config(cfg).await;
 
     let slow_channel = tonic::transport::Endpoint::from_shared(srv.endpoint.clone())

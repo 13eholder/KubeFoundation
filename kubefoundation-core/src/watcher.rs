@@ -15,7 +15,7 @@ const GLOBAL_SYNC_CONCURRENCY: usize = 32;
 
 use crate::command::{ChangePage, Event};
 use crate::commit::CommitTracker;
-use crate::config::WatchConfig;
+use crate::config::{WATCH_PAGE_BYTES, WatchConfig};
 use crate::metrics::{WatchSnapshot, record_value_cache_bytes, record_watch_snapshot};
 use crate::mvcc::Mvcc;
 
@@ -102,10 +102,6 @@ impl Watcher {
 
     pub(super) fn sync_semaphore(&self) -> &Arc<Semaphore> {
         &self.sync_sem
-    }
-
-    pub(crate) fn page_bytes(&self) -> usize {
-        self.config.page_bytes
     }
 
     pub(crate) fn is_draining(&self) -> bool {

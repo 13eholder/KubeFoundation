@@ -22,6 +22,8 @@ const HTTP2_MAX_FRAME_BYTES: u32 = 64 * 1024;
 const HTTP2_MAX_CONCURRENT_STREAMS: u32 = 16_384;
 const HTTP2_MAX_PENDING_ACCEPT_RESET_STREAMS: usize = 8192;
 const HTTP2_MAX_LOCAL_ERROR_RESET_STREAMS: usize = 16_384;
+const LOSS_DRAIN_TIMEOUT: Duration = Duration::from_millis(250);
+const GRACEFUL_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 const TCP_KEEPALIVE: Duration = Duration::from_secs(30);
 const HTTP2_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(30);
 const HTTP2_KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -86,8 +88,6 @@ fn run(config_path: &str) -> Result<(), String> {
 async fn serve(config: Config, metrics_handle: PrometheusHandle) -> Result<(), String> {
     let listen = config.listen_client;
     let cluster_id = config.cluster_id;
-    let loss_drain_timeout = Duration::from_millis(config.server.loss_drain_timeout_ms);
-    let graceful_drain_timeout = Duration::from_millis(config.server.graceful_drain_timeout_ms);
     let max_decoding_bytes = config
         .server
         .max_request_bytes
@@ -226,7 +226,7 @@ async fn serve(config: Config, metrics_handle: PrometheusHandle) -> Result<(), S
                         true,
                         stop,
                         &mut server,
-                        loss_drain_timeout,
+                        LOSS_DRAIN_TIMEOUT,
                         "timed out draining gRPC server after backend stop",
                     )
                     .await;
@@ -241,7 +241,7 @@ async fn serve(config: Config, metrics_handle: PrometheusHandle) -> Result<(), S
                         false,
                         stop,
                         &mut server,
-                        graceful_drain_timeout,
+                        GRACEFUL_DRAIN_TIMEOUT,
                         "timed out draining gRPC server on shutdown",
                     )
                     .await

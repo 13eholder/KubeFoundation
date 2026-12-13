@@ -8,6 +8,8 @@ use crate::metrics::{record_watch_barrier, record_watch_commit_to_publish};
 use crate::mvcc::ChangeCursor;
 use crate::{Error, util};
 
+const METRICS_INTERVAL: Duration = Duration::from_secs(1);
+const PUBLISH_STALL: Duration = Duration::from_secs(1);
 const PUBLISH_TURN_BUDGET: usize = 16;
 
 pub(crate) async fn run(watcher: Arc<Watcher>) -> Result<(), Error> {
@@ -44,8 +46,7 @@ async fn periodic_progress_loop(watcher: &Watcher) -> Result<(), Error> {
 }
 
 async fn snapshot_loop(watcher: &Watcher) {
-    let interval = Duration::from_millis(watcher.config.metrics_interval_ms);
-    let mut ticks = tokio::time::interval(interval);
+    let mut ticks = tokio::time::interval(METRICS_INTERVAL);
     ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         ticks.tick().await;
@@ -56,8 +57,6 @@ async fn snapshot_loop(watcher: &Watcher) {
 async fn publish_loop(watcher: &Watcher) -> Result<(), Error> {
     let tracker = watcher.commit_tracker();
     let notify = tracker.notify();
-    let page_bytes = watcher.config.page_bytes;
-    let stall_delay = Duration::from_millis(watcher.config.publish_stall_ms);
     let mut turn_pages = 0usize;
 
     loop {
@@ -65,7 +64,7 @@ async fn publish_loop(watcher: &Watcher) -> Result<(), Error> {
         tokio::pin!(notified);
         notified.as_mut().enable();
 
-        match tracker.poll_action(page_bytes, stall_delay) {
+        match tracker.poll_action(super::WATCH_PAGE_BYTES, PUBLISH_STALL) {
             CommitAction::Publish { batches } => {
                 publish_batches(watcher, batches);
                 turn_pages += 1;
@@ -177,14 +176,18 @@ async fn recover_dirty(
     };
     let target_v = raw_target.max(from_head);
     let tracker = watcher.commit_tracker();
-    let page_bytes = watcher.page_bytes();
     let mut change_cursor = ChangeCursor::default();
     let mut cursor = from_head + 1;
     let mut swept_to = from_head;
     while cursor <= target_v {
         let page = match watcher
             .mvcc
-            .change_page(cursor, target_v, page_bytes, &mut change_cursor)
+            .change_page(
+                cursor,
+                target_v,
+                super::WATCH_PAGE_BYTES,
+                &mut change_cursor,
+            )
             .await
         {
             Ok(page) => page,

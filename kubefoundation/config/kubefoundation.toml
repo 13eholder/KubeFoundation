@@ -5,20 +5,16 @@ client = "127.0.0.1:12379"
 
 [fdb]
 cluster_file = "var/fdb.cluster"
-max_attempts = 6
 client_threads = 4
 
 [election]
 lease_ms = 15000
 renew_interval_ms = 3000
 self_fence_ms = 12000
-step_down_timeout_ms = 1000
 
 [mvcc]
 scan_batch = 1000
 scan_concurrency = 128
-scan_window_ms = 2000
-compact_batch = 256
 commit_cache_entries = 500000
 value_cache_bytes = 1073741824
 
@@ -27,21 +23,11 @@ interval_ms = 300000
 concurrency = 4
 max_batches_per_sec = 100
 
-[lease]
-revoke_batch = 1000
-revoke_page_bytes = 1048576
-scan_interval_ms = 60000
-
 [watch]
-page_bytes = 1048576
-metrics_interval_ms = 1000
 progress_interval_ms = 10000
 event_queue = 32
 publish_buffer_bytes = 134217728
 recent_bytes = 536870912
-publish_stall_ms = 1000
 
 [server]
 max_request_bytes = 1572864
-loss_drain_timeout_ms = 250
-graceful_drain_timeout_ms = 5000

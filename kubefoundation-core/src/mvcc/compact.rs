@@ -23,9 +23,8 @@ pub(crate) enum ReclaimStep {
 }
 
 impl Mvcc {
-    pub(crate) fn compact_batch(&self) -> usize {
-        self.config.compact_batch
-    }
+    pub(crate) const COMPACT_BATCH: usize = 256;
+
     pub(crate) async fn compact(&self, revision: i64) -> Result<i64, Error> {
         if revision <= 0 {
             return Err(Error::Invalid("revision must be positive"));
@@ -158,7 +157,7 @@ impl Mvcc {
         let ((), batch) = futures::try_join!(self.fence_leader(tx), async {
             tx.get_range(
                 &RangeOption {
-                    limit: Some(self.config.compact_batch),
+                    limit: Some(Self::COMPACT_BATCH),
                     mode: StreamingMode::WantAll,
                     ..RangeOption::from((cursor, end))
                 },

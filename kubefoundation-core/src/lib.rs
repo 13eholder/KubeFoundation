@@ -20,8 +20,7 @@ mod watcher;
 
 pub use backend::{AdminProbe, Backend, ClusterSession};
 pub use config::{
-    CompactorConfig, Config, ElectionConfig, FdbConfig, LeaseConfig, MvccConfig, ServerConfig,
-    WatchConfig,
+    CompactorConfig, Config, ElectionConfig, FdbConfig, MvccConfig, ServerConfig, WatchConfig,
 };
 pub use error::Error;
 pub use metrics::register_metric_descriptions;

@@ -89,9 +89,7 @@ async fn test_lease_grant_and_attachment() {
 
 #[tokio::test]
 async fn test_lease_expiry_and_watch_events() {
-    let mut cfg = test_config(random_cluster());
-    cfg.lease.revoke_page_bytes = 4096;
-    let srv = TestServer::start_with_config(cfg).await;
+    let srv = TestServer::start().await;
     let lease_id = srv.grant(5).await.unwrap();
     let prefix = b"/registry/events/exp/";
     let end = prefix_end(prefix);
@@ -158,7 +156,7 @@ async fn test_lease_expiry_and_watch_events() {
     let paged_lease = srv.grant(5).await.unwrap();
     let paged_prefix = b"/registry/events/paged/";
     let paged_end = prefix_end(paged_prefix);
-    let paged_val = vec![b'p'; 256];
+    let paged_val = vec![b'p'; 32 * 1024];
     for i in 0..40usize {
         let key = format!("/registry/events/paged/e{i:02}");
         srv.cas_create_with_lease(key.as_bytes(), &paged_val, paged_lease)
@@ -198,14 +196,11 @@ async fn test_lease_expiry_and_watch_events() {
     let mut atomic_cfg = test_config(random_cluster());
     atomic_cfg.mvcc.scan_batch = 4;
     atomic_cfg.watch.recent_bytes = 0;
-    atomic_cfg.watch.page_bytes = 256;
-    atomic_cfg.lease.revoke_batch = 1000;
-    atomic_cfg.lease.revoke_page_bytes = 1024 * 1024;
     let atomic_srv = TestServer::start_with_config(atomic_cfg).await;
     let atomic_lease = atomic_srv.grant(5).await.unwrap();
     let atomic_prefix = b"/registry/events/atomic/";
     let atomic_end = prefix_end(atomic_prefix);
-    let atomic_val = vec![b'm'; 64];
+    let atomic_val = vec![b'm'; 40 * 1024];
     let mut expected_keys = HashSet::new();
     let mut first_create_rev = 0;
     for i in 0..20usize {

@@ -733,7 +733,7 @@ impl Mvcc {
     }
 
     async fn scan_window<S: Sink>(&self, tx: &Tx, args: &ScanArgs<'_>) -> Result<Window<S>, Error> {
-        let deadline = Instant::now() + self.scan_window_budget();
+        let deadline = Instant::now() + super::SCAN_WINDOW;
         let (snapshot, counter, first) = self.open_window(tx, args).await?;
         let limit = match (args.limit, counter) {
             (Some(cap), Some(total)) => Some(cap.min(usize::try_from(total).unwrap_or(0))),

@@ -8,7 +8,7 @@ use tokio::task::{JoinError, JoinSet};
 use crate::cluster_meta::ClusterDb;
 use crate::commit::CommitTracker;
 use crate::compactor::{self, Compactor};
-use crate::config::{CompactorConfig, ElectionConfig, LeaseConfig, MvccConfig, WatchConfig};
+use crate::config::{CompactorConfig, ElectionConfig, MvccConfig, WatchConfig};
 use crate::election::{self, Leadership};
 use crate::fdb::{self, Fdb};
 use crate::lessor::{self, Lessor};
@@ -23,7 +23,6 @@ struct BackendConfig {
     election: ElectionConfig,
     mvcc: MvccConfig,
     compactor: CompactorConfig,
-    lease: LeaseConfig,
     watch: WatchConfig,
     max_request_bytes: usize,
 }
@@ -61,7 +60,7 @@ impl ClusterSession {
     pub async fn open(config: &Config) -> Result<Self, Error> {
         config.validate()?;
         let (network, databases) = fdb::start(&config.fdb)?;
-        let db = Fdb::new(databases, network, config.fdb.max_attempts);
+        let db = Fdb::new(databases, network);
         let cluster = ClusterDb::open(db, config.cluster_id).await?;
         Ok(Self {
             cluster,
@@ -70,7 +69,6 @@ impl ClusterSession {
                 election: config.election,
                 mvcc: config.mvcc,
                 compactor: config.compactor,
-                lease: config.lease,
                 watch: config.watch,
                 max_request_bytes: config.server.max_request_bytes,
             },
@@ -90,10 +88,9 @@ impl ClusterSession {
         };
         let cluster = self.cluster.clone();
         let fence = Arc::clone(&leadership.fence);
-        let step_down_timeout = Duration::from_millis(self.config.election.step_down_timeout_ms);
         let release_leadership = || async {
             if !fence.is_lost()
-                && election::step_down(&cluster.db, &cluster.layout, &fence, step_down_timeout)
+                && election::step_down(&cluster.db, &cluster.layout, &fence)
                     .await
                     .is_err()
             {
@@ -208,7 +205,6 @@ pub struct Backend {
     header: HeaderCtx,
     max_request_bytes: usize,
     leadership: Leadership,
-    step_down_timeout: Duration,
     watcher: Arc<Watcher>,
     tasks: TaskGroup,
 }
@@ -244,7 +240,7 @@ impl Backend {
             Arc::clone(&commit_tracker),
             compact,
         ));
-        let lessor = Arc::new(Lessor::new(Arc::clone(&mvcc), config.lease));
+        let lessor = Arc::new(Lessor::new(Arc::clone(&mvcc)));
         let compactor = Arc::new(Compactor::new(
             Arc::clone(&mvcc),
             receiver.clone(),
@@ -295,7 +291,6 @@ impl Backend {
             header,
             max_request_bytes: config.max_request_bytes,
             leadership,
-            step_down_timeout: Duration::from_millis(config.election.step_down_timeout_ms),
             watcher,
             tasks,
         })
@@ -342,7 +337,6 @@ impl Backend {
                 &self.cluster.db,
                 &self.cluster.layout,
                 &self.leadership.fence,
-                self.step_down_timeout,
             )
             .await
         } else {

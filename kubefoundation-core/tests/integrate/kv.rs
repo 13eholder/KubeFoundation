@@ -756,7 +756,6 @@ async fn test_range_window_snapshot() {
     let mut cfg = test_config(random_cluster());
     cfg.mvcc.scan_batch = 16;
     cfg.mvcc.scan_concurrency = 4;
-    cfg.mvcc.scan_window_ms = 1;
     cfg.mvcc.value_cache_bytes = 0;
     cfg.mvcc.commit_cache_entries = 0;
     let srv = std::sync::Arc::new(TestServer::start_with_config(cfg).await);
