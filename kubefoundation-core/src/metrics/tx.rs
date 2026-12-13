@@ -164,7 +164,7 @@ pub(crate) fn record_fdb_grv(duration: Duration) {
     histogram!(FDB_GRV_DURATION_SECONDS).record(duration.as_secs_f64());
 }
 
-fn record_cmd(op: &'static str, cmd: &'static str, count: u64) {
+pub(crate) fn record_cmd(op: &'static str, cmd: &'static str, count: u64) {
     if count > 0 {
         counter!(TX_FDB_OPS_TOTAL, "op" => op, "cmd" => cmd).increment(count);
     }

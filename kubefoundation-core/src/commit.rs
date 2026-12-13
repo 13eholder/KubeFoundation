@@ -101,10 +101,6 @@ impl Inner {
         }
     }
 
-    fn inflight_min(&self) -> Option<i64> {
-        self.inflight.values().map(|slot| slot.min_rev).min()
-    }
-
     fn in_publish_bytes(&self) -> usize {
         self.in_publish.map_or(0, |(bytes, _)| bytes)
     }
@@ -120,7 +116,11 @@ impl Inner {
     }
 
     fn safe_rev(&self) -> i64 {
-        self.inflight_min().map_or(i64::MAX, |rev| rev - 1)
+        self.inflight
+            .values()
+            .map(|slot| slot.min_rev - 1)
+            .min()
+            .unwrap_or(i64::MAX)
     }
 
     fn advance_head(&mut self, rev: i64, dropped: &mut Vec<CommitBatch>) {
@@ -160,8 +160,7 @@ impl Inner {
         (replaced, offloaded)
     }
 
-    fn drain_ready(&mut self, page_bytes: usize) -> Vec<CommitBatch> {
-        let safe = self.safe_rev();
+    fn drain_ready(&mut self, page_bytes: usize, safe: i64) -> Vec<CommitBatch> {
         let drain_limit = page_bytes.min(self.max_buffered_bytes);
         let mut drained = Vec::new();
         let mut drained_bytes = 0usize;
@@ -207,50 +206,37 @@ impl Inner {
             };
         }
 
+        let first = self.buffered.keys().next().copied();
+        let progress = (self.progress_target > self.ordered_head).then_some(self.progress_target);
+        let Some(target) = first.into_iter().chain(progress).min() else {
+            return CommitAction::Wait;
+        };
+
         let safe = self.safe_rev();
-        let first_buffered = self.buffered.keys().next().copied();
-        let has_ready = first_buffered.is_some_and(|rev| rev <= safe);
-
-        if has_ready {
-            let batches = self.drain_ready(page_bytes);
-            debug_assert!(!batches.is_empty());
-            return CommitAction::Publish { batches };
+        if first.is_some_and(|rev| rev <= safe) {
+            return CommitAction::Publish {
+                batches: self.drain_ready(page_bytes, safe),
+            };
         }
-
-        let inflight_min = self.inflight_min();
-        let progress_target =
-            (self.progress_target > self.ordered_head).then_some(self.progress_target);
-
-        if let Some(target) = progress_target
-            && inflight_min.is_none_or(|rev| rev > target)
-            && first_buffered.is_none_or(|rev| rev > target)
-        {
+        if target <= safe {
             return CommitAction::AdvanceProgress { target };
         }
 
-        let blocked_rev = match (first_buffered, progress_target) {
-            (Some(buf), Some(prog)) => Some(buf.min(prog)),
-            (a, b) => a.or(b),
-        };
-        if let Some(blocked) = blocked_rev
-            && let Some(earliest_stall) = self
-                .inflight
-                .values()
-                .filter(|slot| slot.min_rev <= blocked)
-                .map(|slot| slot.stall_at)
-                .min()
-        {
-            if now.saturating_duration_since(earliest_stall) >= stall_delay {
-                return CommitAction::Recover {
-                    reason: DirtyReason::Stall,
-                    from_head: self.ordered_head,
-                    barrier_slots: 0,
-                };
-            }
-            return CommitAction::WaitUntil(earliest_stall + stall_delay);
+        let earliest = self
+            .inflight
+            .values()
+            .filter(|slot| slot.min_rev <= target)
+            .map(|slot| slot.stall_at)
+            .min()
+            .expect("unsafe target has an inflight blocker");
+        if now.saturating_duration_since(earliest) >= stall_delay {
+            return CommitAction::Recover {
+                reason: DirtyReason::Stall,
+                from_head: self.ordered_head,
+                barrier_slots: 0,
+            };
         }
-
-        CommitAction::Wait
+        CommitAction::WaitUntil(earliest + stall_delay)
     }
 
     fn finish_recovery(
@@ -420,16 +406,12 @@ impl CommitTracker {
     fn metrics_snapshot_at(&self, now: Instant) -> (usize, Duration) {
         let inner = self.inner.lock().expect("commit tracker lock poisoned");
         let bytes = inner.total_bytes();
-        let in_publish_oldest = inner.in_publish.map(|(_, at)| at);
-        let buffered_oldest = inner
+        let oldest = inner
             .buffered
             .values()
-            .next()
-            .map(|batch| batch.committed_at);
-        let oldest = match (in_publish_oldest, buffered_oldest) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        };
+            .map(|batch| batch.committed_at)
+            .chain(inner.in_publish.map(|(_, at)| at))
+            .min();
         drop(inner);
         let lag = oldest.map_or(Duration::ZERO, |at| now.saturating_duration_since(at));
         (bytes, lag)

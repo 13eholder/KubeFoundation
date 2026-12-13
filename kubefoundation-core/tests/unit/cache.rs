@@ -355,9 +355,9 @@ async fn test_speculative_discard_and_error() {
     let dropped = Arc::new(AtomicBool::new(false));
     let mut pending = Some(LivePrefetch::Speculate(Speculation::new(
         hint,
-        Box::pin(PendingSpecFuture {
+        PendingSpecFuture {
             dropped: Arc::clone(&dropped),
-        }),
+        },
     )));
     let auth_val = race_prefetch(async { Ok::<_, Error>(42u32) }, &mut pending)
         .await
@@ -367,10 +367,9 @@ async fn test_speculative_discard_and_error() {
     drop(pending);
     assert!(dropped.load(Ordering::Acquire));
 
-    let mut failed = Some(LivePrefetch::Speculate(Speculation::new(
-        hint,
-        Box::pin(async { Err::<SpeculativeValue, Error>(Error::Timeout) }),
-    )));
+    let mut failed = Some(LivePrefetch::Speculate(Speculation::new(hint, async {
+        Err::<SpeculativeValue, Error>(Error::Timeout)
+    })));
     let auth_val = race_prefetch(async { Ok::<_, Error>(99u32) }, &mut failed)
         .await
         .unwrap();
@@ -525,7 +524,7 @@ fn test_cache_version_kv_and_compact_sharing() {
         chunks: live_chunks,
         lease: 9,
     };
-    cache.record_live_read(&key_slice, &meta, live_val, CacheWritePolicy::FillValue);
+    cache.record_live_read(&key_slice, &meta, &live_val, CacheWritePolicy::FillValue);
     let backfilled = cache.lookup_version_kv(key_bytes, c4, 400).unwrap();
     assert_eq!(backfilled.create_revision, 150);
     assert_eq!(backfilled.version, 4);
@@ -546,7 +545,7 @@ fn test_cache_version_kv_and_compact_sharing() {
     cache.record_live_read(
         &key_slice,
         &small_meta,
-        single_chunk_src,
+        &single_chunk_src,
         CacheWritePolicy::FillValue,
     );
     let small_cached = cache.lookup_value(key_bytes, c5, 128, 1).unwrap();
@@ -581,7 +580,7 @@ fn test_cache_write_policy_and_atomic_prefetch() {
     cache.record_live_read(
         cold,
         &cold_meta,
-        Bytes::from(vec![0xbb; 800]),
+        &Bytes::from(vec![0xbb; 800]),
         CacheWritePolicy::HintOnly,
     );
     assert!(cache.lookup_value(cold, c1, 800, 1).is_none());
@@ -607,7 +606,7 @@ fn test_cache_write_policy_and_atomic_prefetch() {
     cache.record_live_read(
         hot,
         &hot_newer_meta,
-        Bytes::from(vec![0xcc; 600]),
+        &Bytes::from(vec![0xcc; 600]),
         CacheWritePolicy::HintOnly,
     );
     assert!(cache.lookup_value(hot, c1, 600, 1).is_none());
@@ -632,10 +631,18 @@ fn test_cache_write_policy_and_atomic_prefetch() {
     cache.record_live_read(
         doomed,
         &doomed_meta,
-        Bytes::from(vec![0xdd; 700]),
-        CacheWritePolicy::NoWrite,
+        &Bytes::from(vec![0xdd; 700]),
+        CacheWritePolicy::EvictOnly,
     );
     assert!(cache.lookup_value(doomed, c2, 700, 1).is_none());
+    assert!(cache.prefetch(doomed).is_none());
+
+    put_slice(&cache, doomed, c2, &[0xdd; 700], 1);
+    cache.observe_live(doomed, &cold_meta, CacheWritePolicy::EvictOnly);
+    assert!(cache.lookup_value(doomed, c2, 700, 1).is_some());
+    cache.evict_up_to(doomed, c1);
+    assert!(cache.lookup_value(doomed, c2, 700, 1).is_some());
+    cache.evict_before(doomed, commit(30, 0));
     assert!(cache.prefetch(doomed).is_none());
 
     put_slice(&cache, b"evictor-1", c2, &[0xee; 600], 1);

@@ -10,7 +10,6 @@ const RANGE_SCANS_TOTAL: &str = "kubefoundation_range_scans_total";
 const RANGE_SCAN_DURATION_SECONDS: &str = "kubefoundation_range_scan_duration_seconds";
 const RANGE_HISTORICAL_READS_TOTAL: &str = "kubefoundation_range_historical_reads_total";
 const RANGE_TOMBSTONES_TOTAL: &str = "kubefoundation_range_tombstones_total";
-const RANGE_GET_RANGE_CALLS_TOTAL: &str = "kubefoundation_range_get_range_calls_total";
 const RANGE_SPLITS_TOTAL: &str = "kubefoundation_range_splits_total";
 const RANGE_SPLIT_SUBRANGES_TOTAL: &str = "kubefoundation_range_split_subranges_total";
 const VALUE_CACHE_LOOKUPS_TOTAL: &str = "kubefoundation_value_cache_lookups_total";
@@ -65,11 +64,6 @@ pub(super) fn register_descriptions() {
         "Total tombstones encountered during range scans"
     );
     describe_counter!(
-        RANGE_GET_RANGE_CALLS_TOTAL,
-        Unit::Count,
-        "Total FDB get_range calls executed during range operations"
-    );
-    describe_counter!(
         RANGE_SPLITS_TOTAL,
         Unit::Count,
         "Total FDB get_range_split_points calls during range scans"
@@ -113,10 +107,6 @@ pub(crate) fn record_range_historical_read() {
 
 pub(crate) fn record_range_tombstone() {
     counter!(RANGE_TOMBSTONES_TOTAL).increment(1);
-}
-
-pub(crate) fn record_range_get_range() {
-    counter!(RANGE_GET_RANGE_CALLS_TOTAL).increment(1);
 }
 
 pub(crate) fn record_range_split(subranges: usize) {

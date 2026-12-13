@@ -121,7 +121,7 @@ impl ClusterSession {
 struct TaskGroup {
     stop: watch::Sender<bool>,
     drain: watch::Sender<bool>,
-    tasks: JoinSet<(&'static str, Result<(), Error>)>,
+    tasks: JoinSet<TaskExit>,
 }
 
 impl TaskGroup {
@@ -137,14 +137,7 @@ impl TaskGroup {
     where
         F: Future<Output = Result<(), Error>> + Send + 'static,
     {
-        let stop = self.stop.clone();
-        let drain = self.drain.clone();
-        self.tasks.spawn(async move {
-            let result = fut.await;
-            drain.send_replace(true);
-            stop.send_replace(true);
-            (name, result)
-        });
+        self.tasks.spawn(async move { (name, fut.await) });
     }
 
     fn start_drain(&self) {
@@ -157,36 +150,29 @@ impl TaskGroup {
     }
 
     async fn wait(&mut self, lost: &mut watch::Receiver<bool>) -> Result<(), Error> {
-        let joined = tokio::select! {
-            Some(joined) = self.tasks.join_next() => joined,
-            _ = util::wait_flag(lost) => {
-                self.request_stop();
-                return Err(Error::LeadershipLost);
-            }
+        let result = tokio::select! {
+            biased;
+            Some(joined) = self.tasks.join_next() => join_result(joined).and_then(|name| {
+                Err(Error::Internal(format!("background task {name} exited unexpectedly")))
+            }),
+            _ = util::wait_flag(lost) => Err(Error::LeadershipLost),
         };
         self.request_stop();
-        if *lost.borrow() {
-            return Err(Error::LeadershipLost);
-        }
-        let (name, res) = join_result(joined)?;
-        res?;
-        Err(Error::Internal(format!(
-            "background task {name} exited unexpectedly"
-        )))
+        result
     }
 
     async fn shutdown(&mut self) -> Result<(), Error> {
         self.request_stop();
-        let mut out = Ok(());
+        let mut first = Ok(());
         while let Some(joined) = self.tasks.join_next().await {
-            let step = match join_result(joined) {
-                Ok((_, Err(Error::LeadershipLost))) => Ok(()),
-                Ok((_, res)) => res,
-                Err(err) => Err(err),
-            };
-            out = out.and(step);
+            if let Err(err) = join_result(joined)
+                && !matches!(err, Error::LeadershipLost)
+                && first.is_ok()
+            {
+                first = Err(err);
+            }
         }
-        out
+        first
     }
 }
 
@@ -342,14 +328,29 @@ impl Backend {
         } else {
             Ok(())
         };
+        if let Err(err) = &step_down {
+            tracing::error!("leader step-down failed: {err}");
+        }
         tasks.and(step_down)
     }
 }
 
-fn join_result<T>(result: Result<T, JoinError>) -> Result<T, Error> {
+type TaskExit = (&'static str, Result<(), Error>);
+
+fn join_result(result: Result<TaskExit, JoinError>) -> Result<&'static str, Error> {
     match result {
-        Ok(result) => Ok(result),
+        Ok((name, Ok(()))) => Ok(name),
+        Ok((name, Err(err))) => {
+            if !matches!(err, Error::LeadershipLost) {
+                tracing::error!(task = name, "background task failed: {err}");
+            }
+            Err(err)
+        }
         Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
         Err(error) => Err(Error::Internal(format!("background task failed: {error}"))),
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/backend.rs"]
+mod tests;

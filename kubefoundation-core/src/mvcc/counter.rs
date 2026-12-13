@@ -13,6 +13,14 @@ const REGISTRY_PREFIX: &[u8] = b"/registry/";
 // 设到 4 级子目录即留 1 级余量并封顶写放大，更深前缀自动回退常规 RangeScan。
 const MAX_COUNTER_DEPTH: usize = 4;
 
+pub(super) fn estimate_counter_tx_bytes(key: &[u8], key_len: usize) -> usize {
+    if key.starts_with(REGISTRY_PREFIX) {
+        Tx::cost_atomic_op(key_len, size_of::<i64>()).saturating_mul(MAX_COUNTER_DEPTH + 1)
+    } else {
+        0
+    }
+}
+
 pub(crate) fn counter_target(span: &KeySpan, revision: i64) -> Option<&[u8]> {
     if revision != 0 {
         return None;

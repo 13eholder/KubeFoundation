@@ -4,24 +4,12 @@ use std::task::{Context, Poll};
 
 use futures::future::BoxFuture;
 
-use super::SessionError;
 use super::state::{StreamState, WatcherMode};
 use crate::Error;
-use crate::command::{ChangePage, WatchCreate};
-use crate::metrics::record_watch_session_killed;
+use crate::command::ChangePage;
 use crate::mvcc::ChangeCursor;
 
 const SYNC_CONCURRENCY: usize = 8;
-
-pub(super) enum ReadyCmd {
-    Create {
-        request: WatchCreate,
-        current: i64,
-        compact: i64,
-    },
-    Cancel(i64),
-    Progress(i64),
-}
 
 #[derive(Default)]
 pub(super) struct ReplayQueue {
@@ -46,10 +34,6 @@ impl ReplayQueue {
         if self.set.remove(&watch_id) {
             self.queue.retain(|&id| id != watch_id);
         }
-    }
-
-    pub(super) fn is_empty(&self) -> bool {
-        self.queue.is_empty()
     }
 }
 
@@ -105,18 +89,6 @@ impl SyncPool {
                 *slot = None;
             }
         }
-    }
-
-    pub(super) fn has_pending(&self) -> bool {
-        self.slots.iter().any(|slot| {
-            matches!(
-                slot,
-                Some(SyncSlot {
-                    state: SyncSlotState::Pending(_),
-                    ..
-                })
-            )
-        })
     }
 
     pub(super) fn has_ready(&self) -> bool {
@@ -237,62 +209,6 @@ impl SyncPool {
             });
         }
     }
-}
-
-pub(super) fn poll_background_cx<E>(
-    cx: &mut Context<'_>,
-    pending_cmd: &mut Option<BoxFuture<'static, Result<ReadyCmd, SessionError<E>>>>,
-    ready_cmd: &mut Option<ReadyCmd>,
-    sync_pool: &mut SyncPool,
-) -> Poll<Result<(), SessionError<E>>> {
-    let mut ready = false;
-    if ready_cmd.is_none()
-        && let Some(fut) = pending_cmd.as_mut()
-        && let Poll::Ready(res) = fut.as_mut().poll(cx)
-    {
-        *pending_cmd = None;
-        match res {
-            Ok(cmd) => {
-                *ready_cmd = Some(cmd);
-                ready = true;
-            }
-            Err(err) => {
-                if matches!(err, SessionError::Core(_)) {
-                    record_watch_session_killed("snapshot_error");
-                }
-                return Poll::Ready(Err(err));
-            }
-        }
-    }
-    match sync_pool.poll_slots_cx(cx) {
-        Ok(progressed) => {
-            if progressed {
-                ready = true;
-            }
-        }
-        Err(err) => {
-            record_watch_session_killed("sync_error");
-            return Poll::Ready(Err(SessionError::Core(err)));
-        }
-    }
-    if ready {
-        Poll::Ready(Ok(()))
-    } else {
-        Poll::Pending
-    }
-}
-
-pub(super) async fn step_background<E>(
-    pending_cmd: &mut Option<BoxFuture<'static, Result<ReadyCmd, SessionError<E>>>>,
-    ready_cmd: &mut Option<ReadyCmd>,
-    sync_pool: &mut SyncPool,
-) -> Result<(), SessionError<E>> {
-    let poll_cmd = pending_cmd.is_some() && ready_cmd.is_none();
-    let poll_sync = sync_pool.has_pending();
-    if !poll_cmd && !poll_sync {
-        return std::future::pending().await;
-    }
-    std::future::poll_fn(|cx| poll_background_cx(cx, pending_cmd, ready_cmd, sync_pool)).await
 }
 
 #[cfg(test)]

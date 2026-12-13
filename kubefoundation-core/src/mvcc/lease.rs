@@ -3,16 +3,16 @@ use futures::{StreamExt, TryStreamExt, stream};
 
 use super::Mvcc;
 use super::cache::CacheWritePolicy;
-use super::write::MvccTxn;
+use super::write::{MvccTxn, estimate_record_tx_bytes};
 use crate::Error;
-use crate::command::REVOKE_EVENT_OVERHEAD_BYTES;
+use crate::command::estimated_event_bytes;
 use crate::fdb::{
     FDB_BATCH_TX_BYTES, MutationType, RangeOption, StampedWrite, StreamingMode, Tx, TxBudget, TxOp,
     WritePolicy, WriteStep,
 };
 use crate::layout::{
-    LATEST_RECORD_LEN, LEASE_REVOKING_EXPIRY_MS, LatestRecord, LeaseRecord, VALUE_HEADER_LEN,
-    encoded_key_len,
+    LEASE_REVOKING_EXPIRY_MS, LatestRecord, LeaseRecord, VALUE_HEADER_LEN, encoded_key_len,
+    storage_key_len_upper_bound,
 };
 use crate::metrics::record_revision_current;
 use crate::rev::CommitVersion;
@@ -81,28 +81,14 @@ struct RevokeArgs {
 }
 
 fn estimate_delete_tx_bytes(key: &[u8], latest_key_len: usize) -> usize {
-    let value_key_len = latest_key_len.saturating_add(24);
-    let attach_key_len = latest_key_len.saturating_add(24);
-    let latest_op = Tx::cost_atomic_op(latest_key_len, LATEST_RECORD_LEN + 4);
-    let tombstone_op = Tx::cost_atomic_op(value_key_len, VALUE_HEADER_LEN);
-    let change_op = Tx::cost_atomic_op(48, key.len().saturating_add(48));
-    let detach_op = Tx::cost_clear(attach_key_len);
-    let counters = if key.starts_with(b"/registry/") {
-        Tx::cost_atomic_op(latest_key_len, 8).saturating_mul(5)
-    } else {
-        0
-    };
-    let barrier = Tx::cost_read_conflict(48);
-    latest_op
-        .saturating_add(tombstone_op)
-        .saturating_add(change_op)
-        .saturating_add(detach_op)
-        .saturating_add(counters)
-        .saturating_add(barrier)
+    let key_bound = storage_key_len_upper_bound(latest_key_len);
+    estimate_record_tx_bytes(key, latest_key_len)
+        .saturating_add(Tx::cost_atomic_op(key_bound, VALUE_HEADER_LEN))
+        .saturating_add(Tx::cost_clear(key_bound))
 }
 
 fn estimate_detach_tx_bytes(key: &[u8]) -> usize {
-    Tx::cost_clear(encoded_key_len(key).saturating_add(48))
+    Tx::cost_clear(storage_key_len_upper_bound(encoded_key_len(key)))
 }
 
 impl Mvcc {
@@ -347,7 +333,9 @@ impl Mvcc {
         for window in keys.chunks(REVOKE_LATEST_WINDOW) {
             let window_read_bytes: usize = window
                 .iter()
-                .map(|key| Tx::cost_read_conflict(encoded_key_len(key).saturating_add(32)))
+                .map(|key| {
+                    Tx::cost_read_conflict(storage_key_len_upper_bound(encoded_key_len(key)))
+                })
                 .sum();
             if (deleted > 0 && est_event_bytes >= page_bytes)
                 || (processed > 0
@@ -383,11 +371,11 @@ impl Mvcc {
                         && !latest.is_tombstone()
                         && latest.header.lease == id
                     {
-                        let est_event = key
-                            .len()
-                            .saturating_mul(2)
-                            .saturating_add(latest.header.raw_len as usize)
-                            .saturating_add(REVOKE_EVENT_OVERHEAD_BYTES);
+                        let est_event = estimated_event_bytes(
+                            key.len(),
+                            0,
+                            Some(latest.header.raw_len as usize),
+                        );
                         let est_tx = estimate_delete_tx_bytes(&key, latest_key_len);
                         if (deleted > 0 && est_event_bytes.saturating_add(est_event) > page_bytes)
                             || (processed > 0
@@ -474,7 +462,7 @@ impl Mvcc {
         refs: &[(&Bytes, &LatestRecord)],
     ) -> Result<Vec<crate::command::KeyValue>, Error> {
         stream::iter(0..refs.len())
-            .map(|i| self.live_kv(tx, refs[i].0, refs[i].1, None, CacheWritePolicy::NoWrite))
+            .map(|i| self.live_kv(tx, refs[i].0, refs[i].1, None, CacheWritePolicy::EvictOnly))
             .buffered(super::BG_SCAN_CONCURRENCY)
             .try_collect()
             .await

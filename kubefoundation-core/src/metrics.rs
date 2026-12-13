@@ -13,7 +13,7 @@ pub(crate) use leader::{
 };
 pub(crate) use lease::{ReapOutcome, record_lessor_reap};
 pub(crate) use range::{
-    RangeScanMode, record_commit_hint_prefetch, record_page_count_lookup, record_range_get_range,
+    RangeScanMode, record_commit_hint_prefetch, record_page_count_lookup,
     record_range_historical_read, record_range_scan, record_range_split, record_range_tombstone,
     record_value_cache_bytes, record_value_cache_lookup,
 };
@@ -22,7 +22,7 @@ pub(crate) use storage::{
     record_compactor_pacer_bypass, record_revision_current, record_storage_status,
 };
 pub(crate) use tx::{
-    RetryReason, TxCounters, TxOutcome, record_fdb_grv, record_main_thread_busyness,
+    RetryReason, TxCounters, TxOutcome, record_cmd, record_fdb_grv, record_main_thread_busyness,
     record_tx_finish, record_tx_phase, record_tx_retry,
 };
 pub(crate) use watch::{

@@ -17,7 +17,7 @@ const VALUE_CACHE_MIN_SHARD_BYTES: usize = VALUE_CACHE_MAX_BYTES * 2;
 pub(super) enum CacheWritePolicy {
     FillValue,
     HintOnly,
-    NoWrite,
+    EvictOnly,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -153,15 +153,41 @@ impl MvccCache {
             record_value_cache_lookup(false);
             return None;
         };
-        if entry.commit == commit && entry.value.len() == len {
-            record_value_cache_lookup(true);
-            return Some(entry.value);
+        self.validate_cached(key, commit, len, entry.commit, entry.value)
+    }
+
+    fn validate_cached(
+        &self,
+        key: &[u8],
+        commit: CommitVersion,
+        len: usize,
+        cached: CommitVersion,
+        value: Bytes,
+    ) -> Option<Bytes> {
+        let hit = cached == commit && value.len() == len;
+        record_value_cache_lookup(hit);
+        if !hit && cached <= commit {
+            self.evict_stale_value(key, cached);
         }
-        if entry.commit < commit || (entry.commit == commit && entry.value.len() != len) {
-            values.remove_if(key, |cur| cur.commit <= entry.commit);
-        }
-        record_value_cache_lookup(false);
-        None
+        hit.then_some(value)
+    }
+
+    pub(super) fn cached_live_value(
+        &self,
+        key: &[u8],
+        meta: &KeyValueMeta,
+        policy: CacheWritePolicy,
+        held: Option<(CommitVersion, Bytes)>,
+    ) -> Option<Bytes> {
+        let value = if meta.raw_len == 0 {
+            Bytes::new()
+        } else if let Some((commit, value)) = held {
+            self.validate_cached(key, meta.commit, meta.raw_len as usize, commit, value)?
+        } else {
+            self.lookup_value(key, meta.commit, meta.raw_len, meta.chunks)?
+        };
+        self.observe_live(key, meta, policy);
+        Some(value)
     }
 
     pub(super) fn lookup_version_kv(
@@ -267,62 +293,64 @@ impl MvccCache {
         Self::insert_value_unchecked(values, compact_key, commit, meta, compact_value);
     }
 
+    pub(super) fn evict_before(&self, key: &[u8], commit: CommitVersion) {
+        if let Some(hints) = &self.commit_hints
+            && hints.peek(key).is_some_and(|cur| cur.commit < commit)
+        {
+            hints.remove_if(key, |cur| cur.commit < commit);
+        }
+        if let Some(values) = &self.value_cache
+            && values.peek(key).is_some_and(|cur| cur.commit < commit)
+        {
+            values.remove_if(key, |cur| cur.commit < commit);
+        }
+    }
+
+    pub(super) fn observe_live(&self, key: &[u8], meta: &KeyValueMeta, policy: CacheWritePolicy) {
+        if meta.raw_len == 0 {
+            self.evict_up_to(key, meta.commit);
+        } else if policy == CacheWritePolicy::EvictOnly {
+            self.evict_before(key, meta.commit);
+        } else {
+            self.record_commit_hint(key, CommitHint::from_meta(meta));
+        }
+    }
+
     pub(super) fn record_live_read(
         &self,
         key: &[u8],
         meta: &KeyValueMeta,
-        value: Bytes,
+        value: &Bytes,
         policy: CacheWritePolicy,
     ) {
-        match policy {
-            CacheWritePolicy::NoWrite => {
-                if let Some(hints) = &self.commit_hints {
-                    hints.remove_if(key, |cur| cur.commit < meta.commit);
-                }
-                if let Some(values) = &self.value_cache {
-                    if value.is_empty() {
-                        values.remove_if(key, |cur| cur.commit <= meta.commit);
-                    } else {
-                        values.remove_if(key, |cur| cur.commit < meta.commit);
-                    }
-                }
-            }
-            CacheWritePolicy::HintOnly => {
-                self.record_commit_hint(key, CommitHint::from_meta(meta));
-                if value.is_empty() {
-                    self.evict_stale_value(key, meta.commit);
-                }
-            }
-            CacheWritePolicy::FillValue => {
-                self.record_commit_hint(key, CommitHint::from_meta(meta));
-                let Some(values) = &self.value_cache else {
-                    return;
-                };
-                if value.is_empty() || value.len() > VALUE_CACHE_MAX_BYTES {
-                    values.remove_if(key, |cur| cur.commit <= meta.commit);
-                    return;
-                }
-                if values.peek(key).is_some_and(|cur| {
-                    cur.commit > meta.commit
-                        || (cur.commit == meta.commit && cur.value.len() == meta.raw_len as usize)
-                }) {
-                    return;
-                }
-                let compact_key = Bytes::copy_from_slice(key);
-                let compact_value = if meta.chunks <= 1 {
-                    Bytes::copy_from_slice(&value)
-                } else {
-                    value
-                };
-                Self::insert_value_unchecked(
-                    values,
-                    compact_key,
-                    meta.commit,
-                    CachedMeta::from_kv_meta(meta),
-                    compact_value,
-                );
-            }
+        self.observe_live(key, meta, policy);
+        if policy != CacheWritePolicy::FillValue
+            || value.is_empty()
+            || value.len() > VALUE_CACHE_MAX_BYTES
+        {
+            return;
         }
+        let Some(values) = &self.value_cache else {
+            return;
+        };
+        if values
+            .peek(key)
+            .is_some_and(|cur| cur.commit >= meta.commit)
+        {
+            return;
+        }
+        let compact_value = if meta.chunks <= 1 {
+            Bytes::copy_from_slice(value)
+        } else {
+            value.clone()
+        };
+        Self::insert_value_unchecked(
+            values,
+            Bytes::copy_from_slice(key),
+            meta.commit,
+            CachedMeta::from_kv_meta(meta),
+            compact_value,
+        );
     }
 
     fn insert_value_unchecked(
@@ -355,7 +383,7 @@ impl MvccCache {
         }
     }
 
-    pub(super) fn evict_stale_value(&self, key: &[u8], max_commit: CommitVersion) {
+    fn evict_stale_value(&self, key: &[u8], max_commit: CommitVersion) {
         if let Some(values) = &self.value_cache {
             values.remove_if(key, |cur| cur.commit <= max_commit);
         }

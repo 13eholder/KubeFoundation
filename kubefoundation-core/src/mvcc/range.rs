@@ -6,18 +6,18 @@ use futures::stream::{self, BoxStream};
 use futures::{StreamExt, TryStreamExt};
 use tokio::time::{Instant, timeout_at};
 
-use super::cache::{CacheWritePolicy, CommitHint};
+use super::cache::CacheWritePolicy;
 use super::counter::{counter_target, read_counter};
 use super::page_cache::PageCountKey;
-use super::value::{kv_from_meta, race_prefetch, read_historical, read_value};
+use super::value::{kv_from_meta, race_prefetch, read_historical};
 use super::{AuxFuture, Mvcc, race_aux};
 use crate::Error;
 use crate::command::{KeySpan, KeyValue, RangeQuery, RangeResult};
 use crate::fdb::{FdbValues, RangeOption, StreamingMode, Tx, TxBudget, TxOp};
 use crate::layout::{KeyValueMeta, LatestRecord, check_bound_len};
 use crate::metrics::{
-    RangeScanMode, record_page_count_lookup, record_range_get_range, record_range_scan,
-    record_range_split, record_range_tombstone,
+    RangeScanMode, record_page_count_lookup, record_range_scan, record_range_split,
+    record_range_tombstone,
 };
 use crate::util::continue_key;
 
@@ -102,7 +102,7 @@ trait Sink: Default + Send {
     fn resolve_group(
         mvcc: &Mvcc,
         tx: &Tx,
-        group: Vec<Row>,
+        group: Vec<(Bytes, RowVersion)>,
         read_revision: i64,
         fetch_value: bool,
     ) -> impl Future<Output = Result<Self, Error>> + Send;
@@ -124,7 +124,7 @@ impl Sink for Vec<KeyValue> {
     fn resolve_group(
         mvcc: &Mvcc,
         tx: &Tx,
-        group: Vec<Row>,
+        group: Vec<(Bytes, RowVersion)>,
         read_revision: i64,
         fetch_value: bool,
     ) -> impl Future<Output = Result<Self, Error>> + Send {
@@ -147,7 +147,7 @@ impl Sink for LiveCount {
     async fn resolve_group(
         mvcc: &Mvcc,
         tx: &Tx,
-        group: Vec<Row>,
+        group: Vec<(Bytes, RowVersion)>,
         read_revision: i64,
         _fetch_value: bool,
     ) -> Result<Self, Error> {
@@ -170,6 +170,12 @@ enum PendingSlot {
 struct Row {
     key: Bytes,
     latest: LatestRecord,
+}
+
+enum RowVersion {
+    Absent,
+    Live(KeyValueMeta),
+    Historical,
 }
 
 struct ScanArgs<'a> {
@@ -347,25 +353,20 @@ impl<'a> RowFeed<'a> {
         read_revision: i64,
         cap: Option<usize>,
         max_rows: usize,
-    ) -> (Vec<Row>, usize) {
-        let codec = self.mvcc.cluster.codec;
+    ) -> (Vec<(Bytes, RowVersion)>, usize) {
         let mut group = Vec::new();
         let mut candidates = 0usize;
         let mut confirmed_live = 0usize;
-        while let Some(row) = self.rows.front() {
-            if group.len() >= max_rows || cap.is_some_and(|cap| candidates >= cap) {
+        while group.len() < max_rows && cap.is_none_or(|cap| candidates < cap) {
+            let Some(row) = self.rows.pop_front() else {
                 break;
-            }
-            let latest_rev = codec.to_revision(row.latest.mod_commit);
-            let is_tombstone = row.latest.is_tombstone();
-            let hidden = is_tombstone && latest_rev <= read_revision;
-            if !hidden {
+            };
+            let version = self.mvcc.row_version(&row.key, &row.latest, read_revision);
+            if !matches!(version, RowVersion::Absent) {
                 candidates += 1;
-                if latest_rev <= read_revision {
-                    confirmed_live += 1;
-                }
+                confirmed_live += usize::from(matches!(version, RowVersion::Live(_)));
             }
-            group.push(self.rows.pop_front().expect("front row exists"));
+            group.push((row.key, version));
         }
         (group, confirmed_live)
     }
@@ -439,6 +440,23 @@ impl Mvcc {
         }
     }
 
+    fn row_version(&self, key: &[u8], latest: &LatestRecord, read_revision: i64) -> RowVersion {
+        let revision = self.cluster.codec.to_revision(latest.mod_commit);
+        if latest.is_tombstone() {
+            record_range_tombstone();
+            self.cache.evict_up_to(key, latest.mod_commit);
+        }
+        if revision > read_revision {
+            if !latest.is_tombstone() {
+                self.cache.evict_before(key, latest.mod_commit);
+            }
+            return RowVersion::Historical;
+        }
+        latest
+            .view(revision)
+            .map_or(RowVersion::Absent, RowVersion::Live)
+    }
+
     async fn range_point(&self, key: &Bytes, revision: i64) -> Result<RangeResult, Error> {
         if revision > 0 && revision < self.cached_compact_revision() {
             return Err(Error::Compacted);
@@ -492,15 +510,26 @@ impl Mvcc {
             }
             Some(raw) => {
                 let latest = LatestRecord::decode(&raw, key)?;
-                self.resolve_row(
-                    tx,
-                    key,
-                    &latest,
-                    read_revision,
-                    CacheWritePolicy::FillValue,
-                    prefetch,
-                )
-                .await?
+                match self.row_version(key, &latest, read_revision) {
+                    RowVersion::Absent => None,
+                    RowVersion::Historical => {
+                        read_historical(
+                            tx,
+                            &self.cluster.layout,
+                            self.cluster.codec,
+                            key,
+                            read_revision,
+                            true,
+                        )
+                        .await?
+                    }
+                    RowVersion::Live(meta) => {
+                        let value = self
+                            .live_value(tx, key, &meta, prefetch, CacheWritePolicy::FillValue)
+                            .await?;
+                        Some(kv_from_meta(key, &meta, value))
+                    }
+                }
             }
         };
         Ok(RangeResult {
@@ -657,7 +686,7 @@ impl Mvcc {
         let more = count > taken;
         if more && let Some(last) = out.rows.last() {
             self.record_page_count(
-                continue_key(&last.key),
+                continue_key(&last.key).into(),
                 end,
                 out.snapshot.read_revision,
                 count - taken,
@@ -791,7 +820,7 @@ impl Mvcc {
 
             let (group, confirmed_live) =
                 feed.take_group(snapshot.read_revision, remaining, self.config.scan_batch);
-            let last_key = group.last().map(|row| row.key.clone());
+            let last_key = group.last().map(|(key, _)| key.clone());
             let remaining_after = remaining.map(|rem| rem.saturating_sub(confirmed_live));
             let hit_limit = {
                 let mut prefetch = (feed.rows.len() < self.config.scan_batch
@@ -810,7 +839,8 @@ impl Mvcc {
                 };
                 rows.append(resolved);
                 if let Some(last) = last_key {
-                    cursor = continue_key(&self.cluster.layout.pack_latest_key(&last)).to_vec();
+                    cursor = self.cluster.layout.pack_latest_key(&last);
+                    cursor.push(0);
                 }
                 consumed = true;
                 if limit.is_some_and(|cap| rows.count() >= cap) {
@@ -935,21 +965,20 @@ impl Mvcc {
     async fn count_group(
         &self,
         tx: &Tx,
-        group: Vec<Row>,
+        group: Vec<(Bytes, RowVersion)>,
         read_revision: i64,
     ) -> Result<usize, Error> {
         let mut live = 0usize;
         let mut historical = Vec::new();
-        for row in group {
-            let is_tombstone = row.latest.is_tombstone();
-            if is_tombstone {
-                record_range_tombstone();
-            }
-            let latest_rev = self.cluster.codec.to_revision(row.latest.mod_commit);
-            if latest_rev > read_revision {
-                historical.push(row.key);
-            } else if !is_tombstone {
-                live += 1;
+        for (key, version) in group {
+            match version {
+                RowVersion::Absent => {}
+                RowVersion::Historical => historical.push(key),
+                RowVersion::Live(meta) => {
+                    self.cache
+                        .observe_live(&key, &meta, CacheWritePolicy::EvictOnly);
+                    live += 1;
+                }
             }
         }
         if !historical.is_empty() {
@@ -977,82 +1006,46 @@ impl Mvcc {
     async fn collect_group(
         &self,
         tx: &Tx,
-        group: Vec<Row>,
+        group: Vec<(Bytes, RowVersion)>,
         read_revision: i64,
         fetch_value: bool,
     ) -> Result<Vec<KeyValue>, Error> {
         let mut slots: Vec<Option<KeyValue>> = Vec::with_capacity(group.len());
         let mut pending: Vec<PendingSlot> = Vec::new();
-        for row in group {
-            let is_tombstone = row.latest.is_tombstone();
-            if is_tombstone {
-                record_range_tombstone();
-            }
-            let latest_rev = self.cluster.codec.to_revision(row.latest.mod_commit);
-            if latest_rev > read_revision {
-                let idx = slots.len();
-                slots.push(None);
-                pending.push(PendingSlot::Historical { idx, key: row.key });
-                continue;
-            }
-            if is_tombstone {
-                continue;
-            }
-            let meta = row
-                .latest
-                .view(latest_rev)
-                .ok_or_else(|| Error::data_loss("live record without view", &row.key))?;
-            if !fetch_value {
-                slots.push(Some(kv_from_meta(&row.key, &meta, Bytes::new())));
-                continue;
-            }
-            if meta.raw_len == 0 && meta.chunks == 0 {
-                self.cache.record_live_read(
-                    &row.key,
-                    &meta,
-                    Bytes::new(),
-                    CacheWritePolicy::HintOnly,
-                );
-                slots.push(Some(kv_from_meta(&row.key, &meta, Bytes::new())));
-                continue;
-            }
-            if let Some(cached) =
-                self.cache
-                    .lookup_value(&row.key, meta.commit, meta.raw_len, meta.chunks)
-            {
-                self.cache
-                    .record_commit_hint(&row.key, CommitHint::from_meta(&meta));
-                slots.push(Some(kv_from_meta(&row.key, &meta, cached)));
-                continue;
-            }
+        for (key, version) in group {
             let idx = slots.len();
-            slots.push(None);
-            pending.push(PendingSlot::Value {
-                idx,
-                key: row.key,
-                meta,
-            });
+            let meta = match version {
+                RowVersion::Absent => continue,
+                RowVersion::Historical => {
+                    slots.push(None);
+                    pending.push(PendingSlot::Historical { idx, key });
+                    continue;
+                }
+                RowVersion::Live(meta) => meta,
+            };
+            let value = if fetch_value {
+                self.cache
+                    .cached_live_value(&key, &meta, CacheWritePolicy::HintOnly, None)
+            } else {
+                self.cache
+                    .observe_live(&key, &meta, CacheWritePolicy::EvictOnly);
+                Some(Bytes::new())
+            };
+            if let Some(value) = value {
+                slots.push(Some(kv_from_meta(&key, &meta, value)));
+            } else {
+                slots.push(None);
+                pending.push(PendingSlot::Value { idx, key, meta });
+            }
         }
         if !pending.is_empty() {
             let mut resolved = stream::iter(pending)
                 .map(|item| async move {
                     match item {
                         PendingSlot::Value { idx, key, meta } => {
-                            let value = read_value(
-                                tx,
-                                &self.cluster.layout,
-                                &key,
-                                meta.commit,
-                                meta.raw_len as usize,
-                                meta.chunks as usize,
-                            )
-                            .await?;
-                            self.cache.record_live_read(
-                                &key,
-                                &meta,
-                                value.clone(),
-                                CacheWritePolicy::HintOnly,
-                            );
+                            let value = self
+                                .load_live_value(tx, &key, &meta, CacheWritePolicy::HintOnly)
+                                .await?;
                             Ok::<_, Error>((idx, Some(kv_from_meta(&key, &meta, value))))
                         }
                         PendingSlot::Historical { idx, key } => {
@@ -1114,7 +1107,7 @@ impl Mvcc {
         let last = batch
             .last()
             .ok_or_else(|| Error::data_loss("empty scan batch with more", cursor))?;
-        Ok(Some(continue_key(last.key()).to_vec()))
+        Ok(Some(continue_key(last.key())))
     }
 
     async fn fetch_latest_batch(
@@ -1122,7 +1115,6 @@ impl Mvcc {
         tx: &Tx,
         bounds: (&[u8], &[u8]),
     ) -> Result<FdbValues, Error> {
-        record_range_get_range();
         tx.get_range(
             &RangeOption {
                 limit: Some(self.config.scan_batch),

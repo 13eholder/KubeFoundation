@@ -1,7 +1,6 @@
 use std::future::Future;
 
 use bytes::{Bytes, BytesMut};
-use futures::future::BoxFuture;
 
 use super::cache::{CommitHint, VALUE_CACHE_MAX_BYTES};
 use super::{AuxFuture, race_aux};
@@ -9,9 +8,7 @@ use crate::Error;
 use crate::command::KeyValue;
 use crate::fdb::{RangeOption, StreamingMode, Tx};
 use crate::layout::{CHUNK_SIZE, KeyValueMeta, Layout, VALUE_HEADER_LEN, ValueHeader};
-use crate::metrics::{
-    record_commit_hint_prefetch, record_range_get_range, record_range_historical_read,
-};
+use crate::metrics::{record_commit_hint_prefetch, record_range_historical_read};
 use crate::rev::{CommitVersion, RevisionCodec};
 use crate::util::continue_key;
 
@@ -35,7 +32,7 @@ pub(super) struct Speculation<'a> {
 impl<'a> Speculation<'a> {
     pub(super) fn new(
         hint: CommitHint,
-        fut: BoxFuture<'a, Result<SpeculativeValue, Error>>,
+        fut: impl Future<Output = Result<SpeculativeValue, Error>> + Send + 'a,
     ) -> Self {
         Self {
             hint,
@@ -47,13 +44,7 @@ impl<'a> Speculation<'a> {
     pub(super) fn start(tx: &'a Tx, layout: &'a Layout, key: &'a Bytes, hint: CommitHint) -> Self {
         Self::new(
             hint,
-            Box::pin(read_value_speculative(
-                tx,
-                layout,
-                key,
-                hint.commit,
-                hint.chunks,
-            )),
+            read_value_speculative(tx, layout, key, hint.commit, hint.chunks),
         )
     }
 
@@ -146,7 +137,6 @@ pub(super) async fn read_historical(
     record_range_historical_read();
     let (begin, _) = layout.value_range(key);
     let (_, end) = layout.value_version_range(key, codec.to_commit(revision));
-    record_range_get_range();
     let rows = tx
         .get_range(
             &RangeOption {
@@ -314,7 +304,6 @@ async fn read_chunks(
 
     loop {
         let limit = initial_limit.map(|cap| expected.map_or(cap, |(c, _)| c) - received_chunks);
-        record_range_get_range();
         let batch = tx
             .get_range(
                 &RangeOption {
@@ -393,7 +382,7 @@ async fn read_chunks(
         if received_chunks >= chunks || !batch.more() {
             break;
         }
-        cursor = continue_key(batch.last().expect("nonempty value batch").key()).to_vec();
+        cursor = continue_key(batch.last().expect("nonempty value batch").key());
     }
 
     let (chunks, raw_len) =

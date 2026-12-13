@@ -214,39 +214,7 @@ async fn serve(config: Config, metrics_handle: PrometheusHandle) -> Result<(), S
                     let _ = stopped.await;
                 });
             tokio::pin!(server);
-            tokio::select! {
-                result = &mut server => {
-                    ready.store(false, Ordering::Release);
-                    result.map_err(|e| format!("server error: {e}"))
-                },
-                result = backend.wait() => {
-                    let server_result = drain_server(
-                        &ready,
-                        &backend,
-                        true,
-                        stop,
-                        &mut server,
-                        LOSS_DRAIN_TIMEOUT,
-                        "timed out draining gRPC server after backend stop",
-                    )
-                    .await;
-                    result
-                        .map_err(|e| format!("background error: {e}"))
-                        .and(server_result)
-                },
-                _ = shutdown => {
-                    drain_server(
-                        &ready,
-                        &backend,
-                        false,
-                        stop,
-                        &mut server,
-                        GRACEFUL_DRAIN_TIMEOUT,
-                        "timed out draining gRPC server on shutdown",
-                    )
-                    .await
-                },
-            }
+            supervise(&mut backend, &ready, &mut server, shutdown, stop).await
         }
     };
     shutdown_tx.send_replace(true);
@@ -259,33 +227,65 @@ async fn serve(config: Config, metrics_handle: PrometheusHandle) -> Result<(), S
         let _ = task.await;
     }
     tracing::info!("kubefoundation stopped");
-    result.and(stopped)
+    combine(result, stopped)
 }
 
-async fn drain_server<F, E>(
+fn combine(primary: Result<(), String>, cleanup: Result<(), String>) -> Result<(), String> {
+    match (primary, cleanup) {
+        (Err(first), Err(second)) => Err(format!("{first}; {second}")),
+        (first, second) => first.and(second),
+    }
+}
+
+async fn supervise<F, E>(
+    backend: &mut Backend,
     ready: &AtomicBool,
-    backend: &Backend,
-    stop_backend: bool,
-    stop: tokio::sync::oneshot::Sender<()>,
     server: &mut F,
-    timeout: Duration,
-    timeout_msg: &str,
+    shutdown: impl Future<Output = ()>,
+    stop: tokio::sync::oneshot::Sender<()>,
 ) -> Result<(), String>
 where
     F: Future<Output = Result<(), E>> + Unpin,
     E: Display,
 {
+    let failure = tokio::select! {
+        biased;
+        result = backend.wait() => Some(result),
+        result = &mut *server => {
+            ready.store(false, Ordering::Release);
+            return result.map_err(|e| format!("server error: {e}"));
+        }
+        _ = shutdown => None,
+    };
     ready.store(false, Ordering::Release);
-    if stop_backend {
-        backend.request_shutdown();
-    } else {
-        backend.start_drain();
-    }
     let _ = stop.send(());
+    let result = match failure {
+        Some(result) => result,
+        None => {
+            backend.start_drain();
+            tokio::select! {
+                biased;
+                result = backend.wait() => result,
+                result = drain_server(server, GRACEFUL_DRAIN_TIMEOUT) => return result,
+            }
+        }
+    };
+    let drained = drain_server(server, LOSS_DRAIN_TIMEOUT).await;
+    combine(
+        result.map_err(|e| format!("background error: {e}")),
+        drained,
+    )
+}
+
+async fn drain_server<F, E>(server: &mut F, timeout: Duration) -> Result<(), String>
+where
+    F: Future<Output = Result<(), E>> + Unpin,
+    E: Display,
+{
     match tokio::time::timeout(timeout, server).await {
         Ok(res) => res.map_err(|e| format!("server error: {e}")),
         Err(_) => {
-            tracing::warn!("{timeout_msg}");
+            tracing::warn!(?timeout, "timed out draining gRPC server");
             Ok(())
         }
     }

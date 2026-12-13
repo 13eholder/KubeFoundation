@@ -141,10 +141,9 @@ async fn test_election_lease_expiry_and_fencing() {
     let old_endpoint = first_backend_ref.endpoint.clone();
 
     first_backend_ref
-        .backend
-        .as_ref()
-        .unwrap()
-        .request_shutdown();
+        .control
+        .send(crate::Control::StopBackend)
+        .unwrap();
 
     let second_backend =
         tokio::time::timeout(Duration::from_secs(5), second_session.campaign(stop_rx2))

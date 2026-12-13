@@ -2,6 +2,7 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 
+use super::super::change_log::ChangeLogCache;
 use super::*;
 use crate::layout::{OP_DELETE, OP_PUT};
 
@@ -37,136 +38,105 @@ fn revision_group(
         CommitVersion::ZERO
     };
     let changes = (0..count)
-        .map(|_| {
-            (
-                commit,
-                ChangeRecord {
-                    op: OP_PUT,
-                    prev_tombstone: prev_value_len == 0,
-                    prev_commit,
-                    value_len,
-                    prev_value_len,
-                    key: Bytes::from_static(b"/registry/pods/default/p"),
-                },
-            )
+        .map(|_| ChangeRecord {
+            op: OP_PUT,
+            prev_tombstone: prev_value_len == 0,
+            prev_commit,
+            value_len,
+            prev_value_len,
+            key: Bytes::from_static(b"/registry/pods/default/p"),
         })
         .collect();
-    RevisionGroup { revision, changes }
+    RevisionGroup {
+        revision,
+        commit,
+        changes,
+    }
 }
 
 #[tokio::test]
 async fn test_change_log_singleflight_self_and_post_prefix() {
-    let cache = ChangeLogCache::new();
-
-    let guard = match cache.resolve_step(10, 100, 0) {
-        StepAccess::Leader(guard) => guard,
-        _ => panic!("cold cache must elect leader"),
+    let cache = ChangeLogCache::default();
+    let LogAccess::Load(guard) = cache.acquire(10, 100) else {
+        panic!("expected leader")
     };
-    let slot = FlightSlot::new(Some(guard));
-    assert_eq!(slot.granted_end_for(10), Some(100));
-    assert_eq!(slot.granted_end_for(50), Some(100));
-    assert_eq!(slot.granted_end_for(100), Some(100));
-    assert_eq!(slot.granted_end_for(101), None);
-
-    let mut peer_rx = match cache.resolve_step(50, 100, 0) {
-        StepAccess::Wait(rx) => rx,
-        _ => panic!("peer inside leader range must wait"),
+    let LogAccess::Wait(prefix) = cache.acquire(20, 90) else {
+        panic!("expected prefix waiter")
     };
-    assert!(!*peer_rx.borrow());
-
-    let seg1: Arc<[RawChangeRow]> = Arc::from(vec![raw_row(1, b"/registry/pods/a")]);
-    cache.insert(10, 49, seg1, 0);
-    assert_eq!(slot.granted_end_for(50), Some(100));
-
-    slot.finish();
-    wait_flag(&mut peer_rx).await;
-
-    for _ in 0..8 {
-        match cache.resolve_step(10, 100, 0) {
-            StepAccess::Segment(seg) => assert_eq!(seg.end_rev, 49),
-            _ => panic!("prefix must hit cached segment"),
-        }
-    }
+    let LogAccess::Wait(tail) = cache.acquire(50, 100) else {
+        panic!("expected tail waiter")
+    };
+    let deadline = Instant::now() + std::time::Duration::from_secs(1);
+    let guard = guard
+        .publish(49, Arc::from([raw_row(1, b"/registry/pods/a")]))
+        .unwrap();
+    prefix.wait(deadline).await.unwrap();
+    assert!(matches!(cache.acquire(20, 100), LogAccess::Cached(seg) if seg.end_rev == 49));
+    let mut tail = std::pin::pin!(tail.wait(deadline));
+    assert!(futures::poll!(&mut tail).is_pending());
+    assert!(matches!(cache.acquire(50, 100), LogAccess::Wait(_)));
+    drop(guard);
+    tail.await.unwrap();
 
     let mut leaders = Vec::new();
     let mut waiters = Vec::new();
     for _ in 0..16 {
-        match cache.resolve_step(50, 100, 0) {
-            StepAccess::Leader(g) => leaders.push(g),
-            StepAccess::Wait(rx) => waiters.push(rx),
-            StepAccess::Segment(_) => panic!("uncached tail must not hit segment"),
+        match cache.acquire(50, 100) {
+            LogAccess::Load(g) => leaders.push(g),
+            LogAccess::Wait(waiter) => waiters.push(waiter),
+            LogAccess::Cached(_) => panic!("canceled tail must not be cached"),
         }
     }
     assert_eq!(leaders.len(), 1);
     assert_eq!(waiters.len(), 15);
-
-    let seg2: Arc<[RawChangeRow]> = Arc::from(vec![raw_row(2, b"/registry/pods/b")]);
-    cache.insert(50, 100, seg2, 0);
-    drop(leaders);
-
-    for mut rx in waiters {
-        wait_flag(&mut rx).await;
-        match cache.resolve_step(50, 100, 0) {
-            StepAccess::Segment(seg) => assert_eq!(seg.end_rev, 100),
-            _ => panic!("waiter after leader finish must hit cached tail"),
-        }
+    assert!(
+        leaders
+            .pop()
+            .unwrap()
+            .publish(100, Arc::from([raw_row(2, b"/registry/pods/b")]))
+            .is_none()
+    );
+    for waiter in waiters {
+        waiter.wait(deadline).await.unwrap();
+        assert!(matches!(cache.acquire(50, 100), LogAccess::Cached(seg) if seg.end_rev == 100));
     }
-
     cache.evict_compacted(60);
-    assert!(cache.find_covering(20, 60).is_none());
-    assert!(cache.find_covering(60, 60).is_some());
+    assert!(matches!(cache.acquire(20, 100), LogAccess::Load(_)));
+    assert!(matches!(cache.acquire(60, 100), LogAccess::Cached(_)));
 }
 
 #[tokio::test]
 async fn test_change_log_disjoint_overlapping_grants() {
-    let cache = ChangeLogCache::new();
-
-    let g_tail = match cache.resolve_step(50, 100, 0) {
-        StepAccess::Leader(g) => g,
-        _ => panic!("expected leader for [50, 100]"),
+    let cache = ChangeLogCache::default();
+    let LogAccess::Load(tail) = cache.acquire(50, 100) else {
+        panic!("expected tail")
     };
-    assert_eq!((g_tail.start_rev, g_tail.target_rev), (50, 100));
-
-    let g_mid = match cache.resolve_step(30, 100, 0) {
-        StepAccess::Leader(g) => g,
-        _ => panic!("expected clamped leader for [30, 49]"),
+    let LogAccess::Load(mid) = cache.acquire(30, 100) else {
+        panic!("expected middle")
     };
-    assert_eq!((g_mid.start_rev, g_mid.target_rev), (30, 49));
-
-    let g_head = match cache.resolve_step(10, 100, 0) {
-        StepAccess::Leader(g) => g,
-        _ => panic!("expected clamped leader for [10, 29]"),
+    let LogAccess::Load(head) = cache.acquire(10, 100) else {
+        panic!("expected head")
     };
-    assert_eq!((g_head.start_rev, g_head.target_rev), (10, 29));
-
-    let slot_head = FlightSlot::new(Some(g_head));
-    assert_eq!(slot_head.granted_end_for(10), Some(29));
-    assert_eq!(slot_head.granted_end_for(30), None);
-
-    cache.insert(10, 29, Arc::from(vec![raw_row(1, b"/registry/pods/h")]), 0);
-    slot_head.finish();
-
-    let mut wait_mid = match cache.resolve_step(30, 100, 0) {
-        StepAccess::Wait(rx) => rx,
-        _ => panic!("must wait on in-flight [30, 49]"),
+    assert_eq!(tail.end(), 100);
+    assert_eq!(mid.end(), 49);
+    assert_eq!(head.end(), 29);
+    let LogAccess::Wait(waiter) = cache.acquire(30, 100) else {
+        panic!("middle is reserved")
     };
-    cache.insert(50, 100, Arc::from(vec![raw_row(3, b"/registry/pods/t")]), 0);
-    drop(g_tail);
-
-    cache.insert(30, 49, Arc::from(vec![raw_row(2, b"/registry/pods/m")]), 0);
-    drop(g_mid);
-    wait_flag(&mut wait_mid).await;
-
-    let cache2 = ChangeLogCache::new();
-    cache2.insert(60, 100, Arc::from(vec![raw_row(4, b"/registry/pods/s")]), 0);
-    let g_before_cached = match cache2.resolve_step(20, 100, 0) {
-        StepAccess::Leader(g) => g,
-        _ => panic!("expected hole leader before cached suffix"),
+    assert!(tail.publish(100, Arc::from([])).is_none());
+    assert!(head.publish(29, Arc::from([])).is_none());
+    drop(mid);
+    waiter
+        .wait(Instant::now() + std::time::Duration::from_secs(1))
+        .await
+        .unwrap();
+    let LogAccess::Load(hole) = cache.acquire(30, 100) else {
+        panic!("expected hole")
     };
-    assert_eq!(
-        (g_before_cached.start_rev, g_before_cached.target_rev),
-        (20, 59)
-    );
+    assert_eq!(hole.end(), 49);
+    cache.evict_compacted(101);
+    assert!(hole.publish(49, Arc::from([])).is_none());
+    assert_eq!(cache.total_bytes(), 0);
 }
 
 fn delete_group(revision: i64, prev_value_len: u32) -> RevisionGroup {
@@ -175,17 +145,15 @@ fn delete_group(revision: i64, prev_value_len: u32) -> RevisionGroup {
     let commit = CommitVersion::from_vs10(&vs10);
     RevisionGroup {
         revision,
-        changes: vec![(
-            commit,
-            ChangeRecord {
-                op: OP_DELETE,
-                prev_tombstone: false,
-                prev_commit: commit,
-                value_len: 0,
-                prev_value_len,
-                key: Bytes::from_static(b"/registry/pods/default/p"),
-            },
-        )],
+        commit,
+        changes: vec![ChangeRecord {
+            op: OP_DELETE,
+            prev_tombstone: false,
+            prev_commit: commit,
+            value_len: 0,
+            prev_value_len,
+            key: Bytes::from_static(b"/registry/pods/default/p"),
+        }],
     }
 }
 

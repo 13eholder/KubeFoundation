@@ -4,7 +4,6 @@ pub(crate) const KV_OVERHEAD_BYTES: usize = 64;
 pub(crate) const EVENT_OVERHEAD_BYTES: usize = 32;
 pub(crate) const BATCH_OVERHEAD_BYTES: usize = 64;
 pub(crate) const ENTRY_OVERHEAD_BYTES: usize = 128;
-pub(crate) const REVOKE_EVENT_OVERHEAD_BYTES: usize = KV_OVERHEAD_BYTES * 2 + EVENT_OVERHEAD_BYTES;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum EventType {
@@ -50,8 +49,11 @@ pub(crate) struct WatchCreate {
 }
 
 pub(crate) fn event_bytes(event: &Event) -> usize {
-    let size = |kv: &KeyValue| kv.key.len() + kv.value.len() + KV_OVERHEAD_BYTES;
-    size(&event.kv) + event.prev_kv.as_ref().map_or(0, size) + EVENT_OVERHEAD_BYTES
+    estimated_event_bytes(
+        event.kv.key.len(),
+        event.kv.value.len(),
+        event.prev_kv.as_ref().map(|kv| kv.value.len()),
+    )
 }
 
 pub(crate) fn estimated_event_bytes(

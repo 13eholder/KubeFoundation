@@ -13,7 +13,7 @@ use tokio::time::Instant;
 
 use super::error::outcome_from_error;
 use crate::Error;
-use crate::metrics::{TxCounters, TxOutcome, record_fdb_grv, record_tx_finish};
+use crate::metrics::{TxCounters, TxOutcome, record_cmd, record_fdb_grv, record_tx_finish};
 use crate::util::continue_key;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -170,13 +170,15 @@ const TX_ENTRY_OVERHEAD: usize = 32;
 
 pub(crate) struct Tx {
     inner: Transaction,
+    op: TxOp,
     estimated_bytes: AtomicUsize,
 }
 
 impl Tx {
-    pub(super) fn new(inner: Transaction) -> Self {
+    pub(super) fn new(inner: Transaction, op: TxOp) -> Self {
         Self {
             inner,
+            op,
             estimated_bytes: AtomicUsize::new(0),
         }
     }
@@ -263,7 +265,9 @@ impl Tx {
     ) -> Result<FdbValues, FdbError> {
         let begin_len = opt.begin.key().len();
         let end_len = opt.end.key().len();
-        let rows = self.inner.get_range(opt, iteration, snapshot).await?;
+        let pending = self.inner.get_range(opt, iteration, snapshot);
+        record_cmd(self.op.as_str(), "get_range", 1);
+        let rows = pending.await?;
         if !snapshot {
             let (actual_begin_len, actual_end_len) = if opt.reverse {
                 let first_len = rows
@@ -368,11 +372,14 @@ impl Tx {
             .commit()
             .await
             .map(|inner| TxCommitted { _inner: inner })
-            .map_err(|inner| TxCommitError { inner })
+            .map_err(|inner| TxCommitError { inner, op: self.op })
     }
 
     pub(crate) async fn on_error(self, err: FdbError) -> Result<Tx, FdbError> {
-        self.inner.on_error(err).await.map(Tx::new)
+        self.inner
+            .on_error(err)
+            .await
+            .map(|tx| Tx::new(tx, self.op))
     }
 }
 
@@ -388,6 +395,7 @@ impl fmt::Debug for TxCommitted {
 
 pub(crate) struct TxCommitError {
     inner: TransactionCommitError,
+    op: TxOp,
 }
 
 impl fmt::Debug for TxCommitError {
@@ -406,7 +414,7 @@ impl Deref for TxCommitError {
 
 impl TxCommitError {
     pub(crate) async fn on_error(self) -> Result<Tx, FdbError> {
-        self.inner.on_error().await.map(Tx::new)
+        self.inner.on_error().await.map(|tx| Tx::new(tx, self.op))
     }
 
     pub(crate) fn into_error(self) -> Error {

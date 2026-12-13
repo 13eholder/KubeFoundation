@@ -1,3 +1,4 @@
+mod background;
 mod output;
 mod progress;
 mod publisher;

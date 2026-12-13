@@ -1,13 +1,13 @@
 use std::future::Future;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::task::{Context, Poll, Wake, Waker};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::task::{Context, Wake, Waker};
 use std::time::Duration;
 
-use tokio::sync::{Mutex as AsyncMutex, oneshot};
+use tokio::sync::oneshot;
 
 use super::super::output::{OutQueue, OutQueueSender, TryPush, WatchStreamReceiver};
-use super::super::sync::{ReadyCmd, SyncPool, poll_background_cx, step_background};
+use super::super::sync::SyncPool;
 use super::*;
 use crate::command::ChangePage;
 use crate::mvcc::ChangeCursor;
@@ -158,97 +158,40 @@ impl Wake for FlagWaker {
     }
 }
 
-#[tokio::test]
-async fn test_sync_pool_fair_poll_and_wakeup() {
-    let mut pool = SyncPool::new();
-    let polls_0 = Arc::new(AtomicUsize::new(0));
-    let polls_1 = Arc::new(AtomicUsize::new(0));
-    let ready_0 = Arc::new(AtomicBool::new(false));
-    let saved_waker: Arc<AsyncMutex<Option<Waker>>> = Arc::new(AsyncMutex::new(None));
-
-    let p0 = Arc::clone(&polls_0);
-    let r0 = Arc::clone(&ready_0);
-    let sw0 = Arc::clone(&saved_waker);
-    pool.set_pending_slot(
-        0,
-        10,
-        5,
-        Box::pin(std::future::poll_fn(move |cx| {
-            p0.fetch_add(1, Ordering::AcqRel);
-            if r0.load(Ordering::Acquire) {
-                Poll::Ready(Ok((
-                    ChangePage {
-                        events: Vec::new(),
-                        revision: 12,
-                        compact_revision: 0,
-                        compacted: false,
-                    },
-                    ChangeCursor::default(),
-                )))
-            } else {
-                if let Ok(mut slot) = sw0.try_lock() {
-                    *slot = Some(cx.waker().clone());
-                }
-                Poll::Pending
-            }
-        })),
-    );
-
-    let p1 = Arc::clone(&polls_1);
-    pool.set_pending_slot(
-        1,
-        11,
-        8,
-        Box::pin(std::future::poll_fn(move |_cx| {
-            p1.fetch_add(1, Ordering::AcqRel);
-            Poll::Pending
-        })),
-    );
-
-    let flag = Arc::new(FlagWaker(AtomicBool::new(false)));
-    let waker = Waker::from(Arc::clone(&flag));
-    let mut cx = Context::from_waker(&waker);
-    let mut pending_cmd: Option<
-        BoxFuture<'static, Result<ReadyCmd, SessionError<std::convert::Infallible>>>,
-    > = None;
-    let mut ready_cmd = None;
-
-    assert!(matches!(
-        poll_background_cx(&mut cx, &mut pending_cmd, &mut ready_cmd, &mut pool),
-        Poll::Pending
-    ));
-    assert_eq!(polls_0.load(Ordering::Acquire), 1);
-    assert_eq!(polls_1.load(Ordering::Acquire), 1);
-    assert!(pool.take_ready().is_none());
-
-    let waiter = tokio::spawn(async move {
-        step_background(&mut pending_cmd, &mut ready_cmd, &mut pool)
-            .await
-            .unwrap();
-        pool
-    });
-    tokio::task::yield_now().await;
-    assert!(!waiter.is_finished());
-
-    ready_0.store(true, Ordering::Release);
-    let w = saved_waker.lock().await.take().expect("registered waker");
-    w.wake();
-
-    let mut pool = tokio::time::timeout(Duration::from_secs(1), waiter)
-        .await
-        .unwrap()
-        .unwrap();
-    let (wid, srev, page, _) = pool.take_ready().expect("ready slot 0");
-    assert_eq!((wid, srev, page.revision), (10, 5, 12));
-    assert!(pool.take_ready().is_none());
-    assert!(pool.has_pending());
-
+#[test]
+fn test_sync_pool_fair_poll_and_wakeup() {
     let ready_page = |rev: i64| ChangePage {
         events: Vec::new(),
         revision: rev,
         compact_revision: 0,
         compacted: false,
     };
+    let mut pool = SyncPool::new();
+    let (tx0, rx0) = oneshot::channel();
+    let (tx1, rx1) = oneshot::channel();
+    for (idx, rx) in [rx0, rx1].into_iter().enumerate() {
+        pool.set_pending_slot(
+            idx,
+            10 + idx as i64,
+            5,
+            Box::pin(async move { Ok((rx.await.unwrap(), ChangeCursor::default())) }),
+        );
+    }
+    let flag = Arc::new(FlagWaker(AtomicBool::new(false)));
+    let waker = Waker::from(Arc::clone(&flag));
+    let mut cx = Context::from_waker(&waker);
+    assert!(!pool.poll_slots_cx(&mut cx).unwrap());
+    tx1.send(ready_page(12)).unwrap();
+    assert!(flag.0.swap(false, Ordering::AcqRel));
+    assert!(pool.poll_slots_cx(&mut cx).unwrap());
+    let (id, start, page, _) = pool.take_ready().unwrap();
+    assert_eq!((id, start, page.revision), (11, 5, 12));
+    assert!(pool.take_ready().is_none());
+    tx0.send(ready_page(13)).unwrap();
+    assert!(flag.0.load(Ordering::Acquire));
+    assert!(pool.poll_slots_cx(&mut cx).unwrap());
+    assert_eq!(pool.take_ready().unwrap().0, 10);
+
     let mut rr_pool = SyncPool::new();
     rr_pool.set_ready_slot(0, 100, 1, ready_page(1), ChangeCursor::default());
     rr_pool.set_ready_slot(3, 103, 4, ready_page(4), ChangeCursor::default());

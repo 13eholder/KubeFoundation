@@ -30,6 +30,11 @@ const SUB_LEASE: i64 = 6;
 const VERSIONSTAMP_USER_VERSION: u16 = 0;
 pub(crate) const MAX_KEY_BYTES: usize = 8192;
 const MAX_BOUND_BYTES: usize = MAX_KEY_BYTES + 2;
+pub(crate) const STORAGE_KEY_OVERHEAD: usize = 48;
+
+pub(crate) fn storage_key_len_upper_bound(encoded_len: usize) -> usize {
+    encoded_len.saturating_add(STORAGE_KEY_OVERHEAD)
+}
 
 pub(crate) fn encoded_key_len(bytes: &[u8]) -> usize {
     let nul_bytes = bytes.iter().filter(|&&b| b == 0).count();

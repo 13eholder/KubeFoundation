@@ -393,7 +393,7 @@ impl Fdb {
             guard.fail(&err);
             return Err(err);
         }
-        Ok((Tx::new(inner), guard, deadline))
+        Ok((Tx::new(inner, op), guard, deadline))
     }
 
     pub(crate) async fn read<C, T, F>(
@@ -593,9 +593,8 @@ impl Fdb {
 #[cfg(all(test, feature = "fdb-tests"))]
 impl Fdb {
     pub(crate) fn tx(&self, op: TxOp) -> Result<Tx, FdbError> {
-        let _ = op;
         let inner = self.create_instrumented_trx(TransactionMetrics::new())?;
-        Ok(Tx::new(inner))
+        Ok(Tx::new(inner, op))
     }
 }
 

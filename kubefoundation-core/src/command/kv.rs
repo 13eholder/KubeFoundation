@@ -36,7 +36,7 @@ impl KeySpan {
 
     pub(crate) fn end(&self) -> Option<Bytes> {
         match self {
-            Self::Point(key) => Some(continue_key(key)),
+            Self::Point(key) => Some(continue_key(key).into()),
             Self::Range { end, .. } => Some(end.clone()),
             Self::From(_) => None,
         }

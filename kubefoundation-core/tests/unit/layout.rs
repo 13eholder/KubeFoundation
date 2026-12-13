@@ -459,6 +459,39 @@ fn test_revision_codec_precedes_base() {
 }
 
 #[test]
+fn test_storage_key_budget() {
+    let layout = Layout::new(u64::MAX);
+    let key = vec![0; MAX_KEY_BYTES / 2];
+    let commit = CommitVersion::from_vs10(&[1; 10]);
+    let bound = super::storage_key_len_upper_bound(MAX_KEY_BYTES);
+    for packed in [
+        layout.pack_latest_key(&key),
+        layout.pack_value_versionstamped_key(&key, i64::MAX),
+        layout.pack_lease_attachment_key(commit, &key),
+        layout.value_version_range(&key, commit).1,
+        layout.pack_counter_key(&key),
+    ] {
+        assert!(packed.len() <= bound);
+    }
+    assert!(layout.pack_change_versionstamped_key(u16::MAX).len() <= super::STORAGE_KEY_OVERHEAD);
+    assert!(
+        layout.pack_write_barrier_key(WRITE_BARRIER_SLOTS - 1).len() <= super::STORAGE_KEY_OVERHEAD
+    );
+    let change = ChangeRecord {
+        op: OP_PUT,
+        prev_tombstone: false,
+        prev_commit: commit,
+        value_len: 1,
+        prev_value_len: 0,
+        key: Bytes::from(key),
+    };
+    assert_eq!(
+        change.encode().len(),
+        ChangeRecord::FIXED_BYTES + change.key.len()
+    );
+}
+
+#[test]
 fn test_key_and_put_budget_bounds() {
     let exact_key = vec![b'k'; MAX_KEY_BYTES];
     assert_eq!(check_key_len(&exact_key).unwrap(), MAX_KEY_BYTES);

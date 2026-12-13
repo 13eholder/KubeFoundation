@@ -342,6 +342,77 @@ async fn test_watch_progress() {
 }
 
 #[tokio::test]
+async fn test_watch_shared_history_progress() {
+    let mut cfg = test_config(random_cluster());
+    cfg.watch.recent_bytes = 1024;
+    cfg.watch.event_queue = 1;
+    cfg.mvcc.scan_batch = 2;
+    let srv = TestServer::start_with_config(cfg).await;
+    let prefix = b"/registry/pods/shared/";
+    let end = prefix_end(prefix);
+    let mut expected = Vec::new();
+    for i in 0..12 {
+        let key = format!("/registry/pods/shared/{i}");
+        expected.push(srv.cas_create(key.as_bytes(), &[i; 256]).await.unwrap());
+    }
+
+    let (tx, mut rx) = srv.watch_stream().await;
+    let starts = [0, 1, 2, 3, 4, 5, 0, 1, 2, 10, 11, 12];
+    for start in starts {
+        tx.send(watch_create(
+            prefix,
+            &end,
+            expected.get(start).copied().unwrap_or(0),
+            false,
+        ))
+        .await
+        .unwrap();
+    }
+    let mut watchers = std::collections::HashMap::new();
+    while watchers.len() < starts.len() {
+        let msg = recv_watch(&mut rx).await;
+        assert!(!msg.canceled);
+        if msg.created {
+            let start = starts[watchers.len()];
+            assert!(watchers.insert(msg.watch_id, start).is_none());
+        } else {
+            let next = watchers.get_mut(&msg.watch_id).unwrap();
+            for event in msg.events {
+                assert_eq!(event.kv.unwrap().mod_revision, expected[*next]);
+                *next += 1;
+            }
+        }
+    }
+    let latest = srv
+        .cas_create(b"/registry/pods/shared/live", b"live")
+        .await
+        .unwrap();
+    expected.push(latest);
+    tx.send(watch_progress()).await.unwrap();
+    let mut confirmed = std::collections::HashSet::new();
+    while confirmed.len() < watchers.len() {
+        let msg = recv_watch(&mut rx).await;
+        assert!(!msg.created && !msg.canceled);
+        if msg.events.is_empty() {
+            assert!(msg.header.unwrap().revision >= latest);
+            for (&id, &next) in &watchers {
+                if msg.watch_id == -1 || id == msg.watch_id {
+                    assert_eq!(next, expected.len());
+                    confirmed.insert(id);
+                }
+            }
+        } else {
+            let next = watchers.get_mut(&msg.watch_id).unwrap();
+            for event in msg.events {
+                assert_eq!(event.kv.unwrap().mod_revision, expected[*next]);
+                *next += 1;
+            }
+        }
+    }
+    srv.shutdown().await;
+}
+
+#[tokio::test]
 async fn test_watch_backpressure_lagged_and_half_close() {
     let mut cfg = test_config(random_cluster());
     cfg.watch.event_queue = 2;
@@ -452,39 +523,77 @@ async fn test_watch_lagged_compacted() {
 }
 
 #[tokio::test]
+async fn test_watch_session_capacity() {
+    let srv = TestServer::start().await;
+    let (tx, mut rx) = srv.watch_stream().await;
+    let create = || watch_create(b"/registry/pods/capacity", b"", 0, false);
+    let send = async {
+        for _ in 0..1024 {
+            tx.send(create()).await.unwrap();
+        }
+    };
+    let receive = async {
+        let first = recv_watch(&mut rx).await;
+        assert!(first.created);
+        for _ in 1..1024 {
+            assert!(recv_watch(&mut rx).await.created);
+        }
+        first
+    };
+    let ((), first) = tokio::join!(send, receive);
+    tx.send(watch_cancel(first.watch_id)).await.unwrap();
+    tx.send(create()).await.unwrap();
+    let canceled = recv_watch(&mut rx).await;
+    assert!(canceled.canceled);
+    assert_eq!(canceled.watch_id, first.watch_id);
+    assert!(recv_watch(&mut rx).await.created);
+    tx.send(create()).await.unwrap();
+    let err = tokio::time::timeout(Duration::from_secs(5), rx.message())
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(err.code(), Code::InvalidArgument);
+    assert!(
+        err.message()
+            .contains("watch session watcher limit exceeded")
+    );
+    srv.shutdown().await;
+}
+
+#[tokio::test]
 async fn test_watch_failover_recovery() {
-    let cluster_id = random_cluster();
-    let cfg = test_config(cluster_id);
+    let mut cfg = test_config(random_cluster());
+    cfg.mvcc.scan_batch = 1;
     let prefix = b"/registry/pods/fo/";
     let end = prefix_end(prefix);
 
     let first = TestServer::start_with_config(cfg.clone()).await;
-    let r1 = first
-        .cas_create(b"/registry/pods/fo/k1", b"v1")
-        .await
-        .unwrap();
-    let r2 = first
-        .cas_create(b"/registry/pods/fo/k2", b"v2")
-        .await
-        .unwrap();
+    let mut expected = Vec::new();
+    for i in 0..20 {
+        let key = format!("/registry/pods/fo/k{i}");
+        expected.push(first.cas_create(key.as_bytes(), b"value").await.unwrap());
+    }
     first.shutdown().await;
 
     let second = TestServer::start_with_config(cfg).await;
     let (tx, mut rx) = second.watch_stream().await;
-    tx.send(watch_create(prefix, &end, r1, false))
+    tx.send(watch_create(prefix, &end, expected[0], false))
         .await
         .unwrap();
     let created = recv_watch(&mut rx).await;
     assert!(created.created);
 
     let mut revs = Vec::new();
-    while revs.len() < 2 {
+    while revs.len() < expected.len() {
         let msg = recv_watch(&mut rx).await;
+        assert_eq!(msg.watch_id, created.watch_id);
+        assert!(!msg.events.is_empty());
         for ev in msg.events {
             revs.push(ev.kv.unwrap().mod_revision);
         }
     }
-    assert_eq!(revs, vec![r1, r2]);
+    assert_eq!(revs, expected);
+    drop(tx);
 
     second.shutdown().await;
 }
@@ -499,7 +608,7 @@ async fn test_watch_drain() {
     let created = recv_watch(&mut rx).await;
     assert!(created.created);
 
-    srv.backend.as_ref().unwrap().start_drain();
+    srv.control.send(crate::Control::Drain).unwrap();
 
     let err = tokio::time::timeout(Duration::from_secs(5), rx.message())
         .await

@@ -142,7 +142,7 @@ impl Mvcc {
             }
             let prev_kv = match live {
                 Some(record) => Some(
-                    self.live_kv(tx, &cas.key, record, prefetch, CacheWritePolicy::NoWrite)
+                    self.live_kv(tx, &cas.key, record, prefetch, CacheWritePolicy::EvictOnly)
                         .await?,
                 ),
                 None if matches!(cas.then, Mutation::Delete) => {

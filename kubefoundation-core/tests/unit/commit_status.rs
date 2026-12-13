@@ -252,6 +252,22 @@ async fn test_commit_tracker_progress() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn test_commit_tracker_out_of_order_lag() {
+    let tracker = Arc::new(CommitTracker::new(5, 4096));
+    let first = tracker.register_inflight(6, 1);
+    let second = tracker.register_inflight(6, 2);
+    second.complete(7, make_batch(7, 32, 0));
+    tokio::time::advance(Duration::from_millis(12)).await;
+    first.complete(6, make_batch(6, 32, 0));
+    assert_eq!(tracker.metrics_snapshot().1, Duration::from_millis(12));
+    assert!(matches!(
+        tracker.poll_action(1, Duration::from_secs(1)),
+        CommitAction::Publish { .. }
+    ));
+    assert_eq!(tracker.metrics_snapshot().1, Duration::from_millis(12));
+}
+
+#[tokio::test(start_paused = true)]
 async fn test_commit_tracker_draining_lag_and_recovery() {
     let tracker = Arc::new(CommitTracker::new(5, 1024 * 1024));
 

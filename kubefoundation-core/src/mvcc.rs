@@ -1,5 +1,6 @@
 mod cache;
 mod change;
+mod change_log;
 mod compact;
 mod counter;
 mod kv;
@@ -7,6 +8,7 @@ mod lease;
 mod page_cache;
 mod range;
 mod value;
+mod watch_head;
 mod write;
 
 use std::future::Future;
@@ -17,13 +19,13 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use bytes::Bytes;
-use cache::{CachePrefetch, CacheWritePolicy, CommitHint, MvccCache};
+use cache::{CachePrefetch, CacheWritePolicy, MvccCache};
 pub(crate) use change::ChangeCursor;
-use change::ChangeLogCache;
+use change_log::ChangeLogCache;
 pub(crate) use compact::ReclaimStep;
 pub(crate) use lease::{ExpiredLease, ExpiredLeases, RevokeStep};
 use page_cache::PageCountCache;
-use value::{LivePrefetch, Speculation, kv_from_meta, read_historical, read_value};
+use value::{LivePrefetch, Speculation, kv_from_meta, read_value};
 #[cfg(test)]
 pub(crate) use write::estimate_put_tx_bytes;
 
@@ -37,8 +39,8 @@ use crate::fdb::{Tx, TxBudget, TxOp};
 #[cfg(test)]
 pub(crate) use crate::layout::MAX_KEY_BYTES;
 pub(crate) use crate::layout::check_bound_len;
-use crate::layout::{CHUNK_SIZE, KeyValueMeta, LatestRecord, Layout, Meta, decode_i64};
-use crate::metrics::{record_storage_status, record_value_cache_lookup};
+use crate::layout::{KeyValueMeta, LatestRecord, Layout, Meta, decode_i64};
+use crate::metrics::record_storage_status;
 
 const SCAN_WINDOW: Duration = Duration::from_secs(2);
 const BG_SCAN_CONCURRENCY: usize = 8;
@@ -139,7 +141,7 @@ impl Mvcc {
             compact_rev: AtomicI64::new(compact),
             page_counts: PageCountCache::new(),
             cache: MvccCache::new(config.commit_cache_entries, config.value_cache_bytes),
-            change_log: ChangeLogCache::new(),
+            change_log: ChangeLogCache::default(),
         }
     }
 
@@ -227,62 +229,35 @@ impl Mvcc {
         prefetch: Option<LivePrefetch<'_>>,
         policy: CacheWritePolicy,
     ) -> Result<Bytes, Error> {
-        if meta.raw_len == 0 && meta.chunks == 0 {
-            if let Some(LivePrefetch::Speculate(spec)) = prefetch {
-                spec.miss();
-            }
-            self.cache.record_live_read(key, meta, Bytes::new(), policy);
-            return Ok(Bytes::new());
-        }
-        let check_value_cache = match prefetch {
-            Some(LivePrefetch::Cached { commit, value }) => {
-                let valid_shape = meta.chunks > 0
-                    && meta.raw_len > 0
-                    && (meta.chunks as usize) == (meta.raw_len as usize).div_ceil(CHUNK_SIZE);
-                if valid_shape {
-                    if commit == meta.commit && value.len() == meta.raw_len as usize {
-                        record_value_cache_lookup(true);
-                        if policy != CacheWritePolicy::NoWrite {
-                            self.cache
-                                .record_commit_hint(key, CommitHint::from_meta(meta));
-                        }
-                        return Ok(value);
-                    }
-                    if commit < meta.commit
-                        || (commit == meta.commit && value.len() != meta.raw_len as usize)
-                    {
-                        self.cache.evict_stale_value(key, commit);
-                    }
-                    record_value_cache_lookup(false);
+        let held = match prefetch {
+            Some(LivePrefetch::Cached { commit, value }) => Some((commit, value)),
+            Some(LivePrefetch::Speculate(spec)) if spec.matches(meta) => {
+                let spec = spec.finish().await?;
+                if spec.raw_len != meta.raw_len || spec.value.len() != meta.raw_len as usize {
+                    return Err(Error::data_loss("mismatched value header", key));
                 }
-                false
+                self.cache.record_live_read(key, meta, &spec.value, policy);
+                return Ok(spec.value);
             }
             Some(LivePrefetch::Speculate(spec)) => {
-                if spec.matches(meta) {
-                    let spec = spec.finish().await?;
-                    if spec.raw_len != meta.raw_len || spec.value.len() != meta.raw_len as usize {
-                        return Err(Error::data_loss("mismatched value header", key));
-                    }
-                    self.cache
-                        .record_live_read(key, meta, spec.value.clone(), policy);
-                    return Ok(spec.value);
-                }
                 spec.miss();
-                true
+                None
             }
-            None => true,
+            None => None,
         };
-        if check_value_cache
-            && let Some(cached) =
-                self.cache
-                    .lookup_value(key, meta.commit, meta.raw_len, meta.chunks)
-        {
-            if policy != CacheWritePolicy::NoWrite {
-                self.cache
-                    .record_commit_hint(key, CommitHint::from_meta(meta));
-            }
-            return Ok(cached);
+        if let Some(value) = self.cache.cached_live_value(key, meta, policy, held) {
+            return Ok(value);
         }
+        self.load_live_value(tx, key, meta, policy).await
+    }
+
+    async fn load_live_value(
+        &self,
+        tx: &Tx,
+        key: &Bytes,
+        meta: &KeyValueMeta,
+        policy: CacheWritePolicy,
+    ) -> Result<Bytes, Error> {
         let value = read_value(
             tx,
             &self.cluster.layout,
@@ -292,8 +267,7 @@ impl Mvcc {
             meta.chunks as usize,
         )
         .await?;
-        self.cache
-            .record_live_read(key, meta, value.clone(), policy);
+        self.cache.record_live_read(key, meta, &value, policy);
         Ok(value)
     }
 
@@ -311,38 +285,6 @@ impl Mvcc {
             .ok_or_else(|| Error::data_loss("live record without view", key))?;
         let value = self.live_value(tx, key, &meta, prefetch, policy).await?;
         Ok(kv_from_meta(key, &meta, value))
-    }
-
-    async fn resolve_row(
-        &self,
-        tx: &Tx,
-        key: &Bytes,
-        latest: &LatestRecord,
-        read_revision: i64,
-        policy: CacheWritePolicy,
-        prefetch: Option<LivePrefetch<'_>>,
-    ) -> Result<Option<KeyValue>, Error> {
-        if latest.is_tombstone() {
-            self.cache.evict_up_to(key, latest.mod_commit);
-        }
-        let latest_rev = self.cluster.codec.to_revision(latest.mod_commit);
-        if latest_rev > read_revision {
-            return read_historical(
-                tx,
-                &self.cluster.layout,
-                self.cluster.codec,
-                key,
-                read_revision,
-                true,
-            )
-            .await;
-        }
-        if latest.is_tombstone() {
-            return Ok(None);
-        }
-        self.live_kv(tx, key, latest, prefetch, policy)
-            .await
-            .map(Some)
     }
 }
 

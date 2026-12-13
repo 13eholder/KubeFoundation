@@ -1,16 +1,15 @@
 use std::sync::Arc;
-use std::task::Poll;
 use std::time::Duration;
 
-use futures::future::BoxFuture;
-use futures::{Stream, StreamExt};
+use futures::Stream;
 use tokio::sync::watch;
 
+use super::background::{Background, ReadyCmd};
 use super::output::{OutQueue, OutQueueSender, TryPush, WatchStreamReceiver};
 use super::progress::ProgressTracker;
 use super::ring::{ReplayStart, ReplayStep, RingPoll};
 use super::state::{StreamState, WatcherEntry, WatcherMode};
-use super::sync::{ReadyCmd, ReplayQueue, SyncPool, poll_background_cx, step_background};
+use super::sync::ReplayQueue;
 use super::{SessionError, StreamCmd, StreamMsg, Watcher};
 use crate::Error;
 use crate::command::{ChangePage, Event, WatchCreate, WatchFilter};
@@ -21,8 +20,8 @@ use crate::metrics::{
 use crate::mvcc::ChangeCursor;
 use crate::util::wait_flag;
 
-const RING_TURN_BUDGET: usize = 16;
-const MAX_WATCHERS_PER_SESSION: usize = 1024;
+const TURNS_BEFORE_YIELD: usize = 4;
+const REPLAY_PAGES_PER_TURN: usize = 2;
 const SEND_OUT_STALL_TIMEOUT: Duration = Duration::from_secs(30);
 
 impl Watcher {
@@ -64,15 +63,11 @@ enum CatchUpOutcome {
     Closed,
 }
 
-struct WatchSession<S, E> {
+struct WatchSession<S> {
     state: StreamState,
     progress: ProgressTracker,
-    inbound: S,
-    inbound_eof: bool,
-    pending_cmd: Option<BoxFuture<'static, Result<ReadyCmd, SessionError<E>>>>,
-    ready_cmd: Option<ReadyCmd>,
+    background: Background<S>,
     replay_queue: ReplayQueue,
-    sync_pool: SyncPool,
     out_tx: OutQueueSender,
     seq_rx: watch::Receiver<u64>,
     cursor_seq: u64,
@@ -81,7 +76,7 @@ struct WatchSession<S, E> {
     drain: watch::Receiver<bool>,
 }
 
-impl<S, E> WatchSession<S, E>
+impl<S, E> WatchSession<S>
 where
     S: Stream<Item = Result<StreamCmd, E>> + Unpin,
     E: Send + 'static,
@@ -95,12 +90,8 @@ where
         Self {
             state,
             progress: ProgressTracker::new(),
-            inbound,
-            inbound_eof: false,
-            pending_cmd: None,
-            ready_cmd: None,
+            background: Background::new(inbound),
             replay_queue: ReplayQueue::default(),
-            sync_pool: SyncPool::new(),
             out_tx,
             seq_rx,
             cursor_seq,
@@ -110,141 +101,61 @@ where
         }
     }
 
-    fn has_ready_periodic(&self) -> bool {
-        let (tick_seq, target) = *self.periodic_rx.borrow();
-        tick_seq > self.completed_periodic_seq && self.state.local_head >= target
-    }
-
-    async fn poll_interleaved_once(&mut self) -> Result<(), SessionError<E>> {
-        self.sync_pool.pump(&mut self.state);
-        std::future::poll_fn(|cx| {
-            if !self.inbound_eof
-                && self.pending_cmd.is_none()
-                && self.ready_cmd.is_none()
-                && let Poll::Ready(res) = self.inbound.poll_next_unpin(cx)
-            {
-                match res {
-                    Some(Ok(cmd)) => {
-                        if let Err(err) = self.start_cmd(cmd) {
-                            return Poll::Ready(Err(err));
-                        }
-                    }
-                    Some(Err(err)) => return Poll::Ready(Err(SessionError::Inbound(err))),
-                    None => self.inbound_eof = true,
-                }
-            }
-            match poll_background_cx(
-                cx,
-                &mut self.pending_cmd,
-                &mut self.ready_cmd,
-                &mut self.sync_pool,
-            ) {
-                Poll::Ready(Err(err)) => Poll::Ready(Err(err)),
-                Poll::Ready(Ok(())) | Poll::Pending => Poll::Ready(Ok(())),
-            }
-        })
-        .await
-    }
-
-    async fn checkpoint_turn(&mut self, turn_steps: &mut usize) -> Result<(), SessionError<E>> {
-        if *turn_steps >= RING_TURN_BUDGET {
-            *turn_steps = 0;
-            self.poll_interleaved_once().await?;
-            tokio::task::yield_now().await;
-        }
-        Ok(())
-    }
-
     async fn run(&mut self) -> Result<(), SessionError<E>> {
-        if *self.drain.borrow() {
-            return Ok(());
-        }
-        let mut turn_steps = 0usize;
-        loop {
-            if *self.drain.borrow() {
-                return Ok(());
-            }
-            if let Some(cmd) = self.ready_cmd.take() {
+        let mut turns = 0;
+        while !*self.drain.borrow() {
+            self.background.sync.pump(&mut self.state);
+            self.background.poll_once(&self.state).await?;
+            let mut worked = false;
+            if let Some(cmd) = self.background.take_command() {
                 if !self.handle_ready_cmd(cmd).await? {
                     return Ok(());
                 }
-                turn_steps += 1;
-                self.checkpoint_turn(&mut turn_steps).await?;
-                continue;
+                worked = true;
             }
-            if let Some((watch_id, start_rev, page, cursor)) = self.sync_pool.take_ready() {
-                if !self
-                    .handle_sync_page(watch_id, start_rev, page, cursor)
-                    .await?
-                {
+            if let Some((id, start, page, cursor)) = self.background.sync.take_ready() {
+                if !self.handle_sync_page(id, start, page, cursor).await? {
                     return Ok(());
                 }
-                turn_steps += 1;
-                self.checkpoint_turn(&mut turn_steps).await?;
-                continue;
+                worked = true;
             }
-            if !self.replay_queue.is_empty() {
-                let rem = RING_TURN_BUDGET.saturating_sub(turn_steps).max(1);
-                let replay_budget = if *self.seq_rx.borrow() > self.cursor_seq {
-                    rem.min(RING_TURN_BUDGET / 2)
-                } else {
-                    rem
+            for _ in 0..REPLAY_PAGES_PER_TURN {
+                let Some(id) = self.replay_queue.pop() else {
+                    break;
                 };
-                let (keep_running, replay_steps) = self.drain_replay_turn(replay_budget).await?;
-                if !keep_running {
+                if !self.replay_page(id).await? {
                     return Ok(());
                 }
-                turn_steps += replay_steps;
-                if self.ready_cmd.is_some() || turn_steps >= RING_TURN_BUDGET {
-                    self.sync_pool.pump(&mut self.state);
-                    if !self.flush_progress().await? {
-                        return Ok(());
-                    }
-                    self.checkpoint_turn(&mut turn_steps).await?;
-                    continue;
+                worked = true;
+            }
+            if *self.seq_rx.borrow_and_update() > self.cursor_seq {
+                if !self.consume_ring_page().await? {
+                    return Ok(());
                 }
+                worked = true;
             }
-            let ring_budget = RING_TURN_BUDGET.saturating_sub(turn_steps).max(1);
-            let (keep_running, ring_steps) = self.drain_ring_turn(ring_budget).await?;
-            if !keep_running {
-                return Ok(());
-            }
-            turn_steps += ring_steps;
-            self.sync_pool.pump(&mut self.state);
             if !self.flush_progress().await? {
                 return Ok(());
             }
-            if self.ready_cmd.is_some()
-                || self.sync_pool.has_ready()
-                || !self.replay_queue.is_empty()
-                || *self.seq_rx.borrow_and_update() > self.cursor_seq
-                || (self.state.progress_notify_count() > 0 && self.has_ready_periodic())
-            {
-                self.checkpoint_turn(&mut turn_steps).await?;
-                continue;
-            }
-            turn_steps = 0;
-            if self.inbound_eof
-                && self.pending_cmd.is_none()
-                && self.ready_cmd.is_none()
+            if self.background.closed()
                 && self.state.watchers.is_empty()
                 && !self.progress.has_pending_manual()
             {
                 return Ok(());
             }
-
+            if worked || self.background.has_ready() {
+                turns += 1;
+                if turns == TURNS_BEFORE_YIELD {
+                    turns = 0;
+                    tokio::task::yield_now().await;
+                }
+                continue;
+            }
+            turns = 0;
             tokio::select! {
                 _ = wait_flag(&mut self.drain) => return Ok(()),
                 _ = self.out_tx.closed() => return Ok(()),
-                res = self.inbound.next(),
-                    if !self.inbound_eof && self.pending_cmd.is_none() && self.ready_cmd.is_none() => {
-                    match res {
-                        Some(Ok(cmd)) => self.start_cmd(cmd)?,
-                        Some(Err(err)) => return Err(SessionError::Inbound(err)),
-                        None => self.inbound_eof = true,
-                    }
-                }
-                bg = step_background(&mut self.pending_cmd, &mut self.ready_cmd, &mut self.sync_pool) => bg?,
+                result = self.background.wait(&self.state) => result?,
                 changed = self.seq_rx.changed() => {
                     if changed.is_err() {
                         return Ok(());
@@ -257,181 +168,104 @@ where
                 }
             }
         }
+        Ok(())
     }
 
-    async fn drain_replay_turn(&mut self, budget: usize) -> Result<(bool, usize), SessionError<E>> {
-        let mut steps = 0usize;
-        for _ in 0..budget {
-            if self.ready_cmd.is_some() {
-                break;
+    async fn replay_page(&mut self, watch_id: i64) -> Result<bool, SessionError<E>> {
+        let Some(entry) = self.state.watchers.get(&watch_id) else {
+            return Ok(true);
+        };
+        let Some((seq, cancel_rev)) = entry.replay_state() else {
+            return Ok(true);
+        };
+        let next_rev = entry.next_rev();
+        let handoff_head = self.state.local_head;
+        if next_rev > handoff_head {
+            self.state.sync_to_head(watch_id, handoff_head);
+            return Ok(true);
+        }
+        let cached_compact = self.state.watcher.mvcc.cached_compact_revision();
+        match self
+            .state
+            .watcher
+            .ring()
+            .poll_replay(seq, next_rev, handoff_head, cached_compact)
+        {
+            ReplayStep::Compacted(compact_revision) => {
+                self.remove_watcher(watch_id);
+                if !self
+                    .send_out(StreamMsg::Canceled {
+                        watch_id,
+                        revision: cancel_rev.max(handoff_head),
+                        compact_revision,
+                    })
+                    .await?
+                {
+                    return Ok(false);
+                }
             }
-            let Some(watch_id) = self.replay_queue.pop() else {
-                break;
-            };
-            let (seq, cancel_rev, next_rev) = {
-                let Some(entry) = self.state.watchers.get(&watch_id) else {
-                    continue;
-                };
-                let Some((seq, cancel_rev)) = entry.replay_state() else {
-                    continue;
-                };
-                (seq, cancel_rev, entry.next_rev())
-            };
-            let handoff_head = self.state.local_head;
-            if next_rev > handoff_head {
+            ReplayStep::Done => {
                 self.state.sync_to_head(watch_id, handoff_head);
-                continue;
             }
-            let cached_compact = self.state.watcher.mvcc.cached_compact_revision();
-            match self
-                .state
-                .watcher
-                .ring()
-                .poll_replay(seq, next_rev, handoff_head, cached_compact)
-            {
-                ReplayStep::Compacted(compact_revision) => {
-                    steps += 1;
-                    self.remove_watcher(watch_id);
+            ReplayStep::Evicted => {
+                self.state.set_mode(watch_id, WatcherMode::Syncing);
+                self.background.sync.enqueue(watch_id);
+                record_watch_lagged_resync(1);
+            }
+            ReplayStep::Page(page) => {
+                let matched: Vec<_> = {
+                    page.events
+                        .iter()
+                        .filter(|event| {
+                            event.kv.mod_revision <= handoff_head
+                                && entry.filter.matches(event, next_rev)
+                        })
+                        .map(|event| entry.filter.project(event))
+                        .collect()
+                };
+                let sent = !matched.is_empty();
+                if sent {
+                    let count = matched.len();
                     if !self
-                        .send_out(StreamMsg::Canceled {
+                        .send_out(StreamMsg::Event {
                             watch_id,
-                            revision: cancel_rev.max(handoff_head),
-                            compact_revision,
+                            revision: page.revision.min(handoff_head),
+                            events: matched,
                         })
                         .await?
                     {
-                        return Ok((false, steps));
+                        return Ok(false);
                     }
+                    record_watch_events_sent(count);
                 }
-                ReplayStep::Done => {
-                    self.state.sync_to_head(watch_id, handoff_head);
-                }
-                ReplayStep::Evicted => {
-                    steps += 1;
-                    self.state.set_mode(watch_id, WatcherMode::Syncing);
-                    self.sync_pool.enqueue(watch_id);
-                    record_watch_lagged_resync(1);
-                }
-                ReplayStep::Page(page) => {
-                    steps += 1;
-                    let matched: Vec<_> = {
-                        let Some(entry) = self.state.watchers.get(&watch_id) else {
-                            continue;
-                        };
-                        page.events
-                            .iter()
-                            .filter(|event| {
-                                event.kv.mod_revision <= handoff_head
-                                    && entry.filter.matches(event, next_rev)
-                            })
-                            .map(|event| entry.filter.project(event))
-                            .collect()
-                    };
-                    let sent = !matched.is_empty();
-                    if sent {
-                        let count = matched.len();
-                        if !self
-                            .send_out(StreamMsg::Event {
-                                watch_id,
-                                revision: page.revision.min(handoff_head),
-                                events: matched,
-                            })
-                            .await?
-                        {
-                            return Ok((false, steps));
-                        }
-                        record_watch_events_sent(count);
-                    }
-                    if self.state.finish_replay_page(
-                        watch_id,
-                        page.revision,
-                        handoff_head,
-                        sent,
-                        seq + 1,
-                        cancel_rev,
-                    ) {
-                        self.replay_queue.enqueue(watch_id);
-                    }
+                if self.state.finish_replay_page(
+                    watch_id,
+                    page.revision,
+                    handoff_head,
+                    sent,
+                    seq + 1,
+                    cancel_rev,
+                ) {
+                    self.replay_queue.enqueue(watch_id);
                 }
             }
         }
-        Ok((true, steps))
+        Ok(true)
     }
 
-    async fn drain_ring_turn(&mut self, budget: usize) -> Result<(bool, usize), SessionError<E>> {
-        let mut steps = 0usize;
-        for _ in 0..budget {
-            if self.ready_cmd.is_some() {
-                break;
+    async fn consume_ring_page(&mut self) -> Result<bool, SessionError<E>> {
+        match self.state.watcher.ring().poll_seq(self.cursor_seq) {
+            RingPoll::CaughtUp => Ok(true),
+            RingPoll::Page(page) => {
+                self.cursor_seq += 1;
+                self.handle_page(&page).await
             }
-            let poll = self.state.watcher.ring().poll_seq(self.cursor_seq);
-            match poll {
-                RingPoll::CaughtUp => break,
-                RingPoll::Page(page) => {
-                    self.cursor_seq += 1;
-                    steps += 1;
-                    if !self.handle_page(&page).await? {
-                        return Ok((false, steps));
-                    }
-                }
-                RingPoll::Evicted {
-                    new_seq,
-                    new_head,
-                    ring_start_rev,
-                } => {
-                    steps += 1;
-                    if !self
-                        .handle_evicted(new_seq, new_head, ring_start_rev)
-                        .await?
-                    {
-                        return Ok((false, steps));
-                    }
-                    break;
-                }
-            }
+            RingPoll::Evicted {
+                new_seq,
+                new_head,
+                ring_start_rev,
+            } => self.handle_evicted(new_seq, new_head, ring_start_rev).await,
         }
-        Ok((true, steps))
-    }
-
-    fn start_cmd(&mut self, cmd: StreamCmd) -> Result<(), SessionError<E>> {
-        match cmd {
-            StreamCmd::Create(request) => {
-                if self.state.watchers.len() >= MAX_WATCHERS_PER_SESSION {
-                    return Err(SessionError::Core(Error::Invalid(
-                        "watch session watcher limit exceeded",
-                    )));
-                }
-                let watcher = Arc::clone(&self.state.watcher);
-                self.pending_cmd = Some(Box::pin(async move {
-                    let (current, compact) = watcher
-                        .mvcc
-                        .watch_create_snapshot()
-                        .await
-                        .map_err(SessionError::Core)?;
-                    Ok(ReadyCmd::Create {
-                        request,
-                        current,
-                        compact,
-                    })
-                }));
-            }
-            StreamCmd::Cancel(watch_id) => {
-                self.ready_cmd = Some(ReadyCmd::Cancel(watch_id));
-            }
-            StreamCmd::Progress => {
-                let watcher = Arc::clone(&self.state.watcher);
-                self.pending_cmd = Some(Box::pin(async move {
-                    let target = watcher
-                        .mvcc
-                        .current_revision()
-                        .await
-                        .map_err(SessionError::Core)?;
-                    watcher.request_progress(target);
-                    Ok(ReadyCmd::Progress(target))
-                }));
-            }
-        }
-        Ok(())
     }
 
     async fn handle_ready_cmd(&mut self, cmd: ReadyCmd) -> Result<bool, SessionError<E>> {
@@ -462,7 +296,7 @@ where
 
     fn remove_watcher(&mut self, watch_id: i64) -> bool {
         self.replay_queue.remove(watch_id);
-        self.sync_pool.remove(watch_id);
+        self.background.sync.remove(watch_id);
         self.state.remove(watch_id)
     }
 
@@ -470,42 +304,23 @@ where
         let stall = tokio::time::sleep(SEND_OUT_STALL_TIMEOUT);
         tokio::pin!(stall);
         loop {
-            let new_cmd = {
-                let space = self.out_tx.space_notified();
-                tokio::pin!(space);
-                space.as_mut().enable();
-                match self.out_tx.try_push(msg) {
-                    TryPush::Pushed => return Ok(true),
-                    TryPush::Closed => return Ok(false),
-                    TryPush::Full(pending) => msg = pending,
+            let space = self.out_tx.space_notified();
+            tokio::pin!(space);
+            space.as_mut().enable();
+            match self.out_tx.try_push(msg) {
+                TryPush::Pushed => return Ok(true),
+                TryPush::Closed => return Ok(false),
+                TryPush::Full(pending) => msg = pending,
+            }
+            tokio::select! {
+                biased;
+                _ = wait_flag(&mut self.drain) => return Ok(false),
+                _ = &mut space => {}
+                _ = &mut stall => {
+                    record_watch_session_killed("slow_consumer");
+                    return Err(SessionError::Core(Error::Timeout));
                 }
-                tokio::select! {
-                    biased;
-                    _ = wait_flag(&mut self.drain) => return Ok(false),
-                    _ = &mut space => None,
-                    _ = &mut stall => {
-                        record_watch_session_killed("slow_consumer");
-                        return Err(SessionError::Core(Error::Timeout));
-                    }
-                    res = self.inbound.next(),
-                        if !self.inbound_eof && self.pending_cmd.is_none() && self.ready_cmd.is_none() => {
-                        match res {
-                            Some(Ok(cmd)) => Some(cmd),
-                            Some(Err(err)) => return Err(SessionError::Inbound(err)),
-                            None => {
-                                self.inbound_eof = true;
-                                None
-                            }
-                        }
-                    }
-                    bg = step_background(&mut self.pending_cmd, &mut self.ready_cmd, &mut self.sync_pool) => {
-                        bg?;
-                        None
-                    }
-                }
-            };
-            if let Some(cmd) = new_cmd {
-                self.start_cmd(cmd)?;
+                result = self.background.wait(&self.state) => result?,
             }
         }
     }
@@ -635,7 +450,7 @@ where
                 record_watch_recent_lookup(false);
                 self.state
                     .set_mode_at(watch_id, next_rev.saturating_sub(1), WatcherMode::Syncing);
-                self.sync_pool.enqueue(watch_id);
+                self.background.sync.enqueue(watch_id);
                 Ok(CatchUpOutcome::Syncing)
             }
         }
@@ -653,6 +468,16 @@ where
             request.start_revision
         };
         let watch_id = self.state.alloc_watch_id();
+        let handoff_head = self.state.local_head;
+        if min_rev >= compact {
+            self.register_watcher(
+                watch_id,
+                min_rev,
+                handoff_head,
+                request.filter,
+                request.progress_notify,
+            );
+        }
         if !self
             .send_out(StreamMsg::Created {
                 watch_id,
@@ -671,14 +496,6 @@ where
                 })
                 .await;
         }
-        let handoff_head = self.state.local_head;
-        self.register_watcher(
-            watch_id,
-            min_rev,
-            handoff_head,
-            request.filter,
-            request.progress_notify,
-        );
         let outcome = self
             .catch_up_watcher(watch_id, handoff_head, current)
             .await?;
@@ -758,7 +575,7 @@ where
                 .await?;
             return Ok(!matches!(outcome, CatchUpOutcome::Closed));
         }
-        self.sync_pool.enqueue(watch_id);
+        self.background.sync.enqueue(watch_id);
         Ok(true)
     }
 
@@ -876,7 +693,7 @@ where
 
         for watch_id in to_sync {
             self.state.set_mode(watch_id, WatcherMode::Syncing);
-            self.sync_pool.enqueue(watch_id);
+            self.background.sync.enqueue(watch_id);
         }
 
         for watch_id in from_ring {

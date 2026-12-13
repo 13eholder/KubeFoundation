@@ -61,10 +61,15 @@ fn prefix_end(prefix: &[u8]) -> Vec<u8> {
     vec![0]
 }
 
+enum Control {
+    Drain,
+    StopBackend,
+    Shutdown,
+}
+
 struct TestServer {
-    backend: Option<Backend>,
-    task: JoinHandle<Result<(), tonic::transport::Error>>,
-    stop: Option<oneshot::Sender<()>>,
+    task: JoinHandle<()>,
+    control: mpsc::UnboundedSender<Control>,
     endpoint: String,
     channel: Channel,
 }
@@ -81,7 +86,7 @@ impl TestServer {
         Self::from_backend(backend).await
     }
 
-    async fn from_backend(backend: Backend) -> Self {
+    async fn from_backend(mut backend: Backend) -> Self {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = format!("http://{}", listener.local_addr().unwrap());
         let incoming = futures::stream::unfold(listener, |listener| async {
@@ -105,19 +110,48 @@ impl TestServer {
                 MaintenanceServer::new(backend.maintenance_service())
                     .max_decoding_message_size(TEST_MAX_DECODING_BYTES),
             );
-        let (stop, stopped) = oneshot::channel();
-        let task = tokio::spawn(server.serve_with_incoming_shutdown(incoming, async {
-            let _ = stopped.await;
-        }));
+        let (control, mut commands) = mpsc::unbounded_channel();
+        let task = tokio::spawn(async move {
+            let (stop, stopped) = oneshot::channel();
+            let server = server.serve_with_incoming_shutdown(incoming, async {
+                let _ = stopped.await;
+            });
+            tokio::pin!(server);
+            let mut stop = Some(stop);
+            let mut stopped_backend = false;
+            let result = loop {
+                tokio::select! {
+                    biased;
+                    result = backend.wait(), if !stopped_backend => break result,
+                    result = &mut server => {
+                        result.unwrap();
+                        assert!(stop.is_none(), "server exited unexpectedly");
+                        break Ok(());
+                    }
+                    command = commands.recv(), if stop.is_some() => match command {
+                        Some(Control::Drain) => backend.start_drain(),
+                        Some(Control::StopBackend) => {
+                            backend.request_shutdown();
+                            stopped_backend = true;
+                        }
+                        Some(Control::Shutdown) | None => {
+                            backend.start_drain();
+                            stop.take().unwrap().send(()).unwrap();
+                        }
+                    }
+                }
+            };
+            backend.shutdown().await.unwrap();
+            result.unwrap();
+        });
         let channel = Channel::from_shared(endpoint.clone())
             .unwrap()
             .connect()
             .await
             .unwrap();
         Self {
-            backend: Some(backend),
             task,
-            stop: Some(stop),
+            control,
             endpoint,
             channel,
         }
@@ -298,27 +332,16 @@ impl TestServer {
     }
 
     async fn shutdown(mut self) {
-        if let Some(backend) = self.backend.as_ref() {
-            backend.start_drain();
-        }
-        if let Some(stop) = self.stop.take() {
-            let _ = stop.send(());
-        }
-        let _ = tokio::time::timeout(Duration::from_secs(5), &mut self.task).await;
-        if let Some(backend) = self.backend.take() {
-            let _ = backend.shutdown().await;
-        }
+        let _ = self.control.send(Control::Shutdown);
+        tokio::time::timeout(Duration::from_secs(5), &mut self.task)
+            .await
+            .unwrap()
+            .unwrap();
     }
 }
 
 impl Drop for TestServer {
     fn drop(&mut self) {
-        if let Some(backend) = &self.backend {
-            backend.request_shutdown();
-        }
-        if let Some(stop) = self.stop.take() {
-            let _ = stop.send(());
-        }
         self.task.abort();
     }
 }

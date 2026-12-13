@@ -200,20 +200,17 @@ async fn test_lease_expiry_and_watch_events() {
     let atomic_lease = atomic_srv.grant(5).await.unwrap();
     let atomic_prefix = b"/registry/events/atomic/";
     let atomic_end = prefix_end(atomic_prefix);
-    let atomic_val = vec![b'm'; 40 * 1024];
-    let mut expected_keys = HashSet::new();
-    let mut first_create_rev = 0;
-    for i in 0..20usize {
+    let mut expected = Vec::new();
+    for i in 0..40u8 {
         let key = format!("/registry/events/atomic/e{i:02}");
+        let value = vec![i; 20 * 1024];
         let rev = atomic_srv
-            .cas_create_with_lease(key.as_bytes(), &atomic_val, atomic_lease)
+            .cas_create_with_lease(key.as_bytes(), &value, atomic_lease)
             .await
             .unwrap();
-        if i == 0 {
-            first_create_rev = rev;
-        }
-        expected_keys.insert(Bytes::from(key.into_bytes()));
+        expected.push((key, value, rev));
     }
+    let first_create_rev = expected[0].2;
     tokio::time::timeout(Duration::from_secs(12), async {
         while atomic_srv
             .count(atomic_prefix, &atomic_end, 0)
@@ -239,33 +236,35 @@ async fn test_lease_expiry_and_watch_events() {
     .unwrap();
     assert!(recv_watch(&mut arx).await.created);
 
-    let (del_rev, seen_keys) = tokio::time::timeout(Duration::from_secs(5), async {
+    let del_rev = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             let msg = recv_watch(&mut arx).await;
-            let deletes: Vec<_> = msg
+            let Some(start) = msg
                 .events
                 .iter()
-                .filter(|ev| ev.r#type == EventType::Delete as i32)
-                .collect();
-            if deletes.is_empty() {
+                .position(|ev| ev.r#type == EventType::Delete as i32)
+            else {
                 continue;
-            }
-            assert_eq!(deletes.len(), 20);
+            };
+            let deletes = &msg.events[start..];
+            assert_eq!(deletes.len(), expected.len());
             let rev = deletes[0].kv.as_ref().unwrap().mod_revision;
-            let mut keys = HashSet::new();
-            for ev in deletes {
+            for (ev, (key, value, created)) in deletes.iter().zip(&expected) {
+                assert_eq!(ev.r#type, EventType::Delete as i32);
                 let kv = ev.kv.as_ref().unwrap();
+                let prev = ev.prev_kv.as_ref().unwrap();
+                assert_eq!(kv.key, key.as_bytes());
                 assert_eq!(kv.mod_revision, rev);
-                assert_eq!(ev.prev_kv.as_ref().unwrap().value, atomic_val.as_slice());
-                assert!(keys.insert(kv.key.clone()));
+                assert_eq!(prev.key, kv.key);
+                assert_eq!(prev.mod_revision, *created);
+                assert_eq!(prev.value, value.as_slice());
             }
-            return (rev, keys);
+            return rev;
         }
     })
     .await
     .unwrap();
-    assert!(del_rev > first_create_rev);
-    assert_eq!(seen_keys, expected_keys);
+    assert!(del_rev > expected.last().unwrap().2);
 
     let after_rev = atomic_srv
         .cas_create(b"/registry/events/atomic/after", b"tail")

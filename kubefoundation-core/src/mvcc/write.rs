@@ -6,7 +6,7 @@ use tokio::time::Instant;
 
 use super::Mvcc;
 use super::cache::{CachedMeta, MvccCache};
-use super::counter::counter_add;
+use super::counter::{counter_add, estimate_counter_tx_bytes};
 use crate::Error;
 use crate::command::{
     BATCH_OVERHEAD_BYTES, CasTxn, Event, EventType, KeyValue, Mutation, event_bytes,
@@ -20,40 +20,42 @@ use crate::fdb::{
 use crate::layout::encoded_key_len;
 use crate::layout::{
     CHUNK_SIZE, ChangeRecord, LATEST_RECORD_LEN, LatestRecord, Layout, OP_DELETE, OP_PUT,
-    VALUE_HEADER_LEN, ValueHeader, WRITE_BARRIER_SLOTS, check_key_len,
+    STORAGE_KEY_OVERHEAD, VALUE_HEADER_LEN, ValueHeader, WRITE_BARRIER_SLOTS, check_key_len,
+    storage_key_len_upper_bound,
 };
 use crate::metrics::record_revision_current;
 use crate::rev::{CommitVersion, RevisionCodec};
 use crate::util::fnv1a32;
 
-fn estimate_put_tx_bytes_with_encoded(
-    encoded_len: usize,
-    raw_key_len: usize,
-    value_len: usize,
-) -> usize {
-    let ekey = encoded_len.saturating_add(64);
+pub(super) fn estimate_record_tx_bytes(key: &[u8], latest_key_len: usize) -> usize {
+    Tx::cost_atomic_op(latest_key_len, LATEST_RECORD_LEN + 4)
+        .saturating_add(Tx::cost_atomic_op(
+            STORAGE_KEY_OVERHEAD,
+            key.len().saturating_add(ChangeRecord::FIXED_BYTES),
+        ))
+        .saturating_add(Tx::cost_read_conflict(STORAGE_KEY_OVERHEAD))
+        .saturating_add(estimate_counter_tx_bytes(key, latest_key_len))
+}
+
+fn estimate_put_tx_bytes_with_encoded(encoded_len: usize, key: &[u8], value_len: usize) -> usize {
+    let ekey = storage_key_len_upper_bound(encoded_len);
     let chunks = value_len.div_ceil(CHUNK_SIZE).max(1);
     let value_ops = chunks
         .saturating_mul(Tx::cost_atomic_op(ekey, 0))
         .saturating_add(value_len)
         .saturating_add(VALUE_HEADER_LEN);
-    let latest_op = Tx::cost_atomic_op(ekey, LATEST_RECORD_LEN + 4);
-    let change_op = Tx::cost_atomic_op(64, raw_key_len.saturating_add(48));
     let read_latest = Tx::cost_read_conflict(ekey);
-    let counters = Tx::cost_atomic_op(ekey, 8).saturating_mul(5);
     let lease_ops = Tx::cost_set(ekey, 0).saturating_add(Tx::cost_clear(ekey));
     value_ops
-        .saturating_add(latest_op)
-        .saturating_add(change_op)
+        .saturating_add(estimate_record_tx_bytes(key, ekey))
         .saturating_add(read_latest)
-        .saturating_add(counters)
         .saturating_add(lease_ops)
         .saturating_add(4096)
 }
 
 #[cfg(test)]
 pub(crate) fn estimate_put_tx_bytes(key: &[u8], value_len: usize) -> usize {
-    estimate_put_tx_bytes_with_encoded(encoded_key_len(key), key.len(), value_len)
+    estimate_put_tx_bytes_with_encoded(encoded_key_len(key), key, value_len)
 }
 
 pub(super) fn validate_cas(cas: &CasTxn) -> Result<(), Error> {
@@ -62,7 +64,7 @@ pub(super) fn validate_cas(cas: &CasTxn) -> Result<(), Error> {
     }
     let encoded_len = check_key_len(&cas.key)?;
     if let Mutation::Put { value, .. } = &cas.then
-        && estimate_put_tx_bytes_with_encoded(encoded_len, cas.key.len(), value.len())
+        && estimate_put_tx_bytes_with_encoded(encoded_len, &cas.key, value.len())
             > FDB_MAX_TX_BYTES as usize
     {
         return Err(Error::RequestTooLarge);

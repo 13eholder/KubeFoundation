@@ -54,6 +54,8 @@ pub(crate) struct ChangeRecord {
 }
 
 impl ChangeRecord {
+    pub(crate) const FIXED_BYTES: usize = 28;
+
     pub(crate) fn encode(&self) -> Vec<u8> {
         bincode::serde::encode_to_vec(self, VALUE_CODEC).expect("change record encode")
     }

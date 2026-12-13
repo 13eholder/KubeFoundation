@@ -221,6 +221,45 @@ async fn test_historical_read_and_compact() {
 }
 
 #[tokio::test]
+async fn test_range_snapshot_before_delete() {
+    let srv = TestServer::start().await;
+    let prefix = b"/registry/pods/before-delete/";
+    let end = prefix_end(prefix);
+    let key = b"/registry/pods/before-delete/a";
+    let rev = srv.cas_create(key, b"old").await.unwrap();
+    let snapshot = srv
+        .cas_create(b"/registry/pods/before-delete/b", b"")
+        .await
+        .unwrap();
+    assert!(srv.cas_delete(key, rev).await.unwrap().succeeded);
+    assert!(srv.get(key, 0).await.unwrap().1.is_none());
+    let old = srv.get(key, snapshot).await.unwrap().1.unwrap();
+    assert_eq!(old.value, b"old".as_slice());
+    assert_eq!(srv.count(prefix, &end, snapshot).await.unwrap().1, 2);
+    for keys_only in [true, false] {
+        let result = srv
+            .range(RangeRequest {
+                key: Bytes::from_static(prefix),
+                range_end: Bytes::copy_from_slice(&end),
+                revision: snapshot,
+                keys_only,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(result.count, 2);
+        assert_eq!(result.kvs[0].mod_revision, rev);
+        assert_eq!(
+            result.kvs[0].value.as_ref(),
+            if keys_only { &b""[..] } else { &b"old"[..] }
+        );
+        assert_eq!(result.kvs[1].mod_revision, snapshot);
+        assert!(result.kvs[1].value.is_empty());
+    }
+    srv.shutdown().await;
+}
+
+#[tokio::test]
 async fn test_range_pagination_and_tombstones() {
     let mut cfg = test_config(random_cluster());
     cfg.mvcc.scan_batch = 4;

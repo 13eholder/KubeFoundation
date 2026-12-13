@@ -63,6 +63,8 @@ struct RangeMetrics {
     range_tx_ok: Arc<HistogramCount>,
     splits: Arc<CounterCell>,
     split_subranges: Arc<CounterCell>,
+    range_reads: Arc<CounterCell>,
+    cas_reads: Arc<CounterCell>,
 }
 
 impl RangeMetrics {
@@ -82,6 +84,17 @@ impl Recorder for RangeMetrics {
 
     fn register_counter(&self, key: &Key, _: &Metadata<'_>) -> Counter {
         match key.name() {
+            "kubefoundation_tx_fdb_ops_total"
+                if key
+                    .labels()
+                    .any(|l| l.key() == "cmd" && l.value() == "get_range") =>
+            {
+                match key.labels().find(|l| l.key() == "op").map(|l| l.value()) {
+                    Some("range") => Counter::from_arc(Arc::clone(&self.range_reads)),
+                    Some("txn_cas") => Counter::from_arc(Arc::clone(&self.cas_reads)),
+                    _ => Counter::noop(),
+                }
+            }
             "kubefoundation_range_splits_total" => Counter::from_arc(Arc::clone(&self.splits)),
             "kubefoundation_range_split_subranges_total" => {
                 Counter::from_arc(Arc::clone(&self.split_subranges))
@@ -942,6 +955,40 @@ async fn test_fdb_invalid_system_key_error() {
         .await
         .unwrap_err();
     assert!(matches!(err, Error::Fdb(e) if !e.is_retryable()));
+
+    let recorder = RangeMetrics::default();
+    let _guard = metrics::set_default_local_recorder(&recorder);
+    let tx = db.tx(TxOp::Range).unwrap();
+    let bounds = RangeOption::from((b"\xff\x01".as_slice(), b"\xff\x02".as_slice()));
+    assert!(tx.get_range(&bounds, 1, true).await.is_err());
+    assert_eq!(recorder.range_reads.0.load(Ordering::Relaxed), 1);
+}
+
+#[tokio::test]
+async fn test_multichunk_range_metrics() {
+    let store = bootstrap_store(MvccConfig {
+        value_cache_bytes: 0,
+        commit_cache_entries: 0,
+        ..Default::default()
+    })
+    .await;
+    let key = Bytes::from_static(b"/registry/pods/metrics");
+    let rev = cas_put(&store, &key, 0, &vec![1; CHUNK_SIZE + 1], 0).await;
+    let recorder = RangeMetrics::default();
+    let _guard = metrics::set_default_local_recorder(&recorder);
+    store
+        .range(RangeQuery::Point {
+            key: key.clone(),
+            revision: 0,
+        })
+        .await
+        .unwrap();
+    let reads = recorder.range_reads.0.load(Ordering::Relaxed);
+    assert!(reads > 0);
+    assert_eq!(recorder.cas_reads.0.load(Ordering::Relaxed), 0);
+    cas_put(&store, &key, rev, b"updated", 0).await;
+    assert_eq!(recorder.range_reads.0.load(Ordering::Relaxed), reads);
+    assert!(recorder.cas_reads.0.load(Ordering::Relaxed) > 0);
 }
 
 #[tokio::test]
