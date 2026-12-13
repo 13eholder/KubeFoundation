@@ -13,8 +13,68 @@ use tokio::time::Instant;
 
 use super::error::outcome_from_error;
 use crate::Error;
-use crate::metrics::{TxCounters, TxOp, TxOutcome, record_fdb_grv, record_tx_finish};
+use crate::metrics::{TxCounters, TxOutcome, record_fdb_grv, record_tx_finish};
 use crate::util::continue_key;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TxOp {
+    Range,
+    RangeCounter,
+    TxnCas,
+    LeaseGrant,
+    Compact,
+    CompactRevision,
+    CompactReclaim,
+    WatchHead,
+    WatchBarrier,
+    WatchSync,
+    WatchRecover,
+    LeaseFindExpired,
+    LeaseRevoke,
+    StorageStatus,
+    ClusterMeta,
+    ElectionObserve,
+    ElectionCampaign,
+    ElectionRenew,
+    ElectionStepDown,
+}
+
+impl TxOp {
+    pub(super) fn as_str(self) -> &'static str {
+        match self {
+            TxOp::Range => "range",
+            TxOp::RangeCounter => "range_counter",
+            TxOp::TxnCas => "txn_cas",
+            TxOp::LeaseGrant => "lease_grant",
+            TxOp::Compact => "compact",
+            TxOp::CompactRevision => "compact_revision",
+            TxOp::CompactReclaim => "compact_reclaim",
+            TxOp::WatchHead => "watch_head",
+            TxOp::WatchBarrier => "watch_barrier",
+            TxOp::WatchSync => "watch_sync",
+            TxOp::WatchRecover => "watch_recover",
+            TxOp::LeaseFindExpired => "lease_find_expired",
+            TxOp::LeaseRevoke => "lease_revoke",
+            TxOp::StorageStatus => "storage_status",
+            TxOp::ClusterMeta => "cluster_meta",
+            TxOp::ElectionObserve => "election_observe",
+            TxOp::ElectionCampaign => "election_campaign",
+            TxOp::ElectionRenew => "election_renew",
+            TxOp::ElectionStepDown => "election_step_down",
+        }
+    }
+
+    pub(super) fn tracks_approx_size(self) -> bool {
+        matches!(
+            self,
+            TxOp::TxnCas
+                | TxOp::LeaseGrant
+                | TxOp::Compact
+                | TxOp::CompactReclaim
+                | TxOp::LeaseRevoke
+        )
+    }
+}
 
 pub(super) struct TxGuard {
     op: TxOp,
@@ -89,7 +149,7 @@ impl TxGuard {
             call_atomic_op: total.call_atomic_op,
         };
         record_tx_finish(
-            self.op,
+            self.op.as_str(),
             outcome,
             self.started.elapsed(),
             self.attempts,

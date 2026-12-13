@@ -7,14 +7,14 @@ use super::write::MvccTxn;
 use crate::Error;
 use crate::command::REVOKE_EVENT_OVERHEAD_BYTES;
 use crate::fdb::{
-    FDB_BATCH_TX_BYTES, MutationType, RangeOption, StampedWrite, StreamingMode, Tx, TxBudget,
+    FDB_BATCH_TX_BYTES, MutationType, RangeOption, StampedWrite, StreamingMode, Tx, TxBudget, TxOp,
     WritePolicy, WriteStep,
 };
 use crate::layout::{
     LATEST_RECORD_LEN, LEASE_REVOKING_EXPIRY_MS, LatestRecord, LeaseRecord, VALUE_HEADER_LEN,
     encoded_key_len,
 };
-use crate::metrics::{TxOp, record_revision_current};
+use crate::metrics::record_revision_current;
 use crate::rev::CommitVersion;
 
 const REVOKE_LATEST_WINDOW: usize = 32;

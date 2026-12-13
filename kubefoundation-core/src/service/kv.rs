@@ -19,7 +19,7 @@ use crate::Error;
 use crate::command::{CasTxn, Compare, KeySpan, Mutation, RangeQuery};
 use crate::compactor::Compactor;
 use crate::metrics::{record_grpc_request, record_txn_cas};
-use crate::mvcc::{Mvcc, check_bound_len, check_key_len, exceeds_put_budget};
+use crate::mvcc::Mvcc;
 
 pub struct KvService {
     mvcc: Arc<Mvcc>,
@@ -48,8 +48,6 @@ fn check_read_options(req: &RangeRequest, allow_sort_ascend: bool) -> Result<(),
     if req.key.is_empty() {
         return Err(Error::Invalid("key is not provided"));
     }
-    check_bound_len(&req.key)?;
-    check_bound_len(&req.range_end)?;
     if req.serializable {
         return Err(Error::Invalid("serializable reads are not supported"));
     }
@@ -135,7 +133,6 @@ pub(super) fn to_cas(req: &TxnRequest, max_request_bytes: usize) -> Result<CasTx
     if cmp.key.is_empty() {
         return Err(Error::Invalid("key is not provided"));
     }
-    check_key_len(&cmp.key)?;
     let compare = match (CompareTarget::try_from(cmp.target), &cmp.target_union) {
         (Ok(CompareTarget::Mod), Some(TargetUnion::ModRevision(rev))) => Compare::Mod(*rev),
         (Ok(CompareTarget::Version), Some(TargetUnion::Version(ver))) => Compare::Version(*ver),
@@ -150,7 +147,7 @@ pub(super) fn to_cas(req: &TxnRequest, max_request_bytes: usize) -> Result<CasTx
     }
     let then = match req.success[0].request.as_ref() {
         Some(OpRequest::RequestPut(put)) => {
-            check_put(put, max_request_bytes)?;
+            check_put(put)?;
             if put.key != cmp.key {
                 return Err(Error::Unsupported("success op key must match compare key"));
             }
@@ -217,16 +214,12 @@ fn has_revision_filters(req: &RangeRequest) -> bool {
         || req.max_create_revision != 0
 }
 
-fn check_put(put: &PutRequest, max_request_bytes: usize) -> Result<(), Error> {
+fn check_put(put: &PutRequest) -> Result<(), Error> {
     if put.prev_kv || put.ignore_value || put.ignore_lease {
         return Err(Error::Unsupported("put options are not supported"));
     }
     if put.key.is_empty() {
         return Err(Error::Invalid("key is not provided"));
-    }
-    check_key_len(&put.key)?;
-    if put.value.len() > max_request_bytes || exceeds_put_budget(&put.key, put.value.len()) {
-        return Err(Error::RequestTooLarge);
     }
     Ok(())
 }
@@ -241,7 +234,6 @@ fn check_delete(del: &DeleteRangeRequest) -> Result<(), Error> {
     if del.key.is_empty() {
         return Err(Error::Invalid("key is not provided"));
     }
-    check_key_len(&del.key)?;
     Ok(())
 }
 

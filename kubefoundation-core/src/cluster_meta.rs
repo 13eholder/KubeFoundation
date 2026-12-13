@@ -1,7 +1,6 @@
 use crate::Error;
-use crate::fdb::{Fdb, TxBudget, WritePolicy, WriteStep};
+use crate::fdb::{Fdb, TxBudget, TxOp, WritePolicy, WriteStep};
 use crate::layout::{Layout, Meta, SCHEMA_VERSION, decode_i64, decode_u64, encode_i64, encode_u64};
-use crate::metrics::TxOp;
 use crate::rev::RevisionCodec;
 
 #[derive(Clone)]

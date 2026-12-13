@@ -17,12 +17,12 @@ use foundationdb::{Database, Transaction, TransactionMetrics};
 pub(crate) use foundationdb::{FdbError, RangeOption};
 use futures::future::{BoxFuture, try_join_all};
 use tokio::time::{Instant, timeout, timeout_at};
-pub(crate) use tx::Tx;
+pub(crate) use tx::{Tx, TxOp};
 use tx::{TxGuard, apply_tx_timeout};
 
 use crate::Error;
 use crate::config::FdbConfig;
-use crate::metrics::{RetryReason, TxOp, record_tx_phase, record_tx_retry};
+use crate::metrics::{RetryReason, record_tx_phase, record_tx_retry};
 use crate::rev::CommitVersion;
 
 pub(crate) const SINGLE_OP_TIMEOUT: Duration = Duration::from_secs(5);
@@ -137,7 +137,7 @@ async fn drive_retry(
         guard.fail(&Error::Timeout);
         return Err(Error::Timeout);
     }
-    record_tx_retry(guard.op(), reason);
+    record_tx_retry(guard.op().as_str(), reason);
     guard.inc_attempt();
     let Ok(on_err_res) = timeout_at(deadline, on_error).await else {
         guard.fail(&Error::Timeout);
@@ -334,7 +334,7 @@ impl Fdb {
         loop {
             let exec_started = Instant::now();
             let res = run_at(deadline, f(&tx, ctx)).await;
-            record_tx_phase(op, "exec", exec_started.elapsed());
+            record_tx_phase(op.as_str(), "exec", exec_started.elapsed());
             match res {
                 Ok(value) => {
                     guard.ok();
@@ -453,7 +453,7 @@ impl Fdb {
         loop {
             let exec_started = Instant::now();
             let step_res = run_at(deadline, f(&tx, ctx)).await;
-            record_tx_phase(spec.op, "exec", exec_started.elapsed());
+            record_tx_phase(spec.op.as_str(), "exec", exec_started.elapsed());
             let value = match step_res {
                 Ok(WriteStep::Done(value)) => {
                     guard.ok();
@@ -472,10 +472,12 @@ impl Fdb {
             };
 
             let Ok(pre_commit) = timeout_at(deadline, async {
-                if guard.tracks_approx_size()
-                    && let Ok(size) = tx.get_approximate_size().await
-                {
-                    guard.record_approx_size(size);
+                let track_size = guard.tracks_approx_size();
+                let check_size = track_size || tx.estimated_bytes() > FDB_BATCH_TX_BYTES;
+                if check_size && let Ok(size) = tx.get_approximate_size().await {
+                    if track_size {
+                        guard.record_approx_size(size);
+                    }
                     if size > FDB_MAX_TX_BYTES {
                         return Err(Error::RequestTooLarge);
                     }
@@ -485,7 +487,7 @@ impl Fdb {
                 hook.on_before_commit(&value);
                 let commit_started = Instant::now();
                 let commit_res = tx.commit().await;
-                record_tx_phase(spec.op, "commit", commit_started.elapsed());
+                record_tx_phase(spec.op.as_str(), "commit", commit_started.elapsed());
                 Ok((commit_res, versionstamp))
             })
             .await

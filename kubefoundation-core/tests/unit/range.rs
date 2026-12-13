@@ -1,8 +1,11 @@
 use bytes::Bytes;
 
+use super::MAX_KEY_BYTES;
 use super::counter::counter_target;
-use super::range::build_subranges;
-use crate::command::KeySpan;
+use super::range::{build_subranges, validate_range};
+use super::write::validate_cas;
+use crate::Error;
+use crate::command::{CasTxn, Compare, KeySpan, Mutation, RangeQuery};
 
 fn span(start: &[u8], end: Option<&[u8]>) -> KeySpan {
     let start = Bytes::copy_from_slice(start);
@@ -93,4 +96,117 @@ fn test_subrange_partition() {
             (b"m".to_vec(), b"y".to_vec()),
         ],
     );
+}
+
+#[test]
+fn test_mvcc_request_guardrails() {
+    let max_key = Bytes::from(vec![b'k'; MAX_KEY_BYTES]);
+    let over_key = Bytes::from(vec![b'k'; MAX_KEY_BYTES + 1]);
+    let nul_heavy = Bytes::from(vec![0u8; MAX_KEY_BYTES / 2 + 1]);
+    let cas_put = |key: Bytes, value_len: usize| CasTxn {
+        key,
+        compare: Compare::Mod(0),
+        then: Mutation::Put {
+            value: Bytes::from(vec![b'v'; value_len]),
+            lease: 0,
+        },
+        get_on_failure: false,
+    };
+
+    assert!(matches!(
+        validate_cas(&cas_put(Bytes::new(), 1)),
+        Err(Error::Invalid("key is not provided"))
+    ));
+    assert!(validate_cas(&cas_put(max_key.clone(), 1)).is_ok());
+    assert!(matches!(
+        validate_cas(&cas_put(over_key, 1)),
+        Err(Error::Invalid("key is too large"))
+    ));
+    assert!(matches!(
+        validate_cas(&cas_put(nul_heavy, 1)),
+        Err(Error::Invalid("key is too large"))
+    ));
+    assert!(matches!(
+        validate_cas(&cas_put(max_key.clone(), 7 * 1024 * 1024)),
+        Err(Error::RequestTooLarge)
+    ));
+    assert!(
+        validate_cas(&CasTxn {
+            key: max_key.clone(),
+            compare: Compare::Mod(1),
+            then: Mutation::Delete,
+            get_on_failure: false,
+        })
+        .is_ok()
+    );
+
+    let mut continue_max = max_key.to_vec();
+    continue_max.push(0);
+    let continue_max = Bytes::from(continue_max);
+    let mut over_bound = continue_max.to_vec();
+    over_bound.push(b'x');
+    let over_bound = Bytes::from(over_bound);
+
+    assert!(matches!(
+        validate_range(&RangeQuery::Point {
+            key: Bytes::new(),
+            revision: 0,
+        }),
+        Err(Error::Invalid("key is not provided"))
+    ));
+    assert!(
+        validate_range(&RangeQuery::Point {
+            key: continue_max.clone(),
+            revision: 0,
+        })
+        .is_ok()
+    );
+    assert!(matches!(
+        validate_range(&RangeQuery::Point {
+            key: over_bound.clone(),
+            revision: 0,
+        }),
+        Err(Error::Invalid("key is too large"))
+    ));
+    assert!(
+        validate_range(&RangeQuery::List {
+            span: KeySpan::Range {
+                start: continue_max.clone(),
+                end: continue_max.clone(),
+            },
+            revision: 0,
+            keys_only: false,
+        })
+        .is_ok()
+    );
+    assert!(matches!(
+        validate_range(&RangeQuery::List {
+            span: KeySpan::Range {
+                start: over_bound.clone(),
+                end: continue_max.clone(),
+            },
+            revision: 0,
+            keys_only: false,
+        }),
+        Err(Error::Invalid("key is too large"))
+    ));
+    assert!(matches!(
+        validate_range(&RangeQuery::Count {
+            span: KeySpan::From(over_bound.clone()),
+            revision: 0,
+        }),
+        Err(Error::Invalid("key is too large"))
+    ));
+    assert!(matches!(
+        validate_range(&RangeQuery::Page {
+            span: KeySpan::Range {
+                start: continue_max,
+                end: over_bound,
+            },
+            revision: 0,
+            limit: 10,
+            keys_only: false,
+        }),
+        Err(Error::Invalid("key is too large"))
+    ));
 }

@@ -6,11 +6,11 @@ use futures::{StreamExt, TryStreamExt, stream};
 use super::Mvcc;
 use crate::Error;
 use crate::fdb::{
-    FDB_BATCH_TX_BYTES, RangeOption, StreamingMode, TransactionOption, Tx, TxBudget, WritePolicy,
-    WriteStep,
+    FDB_BATCH_TX_BYTES, RangeOption, StreamingMode, TransactionOption, Tx, TxBudget, TxOp,
+    WritePolicy, WriteStep,
 };
 use crate::layout::{ChangeRecord, LatestRecord, Meta, OP_DELETE, encode_i64, encoded_key_len};
-use crate::metrics::{ReclaimOutcome, TxOp, record_compactor_batch};
+use crate::metrics::{ReclaimOutcome, record_compactor_batch};
 use crate::rev::CommitVersion;
 use crate::util::continue_key;
 

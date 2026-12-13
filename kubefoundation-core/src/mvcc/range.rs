@@ -12,10 +12,10 @@ use super::value::{kv_from_meta, race_prefetch, read_historical, read_value};
 use super::{AuxFuture, Mvcc, race_aux};
 use crate::Error;
 use crate::command::{KeySpan, KeyValue, RangeQuery, RangeResult};
-use crate::fdb::{FdbValues, RangeOption, StreamingMode, Tx, TxBudget};
+use crate::fdb::{FdbValues, RangeOption, StreamingMode, Tx, TxBudget, TxOp};
 use crate::layout::{KeyValueMeta, LatestRecord, check_bound_len};
 use crate::metrics::{
-    RangeScanMode, TxOp, record_page_count_lookup, record_range_get_range, record_range_scan,
+    RangeScanMode, record_page_count_lookup, record_range_get_range, record_range_scan,
     record_range_split, record_range_tombstone,
 };
 use crate::util::continue_key;
@@ -386,14 +386,28 @@ fn check_span_bounds(span: &KeySpan) -> Result<(), Error> {
     Ok(())
 }
 
+pub(super) fn validate_range(query: &RangeQuery) -> Result<(), Error> {
+    match query {
+        RangeQuery::Point { key, .. } => {
+            if key.is_empty() {
+                return Err(Error::Invalid("key is not provided"));
+            }
+            check_bound_len(key)
+        }
+        RangeQuery::Count { span, .. }
+        | RangeQuery::List { span, .. }
+        | RangeQuery::Page { span, .. } => check_span_bounds(span),
+    }
+}
+
 impl Mvcc {
     pub(crate) async fn range(&self, query: RangeQuery) -> Result<RangeResult, Error> {
+        validate_range(&query)?;
         if self.fence.is_lost() {
             return Err(Error::LeadershipLost);
         }
         match query {
             RangeQuery::Point { key, revision } => {
-                check_bound_len(&key)?;
                 let started = Instant::now();
                 let res = self.range_point(&key, revision).await;
                 if res.is_ok() {
@@ -401,27 +415,18 @@ impl Mvcc {
                 }
                 res
             }
-            RangeQuery::Count { span, revision } => {
-                check_span_bounds(&span)?;
-                self.range_count(&span, revision).await
-            }
+            RangeQuery::Count { span, revision } => self.range_count(&span, revision).await,
             RangeQuery::List {
                 span,
                 revision,
                 keys_only,
-            } => {
-                check_span_bounds(&span)?;
-                self.range_list(&span, revision, keys_only).await
-            }
+            } => self.range_list(&span, revision, keys_only).await,
             RangeQuery::Page {
                 span,
                 revision,
                 limit,
                 keys_only,
-            } => {
-                check_span_bounds(&span)?;
-                self.range_page(&span, revision, limit, keys_only).await
-            }
+            } => self.range_page(&span, revision, limit, keys_only).await,
         }
     }
 

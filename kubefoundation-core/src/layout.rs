@@ -36,11 +36,12 @@ pub(crate) fn encoded_key_len(bytes: &[u8]) -> usize {
     bytes.len().saturating_add(nul_bytes)
 }
 
-pub(crate) fn check_key_len(key: &[u8]) -> Result<(), Error> {
-    if encoded_key_len(key) > MAX_KEY_BYTES {
+pub(crate) fn check_key_len(key: &[u8]) -> Result<usize, Error> {
+    let len = encoded_key_len(key);
+    if len > MAX_KEY_BYTES {
         return Err(Error::Invalid("key is too large"));
     }
-    Ok(())
+    Ok(len)
 }
 
 pub(crate) fn check_bound_len(bound: &[u8]) -> Result<(), Error> {

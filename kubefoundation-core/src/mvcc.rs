@@ -26,7 +26,6 @@ use page_cache::PageCountCache;
 use value::{LivePrefetch, Speculation, kv_from_meta, read_historical, read_value};
 #[cfg(test)]
 pub(crate) use write::estimate_put_tx_bytes;
-pub(crate) use write::exceeds_put_budget;
 
 use crate::Error;
 use crate::cluster_meta::ClusterDb;
@@ -34,12 +33,12 @@ use crate::command::KeyValue;
 use crate::commit::CommitTracker;
 use crate::config::MvccConfig;
 use crate::election::LeaderFence;
-use crate::fdb::{Tx, TxBudget};
+use crate::fdb::{Tx, TxBudget, TxOp};
 #[cfg(test)]
 pub(crate) use crate::layout::MAX_KEY_BYTES;
+pub(crate) use crate::layout::check_bound_len;
 use crate::layout::{CHUNK_SIZE, KeyValueMeta, LatestRecord, Layout, Meta, decode_i64};
-pub(crate) use crate::layout::{check_bound_len, check_key_len};
-use crate::metrics::{TxOp, record_storage_status, record_value_cache_lookup};
+use crate::metrics::{record_storage_status, record_value_cache_lookup};
 
 const SCAN_WINDOW: Duration = Duration::from_secs(2);
 const BG_SCAN_CONCURRENCY: usize = 8;

@@ -14,11 +14,11 @@ use crate::command::{
     event_bytes,
 };
 use crate::fdb::{
-    BATCH_OP_TIMEOUT, RangeOption, StampedWrite, StreamingMode, Tx, TxBudget, WritePolicy,
+    BATCH_OP_TIMEOUT, RangeOption, StampedWrite, StreamingMode, Tx, TxBudget, TxOp, WritePolicy,
     WriteStep, timeout_opt,
 };
 use crate::layout::{ChangeRecord, OP_PUT};
-use crate::metrics::{TxOp, record_watch_change_log_lookup};
+use crate::metrics::record_watch_change_log_lookup;
 use crate::rev::CommitVersion;
 use crate::util::{continue_key, wait_flag};
 

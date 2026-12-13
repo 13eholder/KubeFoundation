@@ -20,12 +20,11 @@ use crate::commit::CommitTracker;
 use crate::compactor::{Compactor, run_compactor};
 use crate::config::{CompactorConfig, ElectionConfig, FdbConfig, MvccConfig, WatchConfig};
 use crate::error::NOT_COMMITTED;
-use crate::fdb::{Fdb, RangeOption, StreamingMode, TxBudget, WritePolicy, WriteStep, start};
+use crate::fdb::{Fdb, RangeOption, StreamingMode, TxBudget, TxOp, WritePolicy, WriteStep, start};
 use crate::layout::{
     CHUNK_SIZE, LATEST_RECORD_LEN, LEADER_STATE_VACANT, LatestRecord, Layout, LeaderEpochRecord,
     Meta, ValueHeader, WRITE_BARRIER_SLOTS, encode_i64, encode_u64,
 };
-use crate::metrics::TxOp;
 use crate::util::{fnv1a32, now_ms};
 use crate::{ClusterSession, Config, Error};
 

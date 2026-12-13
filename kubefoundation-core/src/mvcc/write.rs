@@ -8,28 +8,37 @@ use super::Mvcc;
 use super::cache::{CachedMeta, MvccCache};
 use super::counter::counter_add;
 use crate::Error;
-use crate::command::{BATCH_OVERHEAD_BYTES, Event, EventType, KeyValue, event_bytes};
+use crate::command::{
+    BATCH_OVERHEAD_BYTES, CasTxn, Event, EventType, KeyValue, Mutation, event_bytes,
+};
 use crate::commit::{CommitBatch, CommitGuard, CommitTracker};
 use crate::fdb::{
-    CommitHook, FDB_MAX_TX_BYTES, MutationType, StampedWrite, Tx, TxBudget, WritePolicy, WriteStep,
+    CommitHook, FDB_MAX_TX_BYTES, MutationType, StampedWrite, Tx, TxBudget, TxOp, WritePolicy,
+    WriteStep,
 };
+#[cfg(test)]
+use crate::layout::encoded_key_len;
 use crate::layout::{
     CHUNK_SIZE, ChangeRecord, LATEST_RECORD_LEN, LatestRecord, Layout, OP_DELETE, OP_PUT,
-    VALUE_HEADER_LEN, ValueHeader, WRITE_BARRIER_SLOTS, check_key_len, encoded_key_len,
+    VALUE_HEADER_LEN, ValueHeader, WRITE_BARRIER_SLOTS, check_key_len,
 };
-use crate::metrics::{TxOp, record_revision_current};
+use crate::metrics::record_revision_current;
 use crate::rev::{CommitVersion, RevisionCodec};
 use crate::util::fnv1a32;
 
-pub(crate) fn estimate_put_tx_bytes(key: &[u8], value_len: usize) -> usize {
-    let ekey = encoded_key_len(key).saturating_add(64);
+fn estimate_put_tx_bytes_with_encoded(
+    encoded_len: usize,
+    raw_key_len: usize,
+    value_len: usize,
+) -> usize {
+    let ekey = encoded_len.saturating_add(64);
     let chunks = value_len.div_ceil(CHUNK_SIZE).max(1);
     let value_ops = chunks
         .saturating_mul(Tx::cost_atomic_op(ekey, 0))
         .saturating_add(value_len)
         .saturating_add(VALUE_HEADER_LEN);
     let latest_op = Tx::cost_atomic_op(ekey, LATEST_RECORD_LEN + 4);
-    let change_op = Tx::cost_atomic_op(64, key.len().saturating_add(48));
+    let change_op = Tx::cost_atomic_op(64, raw_key_len.saturating_add(48));
     let read_latest = Tx::cost_read_conflict(ekey);
     let counters = Tx::cost_atomic_op(ekey, 8).saturating_mul(5);
     let lease_ops = Tx::cost_set(ekey, 0).saturating_add(Tx::cost_clear(ekey));
@@ -42,8 +51,23 @@ pub(crate) fn estimate_put_tx_bytes(key: &[u8], value_len: usize) -> usize {
         .saturating_add(4096)
 }
 
-pub(crate) fn exceeds_put_budget(key: &[u8], value_len: usize) -> bool {
-    estimate_put_tx_bytes(key, value_len) > FDB_MAX_TX_BYTES as usize
+#[cfg(test)]
+pub(crate) fn estimate_put_tx_bytes(key: &[u8], value_len: usize) -> usize {
+    estimate_put_tx_bytes_with_encoded(encoded_key_len(key), key.len(), value_len)
+}
+
+pub(super) fn validate_cas(cas: &CasTxn) -> Result<(), Error> {
+    if cas.key.is_empty() {
+        return Err(Error::Invalid("key is not provided"));
+    }
+    let encoded_len = check_key_len(&cas.key)?;
+    if let Mutation::Put { value, .. } = &cas.then
+        && estimate_put_tx_bytes_with_encoded(encoded_len, cas.key.len(), value.len())
+            > FDB_MAX_TX_BYTES as usize
+    {
+        return Err(Error::RequestTooLarge);
+    }
+    Ok(())
 }
 
 pub(super) struct DraftEvent {
@@ -171,10 +195,7 @@ impl<'a> MvccTxn<'a> {
         old: Option<&LatestRecord>,
         prev_kv: Option<KeyValue>,
     ) -> Result<(), Error> {
-        check_key_len(key)?;
-        if exceeds_put_budget(key, value.len()) {
-            return Err(Error::RequestTooLarge);
-        }
+        debug_assert!(!key.is_empty() && check_key_len(key).is_ok());
         let prev_live = old.filter(|prev| !prev.is_tombstone());
         if prev_kv.is_some() != prev_live.is_some() {
             return Err(Error::Internal(
@@ -260,7 +281,7 @@ impl<'a> MvccTxn<'a> {
         old: &LatestRecord,
         prev_kv: KeyValue,
     ) -> Result<(), Error> {
-        check_key_len(key)?;
+        debug_assert!(!key.is_empty() && check_key_len(key).is_ok());
         if old.is_tombstone() {
             return Err(Error::Internal("delete requires live old record".into()));
         }

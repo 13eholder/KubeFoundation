@@ -9,7 +9,25 @@ use tokio::time::Instant;
 use crate::command::Event;
 #[cfg(test)]
 use crate::command::{BATCH_OVERHEAD_BYTES, event_bytes};
-pub(crate) use crate::metrics::DirtyReason;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DirtyReason {
+    UnknownCommit,
+    Stall,
+    BufferOffload,
+}
+
+impl DirtyReason {
+    pub(crate) const ALL: [Self; 3] = [Self::UnknownCommit, Self::Stall, Self::BufferOffload];
+
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::UnknownCommit => "unknown_commit",
+            Self::Stall => "stall",
+            Self::BufferOffload => "buffer_offload",
+        }
+    }
+}
 
 #[derive(Debug)]
 pub(crate) struct CommitBatch {

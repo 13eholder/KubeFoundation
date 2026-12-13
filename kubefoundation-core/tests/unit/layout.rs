@@ -230,6 +230,24 @@ fn test_change_value_and_latest_codec() {
         Err(Error::DataLoss(_))
     ));
 
+    let valid_attach = layout.pack_lease_attachment_key(commit, b"/registry/pods/p1");
+    assert_eq!(
+        layout
+            .unpack_lease_attachment_key(commit, &valid_attach)
+            .unwrap(),
+        Bytes::from_static(b"/registry/pods/p1")
+    );
+    let empty_attach = layout.pack_lease_attachment_key(commit, b"");
+    assert!(matches!(
+        layout.unpack_lease_attachment_key(commit, &empty_attach),
+        Err(Error::DataLoss(_))
+    ));
+    let over_attach = layout.pack_lease_attachment_key(commit, &vec![b'k'; MAX_KEY_BYTES + 1]);
+    assert!(matches!(
+        layout.unpack_lease_attachment_key(commit, &over_attach),
+        Err(Error::DataLoss(_))
+    ));
+
     let chg_key = layout
         .change
         .pack(&(Versionstamp::complete(*commit.as_vs10(), 7),));
@@ -443,7 +461,7 @@ fn test_revision_codec_precedes_base() {
 #[test]
 fn test_key_and_put_budget_bounds() {
     let exact_key = vec![b'k'; MAX_KEY_BYTES];
-    assert!(check_key_len(&exact_key).is_ok());
+    assert_eq!(check_key_len(&exact_key).unwrap(), MAX_KEY_BYTES);
     assert!(matches!(
         check_key_len(&vec![b'k'; MAX_KEY_BYTES + 1]),
         Err(Error::Invalid("key is too large"))

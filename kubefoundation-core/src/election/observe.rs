@@ -5,9 +5,9 @@ use tokio::time::Instant;
 use super::{heartbeat_seq, read_election_state};
 use crate::Error;
 use crate::config::ElectionConfig;
-use crate::fdb::{Fdb, FdbError, TxBudget, WritePolicy, WriteStep};
+use crate::fdb::{Fdb, FdbError, TxBudget, TxOp, WritePolicy, WriteStep};
 use crate::layout::{LEADER_STATE_ACTIVE, LEADER_STATE_VACANT, Layout, Meta};
-use crate::metrics::{TxOp, record_leader_state};
+use crate::metrics::record_leader_state;
 
 pub(crate) enum ObserveOutcome<W1, W2> {
     Campaign {

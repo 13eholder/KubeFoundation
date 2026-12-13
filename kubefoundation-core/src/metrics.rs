@@ -22,11 +22,11 @@ pub(crate) use storage::{
     record_compactor_pacer_bypass, record_revision_current, record_storage_status,
 };
 pub(crate) use tx::{
-    RetryReason, TxCounters, TxOp, TxOutcome, record_fdb_grv, record_main_thread_busyness,
+    RetryReason, TxCounters, TxOutcome, record_fdb_grv, record_main_thread_busyness,
     record_tx_finish, record_tx_phase, record_tx_retry,
 };
 pub(crate) use watch::{
-    DirtyReason, WatchSnapshot, record_watch_barrier, record_watch_change_log_lookup,
+    WatchSnapshot, record_watch_barrier, record_watch_change_log_lookup,
     record_watch_commit_to_publish, record_watch_events_sent, record_watch_lagged_resync,
     record_watch_recent_lookup, record_watch_session_killed, record_watch_snapshot,
 };

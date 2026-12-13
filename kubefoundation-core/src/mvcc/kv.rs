@@ -1,15 +1,18 @@
 use super::Mvcc;
 use super::cache::{CacheWritePolicy, CommitHint};
 use super::value::race_prefetch;
-use super::write::MvccTxn;
+use super::write::{MvccTxn, validate_cas};
 use crate::Error;
 use crate::command::{CasTxn, Compare, Mutation, TxnOutcome};
-use crate::fdb::{TxBudget, WriteStep};
+use crate::fdb::{TxBudget, TxOp, WriteStep};
 use crate::layout::{LatestRecord, LeaseRecord};
-use crate::metrics::TxOp;
 
 impl Mvcc {
     pub(crate) async fn cas_txn(&self, cas: CasTxn) -> Result<TxnOutcome, Error> {
+        validate_cas(&cas)?;
+        if self.fence.is_lost() {
+            return Err(Error::LeadershipLost);
+        }
         let (mut outcome, revision) = self
             .write_events(TxOp::TxnCas, TxBudget::Op, &cas, |mvcc, cas, txn| {
                 Box::pin(mvcc.prepare_cas(txn, cas))

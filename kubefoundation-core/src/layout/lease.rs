@@ -2,7 +2,9 @@ use bytes::Bytes;
 use foundationdb::tuple::Versionstamp;
 use serde::{Deserialize, Serialize};
 
-use super::{Layout, VERSIONSTAMP_USER_VERSION, decode_fixed, encode_fixed, unpack_vs10};
+use super::{
+    Layout, VERSIONSTAMP_USER_VERSION, check_key_len, decode_fixed, encode_fixed, unpack_vs10,
+};
 use crate::Error;
 use crate::rev::CommitVersion;
 
@@ -93,14 +95,18 @@ impl Layout {
         commit: CommitVersion,
         key: &[u8],
     ) -> Result<Bytes, Error> {
-        self.lease
+        let (unpacked,) = self
+            .lease
             .subspace(&(
                 LEASE_KEY_ATTACHMENT,
                 Versionstamp::complete(*commit.as_vs10(), VERSIONSTAMP_USER_VERSION),
             ))
             .unpack::<(Vec<u8>,)>(key)
-            .map(|(key,)| Bytes::from(key))
-            .map_err(|_| Error::data_loss("bad lease attachment key", key))
+            .map_err(|_| Error::data_loss("bad lease attachment key", key))?;
+        if unpacked.is_empty() || check_key_len(&unpacked).is_err() {
+            return Err(Error::data_loss("bad lease attachment key", key));
+        }
+        Ok(Bytes::from(unpacked))
     }
 }
 

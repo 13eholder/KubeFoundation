@@ -12,9 +12,9 @@ pub(crate) use renew::{confirm_leader, run as run_renewer};
 use tokio::time::Instant;
 
 use crate::Error;
-use crate::fdb::{Fdb, Tx, TxBudget, WritePolicy, WriteStep};
+use crate::fdb::{Fdb, Tx, TxBudget, TxOp, WritePolicy, WriteStep};
 use crate::layout::{LEADER_STATE_VACANT, Layout, LeaderEpochRecord, LeaderHeartbeatRecord, Meta};
-use crate::metrics::{LeaderTransition, TxOp, record_leader_state, record_leader_transition};
+use crate::metrics::{LeaderTransition, record_leader_state, record_leader_transition};
 
 #[derive(Clone)]
 pub(crate) struct Leadership {

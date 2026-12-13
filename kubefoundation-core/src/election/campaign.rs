@@ -8,12 +8,12 @@ use super::observe::{ObserveOutcome, observe_and_watch};
 use super::{LeaderFence, Leadership, heartbeat_seq, read_election_state};
 use crate::Error;
 use crate::config::ElectionConfig;
-use crate::fdb::{Fdb, Tx, TxBudget, WritePolicy, WriteStep};
+use crate::fdb::{Fdb, Tx, TxBudget, TxOp, WritePolicy, WriteStep};
 use crate::layout::{
     LEADER_STATE_ACTIVE, LEADER_STATE_VACANT, Layout, LeaderEpochRecord, LeaderHeartbeatRecord,
     Meta,
 };
-use crate::metrics::{LeaderTransition, TxOp, record_leader_state, record_leader_transition};
+use crate::metrics::{LeaderTransition, record_leader_state, record_leader_transition};
 use crate::util::{BG_RETRY_BACKOFF, fnv1a32, sleep_or_stop, wait_flag};
 
 const WATCH_ERROR_BACKOFF: Duration = Duration::from_millis(50);

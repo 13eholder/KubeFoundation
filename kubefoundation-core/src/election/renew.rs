@@ -6,9 +6,9 @@ use tokio::time::Instant;
 use super::{Leadership, heartbeat_seq, remaining_lease, remaining_lease_or_lost};
 use crate::Error;
 use crate::config::ElectionConfig;
-use crate::fdb::{Fdb, SINGLE_OP_TIMEOUT, Tx, TxBudget, WritePolicy, WriteStep};
+use crate::fdb::{Fdb, SINGLE_OP_TIMEOUT, Tx, TxBudget, TxOp, WritePolicy, WriteStep};
 use crate::layout::{Layout, LeaderHeartbeatRecord, Meta};
-use crate::metrics::{RenewOutcome, TxOp, record_leader_renew};
+use crate::metrics::{RenewOutcome, record_leader_renew};
 use crate::util::{BG_RETRY_BACKOFF, run_until_stop, wait_flag};
 
 pub(crate) async fn confirm_leader(
