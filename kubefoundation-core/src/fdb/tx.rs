@@ -1,9 +1,13 @@
 use std::fmt;
+use std::future::Future;
 use std::ops::Deref;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
-use foundationdb::options::{ConflictRangeType, TransactionOption};
+use foundationdb::future::{FdbKeys, FdbSlice, FdbValues};
+use foundationdb::options::{ConflictRangeType, MutationType, TransactionOption};
 use foundationdb::{
-    FdbError, Transaction, TransactionCommitError, TransactionCommitted, TransactionMetrics,
+    FdbError, RangeOption, Transaction, TransactionCommitError, TransactionCommitted,
+    TransactionMetrics,
 };
 use tokio::time::Instant;
 
@@ -114,19 +118,76 @@ pub(super) fn apply_tx_timeout(tx: &Transaction, deadline: Instant) -> Result<()
         .map_err(Error::from)
 }
 
+const TX_ENTRY_OVERHEAD: usize = 32;
+
 pub(crate) struct Tx {
-    pub(super) inner: Transaction,
-}
-
-impl Deref for Tx {
-    type Target = Transaction;
-
-    fn deref(&self) -> &Self::Target {
-        &self.inner
-    }
+    inner: Transaction,
+    estimated_bytes: AtomicUsize,
 }
 
 impl Tx {
+    pub(super) fn new(inner: Transaction) -> Self {
+        Self {
+            inner,
+            estimated_bytes: AtomicUsize::new(0),
+        }
+    }
+
+    fn cost_key_conflict(key_len: usize) -> usize {
+        key_len
+            .saturating_mul(2)
+            .saturating_add(TX_ENTRY_OVERHEAD + 1)
+    }
+
+    pub(crate) fn cost_read_conflict(key_len: usize) -> usize {
+        Self::cost_key_conflict(key_len)
+    }
+
+    pub(crate) fn cost_range_conflict(begin_len: usize, end_len: usize) -> usize {
+        begin_len
+            .saturating_add(end_len)
+            .saturating_add(TX_ENTRY_OVERHEAD)
+    }
+
+    pub(crate) fn cost_set(key_len: usize, val_len: usize) -> usize {
+        key_len
+            .saturating_mul(3)
+            .saturating_add(val_len)
+            .saturating_add(TX_ENTRY_OVERHEAD * 2 + 1)
+    }
+
+    pub(crate) fn cost_clear(key_len: usize) -> usize {
+        key_len
+            .saturating_mul(4)
+            .saturating_add(TX_ENTRY_OVERHEAD * 2 + 2)
+    }
+
+    pub(crate) fn cost_clear_range(begin_len: usize, end_len: usize) -> usize {
+        begin_len
+            .saturating_add(end_len)
+            .saturating_mul(2)
+            .saturating_add(TX_ENTRY_OVERHEAD * 2)
+    }
+
+    pub(crate) fn cost_atomic_op(key_len: usize, param_len: usize) -> usize {
+        key_len
+            .saturating_mul(3)
+            .saturating_add(param_len)
+            .saturating_add(TX_ENTRY_OVERHEAD * 2 + 1)
+    }
+
+    fn record_bytes(&self, bytes: usize) {
+        self.estimated_bytes.fetch_add(bytes, Ordering::Relaxed);
+    }
+
+    pub(crate) fn estimated_bytes(&self) -> usize {
+        self.estimated_bytes.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn set_option(&self, opt: TransactionOption) -> Result<(), FdbError> {
+        self.inner.set_option(opt)
+    }
+
     pub(crate) async fn get_read_version(&self) -> Result<i64, FdbError> {
         let started = Instant::now();
         let res = self.inner.get_read_version().await;
@@ -134,22 +195,124 @@ impl Tx {
         res
     }
 
+    pub(crate) fn get(
+        &self,
+        key: &[u8],
+        snapshot: bool,
+    ) -> impl Future<Output = Result<Option<FdbSlice>, FdbError>> + Send + Sync + Unpin + use<>
+    {
+        if !snapshot {
+            self.record_bytes(Self::cost_read_conflict(key.len()));
+        }
+        self.inner.get(key, snapshot)
+    }
+
+    pub(crate) async fn get_range(
+        &self,
+        opt: &RangeOption<'_>,
+        iteration: usize,
+        snapshot: bool,
+    ) -> Result<FdbValues, FdbError> {
+        let begin_len = opt.begin.key().len();
+        let end_len = opt.end.key().len();
+        let rows = self.inner.get_range(opt, iteration, snapshot).await?;
+        if !snapshot {
+            let (actual_begin_len, actual_end_len) = if opt.reverse {
+                let first_len = rows
+                    .last()
+                    .map_or(begin_len, |row| row.key().len())
+                    .max(begin_len);
+                (first_len, end_len)
+            } else {
+                let last_len = rows
+                    .last()
+                    .map_or(end_len, |row| row.key().len().saturating_add(1))
+                    .max(end_len);
+                (begin_len, last_len)
+            };
+            self.record_bytes(Self::cost_range_conflict(actual_begin_len, actual_end_len));
+        }
+        Ok(rows)
+    }
+
+    pub(crate) fn set(&self, key: &[u8], value: &[u8]) {
+        self.record_bytes(Self::cost_set(key.len(), value.len()));
+        self.inner.set(key, value);
+    }
+
+    pub(crate) fn clear(&self, key: &[u8]) {
+        self.record_bytes(Self::cost_clear(key.len()));
+        self.inner.clear(key);
+    }
+
+    pub(crate) fn clear_range(&self, begin: &[u8], end: &[u8]) {
+        self.record_bytes(Self::cost_clear_range(begin.len(), end.len()));
+        self.inner.clear_range(begin, end);
+    }
+
+    pub(crate) fn atomic_op(&self, key: &[u8], param: &[u8], op_type: MutationType) {
+        self.record_bytes(Self::cost_atomic_op(key.len(), param.len()));
+        self.inner.atomic_op(key, param, op_type);
+    }
+
+    pub(crate) fn watch(
+        &self,
+        key: &[u8],
+    ) -> impl Future<Output = Result<(), FdbError>> + Send + Sync + Unpin + use<> {
+        self.inner.watch(key)
+    }
+
+    pub(crate) fn get_range_split_points(
+        &self,
+        begin: &[u8],
+        end: &[u8],
+        chunk_size: i64,
+    ) -> impl Future<Output = Result<FdbKeys, FdbError>> + Send + Sync + Unpin + use<> {
+        self.inner.get_range_split_points(begin, end, chunk_size)
+    }
+
+    pub(crate) fn get_estimated_range_size_bytes(
+        &self,
+        begin: &[u8],
+        end: &[u8],
+    ) -> impl Future<Output = Result<i64, FdbError>> + Send + Sync + Unpin + use<> {
+        self.inner.get_estimated_range_size_bytes(begin, end)
+    }
+
+    pub(super) fn get_approximate_size(
+        &self,
+    ) -> impl Future<Output = Result<i64, FdbError>> + Send + Sync + Unpin + use<> {
+        self.inner.get_approximate_size()
+    }
+
+    pub(super) fn get_versionstamp(
+        &self,
+    ) -> impl Future<Output = Result<FdbSlice, FdbError>> + Send + Sync + Unpin + use<> {
+        self.inner.get_versionstamp()
+    }
+
     pub(crate) fn add_read_conflict(&self, key: &[u8]) -> Result<(), Error> {
         self.inner
             .add_conflict_range(key, &continue_key(key), ConflictRangeType::Read)
-            .map_err(Error::from)
+            .map_err(Error::from)?;
+        self.record_bytes(Self::cost_key_conflict(key.len()));
+        Ok(())
     }
 
     pub(crate) fn add_write_conflict(&self, key: &[u8]) -> Result<(), Error> {
         self.inner
             .add_conflict_range(key, &continue_key(key), ConflictRangeType::Write)
-            .map_err(Error::from)
+            .map_err(Error::from)?;
+        self.record_bytes(Self::cost_key_conflict(key.len()));
+        Ok(())
     }
 
     pub(crate) fn add_write_conflict_range(&self, begin: &[u8], end: &[u8]) -> Result<(), Error> {
         self.inner
             .add_conflict_range(begin, end, ConflictRangeType::Write)
-            .map_err(Error::from)
+            .map_err(Error::from)?;
+        self.record_bytes(Self::cost_range_conflict(begin.len(), end.len()));
+        Ok(())
     }
 
     pub(crate) async fn commit(self) -> Result<TxCommitted, TxCommitError> {
@@ -161,7 +324,7 @@ impl Tx {
     }
 
     pub(crate) async fn on_error(self, err: FdbError) -> Result<Tx, FdbError> {
-        self.inner.on_error(err).await.map(|inner| Tx { inner })
+        self.inner.on_error(err).await.map(Tx::new)
     }
 }
 
@@ -195,7 +358,7 @@ impl Deref for TxCommitError {
 
 impl TxCommitError {
     pub(crate) async fn on_error(self) -> Result<Tx, FdbError> {
-        self.inner.on_error().await.map(|inner| Tx { inner })
+        self.inner.on_error().await.map(Tx::new)
     }
 
     pub(crate) fn into_error(self) -> Error {

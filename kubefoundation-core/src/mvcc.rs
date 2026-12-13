@@ -24,6 +24,8 @@ pub(crate) use compact::ReclaimStep;
 pub(crate) use lease::{ExpiredLease, ExpiredLeases, RevokeStep};
 use page_cache::PageCountCache;
 use value::{LivePrefetch, Speculation, kv_from_meta, read_historical, read_value};
+#[cfg(test)]
+pub(crate) use write::estimate_put_tx_bytes;
 pub(crate) use write::exceeds_put_budget;
 
 use crate::Error;

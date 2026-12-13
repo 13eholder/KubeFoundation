@@ -2,11 +2,13 @@ use bytes::Bytes;
 use foundationdb::tuple::Versionstamp;
 
 use super::{
-    CHUNK_SIZE, ChangeRecord, LEADER_STATE_ACTIVE, LEADER_STATE_VACANT, LatestRecord, Layout,
-    LeaderEpochRecord, LeaseRecord, MAX_KEY_BYTES, Meta, OP_DELETE, OP_PUT, ValueHeader,
-    WRITE_BARRIER_SLOTS, check_bound_len, check_key_len, estimate_put_tx_bytes,
+    CHUNK_SIZE, ChangeRecord, LATEST_RECORD_LEN, LEADER_STATE_ACTIVE, LEADER_STATE_VACANT,
+    LatestRecord, Layout, LeaderEpochRecord, LeaseRecord, MAX_KEY_BYTES, Meta, OP_DELETE, OP_PUT,
+    ValueHeader, WRITE_BARRIER_SLOTS, check_bound_len, check_key_len,
 };
 use crate::Error;
+use crate::command::{Event, EventType, KeyValue, estimated_event_bytes, event_bytes};
+use crate::mvcc::estimate_put_tx_bytes;
 use crate::rev::{CommitVersion, RevisionCodec};
 
 #[test]
@@ -81,6 +83,8 @@ fn test_change_value_and_latest_codec() {
         op: OP_PUT,
         prev_tombstone: false,
         prev_commit: commit,
+        value_len: 128,
+        prev_value_len: 64,
         key: Bytes::from_static(b"/registry/pods/p1"),
     };
     let encoded_change = change.encode();
@@ -88,19 +92,118 @@ fn test_change_value_and_latest_codec() {
         ChangeRecord::decode(&encoded_change, b"chg").unwrap(),
         change
     );
-    let mut bad_op = change.clone();
-    bad_op.op = 0;
-    assert!(matches!(
-        ChangeRecord::decode(&bad_op.encode(), b"chg"),
-        Err(Error::DataLoss(_))
-    ));
-    let mut empty_key = change;
-    empty_key.op = OP_DELETE;
-    empty_key.key = Bytes::new();
-    assert!(matches!(
-        ChangeRecord::decode(&empty_key.encode(), b"chg"),
-        Err(Error::DataLoss(_))
-    ));
+    let delete_change = ChangeRecord {
+        op: OP_DELETE,
+        prev_tombstone: false,
+        prev_commit: commit,
+        value_len: 0,
+        prev_value_len: 64,
+        key: Bytes::from_static(b"/registry/pods/p1"),
+    };
+    assert_eq!(
+        ChangeRecord::decode(&delete_change.encode(), b"chg").unwrap(),
+        delete_change
+    );
+    let empty_create_change = ChangeRecord {
+        op: OP_PUT,
+        prev_tombstone: false,
+        prev_commit: CommitVersion::ZERO,
+        value_len: 0,
+        prev_value_len: 0,
+        key: Bytes::from_static(b"/registry/pods/p1"),
+    };
+    assert_eq!(
+        ChangeRecord::decode(&empty_create_change.encode(), b"chg").unwrap(),
+        empty_create_change
+    );
+
+    let event_cases = [
+        (&change, false),
+        (&change, true),
+        (&delete_change, false),
+        (&delete_change, true),
+        (&empty_create_change, false),
+        (&empty_create_change, true),
+    ];
+    for (rec, need_prev) in event_cases {
+        let prev_kv = need_prev
+            .then(|| rec.prev_value_len())
+            .flatten()
+            .map(|len| KeyValue {
+                key: rec.key.clone(),
+                create_revision: 1,
+                mod_revision: 1,
+                version: 1,
+                value: Bytes::from(vec![b'p'; len]),
+                lease: 0,
+            });
+        let event = Event {
+            kind: if rec.op == OP_PUT {
+                EventType::Put
+            } else {
+                EventType::Delete
+            },
+            kv: KeyValue {
+                key: rec.key.clone(),
+                create_revision: 1,
+                mod_revision: 2,
+                version: 2,
+                value: Bytes::from(vec![b'v'; rec.value_len as usize]),
+                lease: 0,
+            },
+            prev_kv,
+        };
+        let prev = need_prev.then(|| rec.prev_value_len()).flatten();
+        assert_eq!(
+            estimated_event_bytes(rec.key.len(), rec.value_len as usize, prev),
+            event_bytes(&event)
+        );
+    }
+
+    let bad_changes = [
+        ChangeRecord {
+            op: 0,
+            ..change.clone()
+        },
+        ChangeRecord {
+            op: OP_DELETE,
+            ..change.clone()
+        },
+        ChangeRecord {
+            op: OP_DELETE,
+            value_len: 0,
+            prev_tombstone: true,
+            prev_value_len: 0,
+            ..change.clone()
+        },
+        ChangeRecord {
+            op: OP_DELETE,
+            value_len: 0,
+            prev_commit: CommitVersion::ZERO,
+            prev_value_len: 0,
+            ..change.clone()
+        },
+        ChangeRecord {
+            prev_tombstone: true,
+            ..change.clone()
+        },
+        ChangeRecord {
+            prev_commit: CommitVersion::ZERO,
+            ..change.clone()
+        },
+        ChangeRecord {
+            op: OP_DELETE,
+            value_len: 0,
+            key: Bytes::new(),
+            ..change.clone()
+        },
+    ];
+    for bad in bad_changes {
+        assert!(matches!(
+            ChangeRecord::decode(&bad.encode(), b"chg"),
+            Err(Error::DataLoss(_))
+        ));
+    }
     let mut trailing = encoded_change;
     trailing.push(0);
     assert!(matches!(
@@ -177,9 +280,22 @@ fn test_change_value_and_latest_codec() {
         Err(Error::DataLoss(_))
     ));
 
+    let empty_live = ValueHeader {
+        chunks: 0,
+        raw_len: 0,
+        create_self: true,
+        create_rev: 0,
+        version: 1,
+        lease: 0,
+    };
+    let empty_chunk0 = empty_live.encode_chunk0(&[]);
+    let (decoded_empty, empty_payload) = ValueHeader::decode_chunk0(&empty_chunk0, b"vh").unwrap();
+    assert_eq!(decoded_empty, empty_live);
+    assert!(empty_payload.is_empty());
+
     let latest = LatestRecord {
         mod_commit: commit,
-        header,
+        header: header.clone(),
     };
     let versionstamped = latest.encode_versionstamped();
     let offset_pos = versionstamped.len() - 4;
@@ -196,6 +312,98 @@ fn test_change_value_and_latest_codec() {
         LatestRecord::decode(&stamped[..stamped.len() - 1], b"lat"),
         Err(Error::DataLoss(_))
     ));
+    assert!(matches!(
+        LatestRecord::decode(&[0u8; LATEST_RECORD_LEN], b"lat"),
+        Err(Error::DataLoss(_))
+    ));
+    let placeholder_latest = LatestRecord {
+        mod_commit: CommitVersion::PLACEHOLDER,
+        header: header.clone(),
+    };
+    assert!(matches!(
+        LatestRecord::decode(&placeholder_latest.encode(), b"lat"),
+        Err(Error::DataLoss(_))
+    ));
+    let corrupt_latest_cases = [
+        ValueHeader {
+            chunks: 1,
+            raw_len: 5,
+            ..ValueHeader::tombstone()
+        },
+        ValueHeader {
+            lease: 1,
+            ..ValueHeader::tombstone()
+        },
+        ValueHeader {
+            create_self: true,
+            ..ValueHeader::tombstone()
+        },
+        ValueHeader {
+            create_rev: 10,
+            ..ValueHeader::tombstone()
+        },
+        ValueHeader {
+            version: -1,
+            chunks: 0,
+            raw_len: 0,
+            create_self: false,
+            create_rev: 0,
+            lease: 0,
+        },
+        ValueHeader {
+            chunks: 0,
+            raw_len: 5,
+            ..empty_live.clone()
+        },
+        ValueHeader {
+            chunks: 1,
+            raw_len: 0,
+            ..empty_live.clone()
+        },
+        ValueHeader {
+            chunks: 2,
+            raw_len: 5,
+            ..header.clone()
+        },
+        ValueHeader {
+            lease: -1,
+            ..header.clone()
+        },
+        ValueHeader {
+            create_self: true,
+            create_rev: 0,
+            version: 2,
+            ..header.clone()
+        },
+        ValueHeader {
+            create_self: true,
+            create_rev: 100,
+            version: 1,
+            ..header.clone()
+        },
+        ValueHeader {
+            create_self: false,
+            create_rev: 0,
+            version: 1,
+            ..header.clone()
+        },
+        ValueHeader {
+            create_self: false,
+            create_rev: 0,
+            version: 2,
+            ..header
+        },
+    ];
+    for bad_header in corrupt_latest_cases {
+        let bad_latest = LatestRecord {
+            mod_commit: commit,
+            header: bad_header,
+        };
+        assert!(matches!(
+            LatestRecord::decode(&bad_latest.encode(), b"lat"),
+            Err(Error::DataLoss(_))
+        ));
+    }
 }
 
 #[test]

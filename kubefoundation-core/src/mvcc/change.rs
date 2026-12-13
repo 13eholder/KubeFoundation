@@ -10,7 +10,8 @@ use super::Mvcc;
 use super::value::read_version_value;
 use crate::Error;
 use crate::command::{
-    ChangePage, Event, EventType, KV_OVERHEAD_BYTES, KeySpan, KeyValue, event_bytes,
+    ChangePage, Event, EventType, KV_OVERHEAD_BYTES, KeySpan, KeyValue, estimated_event_bytes,
+    event_bytes,
 };
 use crate::fdb::{
     BATCH_OP_TIMEOUT, RangeOption, StampedWrite, StreamingMode, Tx, TxBudget, WritePolicy,
@@ -28,7 +29,7 @@ const WATCH_EVENT_CONCURRENCY: usize = 32;
 const CHANGE_LOG_CACHE_BYTES: usize = 64 * 1024 * 1024;
 const MAX_LOG_SEGMENTS: usize = 4096;
 const SEG_OVERHEAD_BYTES: usize = 128;
-const RAW_ROW_OVERHEAD_BYTES: usize = 48;
+const RAW_ROW_OVERHEAD_BYTES: usize = 56;
 
 type RawChangeRow = (CommitVersion, u16, ChangeRecord);
 
@@ -38,14 +39,64 @@ pub(crate) struct RevisionGroup {
     changes: Vec<(CommitVersion, ChangeRecord)>,
 }
 
+impl RevisionGroup {
+    fn estimated_bytes(&self, need_prev_kv: bool) -> usize {
+        self.changes.iter().fold(0usize, |acc, (_, change)| {
+            let prev = need_prev_kv.then(|| change.prev_value_len()).flatten();
+            acc.saturating_add(estimated_event_bytes(
+                change.key.len(),
+                change.value_len as usize,
+                prev,
+            ))
+        })
+    }
+}
+
+fn select_hydration_window(
+    groups: &[RevisionGroup],
+    need_prev_kv: bool,
+    current_page_bytes: usize,
+    page_bytes: usize,
+    single_group_only: bool,
+) -> usize {
+    let Some(first) = groups.first() else {
+        return 0;
+    };
+    let first_bytes = first.estimated_bytes(need_prev_kv);
+    if current_page_bytes > 0 && current_page_bytes.saturating_add(first_bytes) > page_bytes {
+        return 0;
+    }
+    let mut count = 1usize;
+    let mut events = first.changes.len();
+    let mut total_bytes = current_page_bytes.saturating_add(first_bytes);
+    if single_group_only || total_bytes >= page_bytes {
+        return count;
+    }
+    while count < groups.len() {
+        let next = &groups[count];
+        let next_len = next.changes.len();
+        let next_bytes = next.estimated_bytes(need_prev_kv);
+        if events.saturating_add(next_len) > WATCH_EVENT_CONCURRENCY
+            || total_bytes.saturating_add(next_bytes) > page_bytes
+        {
+            break;
+        }
+        events = events.saturating_add(next_len);
+        total_bytes = total_bytes.saturating_add(next_bytes);
+        count += 1;
+        if total_bytes >= page_bytes {
+            break;
+        }
+    }
+    count
+}
+
 #[derive(Clone, Default)]
 pub(crate) struct ChangeCursor {
     start_floor: i64,
     covered_rev: i64,
     groups: Arc<[RevisionGroup]>,
     next_group: usize,
-    ready: Arc<[(i64, Vec<Event>)]>,
-    next_ready: usize,
 }
 
 impl ChangeCursor {
@@ -58,9 +109,6 @@ impl ChangeCursor {
             *self = Self::default();
             return;
         }
-        while self.next_ready < self.ready.len() && self.ready[self.next_ready].0 < start {
-            self.next_ready += 1;
-        }
         while self.next_group < self.groups.len() && self.groups[self.next_group].revision < start {
             self.next_group += 1;
         }
@@ -68,15 +116,11 @@ impl ChangeCursor {
     }
 
     fn normalize(&mut self) {
-        if self.next_ready >= self.ready.len() {
-            self.ready = Arc::default();
-            self.next_ready = 0;
-        }
         if self.next_group >= self.groups.len() {
             self.groups = Arc::default();
             self.next_group = 0;
         }
-        if self.start_floor > self.covered_rev && self.ready.is_empty() && self.groups.is_empty() {
+        if self.start_floor > self.covered_rev && self.groups.is_empty() {
             *self = Self::default();
         }
     }
@@ -591,8 +635,6 @@ impl Mvcc {
                 covered_rev,
                 groups: Arc::from(groups),
                 next_group: 0,
-                ready: Arc::default(),
-                next_ready: 0,
             };
         } else {
             flight_slot.finish();
@@ -853,8 +895,6 @@ impl Mvcc {
         soft_deadline: Instant,
     ) -> Result<(i64, Vec<Event>), Error> {
         let covered = cur.covered_rev.min(target);
-        let ready_end = cur.next_ready
-            + cur.ready[cur.next_ready..].partition_point(|(rev, _)| *rev <= covered);
         let group_end = cur.next_group
             + cur.groups[cur.next_group..].partition_point(|g| g.revision <= covered);
 
@@ -863,54 +903,34 @@ impl Mvcc {
         let mut bytes = 0usize;
         let mut last_completed_rev = None;
 
-        while cur.next_ready < ready_end {
-            let (rev, ref grp_events) = cur.ready[cur.next_ready];
-            for event in grp_events {
-                bytes += event_bytes(event);
-                events.push(event.clone());
-            }
-            cur.next_ready += 1;
-            last_completed_rev = Some(rev);
-            cur.start_floor = rev + 1;
-            if bytes >= page_bytes {
-                let rev_out = if cur.next_ready >= ready_end && cur.next_group >= group_end {
-                    cur.start_floor = covered + 1;
-                    covered
-                } else {
-                    rev
-                };
-                return Ok((rev_out, events));
-            }
-        }
-
-        if cur.next_ready < cur.ready.len() {
-            debug_assert_eq!(cur.next_group, group_end);
-            cur.start_floor = covered + 1;
-            return Ok((covered, events));
-        }
-
         while cur.next_group < group_end {
             if let Some(rev) = last_completed_rev
-                && Instant::now() >= soft_deadline
+                && (bytes >= page_bytes || Instant::now() >= soft_deadline)
             {
                 return Ok((rev, events));
             }
             let window_deadline = last_completed_rev.map(|_| soft_deadline);
             let single_group_only = last_completed_rev.is_none() && Instant::now() >= soft_deadline;
             let win_start = cur.next_group;
-            let mut win_end = win_start;
+            let win_count = select_hydration_window(
+                &cur.groups[win_start..group_end],
+                req.need_prev_kv,
+                bytes,
+                page_bytes,
+                single_group_only,
+            );
+            if win_count == 0 {
+                return Ok((
+                    last_completed_rev.expect("page byte cap requires completed group"),
+                    events,
+                ));
+            }
+            let win_end = win_start + win_count;
             let mut flat_refs: Vec<(CommitVersion, &ChangeRecord)> = Vec::new();
-            while win_end < group_end {
-                let len = cur.groups[win_end].changes.len();
-                if !flat_refs.is_empty()
-                    && (single_group_only || flat_refs.len() + len > WATCH_EVENT_CONCURRENCY)
-                {
-                    break;
-                }
-                for (commit, change) in &cur.groups[win_end].changes {
+            for group in &cur.groups[win_start..win_end] {
+                for (commit, change) in &group.changes {
                     flat_refs.push((*commit, change));
                 }
-                win_end += 1;
             }
 
             let mut hydrated = Vec::with_capacity(flat_refs.len());
@@ -927,49 +947,14 @@ impl Mvcc {
                 hydrated.extend(chunk_events);
             }
 
-            let mut hydrated = hydrated.into_iter();
-            let mut hydrated_groups: Vec<(i64, Vec<Event>)> =
-                Vec::with_capacity(win_end - win_start);
-            for group in &cur.groups[win_start..win_end] {
-                let mut grp_events = Vec::with_capacity(group.changes.len());
-                for _ in 0..group.changes.len() {
-                    grp_events.push(
-                        hydrated
-                            .next()
-                            .expect("hydrated count matches change count"),
-                    );
-                }
-                hydrated_groups.push((group.revision, grp_events));
+            for event in &hydrated {
+                bytes = bytes.saturating_add(event_bytes(event));
             }
+            events.extend(hydrated);
+            let rev = cur.groups[win_end - 1].revision;
+            last_completed_rev = Some(rev);
             cur.next_group = win_end;
-
-            let mut iter = hydrated_groups.into_iter();
-            while let Some((rev, grp_events)) = iter.next() {
-                for event in &grp_events {
-                    bytes += event_bytes(event);
-                }
-                events.extend(grp_events);
-                last_completed_rev = Some(rev);
-                cur.start_floor = rev + 1;
-                if bytes >= page_bytes {
-                    let rest: Vec<(i64, Vec<Event>)> = iter.collect();
-                    if !rest.is_empty() {
-                        cur.ready = Arc::from(rest);
-                        cur.next_ready = 0;
-                    }
-                    let rest_in_covered = cur
-                        .ready
-                        .get(cur.next_ready..)
-                        .is_some_and(|s| s.first().is_some_and(|(r, _)| *r <= covered));
-                    let rev_out = if !rest_in_covered && cur.next_group >= group_end {
-                        cur.start_floor = covered + 1;
-                        covered
-                    } else {
-                        rev
-                    };
-                    return Ok((rev_out, events));
-                }
-            }
+            cur.start_floor = rev + 1;
         }
 
         cur.start_floor = covered + 1;

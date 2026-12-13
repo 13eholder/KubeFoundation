@@ -54,6 +54,22 @@ pub(crate) fn event_bytes(event: &Event) -> usize {
     size(&event.kv) + event.prev_kv.as_ref().map_or(0, size) + EVENT_OVERHEAD_BYTES
 }
 
+pub(crate) fn estimated_event_bytes(
+    key_len: usize,
+    value_len: usize,
+    prev_value_len: Option<usize>,
+) -> usize {
+    let kv = key_len
+        .saturating_add(value_len)
+        .saturating_add(KV_OVERHEAD_BYTES);
+    let prev = prev_value_len.map_or(0, |len| {
+        key_len
+            .saturating_add(len)
+            .saturating_add(KV_OVERHEAD_BYTES)
+    });
+    kv.saturating_add(prev).saturating_add(EVENT_OVERHEAD_BYTES)
+}
+
 #[derive(Debug)]
 pub(crate) struct ChangePage {
     pub(crate) events: Vec<Event>,

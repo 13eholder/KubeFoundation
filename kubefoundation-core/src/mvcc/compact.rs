@@ -6,9 +6,10 @@ use futures::{StreamExt, TryStreamExt, stream};
 use super::Mvcc;
 use crate::Error;
 use crate::fdb::{
-    RangeOption, StreamingMode, TransactionOption, Tx, TxBudget, WritePolicy, WriteStep,
+    FDB_BATCH_TX_BYTES, RangeOption, StreamingMode, TransactionOption, Tx, TxBudget, WritePolicy,
+    WriteStep,
 };
-use crate::layout::{ChangeRecord, LatestRecord, Meta, OP_DELETE, encode_i64};
+use crate::layout::{ChangeRecord, LatestRecord, Meta, OP_DELETE, encode_i64, encoded_key_len};
 use crate::metrics::{ReclaimOutcome, TxOp, record_compactor_batch};
 use crate::rev::CommitVersion;
 use crate::util::continue_key;
@@ -171,11 +172,47 @@ impl Mvcc {
             return Ok(ReclaimStep::Empty);
         }
 
+        let tx_base_bytes = tx
+            .estimated_bytes()
+            .saturating_add(Tx::cost_clear_range(cursor.len(), end.len()));
+        let mut pending_bytes = 0usize;
+        let mut taken_rows = 0usize;
+        let mut truncated = false;
+        let mut last_row_key: Option<Vec<u8>> = None;
         let mut clear_values: HashMap<Bytes, CommitVersion> = HashMap::new();
         let mut delete_candidates: HashMap<Bytes, CommitVersion> = HashMap::new();
         for row in batch.iter() {
             let (commit, _) = self.cluster.layout.unpack_change_key(row.key())?;
             let change = ChangeRecord::decode(row.value(), row.key())?;
+            let needs_value_clear = (!change.prev_tombstone
+                && change.prev_commit != CommitVersion::ZERO)
+                || change.op == OP_DELETE;
+            let mut delta = 0usize;
+            if needs_value_clear && !clear_values.contains_key(&change.key) {
+                let ekey = encoded_key_len(&change.key);
+                delta = delta.saturating_add(Tx::cost_clear_range(
+                    ekey.saturating_add(32),
+                    ekey.saturating_add(48),
+                ));
+            }
+            if change.op == OP_DELETE && !delete_candidates.contains_key(&change.key) {
+                let latest_len = encoded_key_len(&change.key).saturating_add(32);
+                delta = delta
+                    .saturating_add(Tx::cost_read_conflict(latest_len))
+                    .saturating_add(Tx::cost_clear(latest_len));
+            }
+            if taken_rows > 0
+                && tx_base_bytes
+                    .saturating_add(pending_bytes)
+                    .saturating_add(delta)
+                    > FDB_BATCH_TX_BYTES
+            {
+                truncated = true;
+                break;
+            }
+            pending_bytes = pending_bytes.saturating_add(delta);
+            taken_rows += 1;
+            last_row_key = Some(row.key().to_vec());
             if !change.prev_tombstone && change.prev_commit != CommitVersion::ZERO {
                 clear_values
                     .entry(change.key.clone())
@@ -227,17 +264,16 @@ impl Mvcc {
             tx.clear(&latest_key);
         }
 
-        let rows = batch.len();
-        let step = if batch.more() {
-            let last = batch
-                .last()
+        let step = if truncated || batch.more() {
+            let last = last_row_key
+                .as_deref()
                 .ok_or_else(|| Error::data_loss("empty compact batch with more", cursor))?;
             ReclaimStep::More {
-                rows,
-                next_cursor: continue_key(last.key()).to_vec(),
+                rows: taken_rows,
+                next_cursor: continue_key(last).to_vec(),
             }
         } else {
-            ReclaimStep::Done { rows }
+            ReclaimStep::Done { rows: taken_rows }
         };
         let clear_end = match &step {
             ReclaimStep::More { next_cursor, .. } => next_cursor.as_slice(),

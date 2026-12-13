@@ -112,24 +112,43 @@ impl ValueHeader {
         Ok((header, payload))
     }
 
-    pub(crate) fn validate_chunk0(&self, payload_len: usize, key: &[u8]) -> Result<(), Error> {
+    pub(crate) fn validate(&self, key: &[u8]) -> Result<(), Error> {
+        if self.version < 0 {
+            return Err(Error::data_loss("bad value header version", key));
+        }
         if self.version == 0 {
-            if self.chunks != 0 || self.raw_len != 0 || payload_len != 0 {
+            if self.chunks != 0
+                || self.raw_len != 0
+                || self.create_self
+                || self.create_rev != 0
+                || self.lease != 0
+            {
                 return Err(Error::data_loss("bad tombstone value header", key));
             }
             return Ok(());
         }
+        if self.lease < 0
+            || (self.create_self && (self.version != 1 || self.create_rev != 0))
+            || (!self.create_self && (self.version < 2 || self.create_rev <= 0))
+        {
+            return Err(Error::data_loss("bad value header metadata", key));
+        }
         let raw_len = self.raw_len as usize;
         if self.chunks == 0 {
-            if raw_len != 0 || payload_len != 0 {
-                return Err(Error::data_loss("unexpected chunk payload", key));
+            if raw_len != 0 {
+                return Err(Error::data_loss("bad value chunk count", key));
             }
             return Ok(());
         }
         if raw_len == 0 || (self.chunks as usize) != raw_len.div_ceil(CHUNK_SIZE) {
             return Err(Error::data_loss("bad value chunk count", key));
         }
-        let expected_first = raw_len.min(CHUNK_SIZE);
+        Ok(())
+    }
+
+    pub(crate) fn validate_chunk0(&self, payload_len: usize, key: &[u8]) -> Result<(), Error> {
+        self.validate(key)?;
+        let expected_first = (self.raw_len as usize).min(CHUNK_SIZE);
         if payload_len != expected_first {
             return Err(Error::data_loss("invalid chunk length", key));
         }

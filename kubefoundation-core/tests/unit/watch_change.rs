@@ -3,7 +3,7 @@ use std::sync::Arc;
 use bytes::Bytes;
 
 use super::*;
-use crate::layout::OP_PUT;
+use crate::layout::{OP_DELETE, OP_PUT};
 
 fn raw_row(ver: i64, key: &'static [u8]) -> RawChangeRow {
     let mut vs10 = [0u8; 10];
@@ -15,9 +15,43 @@ fn raw_row(ver: i64, key: &'static [u8]) -> RawChangeRow {
             op: OP_PUT,
             prev_tombstone: true,
             prev_commit: CommitVersion::ZERO,
+            value_len: 0,
+            prev_value_len: 0,
             key: Bytes::from_static(key),
         },
     )
+}
+
+fn revision_group(
+    revision: i64,
+    value_len: u32,
+    prev_value_len: u32,
+    count: usize,
+) -> RevisionGroup {
+    let mut vs10 = [0u8; 10];
+    vs10[..8].copy_from_slice(&revision.to_be_bytes());
+    let commit = CommitVersion::from_vs10(&vs10);
+    let prev_commit = if prev_value_len > 0 {
+        commit
+    } else {
+        CommitVersion::ZERO
+    };
+    let changes = (0..count)
+        .map(|_| {
+            (
+                commit,
+                ChangeRecord {
+                    op: OP_PUT,
+                    prev_tombstone: prev_value_len == 0,
+                    prev_commit,
+                    value_len,
+                    prev_value_len,
+                    key: Bytes::from_static(b"/registry/pods/default/p"),
+                },
+            )
+        })
+        .collect();
+    RevisionGroup { revision, changes }
 }
 
 #[tokio::test]
@@ -133,4 +167,131 @@ async fn test_change_log_disjoint_overlapping_grants() {
         (g_before_cached.start_rev, g_before_cached.target_rev),
         (20, 59)
     );
+}
+
+fn delete_group(revision: i64, prev_value_len: u32) -> RevisionGroup {
+    let mut vs10 = [0u8; 10];
+    vs10[..8].copy_from_slice(&revision.to_be_bytes());
+    let commit = CommitVersion::from_vs10(&vs10);
+    RevisionGroup {
+        revision,
+        changes: vec![(
+            commit,
+            ChangeRecord {
+                op: OP_DELETE,
+                prev_tombstone: false,
+                prev_commit: commit,
+                value_len: 0,
+                prev_value_len,
+                key: Bytes::from_static(b"/registry/pods/default/p"),
+            },
+        )],
+    }
+}
+
+#[test]
+fn test_hydration_window_byte_budget() {
+    assert_eq!(select_hydration_window(&[], false, 0, 1024, false), 0);
+
+    let page_bytes = 1024 * 1024;
+    let large_groups: Vec<RevisionGroup> = (1..=8)
+        .map(|rev| revision_group(rev, 1_500_000, 1_500_000, 1))
+        .collect();
+    assert_eq!(
+        select_hydration_window(&large_groups, true, 0, page_bytes, false),
+        1
+    );
+    assert_eq!(
+        select_hydration_window(&large_groups, true, 600_000, page_bytes, false),
+        0
+    );
+
+    let mid_groups: Vec<RevisionGroup> = (1..=8)
+        .map(|rev| revision_group(rev, 400_000, 400_000, 1))
+        .collect();
+    assert_eq!(
+        select_hydration_window(&mid_groups, false, 0, page_bytes, false),
+        2
+    );
+    assert_eq!(
+        select_hydration_window(&mid_groups, true, 0, page_bytes, false),
+        1
+    );
+    assert_eq!(
+        select_hydration_window(&mid_groups, false, 0, page_bytes, true),
+        1
+    );
+
+    let exact_one = mid_groups[0].estimated_bytes(false);
+    assert_eq!(
+        select_hydration_window(&mid_groups, false, 0, exact_one * 2, false),
+        2
+    );
+    assert_eq!(
+        select_hydration_window(&mid_groups, false, 0, exact_one * 2 - 1, false),
+        1
+    );
+
+    let del_groups: Vec<RevisionGroup> = (1..=4).map(|rev| delete_group(rev, 600_000)).collect();
+    assert_eq!(
+        select_hydration_window(&del_groups, false, 0, page_bytes, false),
+        4
+    );
+    assert_eq!(
+        select_hydration_window(&del_groups, true, 0, page_bytes, false),
+        1
+    );
+
+    let small_groups: Vec<RevisionGroup> = (1..=40)
+        .map(|rev| revision_group(rev, 1024, 0, 1))
+        .collect();
+    assert_eq!(
+        select_hydration_window(&small_groups, false, 0, page_bytes, false),
+        WATCH_EVENT_CONCURRENCY
+    );
+
+    let multi_event_rev = vec![
+        revision_group(1, 1024, 0, WATCH_EVENT_CONCURRENCY + 8),
+        revision_group(2, 1024, 0, 1),
+    ];
+    assert_eq!(
+        select_hydration_window(&multi_event_rev, false, 0, page_bytes, false),
+        1
+    );
+}
+
+#[test]
+fn test_change_cursor_state_transitions() {
+    let mut cur = ChangeCursor {
+        start_floor: 10,
+        covered_rev: 30,
+        groups: Arc::from(vec![
+            revision_group(12, 16, 0, 1),
+            revision_group(20, 16, 0, 1),
+            revision_group(28, 16, 0, 1),
+        ]),
+        next_group: 0,
+    };
+    assert!(!cur.can_serve(9));
+    assert!(cur.can_serve(10));
+    assert!(cur.can_serve(30));
+    assert!(!cur.can_serve(31));
+
+    cur.advance_to(15);
+    assert_eq!(cur.start_floor, 15);
+    assert_eq!(cur.next_group, 1);
+    cur.normalize();
+    assert_eq!(cur.groups.len(), 3);
+
+    cur.advance_to(29);
+    assert_eq!(cur.next_group, 3);
+    cur.normalize();
+    assert!(cur.groups.is_empty());
+    assert_eq!(cur.next_group, 0);
+    assert!(cur.can_serve(30));
+
+    cur.advance_to(31);
+    assert_eq!(cur.start_floor, 0);
+    assert_eq!(cur.covered_rev, 0);
+    assert!(cur.groups.is_empty());
 }

@@ -55,7 +55,14 @@ impl LatestRecord {
     }
 
     pub(crate) fn decode(bytes: &[u8], key: &[u8]) -> Result<Self, Error> {
-        decode_fixed::<Self, LATEST_RECORD_LEN>(bytes, key, "bad latest record")
+        let record = decode_fixed::<Self, LATEST_RECORD_LEN>(bytes, key, "bad latest record")?;
+        if record.mod_commit == CommitVersion::ZERO
+            || record.mod_commit == CommitVersion::PLACEHOLDER
+        {
+            return Err(Error::data_loss("bad latest commit", key));
+        }
+        record.header.validate(key)?;
+        Ok(record)
     }
 
     pub(crate) fn view(&self, mod_rev: i64) -> Option<KeyValueMeta> {

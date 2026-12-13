@@ -12,6 +12,7 @@ use metrics::{
 
 use super::ChangeCursor;
 use super::Mvcc;
+use super::compact::ReclaimStep;
 use super::lease::{ExpiredLease, RevokeStep};
 use crate::cluster_meta::ClusterDb;
 use crate::command::{CasTxn, Compare, KeySpan, Mutation, RangeQuery};
@@ -21,8 +22,8 @@ use crate::config::{CompactorConfig, ElectionConfig, FdbConfig, MvccConfig, Watc
 use crate::error::NOT_COMMITTED;
 use crate::fdb::{Fdb, RangeOption, StreamingMode, TxBudget, WritePolicy, WriteStep, start};
 use crate::layout::{
-    CHUNK_SIZE, LEADER_STATE_VACANT, Layout, LeaderEpochRecord, Meta, WRITE_BARRIER_SLOTS,
-    encode_i64, encode_u64,
+    CHUNK_SIZE, LATEST_RECORD_LEN, LEADER_STATE_VACANT, LatestRecord, Layout, LeaderEpochRecord,
+    Meta, ValueHeader, WRITE_BARRIER_SLOTS, encode_i64, encode_u64,
 };
 use crate::metrics::TxOp;
 use crate::util::{fnv1a32, now_ms};
@@ -370,6 +371,48 @@ async fn test_corrupt_storage_data_loss() {
     assert!(matches!(
         store
             .revoke_lease_step(&mut dangling, 16, 1024 * 1024)
+            .await,
+        Err(Error::DataLoss(_))
+    ));
+
+    let bad_latest_key = b"/registry/pods/default/corrupt-latest";
+    let rl = cas_put(&store, bad_latest_key, 0, b"v", 0).await;
+    let corrupt_latest = LatestRecord {
+        mod_commit: store.cluster.codec.to_commit(rl),
+        header: ValueHeader {
+            chunks: 1,
+            raw_len: 1,
+            ..ValueHeader::tombstone()
+        },
+    };
+    let tx = store.cluster.db.tx(TxOp::TxnCas).unwrap();
+    tx.set(
+        &store.cluster.layout.pack_latest_key(bad_latest_key),
+        &corrupt_latest.encode(),
+    );
+    tx.commit().await.unwrap();
+    assert!(matches!(
+        store
+            .range(RangeQuery::Point {
+                key: Bytes::from_static(bad_latest_key),
+                revision: 0,
+            })
+            .await,
+        Err(Error::DataLoss(_))
+    ));
+
+    let tx = store.cluster.db.tx(TxOp::TxnCas).unwrap();
+    tx.set(
+        &store.cluster.layout.pack_latest_key(bad_latest_key),
+        &[0u8; LATEST_RECORD_LEN],
+    );
+    tx.commit().await.unwrap();
+    assert!(matches!(
+        store
+            .range(RangeQuery::Point {
+                key: Bytes::from_static(bad_latest_key),
+                revision: 0,
+            })
             .await,
         Err(Error::DataLoss(_))
     ));
@@ -1050,5 +1093,200 @@ async fn test_range_multi_window_split() {
         assert_eq!(kv.create_revision, create);
         assert_eq!(kv.mod_revision, modr);
         assert_eq!(kv.version, ver);
+    }
+}
+
+#[tokio::test]
+async fn test_long_key_background_tx_budget() {
+    let store = Arc::new(bootstrap_store(MvccConfig::default()).await);
+    let lease_expire = now_ms() - 1000;
+    let lease_id = store.put_lease(60, lease_expire).await.unwrap();
+    let lease_commit = store.cluster.codec.to_commit(lease_id);
+
+    let pad = "a".repeat(7800);
+    let detach_count = 360usize;
+    let mut keys = Vec::with_capacity(detach_count);
+    for i in 0..detach_count {
+        keys.push(format!("/registry/events/long/{i:04}-{pad}").into_bytes());
+    }
+    for chunk in keys.chunks(32) {
+        let tx = store.cluster.db.tx(TxOp::LeaseRevoke).unwrap();
+        for key in chunk {
+            tx.set(
+                &store
+                    .cluster
+                    .layout
+                    .pack_lease_attachment_key(lease_commit, key),
+                &[],
+            );
+        }
+        tx.commit().await.unwrap();
+    }
+
+    let mut expired = ExpiredLease::for_test(lease_id, lease_expire);
+    let mut revoke_steps = 0usize;
+    loop {
+        revoke_steps += 1;
+        match store
+            .revoke_lease_step(&mut expired, 1000, 1024 * 1024)
+            .await
+            .unwrap()
+        {
+            RevokeStep::Continue => {}
+            RevokeStep::Done => break,
+        }
+    }
+    assert!(revoke_steps >= 2);
+    let attach_bounds = store.cluster.layout.lease_attachment_range(lease_commit);
+    assert!(range_empty(&store, attach_bounds.0, attach_bounds.1).await);
+
+    let multi_win_expire = now_ms() - 1000;
+    let multi_win_lease = store.put_lease(60, multi_win_expire).await.unwrap();
+    let multi_win_commit = store.cluster.codec.to_commit(multi_win_lease);
+    for i in 0..48usize {
+        let key = format!("/registry/events/mw/k{i:02}").into_bytes();
+        cas_put(&store, &key, 0, b"small", multi_win_lease).await;
+    }
+    let mut multi_win_expired = ExpiredLease::for_test(multi_win_lease, multi_win_expire);
+    assert_eq!(
+        store
+            .revoke_lease_step(&mut multi_win_expired, 1000, 1024 * 1024)
+            .await
+            .unwrap(),
+        RevokeStep::Done
+    );
+    let mw_attach = store
+        .cluster
+        .layout
+        .lease_attachment_range(multi_win_commit);
+    assert!(range_empty(&store, mw_attach.0, mw_attach.1).await);
+    let mw_remaining = store
+        .range(RangeQuery::Count {
+            span: KeySpan::Range {
+                start: Bytes::from_static(b"/registry/events/mw/"),
+                end: Bytes::from_static(b"/registry/events/mw0"),
+            },
+            revision: 0,
+        })
+        .await
+        .unwrap();
+    assert_eq!(mw_remaining.count, 0);
+
+    let live_long_expire = now_ms() - 1000;
+    let live_long_lease = store.put_lease(60, live_long_expire).await.unwrap();
+    let live_long_commit = store.cluster.codec.to_commit(live_long_lease);
+    let live_long_count = 80usize;
+    let live_long_keys: Vec<Vec<u8>> = (0..live_long_count)
+        .map(|i| format!("/registry/events/ll/{i:04}-{pad}").into_bytes())
+        .collect();
+    for chunk in live_long_keys.chunks(16) {
+        let mut tasks = Vec::with_capacity(chunk.len());
+        for key in chunk {
+            let store = Arc::clone(&store);
+            let key = key.clone();
+            tasks.push(tokio::spawn(async move {
+                cas_put(&store, &key, 0, b"live", live_long_lease).await
+            }));
+        }
+        for task in tasks {
+            task.await.unwrap();
+        }
+    }
+    let mut live_long_expired = ExpiredLease::for_test(live_long_lease, live_long_expire);
+    let mut live_revoke_steps = 0usize;
+    loop {
+        live_revoke_steps += 1;
+        match store
+            .revoke_lease_step(&mut live_long_expired, 1000, 1024 * 1024)
+            .await
+            .unwrap()
+        {
+            RevokeStep::Continue => {}
+            RevokeStep::Done => break,
+        }
+    }
+    assert!(live_revoke_steps >= 2);
+    let ll_attach = store
+        .cluster
+        .layout
+        .lease_attachment_range(live_long_commit);
+    assert!(range_empty(&store, ll_attach.0, ll_attach.1).await);
+    let ll_remaining = store
+        .range(RangeQuery::Count {
+            span: KeySpan::Range {
+                start: Bytes::from_static(b"/registry/events/ll/"),
+                end: Bytes::from_static(b"/registry/events/ll0"),
+            },
+            revision: 0,
+        })
+        .await
+        .unwrap();
+    assert_eq!(ll_remaining.count, 0);
+
+    let compact_count = 160usize;
+    let reborn_count = 8usize;
+    let mut last_rev = 0i64;
+    for chunk in keys[..compact_count].chunks(16) {
+        let mut tasks = Vec::with_capacity(chunk.len());
+        for key in chunk {
+            let store = Arc::clone(&store);
+            let key = key.clone();
+            tasks.push(tokio::spawn(async move {
+                let put_rev = cas_put(&store, &key, 0, b"v", 0).await;
+                cas_del(&store, &key, put_rev).await
+            }));
+        }
+        for task in tasks {
+            last_rev = last_rev.max(task.await.unwrap());
+        }
+    }
+    for key in &keys[..reborn_count] {
+        let rev = cas_put(&store, key, 0, b"reborn", 0).await;
+        last_rev = last_rev.max(rev);
+    }
+    let compact_rev = cas_put(&store, b"/registry/events/long/sentinel", 0, b"done", 0).await;
+    assert!(compact_rev > last_rev);
+    store.compact(compact_rev).await.unwrap();
+    let subranges = store.compact_subranges(compact_rev, false).await.unwrap();
+    let (mut cursor, end) = subranges.into_iter().next().unwrap();
+    let mut reclaim_steps = 0usize;
+    let mut reclaimed_rows = 0usize;
+    loop {
+        reclaim_steps += 1;
+        match store.reclaim_step(&cursor, &end).await.unwrap() {
+            ReclaimStep::Empty => break,
+            ReclaimStep::Done { rows } => {
+                reclaimed_rows += rows;
+                break;
+            }
+            ReclaimStep::More { rows, next_cursor } => {
+                reclaimed_rows += rows;
+                cursor = next_cursor;
+            }
+        }
+    }
+    assert!(reclaim_steps >= 2);
+    assert!(reclaimed_rows >= compact_count * 2 + reborn_count);
+    for key in &keys[..reborn_count] {
+        let res = store
+            .range(RangeQuery::Point {
+                key: Bytes::copy_from_slice(key),
+                revision: 0,
+            })
+            .await
+            .unwrap();
+        assert_eq!(res.kvs.len(), 1);
+        assert_eq!(res.kvs[0].value.as_ref(), b"reborn");
+    }
+    for key in &keys[reborn_count..compact_count] {
+        let tx = store.cluster.db.tx(TxOp::Range).unwrap();
+        assert!(
+            tx.get(&store.cluster.layout.pack_latest_key(key), true)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let (vb, ve) = store.cluster.layout.value_range(key);
+        assert!(range_empty(&store, vb, ve).await);
     }
 }

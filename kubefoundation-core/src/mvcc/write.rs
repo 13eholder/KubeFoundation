@@ -14,12 +14,33 @@ use crate::fdb::{
     CommitHook, FDB_MAX_TX_BYTES, MutationType, StampedWrite, Tx, TxBudget, WritePolicy, WriteStep,
 };
 use crate::layout::{
-    CHUNK_SIZE, ChangeRecord, LatestRecord, Layout, OP_DELETE, OP_PUT, ValueHeader,
-    WRITE_BARRIER_SLOTS, check_key_len, estimate_put_tx_bytes,
+    CHUNK_SIZE, ChangeRecord, LATEST_RECORD_LEN, LatestRecord, Layout, OP_DELETE, OP_PUT,
+    VALUE_HEADER_LEN, ValueHeader, WRITE_BARRIER_SLOTS, check_key_len, encoded_key_len,
 };
 use crate::metrics::{TxOp, record_revision_current};
 use crate::rev::{CommitVersion, RevisionCodec};
 use crate::util::fnv1a32;
+
+pub(crate) fn estimate_put_tx_bytes(key: &[u8], value_len: usize) -> usize {
+    let ekey = encoded_key_len(key).saturating_add(64);
+    let chunks = value_len.div_ceil(CHUNK_SIZE).max(1);
+    let value_ops = chunks
+        .saturating_mul(Tx::cost_atomic_op(ekey, 0))
+        .saturating_add(value_len)
+        .saturating_add(VALUE_HEADER_LEN);
+    let latest_op = Tx::cost_atomic_op(ekey, LATEST_RECORD_LEN + 4);
+    let change_op = Tx::cost_atomic_op(64, key.len().saturating_add(48));
+    let read_latest = Tx::cost_read_conflict(ekey);
+    let counters = Tx::cost_atomic_op(ekey, 8).saturating_mul(5);
+    let lease_ops = Tx::cost_set(ekey, 0).saturating_add(Tx::cost_clear(ekey));
+    value_ops
+        .saturating_add(latest_op)
+        .saturating_add(change_op)
+        .saturating_add(read_latest)
+        .saturating_add(counters)
+        .saturating_add(lease_ops)
+        .saturating_add(4096)
+}
 
 pub(crate) fn exceeds_put_budget(key: &[u8], value_len: usize) -> bool {
     estimate_put_tx_bytes(key, value_len) > FDB_MAX_TX_BYTES as usize
@@ -197,6 +218,8 @@ impl<'a> MvccTxn<'a> {
             prev_commit: old
                 .map(|prev| prev.mod_commit)
                 .unwrap_or(CommitVersion::ZERO),
+            value_len: raw_len,
+            prev_value_len: prev_live.map_or(0, |prev| prev.header.raw_len),
             key: key.clone(),
         };
         self.write_records(key, &record, &change)?;
@@ -251,6 +274,8 @@ impl<'a> MvccTxn<'a> {
             op: OP_DELETE,
             prev_tombstone: false,
             prev_commit: old.mod_commit,
+            value_len: 0,
+            prev_value_len: old.header.raw_len,
             key: key.clone(),
         };
         self.write_records(key, &record, &change)?;

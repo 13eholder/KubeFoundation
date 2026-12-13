@@ -48,6 +48,8 @@ pub(crate) struct ChangeRecord {
     pub(crate) op: u8,
     pub(crate) prev_tombstone: bool,
     pub(crate) prev_commit: CommitVersion,
+    pub(crate) value_len: u32,
+    pub(crate) prev_value_len: u32,
     pub(crate) key: Bytes,
 }
 
@@ -60,10 +62,23 @@ impl ChangeRecord {
         let (record, used): (Self, usize) =
             bincode::serde::decode_from_slice(bytes, VALUE_CODEC)
                 .map_err(|_| Error::data_loss("bad change record", key))?;
-        if used != bytes.len() || !matches!(record.op, OP_PUT | OP_DELETE) || record.key.is_empty()
+        if used != bytes.len()
+            || !matches!(record.op, OP_PUT | OP_DELETE)
+            || record.key.is_empty()
+            || (record.op == OP_DELETE
+                && (record.value_len != 0
+                    || record.prev_tombstone
+                    || record.prev_commit == CommitVersion::ZERO))
+            || ((record.prev_tombstone || record.prev_commit == CommitVersion::ZERO)
+                && record.prev_value_len != 0)
         {
             return Err(Error::data_loss("bad change record", key));
         }
         Ok(record)
+    }
+
+    pub(crate) fn prev_value_len(&self) -> Option<usize> {
+        (!self.prev_tombstone && self.prev_commit != CommitVersion::ZERO)
+            .then_some(self.prev_value_len as usize)
     }
 }

@@ -30,6 +30,7 @@ pub(crate) const BATCH_OP_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_ATTEMPTS: u32 = 6;
 const VERSIONSTAMP_TIMEOUT: Duration = Duration::from_secs(1);
 pub(crate) const FDB_MAX_TX_BYTES: i64 = 9_500_000;
+pub(crate) const FDB_BATCH_TX_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TxBudget {
@@ -315,7 +316,7 @@ impl Fdb {
             guard.fail(&err);
             return Err(err);
         }
-        Ok((Tx { inner }, guard, deadline))
+        Ok((Tx::new(inner), guard, deadline))
     }
 
     pub(crate) async fn read<C, T, F>(
@@ -564,7 +565,7 @@ impl Fdb {
     pub(crate) fn tx(&self, op: TxOp) -> Result<Tx, FdbError> {
         let _ = op;
         let inner = self.create_instrumented_trx(TransactionMetrics::new())?;
-        Ok(Tx { inner })
+        Ok(Tx::new(inner))
     }
 }
 
