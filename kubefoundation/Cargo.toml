@@ -9,7 +9,6 @@ tokio.workspace = true
 tonic = { workspace = true, features = ["transport", "router"] }
 tracing.workspace = true
 tracing-subscriber.workspace = true
-metrics.workspace = true
 metrics-exporter-prometheus.workspace = true
 http.workspace = true
 hyper.workspace = true

@@ -722,7 +722,6 @@ dependencies = [
  "hyper-util",
  "kubefoundation-core",
  "kubefoundation-proto",
- "metrics",
  "metrics-exporter-prometheus",
  "tokio",
  "tonic",

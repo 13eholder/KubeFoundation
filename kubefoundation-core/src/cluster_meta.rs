@@ -30,47 +30,32 @@ async fn ensure_cluster_meta(db: &Fdb, layout: &Layout) -> Result<i64, Error> {
         layout,
         |tx, layout| {
             Box::pin(async move {
-                match tx.get(&layout.pack_meta_key(Meta::Base), false).await {
-                    Ok(None) => match tx.get_read_version().await {
-                        Ok(base) => {
-                            tx.set(&layout.pack_meta_key(Meta::Base), &encode_i64(base));
-                            tx.set(
-                                &layout.pack_meta_key(Meta::Schema),
-                                &encode_u64(SCHEMA_VERSION),
-                            );
-                            tx.set(&layout.pack_meta_key(Meta::CompactRevision), &encode_i64(0));
-                            Ok(WriteStep::Commit(base))
-                        }
-                        Err(err) => Err(Error::from(err)),
-                    },
-                    Ok(Some(base)) => {
-                        match tx.get(&layout.pack_meta_key(Meta::Schema), false).await {
-                            Ok(Some(schema_raw)) => {
-                                match decode_u64(&schema_raw, Meta::Schema.name().as_bytes()) {
-                                    Ok(schema) if schema == SCHEMA_VERSION => {
-                                        decode_i64(&base, Meta::Base.name().as_bytes())
-                                            .map(WriteStep::Done)
-                                    }
-                                    Ok(schema) => {
-                                        tracing::error!(
-                                            "schema mismatch, expect {}, actual {}",
-                                            SCHEMA_VERSION,
-                                            schema
-                                        );
-                                        Err(Error::Internal("schema mismatch".into()))
-                                    }
-                                    Err(err) => Err(err),
-                                }
-                            }
-                            Ok(None) => Err(Error::data_loss(
-                                "missing schema",
-                                Meta::Schema.name().as_bytes(),
-                            )),
-                            Err(err) => Err(Error::from(err)),
-                        }
-                    }
-                    Err(err) => Err(Error::from(err)),
+                let Some(base_raw) = tx.get(&layout.pack_meta_key(Meta::Base), false).await? else {
+                    let base = tx.get_read_version().await?;
+                    tx.set(&layout.pack_meta_key(Meta::Base), &encode_i64(base));
+                    tx.set(
+                        &layout.pack_meta_key(Meta::Schema),
+                        &encode_u64(SCHEMA_VERSION),
+                    );
+                    tx.set(&layout.pack_meta_key(Meta::CompactRevision), &encode_i64(0));
+                    return Ok(WriteStep::Commit(base));
+                };
+                let schema_raw = tx
+                    .get(&layout.pack_meta_key(Meta::Schema), false)
+                    .await?
+                    .ok_or_else(|| {
+                        Error::data_loss("missing schema", Meta::Schema.name().as_bytes())
+                    })?;
+                let schema = decode_u64(&schema_raw, Meta::Schema.name().as_bytes())?;
+                if schema != SCHEMA_VERSION {
+                    tracing::error!(
+                        "schema mismatch, expect {}, actual {}",
+                        SCHEMA_VERSION,
+                        schema
+                    );
+                    return Err(Error::Internal("schema mismatch".into()));
                 }
+                decode_i64(&base_raw, Meta::Base.name().as_bytes()).map(WriteStep::Done)
             })
         },
     )

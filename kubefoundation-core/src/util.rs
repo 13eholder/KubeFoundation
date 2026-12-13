@@ -32,14 +32,7 @@ pub(crate) fn now_ms() -> i64 {
 }
 
 pub(crate) async fn wait_flag(rx: &mut watch::Receiver<bool>) {
-    if *rx.borrow() {
-        return;
-    }
-    while rx.changed().await.is_ok() {
-        if *rx.borrow() {
-            return;
-        }
-    }
+    let _ = rx.wait_for(|&v| v).await;
 }
 
 pub(crate) async fn run_until_stop<E>(

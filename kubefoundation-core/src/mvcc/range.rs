@@ -1,4 +1,5 @@
 use std::collections::VecDeque;
+use std::future::Future;
 
 use bytes::Bytes;
 use futures::stream::{self, BoxStream};
@@ -96,30 +97,38 @@ pub(super) fn build_subranges(
 }
 
 trait Sink: Default + Send {
-    const COUNT_ONLY: bool;
-    fn push(&mut self, kv: KeyValue);
-    fn add_count(&mut self, count: usize);
     fn count(&self) -> usize;
     fn append(&mut self, other: Self);
+    fn resolve_group(
+        mvcc: &Mvcc,
+        tx: &Tx,
+        group: Vec<Row>,
+        read_revision: i64,
+        fetch_value: bool,
+    ) -> impl Future<Output = Result<Self, Error>> + Send;
 }
 
 impl Sink for Vec<KeyValue> {
-    const COUNT_ONLY: bool = false;
-
-    fn push(&mut self, kv: KeyValue) {
-        Vec::push(self, kv);
-    }
-
-    fn add_count(&mut self, _count: usize) {
-        unreachable!("Vec<KeyValue> requires materialized rows")
-    }
-
     fn count(&self) -> usize {
         self.len()
     }
 
     fn append(&mut self, other: Self) {
-        self.extend(other);
+        if self.is_empty() {
+            *self = other;
+        } else {
+            self.extend(other);
+        }
+    }
+
+    fn resolve_group(
+        mvcc: &Mvcc,
+        tx: &Tx,
+        group: Vec<Row>,
+        read_revision: i64,
+        fetch_value: bool,
+    ) -> impl Future<Output = Result<Self, Error>> + Send {
+        mvcc.collect_group(tx, group, read_revision, fetch_value)
     }
 }
 
@@ -127,22 +136,22 @@ impl Sink for Vec<KeyValue> {
 struct LiveCount(usize);
 
 impl Sink for LiveCount {
-    const COUNT_ONLY: bool = true;
-
-    fn push(&mut self, _kv: KeyValue) {
-        self.0 += 1;
-    }
-
-    fn add_count(&mut self, count: usize) {
-        self.0 += count;
-    }
-
     fn count(&self) -> usize {
         self.0
     }
 
     fn append(&mut self, other: Self) {
         self.0 += other.0;
+    }
+
+    async fn resolve_group(
+        mvcc: &Mvcc,
+        tx: &Tx,
+        group: Vec<Row>,
+        read_revision: i64,
+        _fetch_value: bool,
+    ) -> Result<Self, Error> {
+        mvcc.count_group(tx, group, read_revision).await.map(Self)
     }
 }
 
@@ -790,7 +799,7 @@ impl Mvcc {
                     && !feed.is_source_done())
                 .then(|| AuxFuture::new(feed.fill(self.config.scan_batch, remaining_after)));
                 let resolve =
-                    self.resolve_group::<S>(tx, group, snapshot.read_revision, args.fetch_value);
+                    S::resolve_group(self, tx, group, snapshot.read_revision, args.fetch_value);
                 let resolved = if consumed {
                     match timeout_at(deadline, race_aux(resolve, prefetch.as_mut())).await {
                         Ok(res) => res?,
@@ -921,28 +930,6 @@ impl Mvcc {
                 })
             }
         }
-    }
-
-    async fn resolve_group<S: Sink>(
-        &self,
-        tx: &Tx,
-        group: Vec<Row>,
-        read_revision: i64,
-        fetch_value: bool,
-    ) -> Result<S, Error> {
-        let mut out = S::default();
-        if S::COUNT_ONLY {
-            let live = self.count_group(tx, group, read_revision).await?;
-            out.add_count(live);
-            return Ok(out);
-        }
-        for kv in self
-            .collect_group(tx, group, read_revision, fetch_value)
-            .await?
-        {
-            out.push(kv);
-        }
-        Ok(out)
     }
 
     async fn count_group(

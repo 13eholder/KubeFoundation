@@ -59,8 +59,8 @@ impl ClusterSession {
 
     pub async fn open(config: &Config) -> Result<Self, Error> {
         config.validate()?;
-        let (network, databases) = fdb::start(&config.fdb)?;
-        let db = Fdb::new(databases, network);
+        let databases = fdb::start(&config.fdb)?;
+        let db = Fdb::new(databases);
         let cluster = ClusterDb::open(db, config.cluster_id).await?;
         Ok(Self {
             cluster,

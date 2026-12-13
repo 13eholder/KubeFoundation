@@ -18,7 +18,7 @@ pub(crate) use foundationdb::{FdbError, RangeOption};
 use futures::future::{BoxFuture, try_join_all};
 use tokio::time::{Instant, timeout, timeout_at};
 pub(crate) use tx::{Tx, TxOp};
-use tx::{TxGuard, apply_tx_timeout};
+use tx::{TxCommitError, TxCommitted, TxGuard, apply_tx_timeout};
 
 use crate::Error;
 use crate::config::FdbConfig;
@@ -67,10 +67,97 @@ pub(crate) enum StampedWrite<T> {
     Committed { value: T, commit: CommitVersion },
 }
 
-enum WriteOut<T> {
-    Skipped(T),
-    Plain(T),
-    Stamped { value: T, commit: CommitVersion },
+enum CommitOutcome<T> {
+    Committed(T),
+    Failed(TxCommitError),
+}
+
+async fn commit_with_deadline(
+    tx: Tx,
+    op: TxOp,
+    deadline: Instant,
+) -> Result<Result<TxCommitted, TxCommitError>, Error> {
+    let Ok(commit_res) = timeout_at(deadline, async {
+        let commit_started = Instant::now();
+        let res = tx.commit().await;
+        record_tx_phase(op.as_str(), "commit", commit_started.elapsed());
+        res
+    })
+    .await
+    else {
+        return Err(Error::Timeout);
+    };
+    Ok(commit_res)
+}
+
+trait WriteMode<T> {
+    type Output;
+
+    fn skipped(value: T) -> Self::Output;
+
+    async fn commit(
+        tx: Tx,
+        op: TxOp,
+        deadline: Instant,
+        value: T,
+    ) -> Result<CommitOutcome<Self::Output>, Error>;
+}
+
+struct PlainMode;
+
+impl<T> WriteMode<T> for PlainMode {
+    type Output = T;
+
+    fn skipped(value: T) -> Self::Output {
+        value
+    }
+
+    async fn commit(
+        tx: Tx,
+        op: TxOp,
+        deadline: Instant,
+        value: T,
+    ) -> Result<CommitOutcome<Self::Output>, Error> {
+        match commit_with_deadline(tx, op, deadline).await? {
+            Ok(_committed) => Ok(CommitOutcome::Committed(value)),
+            Err(error) => Ok(CommitOutcome::Failed(error)),
+        }
+    }
+}
+
+struct StampedMode;
+
+impl<T> WriteMode<T> for StampedMode {
+    type Output = StampedWrite<T>;
+
+    fn skipped(value: T) -> Self::Output {
+        StampedWrite::Skipped(value)
+    }
+
+    async fn commit(
+        tx: Tx,
+        op: TxOp,
+        deadline: Instant,
+        value: T,
+    ) -> Result<CommitOutcome<Self::Output>, Error> {
+        let versionstamp = tx.get_versionstamp();
+        match commit_with_deadline(tx, op, deadline).await? {
+            Ok(_committed) => match timeout(VERSIONSTAMP_TIMEOUT, versionstamp).await {
+                Ok(Ok(stamp)) => {
+                    let vs10: [u8; 10] = stamp
+                        .as_ref()
+                        .try_into()
+                        .expect("committed versionstamp must contain 10 bytes");
+                    Ok(CommitOutcome::Committed(StampedWrite::Committed {
+                        value,
+                        commit: CommitVersion::from_vs10(&vs10),
+                    }))
+                }
+                Ok(Err(_)) | Err(_) => Err(Error::Timeout),
+            },
+            Err(error) => Ok(CommitOutcome::Failed(error)),
+        }
+    }
 }
 
 pub(crate) trait CommitHook<T> {
@@ -86,15 +173,9 @@ impl<T> CommitHook<T> for NoopHook {
     fn on_not_committed(&mut self) {}
 }
 
-enum CommitMode {
-    Plain,
-    Stamped,
-}
-
 struct WriteSpec {
     op: TxOp,
     policy: WritePolicy,
-    mode: CommitMode,
     budget: TxBudget,
 }
 
@@ -208,8 +289,8 @@ struct FdbNetworkKey {
     client_tmp_dir: Option<String>,
 }
 
-pub(crate) fn start(config: &FdbConfig) -> Result<(Arc<NetworkAutoStop>, Vec<Database>), Error> {
-    static NET: Mutex<Option<(FdbNetworkKey, Arc<NetworkAutoStop>)>> = Mutex::new(None);
+pub(crate) fn start(config: &FdbConfig) -> Result<Vec<Database>, Error> {
+    static NET: Mutex<Option<(FdbNetworkKey, NetworkAutoStop)>> = Mutex::new(None);
     if let Some(tmp_dir) = config.client_tmp_dir.as_deref()
         && !Path::new(tmp_dir).is_dir()
     {
@@ -229,15 +310,14 @@ pub(crate) fn start(config: &FdbConfig) -> Result<(Arc<NetworkAutoStop>, Vec<Dat
         external_client_library: ext_lib.clone(),
         client_tmp_dir: config.client_tmp_dir.clone(),
     };
-    let network = {
+    {
         let mut slot = NET.lock().expect("fdb network lock poisoned");
-        if let Some((active, net)) = slot.as_ref() {
+        if let Some((active, _)) = slot.as_ref() {
             if *active != desired {
                 return Err(Error::Config(
                     "fdb network already started with different options".into(),
                 ));
             }
-            Arc::clone(net)
         } else {
             let mut builder = FdbApiBuilder::default().build()?;
             if let Some(tmp_dir) = config.client_tmp_dir.as_deref() {
@@ -251,32 +331,29 @@ pub(crate) fn start(config: &FdbConfig) -> Result<(Arc<NetworkAutoStop>, Vec<Dat
                         config.client_threads as i32,
                     ))?;
             }
-            let net = Arc::new(unsafe { builder.boot()? });
-            *slot = Some((desired, Arc::clone(&net)));
-            net
+            let net = unsafe { builder.boot()? };
+            *slot = Some((desired, net));
         }
-    };
+    }
     let mut databases = Vec::with_capacity(config.client_threads);
     for _ in 0..config.client_threads {
         databases.push(Database::new(Some(&config.cluster_file))?);
     }
-    Ok((network, databases))
+    Ok(databases)
 }
 
 #[derive(Clone)]
 pub(crate) struct Fdb {
     dbs: Arc<[Database]>,
     next: Arc<AtomicUsize>,
-    _net: Arc<NetworkAutoStop>,
 }
 
 impl Fdb {
-    pub(crate) fn new(dbs: Vec<Database>, net: Arc<NetworkAutoStop>) -> Self {
+    pub(crate) fn new(dbs: Vec<Database>) -> Self {
         assert!(!dbs.is_empty(), "fdb requires at least one database");
         Self {
             dbs: dbs.into(),
             next: Arc::new(AtomicUsize::new(0)),
-            _net: net,
         }
     }
 
@@ -365,24 +442,13 @@ impl Fdb {
         F: for<'a> FnMut(&'a Tx, &'a C) -> BoxFuture<'a, Result<WriteStep<T>, Error>>,
     {
         let mut hook = NoopHook;
-        match self
-            .write_inner(
-                WriteSpec {
-                    op,
-                    policy,
-                    mode: CommitMode::Plain,
-                    budget,
-                },
-                ctx,
-                &mut hook,
-                f,
-            )
-            .await?
-        {
-            WriteOut::Skipped(value) | WriteOut::Plain(value) | WriteOut::Stamped { value, .. } => {
-                Ok(value)
-            }
-        }
+        self.write_inner::<PlainMode, _, _, _, _>(
+            WriteSpec { op, policy, budget },
+            ctx,
+            &mut hook,
+            f,
+        )
+        .await
     }
 
     pub(crate) async fn write_stamped<C, T, F>(
@@ -416,34 +482,19 @@ impl Fdb {
         H: CommitHook<T>,
         F: for<'a> FnMut(&'a Tx, &'a C) -> BoxFuture<'a, Result<WriteStep<T>, Error>>,
     {
-        match self
-            .write_inner(
-                WriteSpec {
-                    op,
-                    policy,
-                    mode: CommitMode::Stamped,
-                    budget,
-                },
-                ctx,
-                hook,
-                f,
-            )
-            .await?
-        {
-            WriteOut::Skipped(value) => Ok(StampedWrite::Skipped(value)),
-            WriteOut::Stamped { value, commit } => Ok(StampedWrite::Committed { value, commit }),
-            WriteOut::Plain(_) => unreachable!("stamped mode produces versionstamp"),
-        }
+        self.write_inner::<StampedMode, _, _, _, _>(WriteSpec { op, policy, budget }, ctx, hook, f)
+            .await
     }
 
-    async fn write_inner<C, T, H, F>(
+    async fn write_inner<M, C, T, H, F>(
         &self,
         spec: WriteSpec,
         ctx: &C,
         hook: &mut H,
         mut f: F,
-    ) -> Result<WriteOut<T>, Error>
+    ) -> Result<M::Output, Error>
     where
+        M: WriteMode<T>,
         C: Sync + ?Sized,
         H: CommitHook<T>,
         F: for<'a> FnMut(&'a Tx, &'a C) -> BoxFuture<'a, Result<WriteStep<T>, Error>>,
@@ -457,7 +508,7 @@ impl Fdb {
             let value = match step_res {
                 Ok(WriteStep::Done(value)) => {
                     guard.ok();
-                    return Ok(WriteOut::Skipped(value));
+                    return Ok(M::skipped(value));
                 }
                 Ok(WriteStep::Commit(value)) => value,
                 Err(Error::Fdb(fdb_err)) if fdb_err.is_retryable() => {
@@ -471,63 +522,40 @@ impl Fdb {
                 }
             };
 
-            let Ok(pre_commit) = timeout_at(deadline, async {
-                let track_size = guard.tracks_approx_size();
-                let check_size = track_size || tx.estimated_bytes() > FDB_BATCH_TX_BYTES;
-                if check_size && let Ok(size) = tx.get_approximate_size().await {
+            let track_size = guard.tracks_approx_size();
+            let check_size = track_size || tx.estimated_bytes() > FDB_BATCH_TX_BYTES;
+            if check_size {
+                let Ok(approx) = timeout_at(deadline, tx.get_approximate_size()).await else {
+                    guard.fail(&Error::Timeout);
+                    return Err(Error::Timeout);
+                };
+                if let Ok(size) = approx {
                     if track_size {
                         guard.record_approx_size(size);
                     }
                     if size > FDB_MAX_TX_BYTES {
+                        guard.fail(&Error::RequestTooLarge);
                         return Err(Error::RequestTooLarge);
                     }
                 }
-                let versionstamp =
-                    matches!(spec.mode, CommitMode::Stamped).then(|| tx.get_versionstamp());
-                hook.on_before_commit(&value);
-                let commit_started = Instant::now();
-                let commit_res = tx.commit().await;
-                record_tx_phase(spec.op.as_str(), "commit", commit_started.elapsed());
-                Ok((commit_res, versionstamp))
-            })
-            .await
-            else {
-                guard.fail(&Error::Timeout);
-                return Err(Error::Timeout);
-            };
-            let (commit_res, versionstamp) = match pre_commit {
-                Ok(pair) => pair,
+            }
+            check_budget(deadline, &mut guard)?;
+
+            hook.on_before_commit(&value);
+            let commit_outcome = match M::commit(tx, spec.op, deadline, value).await {
+                Ok(outcome) => outcome,
                 Err(err) => {
                     guard.fail(&err);
                     return Err(err);
                 }
             };
 
-            match commit_res {
-                Ok(_committed) => match versionstamp {
-                    Some(vs) => match timeout(VERSIONSTAMP_TIMEOUT, vs).await {
-                        Ok(Ok(stamp)) => {
-                            let vs10: [u8; 10] = stamp
-                                .as_ref()
-                                .try_into()
-                                .expect("committed versionstamp must contain 10 bytes");
-                            guard.ok();
-                            return Ok(WriteOut::Stamped {
-                                value,
-                                commit: CommitVersion::from_vs10(&vs10),
-                            });
-                        }
-                        Ok(Err(_)) | Err(_) => {
-                            guard.fail(&Error::Timeout);
-                            return Err(Error::Timeout);
-                        }
-                    },
-                    None => {
-                        guard.ok();
-                        return Ok(WriteOut::Plain(value));
-                    }
-                },
-                Err(error) => {
+            match commit_outcome {
+                CommitOutcome::Committed(out) => {
+                    guard.ok();
+                    return Ok(out);
+                }
+                CommitOutcome::Failed(error) => {
                     if !error.is_maybe_committed() {
                         hook.on_not_committed();
                     }

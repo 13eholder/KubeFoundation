@@ -83,7 +83,6 @@ pub(super) struct TxGuard {
     attempts: u32,
     approx_size_bytes: Option<i64>,
     outcome: Option<TxOutcome>,
-    emitted: bool,
 }
 
 impl TxGuard {
@@ -95,7 +94,6 @@ impl TxGuard {
             attempts: 1,
             approx_size_bytes: None,
             outcome: None,
-            emitted: false,
         }
     }
 
@@ -130,12 +128,11 @@ impl TxGuard {
     pub(super) fn fail(&mut self, error: &Error) {
         self.outcome = Some(outcome_from_error(error));
     }
+}
 
-    fn emit(&mut self, outcome: TxOutcome) {
-        if self.emitted {
-            return;
-        }
-        self.emitted = true;
+impl Drop for TxGuard {
+    fn drop(&mut self) {
+        let outcome = self.outcome.unwrap_or(TxOutcome::Cancelled);
         let report = self.metrics.get_metrics_data();
         let total = &report.total;
         let counters = TxCounters {
@@ -156,15 +153,6 @@ impl TxGuard {
             &counters,
             self.approx_size_bytes,
         );
-    }
-}
-
-impl Drop for TxGuard {
-    fn drop(&mut self) {
-        if !self.emitted {
-            let outcome = self.outcome.unwrap_or(TxOutcome::Cancelled);
-            self.emit(outcome);
-        }
     }
 }
 

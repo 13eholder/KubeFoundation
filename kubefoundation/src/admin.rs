@@ -187,12 +187,5 @@ fn text_response(status: StatusCode, content_type: &str, body: Bytes) -> Respons
 }
 
 pub(crate) async fn wait_stop(stop: &mut watch::Receiver<bool>) {
-    if *stop.borrow() {
-        return;
-    }
-    while stop.changed().await.is_ok() {
-        if *stop.borrow() {
-            return;
-        }
-    }
+    let _ = stop.wait_for(|&v| v).await;
 }
