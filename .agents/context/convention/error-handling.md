@@ -57,7 +57,7 @@
 ## 4. Panic 与 Abort 边界
 
 - **进程级 Abort**：`NetworkAutoStop::drop` 停止 FDB 网络线程失败时由底层绑定 `abort()`（[foundationdb-rust.md](../domain/foundationdb-rust.md) §1.2）。
-- **Panic 传播**：`Backend::wait` / `shutdown` 与 `WatchStreamReceiver::recv` 遇到后台 Tokio 任务 panic 时通过 `std::panic::resume_unwind` 显式向上传播（[backend.rs](../../../kubefoundation-core/src/backend.rs)、[stream.rs](../../../kubefoundation-core/src/watcher/stream.rs)）；所有互斥锁（`CommitTracker`、`Watcher`、`Mvcc::page_counts`）在 poisoned 时直接 `.expect(...)`。
+- **Panic 传播**：`Backend::wait` / `shutdown` 与 `WatchStreamReceiver::recv` 遇到后台 Tokio 任务 panic 时通过 `std::panic::resume_unwind` 显式向上传播（[backend.rs](../../../kubefoundation-core/src/backend.rs)、[output.rs](../../../kubefoundation-core/src/watcher/output.rs)）；所有互斥锁（`CommitTracker`、`Watcher`、`Mvcc::page_counts`）在 poisoned 时直接 `.expect(...)`。
 - **Fail-fast 不变量检查**：
   - 系统时钟早于 Unix epoch 或超过 `i64` 毫秒上限时在 `now_ms()` 中 `expect` 崩溃（[util.rs](../../../kubefoundation-core/src/util.rs)）；`RevisionCodec::to_commit()` 对负 `revision`、`RevisionCodec::shift()` 在 `commit_version < base` 或 47-bit 版本差（含 `+1` 余量）耗尽时直接 `assert!` 停服（[rev.rs](../../../kubefoundation-core/src/rev.rs)）；`Fdb::write_stamped` 在 `get_versionstamp()` 失败或超时时返回 `Error::Timeout`（不 panic）。
 
