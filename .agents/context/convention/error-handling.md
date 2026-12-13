@@ -23,7 +23,7 @@
 
 ### 2.1 重试上限、预算与分类原则
 
-- 单次存储/选主操作重试上限默认为 `max_attempts = 6`（[fdb.rs](../../../kubefoundation-core/src/fdb.rs)）；所有 FDB 调用均使用二变体 `TxBudget` 有界预算：
+- 单次存储/选主操作尝试次数上限为 `MAX_ATTEMPTS = 6`（[fdb.rs](../../../kubefoundation-core/src/fdb.rs)）；所有 FDB 调用均使用二变体 `TxBudget` 有界预算：
   - `TxBudget::Op`：固定 `SINGLE_OP_TIMEOUT = 5s` 整体墙钟预算（覆盖单点读写、范围扫描单次读事务、CAS、选主观察/竞选、`LeaseGrant`、`Compact`、`CompactRevision`、`WatchHead`、`WatchBarrier`、`StorageStatus`、`ClusterMeta`）；
   - `TxBudget::Deadline(tokio::time::Instant)`：对齐上层绝对截止（`renew_once`、`step_down`），或经 `TxBudget::batch_op()` 设 `BATCH_OP_TIMEOUT = 10s` 硬护栏（`reclaim_step`、`revoke_lease_step`、`change_page`、`sync_change_page`）。
 - FDB `TransactionOption::Timeout` 仅在事务创建时一次性设置（跨 `on_error()` 保留，以 `creationTime` 计时），绝不在重试循环内重设。`fdb::run_at` 对已在截止时刻完成的 `Err(err)` 原样透传确定性业务错误（不将其覆盖为可重试 `Error::Timeout`；可重试 `Error::Fdb` 由后续 `drive_retry` 统一按 `deadline` 截断为 `Error::Timeout`）。外部 Future 取消落入 `TxOutcome::Cancelled`；一旦 `tx.commit()` 与所需 `get_versionstamp()` 均已返回成功，立即以成功返回，绝不再因墙钟越线改判 `Error::Timeout`。
