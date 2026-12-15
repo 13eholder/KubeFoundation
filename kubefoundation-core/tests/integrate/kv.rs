@@ -3,11 +3,48 @@ use kubefoundation_proto::etcdserverpb::compare::{CompareResult, CompareTarget, 
 use kubefoundation_proto::etcdserverpb::request_op::Request as OpRequest;
 use kubefoundation_proto::etcdserverpb::response_op::Response as OpResponse;
 use kubefoundation_proto::etcdserverpb::{
-    Compare, PutRequest, RangeRequest, RequestOp, TxnRequest,
+    Compare, DeleteRangeRequest, PutRequest, RangeRequest, RequestOp, TxnRequest,
 };
 use tonic::Code;
 
 use crate::{TestServer, prefix_end, random_cluster, test_config};
+
+#[tokio::test]
+async fn test_unconditional_txn() {
+    let srv = TestServer::start().await;
+    let key = Bytes::from_static(b"k");
+    let txn = |op| TxnRequest {
+        success: vec![RequestOp { request: Some(op) }],
+        ..Default::default()
+    };
+    for (version, value) in [(1, b"v1"), (2, b"v2")] {
+        let put = OpRequest::RequestPut(PutRequest {
+            key: key.clone(),
+            value: Bytes::from_static(value),
+            ..Default::default()
+        });
+        let resp = srv.txn(txn(put)).await.unwrap();
+        assert!(resp.succeeded);
+        let kv = srv.get(&key, 0).await.unwrap().1.unwrap();
+        assert_eq!(kv.value, value.as_slice());
+        assert_eq!(kv.version, version);
+        assert_eq!(kv.mod_revision, resp.header.unwrap().revision);
+    }
+    for deleted in [1, 0] {
+        let delete = OpRequest::RequestDeleteRange(DeleteRangeRequest {
+            key: key.clone(),
+            ..Default::default()
+        });
+        let resp = srv.txn(txn(delete)).await.unwrap();
+        assert!(resp.succeeded);
+        assert!(matches!(
+            &resp.responses[0].response,
+            Some(OpResponse::ResponseDeleteRange(del)) if del.deleted == deleted
+        ));
+    }
+    assert!(srv.get(&key, 0).await.unwrap().1.is_none());
+    srv.shutdown().await;
+}
 
 #[tokio::test]
 async fn test_kv_crud_and_cas() {

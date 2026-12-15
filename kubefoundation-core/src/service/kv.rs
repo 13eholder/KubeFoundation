@@ -116,14 +116,7 @@ pub(super) fn to_query(req: &RangeRequest) -> Result<RangeQuery, Error> {
     }
 }
 
-pub(super) fn to_cas(req: &TxnRequest, max_request_bytes: usize) -> Result<CasTxn, Error> {
-    if req.encoded_len() > max_request_bytes {
-        return Err(Error::RequestTooLarge);
-    }
-    if req.compare.len() != 1 {
-        return Err(Error::Unsupported("txn requires exactly one compare"));
-    }
-    let cmp: &ProtoCompare = &req.compare[0];
+fn to_compare(cmp: &ProtoCompare, key: &[u8]) -> Result<Compare, Error> {
     if cmp.result != CompareResult::Equal as i32 {
         return Err(Error::Unsupported("only EQUAL compare is supported"));
     }
@@ -133,41 +126,50 @@ pub(super) fn to_cas(req: &TxnRequest, max_request_bytes: usize) -> Result<CasTx
     if cmp.key.is_empty() {
         return Err(Error::Invalid("key is not provided"));
     }
-    let compare = match (CompareTarget::try_from(cmp.target), &cmp.target_union) {
-        (Ok(CompareTarget::Mod), Some(TargetUnion::ModRevision(rev))) => Compare::Mod(*rev),
-        (Ok(CompareTarget::Version), Some(TargetUnion::Version(ver))) => Compare::Version(*ver),
-        _ => {
-            return Err(Error::Unsupported(
-                "only MOD and VERSION compare targets are supported",
-            ));
-        }
-    };
+    if cmp.key != key {
+        return Err(Error::Unsupported("success op key must match compare key"));
+    }
+    match (CompareTarget::try_from(cmp.target), &cmp.target_union) {
+        (Ok(CompareTarget::Mod), Some(TargetUnion::ModRevision(rev))) => Ok(Compare::Mod(*rev)),
+        (Ok(CompareTarget::Version), Some(TargetUnion::Version(ver))) => Ok(Compare::Version(*ver)),
+        _ => Err(Error::Unsupported(
+            "only MOD and VERSION compare targets are supported",
+        )),
+    }
+}
+
+pub(super) fn to_cas(req: &TxnRequest, max_request_bytes: usize) -> Result<CasTxn, Error> {
+    if req.encoded_len() > max_request_bytes {
+        return Err(Error::RequestTooLarge);
+    }
     if req.success.len() != 1 {
         return Err(Error::Unsupported("txn requires exactly one success op"));
     }
-    let then = match req.success[0].request.as_ref() {
+    let (key, then) = match req.success[0].request.as_ref() {
         Some(OpRequest::RequestPut(put)) => {
             check_put(put)?;
-            if put.key != cmp.key {
-                return Err(Error::Unsupported("success op key must match compare key"));
-            }
-            Mutation::Put {
-                value: put.value.clone(),
-                lease: put.lease,
-            }
+            (
+                &put.key,
+                Mutation::Put {
+                    value: put.value.clone(),
+                    lease: put.lease,
+                },
+            )
         }
         Some(OpRequest::RequestDeleteRange(del)) => {
             check_delete(del)?;
-            if del.key != cmp.key {
-                return Err(Error::Unsupported("success op key must match compare key"));
-            }
-            Mutation::Delete
+            (&del.key, Mutation::Delete)
         }
         _ => {
             return Err(Error::Unsupported(
                 "success op must be a put or single-key delete",
             ));
         }
+    };
+    let compare = match req.compare.as_slice() {
+        [] => Compare::Always,
+        [cmp] => to_compare(cmp, key)?,
+        _ => return Err(Error::Unsupported("txn supports at most one compare")),
     };
     if req.failure.len() > 1 {
         return Err(Error::Unsupported(
@@ -178,14 +180,14 @@ pub(super) fn to_cas(req: &TxnRequest, max_request_bytes: usize) -> Result<CasTx
     if let Some(op) = req.failure.first() {
         match op.request.as_ref() {
             Some(OpRequest::RequestRange(range)) => {
-                check_else_get(range, &cmp.key)?;
+                check_else_get(range, key)?;
                 get_on_failure = true;
             }
             _ => return Err(Error::Unsupported("failure op must be a single point get")),
         }
     }
     Ok(CasTxn {
-        key: cmp.key.clone(),
+        key: key.clone(),
         compare,
         then,
         get_on_failure,
@@ -196,7 +198,7 @@ fn check_else_get(range: &RangeRequest, expected_key: &[u8]) -> Result<(), Error
     check_read_options(range, false)?;
     if range.key != expected_key || !range.range_end.is_empty() {
         return Err(Error::Unsupported(
-            "else get must be a point read of the compare key",
+            "else get must be a point read of the success op key",
         ));
     }
     if range.revision != 0 || range.limit > 1 || range.keys_only || range.count_only {

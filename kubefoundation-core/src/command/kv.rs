@@ -94,6 +94,7 @@ pub(crate) struct RangeResult {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Compare {
+    Always,
     Mod(i64),
     Version(i64),
 }

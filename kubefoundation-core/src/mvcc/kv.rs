@@ -82,6 +82,7 @@ impl Mvcc {
             }
             let live = latest.as_ref().filter(|record| !record.is_tombstone());
             let matched = match cas.compare {
+                Compare::Always => true,
                 Compare::Mod(expected) => {
                     live.map_or(0, |record| {
                         self.cluster.codec.to_revision(record.mod_commit)

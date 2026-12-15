@@ -205,7 +205,7 @@ fn test_cas_supported() {
         Mutation::Put { lease: 5, .. }
     ));
 
-    let req = TxnRequest {
+    let mut req = TxnRequest {
         compare: vec![ProtoCompare {
             target: CompareTarget::Version as i32,
             target_union: Some(TargetUnion::Version(0)),
@@ -229,6 +229,11 @@ fn test_cas_supported() {
     assert!(matches!(cas.compare, Compare::Version(0)));
     assert!(matches!(cas.then, Mutation::Delete));
     assert!(cas.get_on_failure);
+
+    req.compare.clear();
+    let cas = to_cas(&req, TEST_MAX_REQUEST_BYTES).unwrap();
+    assert_eq!(cas.compare, Compare::Always);
+    assert_eq!(cas.key, b"k".as_slice());
 }
 
 #[test]
@@ -254,7 +259,15 @@ fn test_cas_invalid() {
 
 #[test]
 fn test_cas_unsupported() {
-    let unsupported_cases: [fn(&mut TxnRequest); 29] = [
+    let unsupported_cases: [fn(&mut TxnRequest); 31] = [
+        |req| {
+            req.compare.clear();
+            req.success.push(put_op(b"other", b"v"));
+        },
+        |req| {
+            req.compare.clear();
+            req.failure = vec![get_op(b"other")];
+        },
         |req| req.compare.push(cmp_mod(b"k", 0)),
         |req| req.compare[0].result = CompareResult::Greater as i32,
         |req| req.compare[0].range_end = Bytes::from_static(b"z"),
