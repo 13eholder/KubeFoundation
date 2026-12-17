@@ -1,3 +1,6 @@
+// Copyright 2026 13eholder
+// SPDX-License-Identifier: Apache-2.0
+
 use metrics::{Unit, counter, describe_counter, describe_gauge, gauge};
 
 const STORAGE_ESTIMATED_BYTES: &str = "kubefoundation_storage_estimated_bytes";

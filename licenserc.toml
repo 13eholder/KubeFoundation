@@ -1,0 +1,9 @@
+[header]
+text = """
+Copyright 2026 13eholder
+SPDX-License-Identifier: Apache-2.0
+"""
+keywords = ["copyright", "spdx-license-identifier"]
+
+[files]
+includes = ["**/*.rs"]

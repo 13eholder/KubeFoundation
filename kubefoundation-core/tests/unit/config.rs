@@ -1,3 +1,6 @@
+// Copyright 2026 13eholder
+// SPDX-License-Identifier: Apache-2.0
+
 use kubefoundation_core::{ClusterSession, Config, Error};
 
 fn config(identity: &str, extra: &str) -> String {

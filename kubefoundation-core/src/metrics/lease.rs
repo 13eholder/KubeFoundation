@@ -1,3 +1,6 @@
+// Copyright 2026 13eholder
+// SPDX-License-Identifier: Apache-2.0
+
 use metrics::{Unit, counter, describe_counter};
 
 const LESSOR_REAPED_LEASES_TOTAL: &str = "kubefoundation_lessor_reaped_leases_total";

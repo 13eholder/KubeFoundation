@@ -1,3 +1,6 @@
+// Copyright 2026 13eholder
+// SPDX-License-Identifier: Apache-2.0
+
 use super::Mvcc;
 use crate::Error;
 use crate::fdb::{StampedWrite, TxBudget, TxOp, WritePolicy, WriteStep};

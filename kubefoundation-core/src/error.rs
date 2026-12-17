@@ -1,3 +1,6 @@
+// Copyright 2026 13eholder
+// SPDX-License-Identifier: Apache-2.0
+
 use crate::util::fnv1a32;
 
 pub(crate) const NOT_COMMITTED: i32 = 1020;

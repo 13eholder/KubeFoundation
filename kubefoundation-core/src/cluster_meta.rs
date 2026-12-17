@@ -1,3 +1,6 @@
+// Copyright 2026 13eholder
+// SPDX-License-Identifier: Apache-2.0
+
 use crate::Error;
 use crate::fdb::{Fdb, TxBudget, TxOp, WritePolicy, WriteStep};
 use crate::layout::{Layout, Meta, SCHEMA_VERSION, decode_i64, decode_u64, encode_i64, encode_u64};

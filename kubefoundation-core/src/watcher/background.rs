@@ -1,3 +1,6 @@
+// Copyright 2026 13eholder
+// SPDX-License-Identifier: Apache-2.0
+
 use std::future::poll_fn;
 use std::sync::Arc;
 use std::task::{Context, Poll};
