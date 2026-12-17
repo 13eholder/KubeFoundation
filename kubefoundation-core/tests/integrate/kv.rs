@@ -461,17 +461,16 @@ async fn test_range_count_fast_path() {
         .1,
         1
     );
-    assert_eq!(
-        srv.count(
-            b"/registry/1/2/3/4/5/",
-            &prefix_end(b"/registry/1/2/3/4/5/"),
-            0,
-        )
-        .await
-        .unwrap()
-        .1,
-        1
-    );
+    for prefix in [
+        b"/registry/1/2/3/".as_slice(),
+        b"/registry/1/2/3/4/",
+        b"/registry/1/2/3/4/5/",
+    ] {
+        assert_eq!(
+            srv.count(prefix, &prefix_end(prefix), 0).await.unwrap().1,
+            1
+        );
+    }
     assert_eq!(
         srv.count(b"/other/pods/", &prefix_end(b"/other/pods/"), 0)
             .await

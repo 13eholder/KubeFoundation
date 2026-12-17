@@ -228,7 +228,7 @@ async fn test_schema_mismatch() {
         |tx, layout| {
             Box::pin(async move {
                 tx.set(&layout.pack_meta_key(Meta::Base), &encode_i64(100));
-                tx.set(&layout.pack_meta_key(Meta::Schema), &encode_u64(1));
+                tx.set(&layout.pack_meta_key(Meta::Schema), &encode_u64(19));
                 Ok(WriteStep::Commit(()))
             })
         },

@@ -8,13 +8,12 @@ use crate::layout::{Layout, decode_i64, encode_i64};
 
 const REGISTRY_ROOT: &[u8] = b"/registry";
 const REGISTRY_PREFIX: &[u8] = b"/registry/";
-// 除根 `/` 外最多维护 4 级子目录计数（`slashes <= 5`，单次写至多 5 次 Add）：
+// 除根 `/` 外最多维护 3 级子目录计数（`slashes <= 4`，单次写至多 4 次 Add）：
 // - `/registry/`（slashes = 1）
 // - `/registry/pods/`、`/registry/nodes/`（slashes = 2）
 // - `/registry/pods/<ns>/`（slashes = 3）
 // - `/registry/services/specs/<ns>/`、`/registry/<group>/<resource>/<ns>/`（slashes = 4，标准 K8s 最深命名空间前缀）
-// 设到 4 级子目录即留 1 级余量并封顶写放大，更深前缀自动回退常规 RangeScan。
-const MAX_COUNTER_DEPTH: usize = 4;
+const MAX_COUNTER_DEPTH: usize = 3;
 
 pub(super) fn estimate_counter_tx_bytes(key: &[u8], key_len: usize) -> usize {
     if key.starts_with(REGISTRY_PREFIX) {
