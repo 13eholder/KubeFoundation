@@ -49,7 +49,6 @@ impl Layout {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct ChangeRecord {
     pub(crate) op: u8,
-    pub(crate) prev_tombstone: bool,
     pub(crate) prev_commit: CommitVersion,
     pub(crate) value_len: u32,
     pub(crate) prev_value_len: u32,
@@ -57,7 +56,7 @@ pub(crate) struct ChangeRecord {
 }
 
 impl ChangeRecord {
-    pub(crate) const FIXED_BYTES: usize = 28;
+    pub(crate) const FIXED_BYTES: usize = 27;
 
     pub(crate) fn encode(&self) -> Vec<u8> {
         bincode::serde::encode_to_vec(self, VALUE_CODEC).expect("change record encode")
@@ -71,11 +70,8 @@ impl ChangeRecord {
             || !matches!(record.op, OP_PUT | OP_DELETE)
             || record.key.is_empty()
             || (record.op == OP_DELETE
-                && (record.value_len != 0
-                    || record.prev_tombstone
-                    || record.prev_commit == CommitVersion::ZERO))
-            || ((record.prev_tombstone || record.prev_commit == CommitVersion::ZERO)
-                && record.prev_value_len != 0)
+                && (record.value_len != 0 || record.prev_commit == CommitVersion::ZERO))
+            || (record.prev_commit == CommitVersion::ZERO && record.prev_value_len != 0)
         {
             return Err(Error::data_loss("bad change record", key));
         }
@@ -83,7 +79,6 @@ impl ChangeRecord {
     }
 
     pub(crate) fn prev_value_len(&self) -> Option<usize> {
-        (!self.prev_tombstone && self.prev_commit != CommitVersion::ZERO)
-            .then_some(self.prev_value_len as usize)
+        (self.prev_commit != CommitVersion::ZERO).then_some(self.prev_value_len as usize)
     }
 }

@@ -602,7 +602,7 @@ impl Mvcc {
             }
         };
         let previous = async {
-            if !need_prev_kv || change.prev_commit == CommitVersion::ZERO || change.prev_tombstone {
+            if !need_prev_kv || change.prev_commit == CommitVersion::ZERO {
                 Ok(None)
             } else {
                 let prev_rev = self.cluster.codec.to_revision(change.prev_commit);

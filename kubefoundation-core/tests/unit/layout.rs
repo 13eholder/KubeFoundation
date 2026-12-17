@@ -19,24 +19,22 @@ fn test_lease_record_codec() {
     let key = b"lease-key";
     for (revoking, flag) in [(false, 0u8), (true, 1u8)] {
         let record = LeaseRecord {
-            ttl_secs: 60,
             expire_at_ms: 1_700_000_060_000,
             revoking,
         };
         let encoded = record.encode();
-        let mut expected = [0u8; 17];
-        expected[..8].copy_from_slice(&60i64.to_le_bytes());
-        expected[8..16].copy_from_slice(&1_700_000_060_000i64.to_le_bytes());
-        expected[16] = flag;
+        let mut expected = [0u8; 9];
+        expected[..8].copy_from_slice(&1_700_000_060_000i64.to_le_bytes());
+        expected[8] = flag;
         assert_eq!(encoded, expected);
         assert_eq!(LeaseRecord::decode(&encoded, key).unwrap(), record);
     }
     assert!(matches!(
-        LeaseRecord::decode(&[0u8; 16], key),
+        LeaseRecord::decode(&[0u8; 8], key),
         Err(Error::DataLoss(_))
     ));
-    let mut bad_flag = [0u8; 17];
-    bad_flag[16] = 2;
+    let mut bad_flag = [0u8; 9];
+    bad_flag[8] = 2;
     assert!(matches!(
         LeaseRecord::decode(&bad_flag, key),
         Err(Error::DataLoss(_))
@@ -84,20 +82,19 @@ fn test_change_value_and_latest_codec() {
 
     let change = ChangeRecord {
         op: OP_PUT,
-        prev_tombstone: false,
         prev_commit: commit,
         value_len: 128,
         prev_value_len: 64,
         key: Bytes::from_static(b"/registry/pods/p1"),
     };
     let encoded_change = change.encode();
+    assert_eq!(encoded_change.len(), 27 + change.key.len());
     assert_eq!(
         ChangeRecord::decode(&encoded_change, b"chg").unwrap(),
         change
     );
     let delete_change = ChangeRecord {
         op: OP_DELETE,
-        prev_tombstone: false,
         prev_commit: commit,
         value_len: 0,
         prev_value_len: 64,
@@ -109,7 +106,6 @@ fn test_change_value_and_latest_codec() {
     );
     let empty_create_change = ChangeRecord {
         op: OP_PUT,
-        prev_tombstone: false,
         prev_commit: CommitVersion::ZERO,
         value_len: 0,
         prev_value_len: 0,
@@ -120,6 +116,13 @@ fn test_change_value_and_latest_codec() {
         empty_create_change
     );
 
+    let empty_prev_change = ChangeRecord {
+        prev_commit: commit,
+        ..empty_create_change.clone()
+    };
+    assert_eq!(empty_create_change.prev_value_len(), None);
+    assert_eq!(empty_prev_change.prev_value_len(), Some(0));
+
     let event_cases = [
         (&change, false),
         (&change, true),
@@ -127,6 +130,7 @@ fn test_change_value_and_latest_codec() {
         (&delete_change, true),
         (&empty_create_change, false),
         (&empty_create_change, true),
+        (&empty_prev_change, true),
     ];
     for (rec, need_prev) in event_cases {
         let prev_kv = need_prev
@@ -175,19 +179,8 @@ fn test_change_value_and_latest_codec() {
         ChangeRecord {
             op: OP_DELETE,
             value_len: 0,
-            prev_tombstone: true,
-            prev_value_len: 0,
-            ..change.clone()
-        },
-        ChangeRecord {
-            op: OP_DELETE,
-            value_len: 0,
             prev_commit: CommitVersion::ZERO,
             prev_value_len: 0,
-            ..change.clone()
-        },
-        ChangeRecord {
-            prev_tombstone: true,
             ..change.clone()
         },
         ChangeRecord {
@@ -268,7 +261,6 @@ fn test_change_value_and_latest_codec() {
     let header = ValueHeader {
         chunks: 1,
         raw_len: 5,
-        create_self: false,
         create_rev: 100,
         version: 3,
         lease: 99,
@@ -304,12 +296,12 @@ fn test_change_value_and_latest_codec() {
     let empty_live = ValueHeader {
         chunks: 0,
         raw_len: 0,
-        create_self: true,
         create_rev: 0,
         version: 1,
         lease: 0,
     };
     let empty_chunk0 = empty_live.encode_chunk0(&[]);
+    assert_eq!(empty_chunk0.len(), 30);
     let (decoded_empty, empty_payload) = ValueHeader::decode_chunk0(&empty_chunk0, b"vh").unwrap();
     assert_eq!(decoded_empty, empty_live);
     assert!(empty_payload.is_empty());
@@ -320,6 +312,7 @@ fn test_change_value_and_latest_codec() {
     };
     let versionstamped = latest.encode_versionstamped();
     let offset_pos = versionstamped.len() - 4;
+    assert_eq!(offset_pos, 40);
     let offset = u32::from_le_bytes(versionstamped[offset_pos..].try_into().unwrap()) as usize;
     assert_eq!(offset, 0);
     assert_eq!(
@@ -356,10 +349,6 @@ fn test_change_value_and_latest_codec() {
             ..ValueHeader::tombstone()
         },
         ValueHeader {
-            create_self: true,
-            ..ValueHeader::tombstone()
-        },
-        ValueHeader {
             create_rev: 10,
             ..ValueHeader::tombstone()
         },
@@ -367,7 +356,6 @@ fn test_change_value_and_latest_codec() {
             version: -1,
             chunks: 0,
             raw_len: 0,
-            create_self: false,
             create_rev: 0,
             lease: 0,
         },
@@ -391,25 +379,16 @@ fn test_change_value_and_latest_codec() {
             ..header.clone()
         },
         ValueHeader {
-            create_self: true,
-            create_rev: 0,
+            create_rev: -1,
             version: 2,
             ..header.clone()
         },
         ValueHeader {
-            create_self: true,
             create_rev: 100,
             version: 1,
             ..header.clone()
         },
         ValueHeader {
-            create_self: false,
-            create_rev: 0,
-            version: 1,
-            ..header.clone()
-        },
-        ValueHeader {
-            create_self: false,
             create_rev: 0,
             version: 2,
             ..header
@@ -482,7 +461,6 @@ fn test_storage_key_budget() {
     );
     let change = ChangeRecord {
         op: OP_PUT,
-        prev_tombstone: false,
         prev_commit: commit,
         value_len: 1,
         prev_value_len: 0,

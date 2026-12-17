@@ -95,7 +95,7 @@ fn estimate_detach_tx_bytes(key: &[u8]) -> usize {
 }
 
 impl Mvcc {
-    pub(crate) async fn put_lease(&self, ttl_secs: i64, expire_at_ms: i64) -> Result<i64, Error> {
+    pub(crate) async fn put_lease(&self, expire_at_ms: i64) -> Result<i64, Error> {
         if expire_at_ms <= LEASE_REVOKING_EXPIRY_MS {
             return Err(Error::Invalid("lease expiry must be positive"));
         }
@@ -106,12 +106,11 @@ impl Mvcc {
                 TxOp::LeaseGrant,
                 WritePolicy::AtMostOnce,
                 TxBudget::Op,
-                &(self, ttl_secs, expire_at_ms),
-                |tx, &(mvcc, ttl_secs, expire_at_ms)| {
+                &(self, expire_at_ms),
+                |tx, &(mvcc, expire_at_ms)| {
                     Box::pin(async move {
                         mvcc.fence_leader(tx).await?;
                         let record = LeaseRecord {
-                            ttl_secs,
                             expire_at_ms,
                             revoking: false,
                         };

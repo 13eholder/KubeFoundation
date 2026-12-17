@@ -11,7 +11,7 @@ use super::{
 use crate::Error;
 use crate::rev::CommitVersion;
 
-pub(crate) const VALUE_HEADER_LEN: usize = 31;
+pub(crate) const VALUE_HEADER_LEN: usize = 30;
 pub(crate) const CHUNK_SIZE: usize = 65_024;
 
 impl Layout {
@@ -80,7 +80,6 @@ impl Layout {
 pub(crate) struct ValueHeader {
     pub(crate) chunks: u16,
     pub(crate) raw_len: u32,
-    pub(crate) create_self: bool,
     pub(crate) create_rev: i64,
     pub(crate) version: i64,
     pub(crate) lease: i64,
@@ -120,19 +119,14 @@ impl ValueHeader {
             return Err(Error::data_loss("bad value header version", key));
         }
         if self.version == 0 {
-            if self.chunks != 0
-                || self.raw_len != 0
-                || self.create_self
-                || self.create_rev != 0
-                || self.lease != 0
-            {
+            if self.chunks != 0 || self.raw_len != 0 || self.create_rev != 0 || self.lease != 0 {
                 return Err(Error::data_loss("bad tombstone value header", key));
             }
             return Ok(());
         }
         if self.lease < 0
-            || (self.create_self && (self.version != 1 || self.create_rev != 0))
-            || (!self.create_self && (self.version < 2 || self.create_rev <= 0))
+            || (self.version == 1 && self.create_rev != 0)
+            || (self.version > 1 && self.create_rev <= 0)
         {
             return Err(Error::data_loss("bad value header metadata", key));
         }
@@ -162,7 +156,6 @@ impl ValueHeader {
         Self {
             chunks: 0,
             raw_len: 0,
-            create_self: false,
             create_rev: 0,
             version: 0,
             lease: 0,
@@ -176,7 +169,7 @@ impl ValueHeader {
         Some(KeyValueMeta {
             commit,
             mod_rev,
-            create_rev: if self.create_self {
+            create_rev: if self.version == 1 {
                 mod_rev
             } else {
                 self.create_rev

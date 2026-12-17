@@ -631,6 +631,49 @@ async fn test_watch_drain() {
 }
 
 #[tokio::test]
+async fn test_watch_recreate_after_compact() {
+    let cfg = test_config(random_cluster());
+    let srv = TestServer::start_with_config(cfg.clone()).await;
+    let key = b"/registry/pods/recreate";
+    let first = srv.cas_create(key, b"old").await.unwrap();
+    assert!(srv.cas_delete(key, first).await.unwrap().succeeded);
+    let recreated = srv.cas_create(key, b"").await.unwrap();
+    assert!(
+        srv.cas_update(key, recreated, b"new", 0)
+            .await
+            .unwrap()
+            .succeeded
+    );
+    srv.compact(recreated, true).await.unwrap();
+    srv.shutdown().await;
+
+    let srv = TestServer::start_with_config(cfg).await;
+    let (tx, mut rx) = srv.watch_stream().await;
+    tx.send(watch_create(key, b"", recreated, true))
+        .await
+        .unwrap();
+    assert!(recv_watch(&mut rx).await.created);
+    let mut events = Vec::new();
+    while events.len() < 2 {
+        let msg = recv_watch(&mut rx).await;
+        assert!(!msg.canceled);
+        events.extend(msg.events);
+    }
+    let created = events[0].kv.as_ref().unwrap();
+    assert!(events[0].prev_kv.is_none());
+    assert_eq!(created.version, 1);
+    assert_eq!(created.create_revision, recreated);
+    assert_eq!(created.mod_revision, recreated);
+    assert!(created.value.is_empty());
+    assert_eq!(events[1].prev_kv.as_ref(), Some(created));
+    let updated = events[1].kv.as_ref().unwrap();
+    assert_eq!(updated.version, 2);
+    assert_eq!(updated.create_revision, recreated);
+    assert_eq!(updated.value, b"new".as_slice());
+    srv.shutdown().await;
+}
+
+#[tokio::test]
 async fn test_watch_physical_compact_prev_kv() {
     let mut cfg = test_config(random_cluster());
     cfg.watch.recent_bytes = 0;

@@ -15,7 +15,7 @@ const LEASE_KEY_RECORD: i64 = 1;
 const LEASE_KEY_EXPIRY: i64 = 2;
 const LEASE_KEY_ATTACHMENT: i64 = 3;
 pub(crate) const LEASE_REVOKING_EXPIRY_MS: i64 = 0;
-pub(crate) const LEASE_RECORD_LEN: usize = 17;
+pub(crate) const LEASE_RECORD_LEN: usize = 9;
 
 impl Layout {
     pub(crate) fn pack_lease_record_key(&self, commit: CommitVersion) -> Vec<u8> {
@@ -115,7 +115,6 @@ impl Layout {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct LeaseRecord {
-    pub(crate) ttl_secs: i64,
     pub(crate) expire_at_ms: i64,
     pub(crate) revoking: bool,
 }

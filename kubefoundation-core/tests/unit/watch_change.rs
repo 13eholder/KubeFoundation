@@ -17,7 +17,6 @@ fn raw_row(ver: i64, key: &'static [u8]) -> RawChangeRow {
         0,
         ChangeRecord {
             op: OP_PUT,
-            prev_tombstone: true,
             prev_commit: CommitVersion::ZERO,
             value_len: 0,
             prev_value_len: 0,
@@ -43,7 +42,6 @@ fn revision_group(
     let changes = (0..count)
         .map(|_| ChangeRecord {
             op: OP_PUT,
-            prev_tombstone: prev_value_len == 0,
             prev_commit,
             value_len,
             prev_value_len,
@@ -151,7 +149,6 @@ fn delete_group(revision: i64, prev_value_len: u32) -> RevisionGroup {
         commit,
         changes: vec![ChangeRecord {
             op: OP_DELETE,
-            prev_tombstone: false,
             prev_commit: commit,
             value_len: 0,
             prev_value_len,

@@ -373,7 +373,7 @@ async fn test_corrupt_storage_data_loss() {
     assert!(matches!(res, Err(Error::DataLoss(_))));
 
     let expiry = now_ms() - 1000;
-    let dangling_id = store.put_lease(5, expiry).await.unwrap();
+    let dangling_id = store.put_lease(expiry).await.unwrap();
     let tx = store.cluster.db.tx(TxOp::LeaseRevoke).unwrap();
     tx.clear(
         &store
@@ -685,7 +685,7 @@ async fn test_physical_compact_reclaims_fdb_bytes() {
         .unwrap();
     assert_eq!(live_res.kvs[0].value, Bytes::from_static(b"final"));
 
-    let drain_last_rev = store.put_lease(30, now_ms() + 30_000).await.unwrap();
+    let drain_last_rev = store.put_lease(now_ms() + 30_000).await.unwrap();
     tokio::time::timeout(
         std::time::Duration::from_secs(5),
         compactor.compact(drain_last_rev, true),
@@ -695,7 +695,7 @@ async fn test_physical_compact_reclaims_fdb_bytes() {
     .unwrap();
     assert!(range_empty(&store, c_begin, c_end).await);
 
-    let all_empty_rev = store.put_lease(30, now_ms() + 30_000).await.unwrap();
+    let all_empty_rev = store.put_lease(now_ms() + 30_000).await.unwrap();
     let empty_header = tokio::time::timeout(
         std::time::Duration::from_secs(5),
         compactor.compact(all_empty_rev, true),
@@ -708,7 +708,7 @@ async fn test_physical_compact_reclaims_fdb_bytes() {
     worker.abort();
     let _ = worker.await;
 
-    let stop_rev = store.put_lease(30, now_ms() + 30_000).await.unwrap();
+    let stop_rev = store.put_lease(now_ms() + 30_000).await.unwrap();
     let wait_compactor = Arc::clone(&compactor);
     let wait_task = tokio::spawn(async move { wait_compactor.compact(stop_rev, true).await });
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
@@ -733,7 +733,7 @@ async fn test_physical_compact_reclaims_fdb_bytes() {
 async fn test_stale_lease_attachment_preserved() {
     let store = bootstrap_store(MvccConfig::default()).await;
     let expiry = now_ms() - 1000;
-    let lease_id = store.put_lease(5, expiry).await.unwrap();
+    let lease_id = store.put_lease(expiry).await.unwrap();
     let key = b"/registry/pods/default/rebound";
     cas_put(&store, key, 0, b"kept", 0).await;
 
@@ -824,7 +824,7 @@ async fn test_conflict_barrier_fencing() {
     unrelated_tx.commit().await.unwrap();
 
     let expiry = now_ms() - 1000;
-    let lease_id = store.put_lease(5, expiry).await.unwrap();
+    let lease_id = store.put_lease(expiry).await.unwrap();
     let lease_tx = store.cluster.db.tx(TxOp::TxnCas).unwrap();
     let mut lease_mtxn = store.new_txn(&lease_tx);
     let prepared_lease = store
@@ -857,7 +857,7 @@ async fn test_conflict_barrier_fencing() {
     assert_eq!(lease_err.code(), NOT_COMMITTED);
 
     let rev_expiry = now_ms() - 1000;
-    let rev_lease = store.put_lease(5, rev_expiry).await.unwrap();
+    let rev_lease = store.put_lease(rev_expiry).await.unwrap();
     let mk1 = b"/registry/events/default/mslot-a";
     let ms1 = (fnv1a32(mk1) % u32::from(WRITE_BARRIER_SLOTS)) as u8;
     let mk2 = (0..256u32)
@@ -1149,7 +1149,7 @@ async fn test_range_multi_window_split() {
 async fn test_long_key_background_tx_budget() {
     let store = Arc::new(bootstrap_store(MvccConfig::default()).await);
     let lease_expire = now_ms() - 1000;
-    let lease_id = store.put_lease(60, lease_expire).await.unwrap();
+    let lease_id = store.put_lease(lease_expire).await.unwrap();
     let lease_commit = store.cluster.codec.to_commit(lease_id);
 
     let pad = "a".repeat(7800);
@@ -1190,7 +1190,7 @@ async fn test_long_key_background_tx_budget() {
     assert!(range_empty(&store, attach_bounds.0, attach_bounds.1).await);
 
     let multi_win_expire = now_ms() - 1000;
-    let multi_win_lease = store.put_lease(60, multi_win_expire).await.unwrap();
+    let multi_win_lease = store.put_lease(multi_win_expire).await.unwrap();
     let multi_win_commit = store.cluster.codec.to_commit(multi_win_lease);
     for i in 0..48usize {
         let key = format!("/registry/events/mw/k{i:02}").into_bytes();
@@ -1222,7 +1222,7 @@ async fn test_long_key_background_tx_budget() {
     assert_eq!(mw_remaining.count, 0);
 
     let live_long_expire = now_ms() - 1000;
-    let live_long_lease = store.put_lease(60, live_long_expire).await.unwrap();
+    let live_long_lease = store.put_lease(live_long_expire).await.unwrap();
     let live_long_commit = store.cluster.codec.to_commit(live_long_lease);
     let live_long_count = 80usize;
     let live_long_keys: Vec<Vec<u8>> = (0..live_long_count)

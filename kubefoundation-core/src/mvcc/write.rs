@@ -77,7 +77,6 @@ pub(super) fn validate_cas(cas: &CasTxn) -> Result<(), Error> {
 
 pub(super) struct DraftEvent {
     pub(super) event: Event,
-    pub(super) create_self: bool,
     pub(super) chunks: u16,
 }
 
@@ -125,7 +124,7 @@ pub(super) fn finalize_and_cache_events(
             prev.key = compact_key.clone();
         }
         draft.event.kv.mod_revision = rev;
-        if draft.create_self {
+        if draft.event.kv.version == 1 {
             draft.event.kv.create_revision = rev;
         }
         match draft.event.kind {
@@ -207,17 +206,8 @@ impl<'a> MvccTxn<'a> {
                 "put prev_kv mismatch with old state".into(),
             ));
         }
-        let create = prev_live.is_none();
-        let (version, create_rev, old_lease) = match prev_live {
-            Some(prev) => (
-                prev.header.version + 1,
-                if prev.header.create_self {
-                    self.codec.to_revision(prev.mod_commit)
-                } else {
-                    prev.header.create_rev
-                },
-                prev.header.lease,
-            ),
+        let (version, create_rev, old_lease) = match prev_kv.as_ref() {
+            Some(prev) => (prev.version + 1, prev.create_revision, prev.lease),
             None => (1, 0, 0),
         };
         let chunks = u16::try_from(value.len().div_ceil(CHUNK_SIZE))
@@ -227,7 +217,6 @@ impl<'a> MvccTxn<'a> {
         let header = ValueHeader {
             chunks,
             raw_len,
-            create_self: create,
             create_rev,
             version,
             lease,
@@ -240,10 +229,7 @@ impl<'a> MvccTxn<'a> {
         };
         let change = ChangeRecord {
             op: OP_PUT,
-            prev_tombstone: old.is_some_and(LatestRecord::is_tombstone),
-            prev_commit: old
-                .map(|prev| prev.mod_commit)
-                .unwrap_or(CommitVersion::ZERO),
+            prev_commit: prev_live.map_or(CommitVersion::ZERO, |prev| prev.mod_commit),
             value_len: raw_len,
             prev_value_len: prev_live.map_or(0, |prev| prev.header.raw_len),
             key: key.clone(),
@@ -258,7 +244,7 @@ impl<'a> MvccTxn<'a> {
                 self.attach(lease, key);
             }
         }
-        if create {
+        if prev_live.is_none() {
             counter_add(self.tx, self.layout, key, 1);
         }
         self.events.push(DraftEvent {
@@ -274,7 +260,6 @@ impl<'a> MvccTxn<'a> {
                 },
                 prev_kv,
             },
-            create_self: create,
             chunks,
         });
         Ok(())
@@ -298,7 +283,6 @@ impl<'a> MvccTxn<'a> {
         };
         let change = ChangeRecord {
             op: OP_DELETE,
-            prev_tombstone: false,
             prev_commit: old.mod_commit,
             value_len: 0,
             prev_value_len: old.header.raw_len,
@@ -322,7 +306,6 @@ impl<'a> MvccTxn<'a> {
                 },
                 prev_kv: Some(prev_kv),
             },
-            create_self: false,
             chunks: 0,
         });
         Ok(())

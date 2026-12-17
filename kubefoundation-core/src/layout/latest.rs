@@ -8,7 +8,7 @@ use super::{KeyValueMeta, Layout, ValueHeader, decode_fixed, encode_fixed};
 use crate::Error;
 use crate::rev::CommitVersion;
 
-pub(crate) const LATEST_RECORD_LEN: usize = 41;
+pub(crate) const LATEST_RECORD_LEN: usize = 40;
 const LATEST_VERSIONSTAMP_OFFSET: u32 = 0;
 
 impl Layout {

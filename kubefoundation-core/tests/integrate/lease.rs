@@ -19,12 +19,13 @@ async fn test_lease_grant_and_attachment() {
     for _ in 0..8 {
         let mut client = srv.lease();
         grants.push(tokio::spawn(async move {
-            client
+            let grant = client
                 .lease_grant(LeaseGrantRequest { ttl: 30, id: 0 })
                 .await
                 .unwrap()
-                .into_inner()
-                .id
+                .into_inner();
+            assert_eq!(grant.ttl, 30);
+            grant.id
         }));
     }
     let mut ids = HashSet::new();

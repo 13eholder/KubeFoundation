@@ -53,7 +53,7 @@ kubefoundation (bin)
 ### 3.1 进程启动与主备接管流
 
 1. [main.rs](../../../kubefoundation/src/main.rs) 先初始化 JSON `tracing_subscriber`，再解析 `--config <toml>`，`Config::load` 解析失败返回 `Error::Config(String)` 保留行列详情，校验失败返回 `Error::Invalid`（含 `fdb.cluster_file` 与 `publish_buffer_bytes >= 1 MiB`）；`ClusterSession::open` 入口亦强制执行 `config.validate()?`。
-2. `ClusterSession::open` 启动 FDB 客户端网络与数据库连接，调用 `ClusterDb::open` 幂等初始化 `Base`、`Schema`（当前 `SCHEMA_VERSION = 18`）和 `CompactRevision`。
+2. `ClusterSession::open` 启动 FDB 客户端网络与数据库连接，调用 `ClusterDb::open` 幂等初始化 `Base`、`Schema`（当前 `SCHEMA_VERSION = 19`）和 `CompactRevision`。
 3. `ClusterSession::campaign` 进入 `campaign_until_leader`：通过 `observe_and_watch` 监听 `LeaderEpoch` / `LeaderHeartbeat` FDB watch，发现无主、主动卸任（`LEADER_STATE_VACANT`）、心跳停滞超过 `lease_ms` 或本进程遗留孤儿任期（`owner == self_owner && ACTIVE`）时，立即通过幂等 `ReplaySafe` 的 `try_campaign` 竞选并递增 `epoch`（孤儿任期无需等待 `lease_ms`）。
 4. `Backend::open_leader` 在 `self_fence_ms` 剩余预算内仅对 `Mvcc::read_head`（`TxOp::WatchHead`）施加超时读取初始 `(head, compact)`，随后同步创建共享 `Arc<CommitTracker>`、`Mvcc::open_leader`、`Lessor::new`、`Compactor::new` 与 `Watcher::new`，再以原租期锚点执行 `election::confirm_leader` 首次续期确认，并通过 `TaskGroup` 启动 `publisher`、`reaper`、`compactor`、`renewer` 四个后台任务；若启动期间取消或报错退出且围栏尚未失主，`ClusterSession::campaign` 立即调用 `election::step_down` 主动释放主任期并收敛指标。
 5. `main.rs` 注册四个 tonic gRPC Service 并监听 `listen.client`；任一后台任务退出或失去 leadership（`Backend::wait`）时调用 `request_shutdown()` 并触发 250ms快速排水停服；收到 `SIGINT`/`SIGTERM` 时先调用 `Backend::start_drain()` 仅关闭客户端 Watch 流（保持 `publisher` 与 `renewer` 存活），在 5s内排空在途 Unary RPC，随后调用 `Backend::shutdown()` 停止后台任务并立即执行 `election::step_down`。

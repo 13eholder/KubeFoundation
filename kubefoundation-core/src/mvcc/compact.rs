@@ -189,10 +189,13 @@ impl Mvcc {
         for row in batch.iter() {
             let (commit, _) = self.cluster.layout.unpack_change_key(row.key())?;
             let change = ChangeRecord::decode(row.value(), row.key())?;
-            let needs_value_clear = (!change.prev_tombstone
-                && change.prev_commit != CommitVersion::ZERO)
-                || change.op == OP_DELETE;
-            let clear_value = needs_value_clear && !clear_values.contains_key(&change.key);
+            let clear_through = if change.op == OP_DELETE {
+                commit
+            } else {
+                change.prev_commit
+            };
+            let clear_value =
+                clear_through != CommitVersion::ZERO && !clear_values.contains_key(&change.key);
             let check_latest =
                 change.op == OP_DELETE && !delete_candidates.contains_key(&change.key);
             let mut delta = 0usize;
@@ -218,25 +221,13 @@ impl Mvcc {
             }
             pending_bytes = pending_bytes.saturating_add(delta);
             taken_rows += 1;
-            if !change.prev_tombstone && change.prev_commit != CommitVersion::ZERO {
+            if clear_through != CommitVersion::ZERO {
                 clear_values
                     .entry(change.key.clone())
-                    .and_modify(|max| {
-                        if change.prev_commit > *max {
-                            *max = change.prev_commit;
-                        }
-                    })
-                    .or_insert(change.prev_commit);
+                    .and_modify(|max| *max = (*max).max(clear_through))
+                    .or_insert(clear_through);
             }
             if change.op == OP_DELETE {
-                clear_values
-                    .entry(change.key.clone())
-                    .and_modify(|max| {
-                        if commit > *max {
-                            *max = commit;
-                        }
-                    })
-                    .or_insert(commit);
                 delete_candidates.insert(change.key, commit);
             } else {
                 delete_candidates.remove(&change.key);

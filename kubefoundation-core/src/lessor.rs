@@ -40,7 +40,7 @@ impl Lessor {
         let expire_at_ms = now_ms()
             .checked_add(ttl_ms)
             .ok_or(Error::LeaseTtlTooLarge)?;
-        let id = self.mvcc.put_lease(ttl, expire_at_ms).await?;
+        let id = self.mvcc.put_lease(expire_at_ms).await?;
         self.wake.notify_one();
         Ok((id, ttl))
     }

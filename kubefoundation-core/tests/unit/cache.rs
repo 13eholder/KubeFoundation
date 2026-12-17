@@ -440,7 +440,6 @@ fn test_cache_version_kv_and_compact_sharing() {
                     lease: 0,
                 }),
             },
-            create_self: true,
             chunks,
         },
         DraftEvent {
@@ -463,7 +462,6 @@ fn test_cache_version_kv_and_compact_sharing() {
                     lease: 0,
                 }),
             },
-            create_self: false,
             chunks: 0,
         },
     ];
