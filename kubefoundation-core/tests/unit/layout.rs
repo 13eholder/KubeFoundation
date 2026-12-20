@@ -33,6 +33,15 @@ fn test_lease_record_codec() {
 
 #[test]
 fn test_leader_epoch_record_validation() {
+    let layout = Layout::new(42);
+    assert_eq!(
+        layout.leader_epoch_key(),
+        layout.pack_meta_key(Meta::LeaderEpoch)
+    );
+    assert_eq!(
+        layout.leader_heartbeat_key(),
+        layout.pack_meta_key(Meta::LeaderHeartbeat)
+    );
     let epoch_key = Meta::LeaderEpoch.name().as_bytes();
     let epoch = LeaderEpochRecord {
         epoch: 0x0102_0304_0506_0708,

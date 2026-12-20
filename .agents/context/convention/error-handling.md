@@ -27,7 +27,7 @@
   - `TxBudget::Op`：固定 `SINGLE_OP_TIMEOUT = 5s` 整体墙钟预算（覆盖单点读写、范围扫描单次读事务、CAS、选主观察/竞选、`LeaseGrant`、`Compact`、`CompactRevision`、`WatchHead`、`WatchBarrier`、`StorageStatus`、`ClusterMeta`）；
   - `TxBudget::Deadline(tokio::time::Instant)`：对齐上层绝对截止（`renew_once`、`step_down`），或经 `TxBudget::batch_op()` 设 `BATCH_OP_TIMEOUT = 10s` 硬护栏（`reclaim_step`、`revoke_lease_step`、`change_page`、`sync_change_page`）。
 - FDB `TransactionOption::Timeout` 仅在事务创建时一次性设置（跨 `on_error()` 保留，以 `creationTime` 计时），绝不在重试循环内重设。`fdb::run_at` 对已在截止时刻完成的 `Err(err)` 原样透传确定性业务错误（不将其覆盖为可重试 `Error::Timeout`；可重试 `Error::Fdb` 由后续 `drive_retry` 统一按 `deadline` 截断为 `Error::Timeout`）。外部 Future 取消落入 `TxOutcome::Cancelled`；一旦 `tx.commit()` 与所需 `get_versionstamp()` 均已返回成功，立即以成功返回，绝不再因墙钟越线改判 `Error::Timeout`。
-- 所有重试判断**必须**使用 `FdbError` 原生 predicate（`is_retryable()`、`is_retryable_not_committed()`、`is_maybe_committed()`），严禁自建可重试错误码白名单（[foundationdb.md](../domain/foundationdb.md) §4.1）；后台任务的瞬态重试统一经 `Error::is_transient()` 判定并配合 `util::BG_RETRY_BACKOFF`（100ms），由外层 `util::run_until_stop` 统一响应停服（竞选循环 `election/campaign.rs` 使用 `sleep_or_stop`）。
+- 所有重试判断**必须**使用 `FdbError` 原生 predicate（`is_retryable()`、`is_retryable_not_committed()`、`is_maybe_committed()`），严禁自建可重试错误码白名单（[foundationdb.md](../domain/foundationdb.md) §4.1）；后台任务的瞬态重试统一经 `Error::is_transient()` 判定并配合 `util::BG_RETRY_BACKOFF`（100ms），由外层 `util::run_until_stop` 统一响应停服（竞选循环由外层 `campaign_until_leader` 使用 `wait_flag` 统一取消观察、竞选和退避等待）。
 
 ### 2.2 读写两类重试路径
 

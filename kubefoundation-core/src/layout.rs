@@ -8,6 +8,7 @@ mod lease;
 mod meta;
 mod value;
 
+use bytes::Bytes;
 pub(crate) use change::{ChangeRecord, OP_DELETE, OP_PUT};
 use foundationdb::tuple::{Subspace, Versionstamp};
 pub(crate) use latest::{LATEST_RECORD_LEN, LatestRecord};
@@ -127,18 +128,23 @@ pub(crate) struct Layout {
     change: Subspace,
     counter: Subspace,
     meta: Subspace,
+    leader_epoch_key: Bytes,
+    leader_heartbeat_key: Bytes,
     lease: Subspace,
 }
 
 impl Layout {
     pub(crate) fn new(cluster_id: u64) -> Self {
         let root = Subspace::from(cluster_id);
+        let meta = root.subspace(&(SUB_META,));
         Self {
             latest: root.subspace(&(SUB_LATEST,)),
             value: root.subspace(&(SUB_VALUE,)),
             change: root.subspace(&(SUB_CHANGE,)),
             counter: root.subspace(&(SUB_COUNTER,)),
-            meta: root.subspace(&(SUB_META,)),
+            leader_epoch_key: meta.pack(&(Meta::LeaderEpoch.name(),)).into(),
+            leader_heartbeat_key: meta.pack(&(Meta::LeaderHeartbeat.name(),)).into(),
+            meta,
             lease: root.subspace(&(SUB_LEASE,)),
             root,
         }

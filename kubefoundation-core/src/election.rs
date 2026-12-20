@@ -34,13 +34,12 @@ impl Leadership {
 const STEP_DOWN_TIMEOUT: Duration = Duration::from_secs(1);
 
 pub(crate) async fn step_down(db: &Fdb, layout: &Layout, fence: &LeaderFence) -> Result<(), Error> {
-    let epoch_key = layout.pack_meta_key(Meta::LeaderEpoch);
     let stepped_down = db
         .write(
             TxOp::ElectionStepDown,
             WritePolicy::ReplaySafe,
             TxBudget::Deadline(Instant::now() + STEP_DOWN_TIMEOUT),
-            &(epoch_key.as_slice(), fence),
+            &(layout.leader_epoch_key(), fence),
             |tx, &(epoch_key, fence)| {
                 Box::pin(async move {
                     let Some(raw) = tx.get(epoch_key, false).await? else {
@@ -69,10 +68,12 @@ pub(crate) async fn step_down(db: &Fdb, layout: &Layout, fence: &LeaderFence) ->
 
 async fn read_election_state(
     tx: &Tx,
-    epoch_key: &[u8],
-    hb_key: &[u8],
+    layout: &Layout,
 ) -> Result<(Option<LeaderEpochRecord>, Option<LeaderHeartbeatRecord>), Error> {
-    let (epoch_raw, hb_raw) = futures::try_join!(tx.get(epoch_key, false), tx.get(hb_key, false))?;
+    let (epoch_raw, hb_raw) = futures::try_join!(
+        tx.get(layout.leader_epoch_key(), false),
+        tx.get(layout.leader_heartbeat_key(), false)
+    )?;
     let epoch_rec = epoch_raw
         .as_deref()
         .map(|raw| LeaderEpochRecord::decode(raw, Meta::LeaderEpoch.name().as_bytes()))

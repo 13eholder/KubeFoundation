@@ -50,11 +50,3 @@ pub(crate) async fn run_until_stop<E>(
         result = fut => result,
     }
 }
-
-pub(crate) async fn sleep_or_stop(duration: Duration, stop: &mut watch::Receiver<bool>) -> bool {
-    tokio::select! {
-        biased;
-        _ = wait_flag(stop) => true,
-        _ = tokio::time::sleep(duration) => false,
-    }
-}

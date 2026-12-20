@@ -108,46 +108,9 @@ fn classify_renew(
     self_fence: Duration,
     leadership: &Leadership,
 ) -> Result<Option<(Duration, Error)>, Error> {
-    match result {
-        Ok(()) => match remaining_lease_or_lost(attempt_started, self_fence, &leadership.fence) {
-            Ok(rem) => {
-                record_leader_renew(attempt_started.elapsed(), RenewOutcome::Ok, rem);
-                Ok(None)
-            }
-            Err(err) => {
-                record_leader_renew(
-                    attempt_started.elapsed(),
-                    RenewOutcome::Lost,
-                    Duration::ZERO,
-                );
-                Err(err)
-            }
-        },
-        Err(Error::LeadershipLost) => {
-            record_leader_renew(
-                attempt_started.elapsed(),
-                RenewOutcome::Lost,
-                remaining_lease(anchor, self_fence).unwrap_or(Duration::ZERO),
-            );
-            leadership.fence.mark_lost();
-            Err(Error::LeadershipLost)
-        }
-        Err(error) if error.is_transient() => {
-            match remaining_lease_or_lost(anchor, self_fence, &leadership.fence) {
-                Ok(rem) => {
-                    record_leader_renew(attempt_started.elapsed(), RenewOutcome::Transient, rem);
-                    Ok(Some((rem, error)))
-                }
-                Err(err) => {
-                    record_leader_renew(
-                        attempt_started.elapsed(),
-                        RenewOutcome::Lost,
-                        Duration::ZERO,
-                    );
-                    Err(err)
-                }
-            }
-        }
+    let (base, outcome, retry) = match result {
+        Ok(()) => (attempt_started, RenewOutcome::Ok, None),
+        Err(error) if error.is_transient() => (anchor, RenewOutcome::Transient, Some(error)),
         Err(error) => {
             record_leader_renew(
                 attempt_started.elapsed(),
@@ -155,9 +118,19 @@ fn classify_renew(
                 remaining_lease(anchor, self_fence).unwrap_or(Duration::ZERO),
             );
             leadership.fence.mark_lost();
-            Err(error)
+            return Err(error);
         }
-    }
+    };
+    let remaining =
+        remaining_lease_or_lost(base, self_fence, &leadership.fence).inspect_err(|_| {
+            record_leader_renew(
+                attempt_started.elapsed(),
+                RenewOutcome::Lost,
+                Duration::ZERO,
+            )
+        })?;
+    record_leader_renew(attempt_started.elapsed(), outcome, remaining);
+    Ok(retry.map(|error| (remaining, error)))
 }
 
 async fn renew_once(
@@ -166,25 +139,23 @@ async fn renew_once(
     leadership: &Leadership,
     lease_deadline: Instant,
 ) -> Result<(), Error> {
-    let hb_key = layout.pack_meta_key(Meta::LeaderHeartbeat);
     let deadline = (Instant::now() + SINGLE_OP_TIMEOUT).min(lease_deadline);
     db.write(
         TxOp::ElectionRenew,
         WritePolicy::ReplaySafe,
         TxBudget::Deadline(deadline),
-        &(layout, hb_key.as_slice(), leadership),
-        |tx, &(layout, hb_key, leadership)| Box::pin(prepare_renew(tx, layout, hb_key, leadership)),
+        &(layout, leadership),
+        |tx, &(layout, leadership)| Box::pin(prepare_renew(tx, layout, leadership)),
     )
-    .await?;
-    Ok(())
+    .await
 }
 
 async fn prepare_renew(
     tx: &Tx,
     layout: &Layout,
-    hb_key: &[u8],
     leadership: &Leadership,
 ) -> Result<WriteStep<()>, Error> {
+    let hb_key = layout.leader_heartbeat_key();
     let ((), hb_raw) = futures::try_join!(leadership.fence.check(tx, layout), async {
         tx.get(hb_key, false).await.map_err(Error::from)
     })?;
@@ -206,3 +177,7 @@ async fn prepare_renew(
     );
     Ok(WriteStep::Commit(()))
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/election_renew.rs"]
+mod tests;

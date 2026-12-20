@@ -60,10 +60,7 @@ impl LeaderFence {
         if self.is_lost() {
             return Err(Error::LeadershipLost);
         }
-        let Some(raw) = tx
-            .get(&layout.pack_meta_key(Meta::LeaderEpoch), snapshot)
-            .await?
-        else {
+        let Some(raw) = tx.get(layout.leader_epoch_key(), snapshot).await? else {
             self.mark_lost();
             return Err(Error::LeadershipLost);
         };

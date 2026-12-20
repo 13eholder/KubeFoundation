@@ -81,6 +81,14 @@ impl Layout {
         self.meta.pack(&(name.name(),))
     }
 
+    pub(crate) fn leader_epoch_key(&self) -> &[u8] {
+        &self.leader_epoch_key
+    }
+
+    pub(crate) fn leader_heartbeat_key(&self) -> &[u8] {
+        &self.leader_heartbeat_key
+    }
+
     pub(crate) fn pack_write_barrier_key(&self, slot: u8) -> Vec<u8> {
         debug_assert!(slot < WRITE_BARRIER_SLOTS);
         self.meta.pack(&(WRITE_BARRIER_PREFIX, i64::from(slot)))
