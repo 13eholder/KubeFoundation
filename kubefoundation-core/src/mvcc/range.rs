@@ -1135,7 +1135,7 @@ impl Mvcc {
     ) -> Result<FdbValues, Error> {
         tx.get_range(
             &RangeOption {
-                limit: Some(batch_size.saturating_add(1).min(self.config.scan_batch)),
+                limit: Some(batch_size),
                 mode: StreamingMode::WantAll,
                 ..RangeOption::from(bounds)
             },

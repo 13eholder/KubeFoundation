@@ -367,7 +367,7 @@ async fn test_corrupt_storage_data_loss() {
                     end: Bytes::from_static(b"/registry/drift0"),
                 },
                 revision: 0,
-                limit: 1,
+                limit: 2,
                 keys_only: false,
             })
             .await,
@@ -405,7 +405,7 @@ async fn test_corrupt_storage_data_loss() {
                 end: Bytes::from_static(b"/registry/sdrift0"),
             },
             revision: 0,
-            limit: split_total as i64,
+            limit: (split_total + 1) as i64,
             keys_only: true,
         }))
         .await;
@@ -431,7 +431,9 @@ async fn test_corrupt_storage_data_loss() {
         Err(Error::DataLoss(_))
     ));
 
-    let bad_latest_key = b"/registry/pods/default/corrupt-latest";
+    cas_put(&store, b"/registry/page/a", 0, b"a", 0).await;
+    cas_put(&store, b"/registry/page/b", 0, b"b", 0).await;
+    let bad_latest_key = b"/registry/page/c";
     let rl = cas_put(&store, bad_latest_key, 0, b"v", 0).await;
     let corrupt_latest = LatestRecord {
         mod_commit: store.cluster.codec.to_commit(rl),
@@ -447,6 +449,24 @@ async fn test_corrupt_storage_data_loss() {
         &corrupt_latest.encode(),
     );
     tx.commit().await.unwrap();
+    let page = |start, revision, limit| RangeQuery::Page {
+        span: KeySpan::Range {
+            start: Bytes::from_static(start),
+            end: Bytes::from_static(b"/registry/page0"),
+        },
+        revision,
+        limit,
+        keys_only: true,
+    };
+    let first = store.range(page(b"/registry/page/", 0, 2)).await.unwrap();
+    assert_eq!((first.kvs.len(), first.count, first.more), (2, 3, true));
+    let first = store.range(page(b"/registry/page/", 0, 1)).await.unwrap();
+    let second = store
+        .range(page(b"/registry/page/a\0", first.revision, 1))
+        .await
+        .unwrap();
+    assert_eq!((second.kvs.len(), second.count, second.more), (1, 2, true));
+    assert_eq!(second.kvs[0].key.as_ref(), b"/registry/page/b");
     assert!(matches!(
         store
             .range(RangeQuery::Point {
