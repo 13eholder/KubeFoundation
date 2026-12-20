@@ -4,8 +4,8 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use super::Watcher;
-use crate::command::{ChangePage, Event};
+use super::{PageRing, Watcher};
+use crate::command::ChangePage;
 use crate::commit::{CommitAction, CommitBatch, DirtyReason};
 use crate::metrics::{record_watch_barrier, record_watch_commit_to_publish};
 use crate::mvcc::ChangeCursor;
@@ -69,7 +69,12 @@ async fn publish_loop(watcher: &Watcher) -> Result<(), Error> {
 
         match tracker.poll_action(super::WATCH_PAGE_BYTES, PUBLISH_STALL) {
             CommitAction::Publish { batches } => {
-                publish_batches(watcher, batches);
+                let head = publish_batches(
+                    watcher.ring(),
+                    batches,
+                    watcher.mvcc.cached_compact_revision(),
+                );
+                tracker.advance_head(head);
                 turn_pages += 1;
                 if turn_pages >= PUBLISH_TURN_BUDGET {
                     turn_pages = 0;
@@ -87,7 +92,7 @@ async fn publish_loop(watcher: &Watcher) -> Result<(), Error> {
             }
             CommitAction::AdvanceProgress { target } => {
                 turn_pages = 0;
-                watcher.publish(ChangePage {
+                watcher.ring().push(ChangePage {
                     events: Vec::new(),
                     revision: target,
                     compact_revision: watcher.mvcc.cached_compact_revision(),
@@ -111,29 +116,10 @@ async fn publish_loop(watcher: &Watcher) -> Result<(), Error> {
     }
 }
 
-fn publish_batches(watcher: &Watcher, batches: Vec<CommitBatch>) {
-    if batches.is_empty() {
-        return;
-    }
-    let tracker = watcher.commit_tracker();
-    let compact = watcher.mvcc.cached_compact_revision();
-    let min_rev = batches.first().expect("nonempty batches").revision;
-    let max_rev = batches.last().expect("nonempty batches").revision;
-    let published_rev = max_rev.max(compact - 1);
-
-    let mut events: Vec<Event> = Vec::new();
-    let mut page_rev = 0i64;
-    for batch in batches {
-        record_watch_commit_to_publish(batch.committed_at.elapsed());
-        if batch.revision < compact {
-            continue;
-        }
-        page_rev = batch.revision;
-        events.extend(batch.events);
-    }
-
-    if min_rev < compact {
-        watcher.publish(ChangePage {
+pub(super) fn publish_batches(ring: &PageRing, batches: Vec<CommitBatch>, compact: i64) -> i64 {
+    let max_rev = batches.last().expect("nonempty publish batches").revision;
+    if batches[0].revision < compact {
+        ring.push(ChangePage {
             events: Vec::new(),
             revision: compact - 1,
             compact_revision: compact,
@@ -141,16 +127,35 @@ fn publish_batches(watcher: &Watcher, batches: Vec<CommitBatch>) {
         });
     }
 
-    if !events.is_empty() {
-        watcher.publish(ChangePage {
-            events,
-            revision: page_rev,
-            compact_revision: compact,
-            compacted: false,
-        });
+    let mut count = 0;
+    let mut payload = 0;
+    for batch in &batches {
+        record_watch_commit_to_publish(batch.committed_at.elapsed());
+        if batch.revision >= compact {
+            count += batch.events.len();
+            payload += batch.bytes.payload;
+        }
     }
-
-    tracker.advance_head(published_rev);
+    let mut live = batches
+        .into_iter()
+        .skip_while(|batch| batch.revision < compact);
+    if let Some(first) = live.next() {
+        let mut events = first.events;
+        events.reserve_exact(count - events.len());
+        for batch in live {
+            events.extend(batch.events);
+        }
+        ring.push_with_payload(
+            ChangePage {
+                events,
+                revision: max_rev,
+                compact_revision: compact,
+                compacted: false,
+            },
+            payload,
+        );
+    }
+    max_rev.max(compact - 1)
 }
 
 async fn recover_dirty(
@@ -205,7 +210,7 @@ async fn recover_dirty(
         if swept < cursor {
             return Err(Error::Internal("change page made no progress".into()));
         }
-        watcher.publish(page);
+        watcher.ring().push(page);
         tracker.advance_head(swept);
         swept_to = swept;
         cursor = swept + 1;

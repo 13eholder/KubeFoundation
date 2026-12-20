@@ -21,6 +21,19 @@ pub(crate) struct Event {
     pub(crate) prev_kv: Option<KeyValue>,
 }
 
+impl Event {
+    pub(crate) fn payload_bytes(&self) -> usize {
+        let mut bytes = self.kv.key.len() + self.kv.value.len();
+        if let Some(prev) = &self.prev_kv {
+            bytes += prev.value.len();
+            if prev.key.as_ptr() != self.kv.key.as_ptr() {
+                bytes += prev.key.len();
+            }
+        }
+        bytes
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct WatchFilter {
     pub(crate) keys: KeySpan,
@@ -28,19 +41,22 @@ pub(crate) struct WatchFilter {
 }
 
 impl WatchFilter {
-    pub(crate) fn matches(&self, event: &Event, min_revision: i64) -> bool {
-        event.kv.mod_revision >= min_revision && self.keys.matches(&event.kv.key)
-    }
-
-    pub(crate) fn project(&self, event: &Event) -> Event {
-        self.project_owned(event.clone())
-    }
-
-    pub(crate) fn project_owned(&self, mut event: Event) -> Event {
-        if !self.prev_kv {
-            event.prev_kv = None;
-        }
-        event
+    pub(crate) fn select(&self, events: &[Event], start: i64, end: i64) -> Vec<Event> {
+        events
+            .iter()
+            .filter(|event| {
+                (start..=end).contains(&event.kv.mod_revision) && self.keys.matches(&event.kv.key)
+            })
+            .map(|event| Event {
+                kind: event.kind,
+                kv: event.kv.clone(),
+                prev_kv: if self.prev_kv {
+                    event.prev_kv.clone()
+                } else {
+                    None
+                },
+            })
+            .collect()
     }
 }
 

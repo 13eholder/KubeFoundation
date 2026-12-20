@@ -82,9 +82,10 @@ fn test_commit_tracker_failed_attempt() {
 
 #[test]
 fn test_commit_tracker_buffer_offload() {
-    let tracker = Arc::new(CommitTracker::new(0, 300));
+    let tracker = Arc::new(CommitTracker::new(0, 500));
     let g1 = tracker.register_inflight(1, 1);
     g1.complete(make_batch(10, 64, 0));
+    assert!(tracker.metrics_snapshot().0 > 0);
     let g2 = tracker.register_inflight(1, 2);
     g2.complete(make_batch(20, 256, 0));
 
@@ -205,9 +206,9 @@ fn test_commit_tracker_prev_bytes_budget() {
         CommitAction::Publish { batches } => {
             assert_eq!(batches.len(), 1);
             assert_eq!(batches[0].revision, 1);
-            assert!(batches[0].bytes >= 1024 * 1024);
+            assert!(batches[0].resident_bytes() >= 1024 * 1024);
             let (total_bytes, _) = tracker.metrics_snapshot();
-            assert!(total_bytes > batches[0].bytes);
+            assert!(total_bytes > batches[0].resident_bytes());
             tracker.advance_head(1);
         }
         _ => panic!("expected single prev-kv budgeted batch"),
@@ -301,7 +302,7 @@ async fn test_commit_tracker_draining_lag_and_recovery() {
     let drained_bytes = match tracker.poll_action(4096, Duration::from_millis(50)) {
         CommitAction::Publish { batches } => {
             assert_eq!(batches.len(), 1);
-            batches[0].bytes
+            batches[0].resident_bytes()
         }
         _ => panic!("expected Publish"),
     };
@@ -404,4 +405,27 @@ fn test_commit_tracker_late_registration() {
         tracker.poll_action(4096, Duration::from_secs(1)),
         CommitAction::AdvanceProgress { target: 11 }
     ));
+}
+
+#[test]
+fn test_commit_tracker_page_budget() {
+    let tracker = Arc::new(CommitTracker::new(0, 8192));
+    let mut events = Vec::with_capacity(16);
+    events.extend(make_batch(1, 32, 0).events);
+    tracker
+        .register_inflight(1, 1)
+        .complete(CommitBatch::for_test(1, Instant::now(), events));
+    tracker
+        .register_inflight(2, 1)
+        .complete(make_batch(2, 32, 0));
+    let (reserved, _) = tracker.metrics_snapshot();
+    assert!(reserved > 1024);
+    let CommitAction::Publish { batches } = tracker.poll_action(1024, Duration::from_secs(1))
+    else {
+        panic!("expected both commits to fit on one page")
+    };
+    assert_eq!(batches.len(), 2);
+    assert_eq!(tracker.metrics_snapshot().0, reserved);
+    tracker.advance_head(2);
+    assert_eq!(tracker.metrics_snapshot().0, 0);
 }

@@ -3,8 +3,10 @@
 
 use bytes::Bytes;
 
+use super::super::publisher::publish_batches;
 use super::*;
 use crate::command::{Event, EventType, KeyValue};
+use crate::commit::CommitBatch;
 
 fn event_at(rev: i64, payload_len: usize) -> Event {
     Event {
@@ -69,7 +71,7 @@ fn test_page_ring_oversized_page() {
 
 #[test]
 fn test_page_ring_replay() {
-    let ring = PageRing::new(100, 800);
+    let ring = PageRing::new(100, 1024);
     ring.push(page_at(110, vec![event_at(105, 100), event_at(110, 100)]));
     ring.push(ChangePage {
         events: Vec::new(),
@@ -130,4 +132,48 @@ fn test_page_ring_zero_capacity() {
         }
     ));
     assert_eq!(ring.locate_replay(6, 8, 0), ReplayStart::Miss);
+}
+
+#[test]
+fn test_page_ring_resident_bytes() {
+    let ring = PageRing::new(0, 1024);
+    let mut events = Vec::with_capacity(8);
+    events.push(event_at(10, 1));
+    let capacity_bytes = events.capacity() * size_of::<Event>();
+    ring.push(page_at(10, events));
+    assert!(ring.stats().0 >= capacity_bytes);
+    ring.push(page_at(11, vec![event_at(11, 1)]));
+    assert!(matches!(ring.poll_seq(0), RingPoll::Evicted { .. }));
+    let single = ring.stats().0;
+
+    let live = PageRing::new(0, 1024);
+    let batch = CommitBatch::for_test(11, Instant::now(), vec![event_at(11, 1)]);
+    assert_eq!(publish_batches(&live, vec![batch], 0), 11);
+    assert_eq!(live.stats().0, single);
+    live.push(page_at(12, vec![event_at(12, 1)]));
+    assert!(matches!(live.poll_seq(0), RingPoll::Page(_)));
+}
+
+#[test]
+fn test_page_ring_compact_handoff() {
+    let ring = PageRing::new(0, 1024);
+    let batch = |rev| CommitBatch::for_test(rev, Instant::now(), vec![event_at(rev, 1)]);
+    assert_eq!(
+        publish_batches(&ring, vec![batch(5), batch(8), batch(10)], 8),
+        10
+    );
+    let RingPoll::Page(marker) = ring.poll_seq(0) else {
+        panic!("expected compact boundary")
+    };
+    assert!(marker.compacted);
+    assert_eq!((marker.revision, marker.compact_revision), (7, 8));
+    let RingPoll::Page(page) = ring.poll_seq(1) else {
+        panic!("expected merged live events")
+    };
+    assert_eq!(page.events, [event_at(8, 1), event_at(10, 1)]);
+    assert_eq!(page.revision, 10);
+    assert_eq!(publish_batches(&ring, vec![batch(12)], 20), 19);
+    assert_eq!(ring.head(), 19);
+    assert_eq!(ring.locate_replay(12, 19, 0), ReplayStart::Compacted(20));
+    assert!(matches!(ring.poll_seq(3), RingPoll::CaughtUp));
 }

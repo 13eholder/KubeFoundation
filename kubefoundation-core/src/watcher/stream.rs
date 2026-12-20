@@ -216,30 +216,11 @@ where
                 record_watch_lagged_resync(1);
             }
             ReplayStep::Page(page) => {
-                let matched: Vec<_> = {
-                    page.events
-                        .iter()
-                        .filter(|event| {
-                            event.kv.mod_revision <= handoff_head
-                                && entry.filter.matches(event, next_rev)
-                        })
-                        .map(|event| entry.filter.project(event))
-                        .collect()
-                };
-                let sent = !matched.is_empty();
-                if sent {
-                    let count = matched.len();
-                    if !self
-                        .send_out(StreamMsg::Event {
-                            watch_id,
-                            revision: page.revision.min(handoff_head),
-                            events: matched,
-                        })
-                        .await?
-                    {
-                        return Ok(false);
-                    }
-                    record_watch_events_sent(count);
+                let revision = page.revision.min(handoff_head);
+                let events = entry.filter.select(&page.events, next_rev, revision);
+                let sent = !events.is_empty();
+                if sent && !self.send_events(watch_id, revision, events).await? {
+                    return Ok(false);
                 }
                 if self.state.finish_replay_page(
                     watch_id,
@@ -301,6 +282,26 @@ where
         self.replay_queue.remove(watch_id);
         self.background.sync.remove(watch_id);
         self.state.remove(watch_id)
+    }
+
+    async fn send_events(
+        &mut self,
+        watch_id: i64,
+        revision: i64,
+        events: Vec<Event>,
+    ) -> Result<bool, SessionError<E>> {
+        let count = events.len();
+        let open = self
+            .send_out(StreamMsg::Event {
+                watch_id,
+                revision,
+                events,
+            })
+            .await?;
+        if open {
+            record_watch_events_sent(count);
+        }
+        Ok(open)
     }
 
     async fn send_out(&mut self, mut msg: StreamMsg) -> Result<bool, SessionError<E>> {
@@ -534,36 +535,20 @@ where
                 "watch sync page made no progress".into(),
             )));
         }
-        let events: Vec<Event> = page
-            .events
-            .into_iter()
-            .filter(|event| entry.filter.matches(event, start_rev))
-            .map(|event| entry.filter.project_owned(event))
-            .collect();
-        let sent_events = !events.is_empty();
-        if sent_events {
-            let count = events.len();
-            if !self
-                .send_out(StreamMsg::Event {
-                    watch_id,
-                    revision: page.revision,
-                    events,
-                })
+        let sent = !page.events.is_empty();
+        if sent
+            && !self
+                .send_events(watch_id, page.revision, page.events)
                 .await?
-            {
-                return Ok(false);
-            }
-            record_watch_events_sent(count);
+        {
+            return Ok(false);
         }
-        let Some(entry) = self.state.watchers.get_mut(&watch_id) else {
-            return Ok(true);
-        };
-        if !entry.is_syncing() || entry.next_rev() != start_rev {
-            return Ok(true);
-        }
-        if sent_events {
-            entry.notified_in_window = true;
-        }
+        let entry = self
+            .state
+            .watchers
+            .get_mut(&watch_id)
+            .expect("sync watcher remains registered during send");
+        entry.notified_in_window |= sent;
         entry.change_cursor = next_cursor;
         entry.cur_rev = entry.cur_rev.max(page.revision);
         let next_rev = entry.next_rev();
@@ -583,26 +568,17 @@ where
     }
 
     async fn handle_page(&mut self, page: &ChangePage) -> Result<bool, SessionError<E>> {
-        if page.events.is_empty() && !page.compacted {
-            for entry in self.state.watchers.values_mut() {
-                if entry.is_synced() {
-                    entry.cur_rev = entry.cur_rev.max(page.revision);
-                }
-            }
-            self.state.local_head = self.state.local_head.max(page.revision);
-            return Ok(true);
-        }
-
         let mut compacted = Vec::new();
         let mut targets = Vec::new();
-
-        for (&watch_id, entry) in &self.state.watchers {
+        for (&watch_id, entry) in &mut self.state.watchers {
             if !entry.is_synced() {
                 continue;
             }
             let next_rev = entry.next_rev();
             if page.compacted && next_rev < page.compact_revision {
                 compacted.push(watch_id);
+            } else if page.events.is_empty() || next_rev > page.revision {
+                entry.cur_rev = entry.cur_rev.max(page.revision);
             } else {
                 targets.push((watch_id, next_rev));
             }
@@ -622,44 +598,22 @@ where
             }
         }
 
-        for &(watch_id, next_rev) in &targets {
-            let Some(entry) = self.state.watchers.get(&watch_id) else {
-                continue;
-            };
-            if !entry.is_synced() {
-                continue;
+        for (watch_id, next_rev) in targets {
+            let events =
+                self.state.watchers[&watch_id]
+                    .filter
+                    .select(&page.events, next_rev, page.revision);
+            let sent = !events.is_empty();
+            if sent && !self.send_events(watch_id, page.revision, events).await? {
+                return Ok(false);
             }
-            let matched: Vec<_> = page
-                .events
-                .iter()
-                .filter(|event| entry.filter.matches(event, next_rev))
-                .map(|event| entry.filter.project(event))
-                .collect();
-            if !matched.is_empty() {
-                let count = matched.len();
-                if !self
-                    .send_out(StreamMsg::Event {
-                        watch_id,
-                        revision: page.revision,
-                        events: matched,
-                    })
-                    .await?
-                {
-                    return Ok(false);
-                }
-                if let Some(entry) = self.state.watchers.get_mut(&watch_id) {
-                    entry.notified_in_window = true;
-                }
-                record_watch_events_sent(count);
-            }
-        }
-
-        for (watch_id, _) in targets {
-            if let Some(entry) = self.state.watchers.get_mut(&watch_id)
-                && entry.is_synced()
-            {
-                entry.cur_rev = entry.cur_rev.max(page.revision);
-            }
+            let entry = self
+                .state
+                .watchers
+                .get_mut(&watch_id)
+                .expect("live watcher remains registered during send");
+            entry.notified_in_window |= sent;
+            entry.cur_rev = page.revision;
         }
         self.state.local_head = self.state.local_head.max(page.revision);
         Ok(true)

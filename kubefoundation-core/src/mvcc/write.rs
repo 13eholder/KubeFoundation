@@ -11,10 +11,8 @@ use super::Mvcc;
 use super::cache::{CachedMeta, MvccCache};
 use super::counter::{counter_add, estimate_counter_tx_bytes};
 use crate::Error;
-use crate::command::{
-    BATCH_OVERHEAD_BYTES, CasTxn, Event, EventType, KeyValue, Mutation, event_bytes,
-};
-use crate::commit::{CommitBatch, CommitGuard, CommitTracker};
+use crate::command::{CasTxn, Event, EventType, KeyValue, Mutation};
+use crate::commit::{CommitBatch, CommitGuard, CommitTracker, EventBytes};
 use crate::config::MAX_MAX_REQUEST_BYTES;
 use crate::fdb::{
     CommitHook, MutationType, StampedWrite, Tx, TxBudget, TxOp, WritePolicy, WriteStep,
@@ -89,8 +87,8 @@ pub(super) fn finalize_and_cache_events(
     commit: CommitVersion,
     rev: i64,
     events: &mut [Event],
-) -> usize {
-    let mut buf_bytes = BATCH_OVERHEAD_BYTES;
+) -> EventBytes {
+    let mut bytes = EventBytes::default();
     for event in events {
         let compact_key = Bytes::copy_from_slice(&event.kv.key);
         event.kv.key = compact_key.clone();
@@ -124,9 +122,9 @@ pub(super) fn finalize_and_cache_events(
                 cache.record_delete(&compact_key, commit);
             }
         }
-        buf_bytes = buf_bytes.saturating_add(event_bytes(event));
+        bytes.record(event);
     }
-    buf_bytes
+    bytes
 }
 
 pub(crate) struct MvccTxn<'a> {
@@ -417,15 +415,15 @@ impl Mvcc {
             } => {
                 let revision = if let Some(guard) = hook.guard.take() {
                     let rev = self.cluster.codec.to_revision(commit);
-                    let buf_bytes =
+                    let bytes =
                         finalize_and_cache_events(&self.cache, commit, rev, &mut prepared.events);
                     record_revision_current(rev);
-                    guard.complete(CommitBatch::new(
-                        rev,
-                        Instant::now(),
-                        buf_bytes,
-                        prepared.events,
-                    ));
+                    guard.complete(CommitBatch {
+                        revision: rev,
+                        committed_at: Instant::now(),
+                        bytes,
+                        events: prepared.events,
+                    });
                     Some(rev)
                 } else {
                     None

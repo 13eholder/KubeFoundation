@@ -20,7 +20,7 @@ use tokio::sync::{Semaphore, watch};
 const GLOBAL_SYNC_CONCURRENCY: usize = 32;
 
 use crate::Error;
-use crate::command::{ChangePage, Event, WatchCreate};
+use crate::command::{Event, WatchCreate};
 use crate::commit::CommitTracker;
 use crate::config::{WATCH_PAGE_BYTES, WatchConfig};
 use crate::metrics::{WatchSnapshot, record_value_cache_bytes, record_watch_snapshot};
@@ -184,10 +184,6 @@ impl Watcher {
             change_log_bytes: self.mvcc.change_log_bytes(),
             sync_inflight,
         });
-    }
-
-    pub(crate) fn publish(&self, page: ChangePage) {
-        self.ring.push(page);
     }
 }
 

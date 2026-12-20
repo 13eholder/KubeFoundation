@@ -9,7 +9,7 @@ use std::time::Duration;
 use tokio::sync::watch;
 use tokio::time::Instant;
 
-use crate::command::{ChangePage, ENTRY_OVERHEAD_BYTES, event_bytes};
+use crate::command::{ChangePage, ENTRY_OVERHEAD_BYTES, Event};
 
 struct RingEntry {
     start_rev: i64,
@@ -102,12 +102,12 @@ impl PageRing {
     }
 
     pub(super) fn push(&self, page: ChangePage) {
-        let bytes = page
-            .events
-            .iter()
-            .map(event_bytes)
-            .sum::<usize>()
-            .saturating_add(ENTRY_OVERHEAD_BYTES);
+        let payload = page.events.iter().map(Event::payload_bytes).sum();
+        self.push_with_payload(page, payload);
+    }
+
+    pub(super) fn push_with_payload(&self, page: ChangePage, payload: usize) {
+        let bytes = ENTRY_OVERHEAD_BYTES + page.events.capacity() * size_of::<Event>() + payload;
         let page = Arc::new(page);
         let mut evicted = Vec::new();
         let next_seq = {

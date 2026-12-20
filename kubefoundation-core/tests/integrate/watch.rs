@@ -823,3 +823,61 @@ async fn test_watch_backlog_cancel_fairness() {
 
     srv.shutdown().await;
 }
+
+#[tokio::test]
+async fn test_watch_history_projection() {
+    let mut cfg = test_config(random_cluster());
+    cfg.watch.recent_bytes = 0;
+    let srv = TestServer::start_with_config(cfg).await;
+    let key = b"/registry/pods/filtered/key";
+    let initial = srv.cas_create(key, b"old").await.unwrap();
+    let start = srv
+        .cas_create(b"/registry/pods/filtered/other", b"outside")
+        .await
+        .unwrap();
+    let updated = srv
+        .cas_update(key, initial, b"new", 0)
+        .await
+        .unwrap()
+        .header
+        .unwrap()
+        .revision;
+    let deleted = srv
+        .cas_delete(key, updated)
+        .await
+        .unwrap()
+        .header
+        .unwrap()
+        .revision;
+
+    for prev in [false, true] {
+        let (tx, mut rx) = srv.watch_stream().await;
+        tx.send(watch_create(key, b"", start, prev)).await.unwrap();
+        assert!(recv_watch(&mut rx).await.created);
+        tx.send(watch_progress()).await.unwrap();
+        let mut events = Vec::new();
+        loop {
+            let msg = recv_watch(&mut rx).await;
+            assert!(!msg.canceled);
+            if msg.events.is_empty() {
+                assert!(msg.header.unwrap().revision >= deleted);
+                break;
+            }
+            events.extend(msg.events);
+        }
+        assert_eq!(events.len(), 2);
+        for (event, revision, old) in [
+            (&events[0], updated, initial),
+            (&events[1], deleted, updated),
+        ] {
+            let kv = event.kv.as_ref().unwrap();
+            assert_eq!(kv.key.as_ref(), key);
+            assert_eq!(kv.mod_revision, revision);
+            assert_eq!(
+                event.prev_kv.as_ref().map(|kv| kv.mod_revision),
+                prev.then_some(old)
+            );
+        }
+    }
+    srv.shutdown().await;
+}

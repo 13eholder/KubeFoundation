@@ -8,9 +8,7 @@ use std::time::Duration;
 use tokio::sync::Notify;
 use tokio::time::Instant;
 
-use crate::command::Event;
-#[cfg(test)]
-use crate::command::{BATCH_OVERHEAD_BYTES, event_bytes};
+use crate::command::{BATCH_OVERHEAD_BYTES, Event, event_bytes};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DirtyReason {
@@ -31,40 +29,46 @@ impl DirtyReason {
     }
 }
 
+#[derive(Debug, Default)]
+pub(crate) struct EventBytes {
+    pub(crate) payload: usize,
+    page: usize,
+}
+
+impl EventBytes {
+    pub(crate) fn record(&mut self, event: &Event) {
+        self.payload += event.payload_bytes();
+        self.page += event_bytes(event);
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct CommitBatch {
     pub(crate) revision: i64,
     pub(crate) committed_at: Instant,
-    pub(crate) bytes: usize,
+    pub(crate) bytes: EventBytes,
     pub(crate) events: Vec<Event>,
 }
 
 impl CommitBatch {
-    pub(crate) fn new(
-        revision: i64,
-        committed_at: Instant,
-        bytes: usize,
-        events: Vec<Event>,
-    ) -> Self {
-        let spare_bytes = (events.capacity() - events.len()) * size_of::<Event>();
-        Self {
-            revision,
-            committed_at,
-            bytes: bytes.saturating_add(spare_bytes),
-            events,
-        }
+    fn resident_bytes(&self) -> usize {
+        BATCH_OVERHEAD_BYTES + self.events.capacity() * size_of::<Event>() + self.bytes.payload
     }
 }
 
 #[cfg(test)]
 impl CommitBatch {
     pub(crate) fn for_test(revision: i64, committed_at: Instant, events: Vec<Event>) -> Self {
-        let bytes = events
-            .iter()
-            .map(event_bytes)
-            .sum::<usize>()
-            .saturating_add(BATCH_OVERHEAD_BYTES);
-        Self::new(revision, committed_at, bytes, events)
+        let mut bytes = EventBytes::default();
+        for event in &events {
+            bytes.record(event);
+        }
+        Self {
+            revision,
+            committed_at,
+            bytes,
+            events,
+        }
     }
 }
 
@@ -135,7 +139,7 @@ impl Inner {
                 break;
             }
             let (_, removed) = self.buffered.pop_first().expect("buffered entry missing");
-            self.buffered_bytes -= removed.bytes;
+            self.buffered_bytes -= removed.resident_bytes();
             dropped.push(removed);
         }
     }
@@ -151,10 +155,10 @@ impl Inner {
         if revision <= self.ordered_head {
             return (Some(batch), BTreeMap::new());
         }
-        self.buffered_bytes += batch.bytes;
+        self.buffered_bytes += batch.resident_bytes();
         let replaced = self.buffered.insert(revision, batch);
         if let Some(prev) = &replaced {
-            self.buffered_bytes -= prev.bytes;
+            self.buffered_bytes -= prev.resident_bytes();
         }
         let offloaded = if self.total_bytes() > self.max_buffered_bytes {
             self.buffered_bytes = 0;
@@ -170,18 +174,22 @@ impl Inner {
         let drain_limit = page_bytes.min(self.max_buffered_bytes);
         let mut drained = Vec::new();
         let mut drained_bytes = 0usize;
+        let mut page_size = 0usize;
         while let Some((&rev, batch)) = self.buffered.first_key_value() {
             if rev > safe {
                 break;
             }
-            if !drained.is_empty() && drained_bytes + batch.bytes > drain_limit {
+            let batch_size = batch.bytes.page + BATCH_OVERHEAD_BYTES;
+            if !drained.is_empty() && page_size + batch_size > drain_limit {
                 break;
             }
             let (_, batch) = self.buffered.pop_first().expect("buffered entry missing");
-            self.buffered_bytes -= batch.bytes;
-            drained_bytes += batch.bytes;
+            let resident = batch.resident_bytes();
+            self.buffered_bytes -= resident;
+            drained_bytes += resident;
+            page_size += batch_size;
             drained.push(batch);
-            if drained_bytes >= drain_limit {
+            if page_size >= drain_limit {
                 break;
             }
         }
