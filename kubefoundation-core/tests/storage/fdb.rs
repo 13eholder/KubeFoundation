@@ -18,7 +18,9 @@ use super::Mvcc;
 use super::compact::ReclaimStep;
 use super::lease::{ExpiredLease, ExpiredLeases, RevokeStep};
 use crate::cluster_meta::ClusterDb;
-use crate::command::{CasTxn, Compare, KeySpan, Mutation, RangeQuery};
+use crate::command::{
+    CasTxn, Compare, EventType, KeySpan, Mutation, RangeQuery, estimated_event_bytes,
+};
 use crate::commit::CommitTracker;
 use crate::compactor::{Compactor, run_compactor};
 use crate::config::{CompactorConfig, ElectionConfig, FdbConfig, MvccConfig, WatchConfig};
@@ -815,12 +817,155 @@ async fn test_lease_expiry_index() {
 }
 
 #[tokio::test]
+async fn test_lease_revoke_windows() {
+    let store = Arc::new(bootstrap_store(MvccConfig::default()).await);
+    for count in [32usize, 33, 1000] {
+        let expiry = now_ms() - 1000;
+        let id = store.put_lease(expiry).await.unwrap();
+        let expired = ExpiredLease::for_test(id, expiry);
+        let keys: Vec<_> = (0..count)
+            .map(|i| format!("/registry/events/{count}/k{i:04}\0").into_bytes())
+            .collect();
+        for group in keys.chunks(32) {
+            futures::future::join_all(group.iter().map(|key| cas_put(&store, key, 0, b"v", id)))
+                .await;
+        }
+        let before = store.current_revision().await.unwrap();
+        let step = store
+            .revoke_lease_step(expired, 1000, 1024 * 1024)
+            .await
+            .unwrap();
+        let after = store.current_revision().await.unwrap();
+        let (begin, end) = store
+            .cluster
+            .layout
+            .lease_attachment_range(store.cluster.codec.to_commit(id));
+        assert!(range_empty(&store, begin, end).await);
+        let page = store
+            .change_page(before + 1, after, 1024 * 1024, &mut ChangeCursor::default())
+            .await
+            .unwrap();
+        assert_eq!(page.events.len(), count);
+        let rev = page.events[0].kv.mod_revision;
+        for (event, key) in page.events.iter().zip(keys) {
+            assert_eq!(event.kind, EventType::Delete);
+            assert_eq!(event.kv.key.as_ref(), key.as_slice());
+            assert_eq!(event.kv.mod_revision, rev);
+            assert_eq!(event.prev_kv.as_ref().unwrap().lease, id);
+        }
+        if step == RevokeStep::Continue {
+            assert_eq!(
+                store
+                    .revoke_lease_step(expired, 1000, 1024 * 1024)
+                    .await
+                    .unwrap(),
+                RevokeStep::Done
+            );
+        }
+        assert_eq!(
+            store.find_expired_leases(expiry, 16).await.unwrap(),
+            ExpiredLeases::NextExpiry(None)
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_lease_revoke_processed_prefix() {
+    let store = bootstrap_store(MvccConfig::default()).await;
+    let expiry = now_ms() - 1000;
+    let id = store.put_lease(expiry).await.unwrap();
+    let commit = store.cluster.codec.to_commit(id);
+    let lease = ExpiredLease::for_test(id, expiry);
+    let keys: Vec<_> = (0..70)
+        .map(|i| format!("/registry/events/prefix/k{i:02}").into_bytes())
+        .collect();
+    for key in &keys {
+        cas_put(&store, key, 0, b"v", id).await;
+    }
+    let event_size = estimated_event_bytes(keys[0].len(), 0, Some(1));
+    for (limit, taken) in [
+        (event_size - 1, 1),
+        (32 * event_size + 1, 33),
+        (34 * event_size, 67),
+    ] {
+        assert_eq!(
+            store.revoke_lease_step(lease, 1000, limit).await.unwrap(),
+            RevokeStep::Continue
+        );
+        let (begin, end) = store.cluster.layout.lease_attachment_range(commit);
+        let tx = store.cluster.db.tx(TxOp::Range).unwrap();
+        let rows = tx
+            .get_range(
+                &RangeOption {
+                    mode: StreamingMode::WantAll,
+                    ..RangeOption::from((begin.as_slice(), end.as_slice()))
+                },
+                1,
+                true,
+            )
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), keys.len() - taken);
+        for (row, key) in rows.iter().zip(&keys[taken..]) {
+            assert_eq!(
+                row.key(),
+                store.cluster.layout.pack_lease_attachment_key(commit, key)
+            );
+        }
+    }
+    assert_eq!(
+        store
+            .revoke_lease_step(lease, 1000, 1024 * 1024)
+            .await
+            .unwrap(),
+        RevokeStep::Done
+    );
+}
+
+#[tokio::test]
+async fn test_lease_rebind_conflict() {
+    let store = bootstrap_store(MvccConfig::default()).await;
+    let expiry = now_ms() - 1000;
+    let id = store.put_lease(expiry).await.unwrap();
+    let replacement = store.put_lease(now_ms() + 60_000).await.unwrap();
+    let key = b"/registry/events/rebind";
+    let rev = cas_put(&store, key, 0, b"first", id).await;
+    let tx = store.cluster.db.tx(TxOp::LeaseRevoke).unwrap();
+    let mut txn = store.new_txn(&tx);
+    let step = store
+        .prepare_revoke_for_test(&mut txn, id, expiry, 1000, 1024 * 1024)
+        .await
+        .unwrap();
+    assert!(matches!(step, WriteStep::Commit(RevokeStep::Done)));
+    cas_put(&store, key, rev, b"next", replacement).await;
+    assert_eq!(tx.commit().await.unwrap_err().code(), NOT_COMMITTED);
+    assert_eq!(
+        store
+            .revoke_lease_step(ExpiredLease::for_test(id, expiry), 1000, 1024 * 1024)
+            .await
+            .unwrap(),
+        RevokeStep::Done
+    );
+    let result = store
+        .range(RangeQuery::Point {
+            key: Bytes::from_static(key),
+            revision: 0,
+        })
+        .await
+        .unwrap();
+    assert_eq!(result.kvs[0].lease, replacement);
+    assert_eq!(result.kvs[0].value.as_ref(), b"next");
+}
+
+#[tokio::test]
 async fn test_stale_lease_attachment_preserved() {
     let store = bootstrap_store(MvccConfig::default()).await;
     let expiry = now_ms() - 1000;
     let lease_id = store.put_lease(expiry).await.unwrap();
     let key = b"/registry/pods/default/rebound";
     cas_put(&store, key, 0, b"kept", 0).await;
+    cas_put(&store, b"/registry/pods/default/a", 0, b"v", lease_id).await;
+    cas_put(&store, b"/registry/pods/default/z", 0, b"v", lease_id).await;
 
     let tx = store.cluster.db.tx(TxOp::LeaseRevoke).unwrap();
     tx.set(
@@ -841,6 +986,11 @@ async fn test_stale_lease_attachment_preserved() {
         RevokeStep::Continue
     ) {}
 
+    let (begin, end) = store
+        .cluster
+        .layout
+        .lease_attachment_range(store.cluster.codec.to_commit(lease_id));
+    assert!(range_empty(&store, begin, end).await);
     let res = store
         .range(RangeQuery::Point {
             key: Bytes::from_static(key),

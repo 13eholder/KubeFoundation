@@ -5,7 +5,7 @@ use bytes::Bytes;
 use futures::{StreamExt, TryStreamExt, stream};
 
 use super::Mvcc;
-use super::write::{MvccTxn, PreviousValue, estimate_record_tx_bytes};
+use super::write::{MvccTxn, estimate_record_tx_bytes};
 use crate::Error;
 use crate::command::estimated_event_bytes;
 use crate::fdb::{
@@ -13,10 +13,12 @@ use crate::fdb::{
     WritePolicy, WriteStep,
 };
 use crate::layout::{
-    KeyValueMeta, LEASE_REVOKING_EXPIRY_MS, LatestRecord, LeaseRecord, VALUE_HEADER_LEN,
-    encoded_key_len, storage_key_len_upper_bound,
+    LEASE_REVOKING_EXPIRY_MS, LatestRecord, LeaseRecord, MAX_KEY_BYTES, STORAGE_KEY_OVERHEAD,
+    VALUE_HEADER_LEN, storage_key_len_upper_bound,
 };
 use crate::metrics::record_revision_current;
+use crate::rev::CommitVersion;
+use crate::util::continue_key;
 
 const REVOKE_LATEST_WINDOW: usize = 32;
 
@@ -67,20 +69,54 @@ struct ExpiredScanBounds<'a> {
     limit: usize,
 }
 
-enum RevokeAction {
-    Delete(Bytes, Vec<u8>, KeyValueMeta),
-    Detach(Bytes),
+struct RevokeBudget {
+    batch: usize,
+    page_bytes: usize,
+    tx_limit: usize,
+    processed: usize,
+    event_bytes: usize,
+}
+
+impl RevokeBudget {
+    fn new(batch: usize, page_bytes: usize, begin_len: usize) -> Self {
+        let max_end_len = storage_key_len_upper_bound(MAX_KEY_BYTES) + 1;
+        let cleanup =
+            Tx::cost_clear_range(begin_len, max_end_len) + 3 * Tx::cost_clear(STORAGE_KEY_OVERHEAD);
+        Self {
+            batch,
+            page_bytes,
+            tx_limit: FDB_BATCH_TX_BYTES - cleanup,
+            processed: 0,
+            event_bytes: 0,
+        }
+    }
+
+    fn next_limit(&self, tx_bytes: usize, cursor_len: usize) -> usize {
+        if self.processed == 0 {
+            return self.batch.min(REVOKE_LATEST_WINDOW);
+        }
+        let read =
+            Tx::cost_range_conflict(cursor_len, storage_key_len_upper_bound(MAX_KEY_BYTES) + 1);
+        if self.event_bytes >= self.page_bytes || tx_bytes + read >= self.tx_limit {
+            return 0;
+        }
+        let estimate = |limit: usize, used: usize| {
+            ((limit - used).saturating_mul(self.processed) / used.max(1)).saturating_add(1)
+        };
+        let target = estimate(self.page_bytes, self.event_bytes)
+            .min(estimate(self.tx_limit - read, tx_bytes))
+            .max(super::BG_SCAN_CONCURRENCY);
+        (self.batch - self.processed)
+            .min(self.processed * 2)
+            .min(target)
+    }
 }
 
 fn estimate_delete_tx_bytes(key: &[u8], latest_key_len: usize) -> usize {
-    let key_bound = storage_key_len_upper_bound(latest_key_len);
-    estimate_record_tx_bytes(key, latest_key_len)
-        .saturating_add(Tx::cost_atomic_op(key_bound, VALUE_HEADER_LEN))
-        .saturating_add(Tx::cost_clear(key_bound))
-}
-
-fn estimate_detach_tx_bytes(key: &[u8]) -> usize {
-    Tx::cost_clear(storage_key_len_upper_bound(encoded_key_len(key)))
+    estimate_record_tx_bytes(key, latest_key_len).saturating_add(Tx::cost_atomic_op(
+        storage_key_len_upper_bound(latest_key_len),
+        VALUE_HEADER_LEN,
+    ))
 }
 
 impl Mvcc {
@@ -232,180 +268,168 @@ impl Mvcc {
         let layout = &self.cluster.layout;
         let record_key = layout.pack_lease_record_key(commit);
 
-        let (rv, record, more, keys) = {
-            let tx = txn.tx();
-            let (rv, (), raw_record) = futures::try_join!(
-                async { tx.get_read_version().await.map_err(Error::from) },
-                self.fence_leader(tx),
-                async { tx.get(&record_key, false).await.map_err(Error::from) },
-            )?;
-
-            let Some(raw_record) = raw_record else {
-                return Ok(WriteStep::Done(RevokeStep::Done));
-            };
-
-            let record = LeaseRecord::decode(&raw_record, &record_key)?;
-            let bounds = layout.lease_attachment_range(commit);
-            let rows = tx
-                .get_range(
-                    &RangeOption {
-                        limit: Some(batch),
-                        mode: StreamingMode::WantAll,
-                        ..RangeOption::from((bounds.0.as_slice(), bounds.1.as_slice()))
-                    },
-                    1,
-                    false,
-                )
-                .await?;
-            let more = rows.more();
-            let mut keys = Vec::with_capacity(rows.len());
-            for row in rows.iter() {
-                keys.push(layout.unpack_lease_attachment_key(commit, row.key())?);
-            }
-            drop(rows);
-            (rv, record, more, keys)
+        let tx = txn.tx();
+        let (rv, (), raw_record) = futures::try_join!(
+            async { tx.get_read_version().await.map_err(Error::from) },
+            self.fence_leader(tx),
+            async { tx.get(&record_key, false).await.map_err(Error::from) },
+        )?;
+        let Some(raw_record) = raw_record else {
+            return Ok(WriteStep::Done(RevokeStep::Done));
         };
-
+        let record = LeaseRecord::decode(&raw_record, &record_key)?;
         txn.set_read_revision(self.cluster.codec.max_revision(rv));
-
-        let mut deleted = 0usize;
-        let mut processed = 0usize;
-        let mut est_event_bytes = 0usize;
-        let mut truncated = false;
-        for window in keys.chunks(REVOKE_LATEST_WINDOW) {
-            let window_read_bytes: usize = window
-                .iter()
-                .map(|key| {
-                    Tx::cost_read_conflict(storage_key_len_upper_bound(encoded_key_len(key)))
-                })
-                .sum();
-            if (deleted > 0 && est_event_bytes >= page_bytes)
-                || (processed > 0
-                    && txn.tx().estimated_bytes().saturating_add(window_read_bytes)
-                        >= FDB_BATCH_TX_BYTES)
-            {
-                truncated = true;
-                break;
-            }
-            let (window_actions, prev_kvs, window_truncated) = {
-                let tx = txn.tx();
-                let records = stream::iter(window.iter().cloned())
-                    .map(|key| async move {
-                        let latest_key = layout.pack_latest_key(&key);
-                        let raw = tx.get(&latest_key, false).await?;
-                        let latest = raw
-                            .as_deref()
-                            .map(|raw| LatestRecord::decode(raw, &key))
-                            .transpose()?;
-                        Ok::<_, Error>((key, latest_key, latest))
-                    })
-                    .buffered(super::BG_SCAN_CONCURRENCY)
-                    .try_collect::<Vec<_>>()
-                    .await?;
-
-                let tx_base_bytes = tx.estimated_bytes();
-                let mut window_tx_bytes = 0usize;
-                let mut window_truncated = false;
-                let mut actions = Vec::with_capacity(records.len());
-                for (key, latest_key, current) in records {
-                    if let Some(latest) = current
-                        && latest.header.lease == id
-                        && let Some(meta) =
-                            latest.view(self.cluster.codec.to_revision(latest.mod_commit))
-                    {
-                        let est_event =
-                            estimated_event_bytes(key.len(), 0, Some(meta.raw_len as usize));
-                        let est_tx = estimate_delete_tx_bytes(&key, latest_key.len());
-                        if (deleted > 0 && est_event_bytes.saturating_add(est_event) > page_bytes)
-                            || (processed > 0
-                                && tx_base_bytes
-                                    .saturating_add(window_tx_bytes)
-                                    .saturating_add(est_tx)
-                                    > FDB_BATCH_TX_BYTES)
-                        {
-                            window_truncated = true;
-                            break;
-                        }
-                        est_event_bytes = est_event_bytes.saturating_add(est_event);
-                        window_tx_bytes = window_tx_bytes.saturating_add(est_tx);
-                        deleted += 1;
-                        processed += 1;
-                        actions.push(RevokeAction::Delete(key, latest_key, meta));
-                    } else {
-                        let est_tx = estimate_detach_tx_bytes(&key);
-                        if processed > 0
-                            && tx_base_bytes
-                                .saturating_add(window_tx_bytes)
-                                .saturating_add(est_tx)
-                                > FDB_BATCH_TX_BYTES
-                        {
-                            window_truncated = true;
-                            break;
-                        }
-                        window_tx_bytes = window_tx_bytes.saturating_add(est_tx);
-                        processed += 1;
-                        actions.push(RevokeAction::Detach(key));
-                    }
-                }
-
-                let refs: Vec<(&Bytes, &KeyValueMeta)> = actions
-                    .iter()
-                    .filter_map(|action| match action {
-                        RevokeAction::Delete(key, _, meta) => Some((key, meta)),
-                        RevokeAction::Detach(_) => None,
-                    })
-                    .collect();
-                let prev_kvs = self.prefetch_revoke_prev_kvs(tx, &refs).await?;
-                (actions, prev_kvs, window_truncated)
-            };
-
-            let mut prev_kvs = prev_kvs.into_iter();
-            for action in window_actions {
-                match action {
-                    RevokeAction::Delete(_, latest_key, _) => {
-                        let prev_kv = prev_kvs.next().expect("prefetched prev_kv count matches");
-                        txn.delete(&latest_key, prev_kv)?;
-                    }
-                    RevokeAction::Detach(key) => {
-                        txn.detach(id, &key);
-                    }
-                }
-            }
-            if window_truncated {
-                truncated = true;
-                break;
-            }
-        }
+        let more = self
+            .revoke_attachments(txn, id, commit, batch, page_bytes)
+            .await?;
         let expiry_key = |ms| layout.pack_lease_expiry_key(ms, commit);
-        if !more && !truncated {
+        if !more {
             let current_expiry = if record.revoking {
                 LEASE_REVOKING_EXPIRY_MS
             } else {
                 expiry_ms
             };
-            txn.tx().clear(&record_key);
-            txn.tx().clear(&expiry_key(current_expiry));
+            tx.clear(&record_key);
+            tx.clear(&expiry_key(current_expiry));
             Ok(WriteStep::Commit(RevokeStep::Done))
         } else {
             if !record.revoking {
-                txn.tx()
-                    .set(&record_key, &LeaseRecord { revoking: true }.encode());
-                txn.tx().clear(&expiry_key(expiry_ms));
-                txn.tx().set(&expiry_key(LEASE_REVOKING_EXPIRY_MS), &[]);
+                tx.set(&record_key, &LeaseRecord { revoking: true }.encode());
+                tx.clear(&expiry_key(expiry_ms));
+                tx.set(&expiry_key(LEASE_REVOKING_EXPIRY_MS), &[]);
             }
             Ok(WriteStep::Commit(RevokeStep::Continue))
         }
     }
 
-    async fn prefetch_revoke_prev_kvs(
+    async fn revoke_attachments(
         &self,
-        tx: &crate::fdb::Tx,
-        refs: &[(&Bytes, &KeyValueMeta)],
-    ) -> Result<Vec<PreviousValue>, Error> {
-        stream::iter(0..refs.len())
-            .map(|i| self.previous_value(tx, refs[i].0, refs[i].1, None))
-            .buffered(super::BG_SCAN_CONCURRENCY)
-            .try_collect()
-            .await
+        txn: &mut MvccTxn<'_>,
+        id: i64,
+        commit: CommitVersion,
+        batch: usize,
+        page_bytes: usize,
+    ) -> Result<bool, Error> {
+        let layout = &self.cluster.layout;
+        let tx = txn.tx();
+        let (begin, end) = layout.lease_attachment_range(commit);
+        let mut cursor = begin.clone();
+        let mut budget = RevokeBudget::new(batch, page_bytes, begin.len());
+        let more = loop {
+            let limit = budget.next_limit(tx.estimated_bytes(), cursor.len());
+            if limit == 0 {
+                break true;
+            }
+            let rows = tx
+                .get_range(
+                    &RangeOption {
+                        limit: Some(limit),
+                        mode: StreamingMode::WantAll,
+                        ..RangeOption::from((cursor.as_slice(), end.as_slice()))
+                    },
+                    1,
+                    false,
+                )
+                .await?;
+            if rows.is_empty() {
+                if rows.more() {
+                    return Err(Error::data_loss(
+                        "empty lease attachment batch with more",
+                        &cursor,
+                    ));
+                }
+                break false;
+            }
+            let mut taken = 0;
+            while taken < rows.len() {
+                let stop = (taken + REVOKE_LATEST_WINDOW).min(rows.len());
+                let mut keys = Vec::with_capacity(stop - taken);
+                for row in &rows[taken..stop] {
+                    let key = layout.unpack_lease_attachment_key(commit, row.key())?;
+                    let latest_key = layout.pack_latest_key(&key);
+                    keys.push((key, latest_key));
+                }
+                let before = budget.processed;
+                self.revoke_window(txn, id, keys, &mut budget).await?;
+                taken += budget.processed - before;
+                if taken < stop {
+                    break;
+                }
+            }
+            if taken > 0 {
+                cursor = continue_key(rows[taken - 1].key());
+            }
+            if taken < rows.len() {
+                break true;
+            }
+            if !rows.more() {
+                break false;
+            }
+        };
+        if budget.processed > 0 {
+            tx.clear_range(&begin, &cursor);
+        }
+        Ok(more)
+    }
+
+    async fn revoke_window(
+        &self,
+        txn: &mut MvccTxn<'_>,
+        id: i64,
+        keys: Vec<(Bytes, Vec<u8>)>,
+        budget: &mut RevokeBudget,
+    ) -> Result<(), Error> {
+        let tx = txn.tx();
+        let mut estimated = tx.estimated_bytes()
+            + keys
+                .iter()
+                .map(|(_, latest_key)| Tx::cost_read_conflict(latest_key.len()))
+                .sum::<usize>();
+        if budget.processed > 0
+            && (estimated >= budget.tx_limit || budget.event_bytes >= budget.page_bytes)
+        {
+            return Ok(());
+        }
+        let mut candidates = Vec::with_capacity(keys.len());
+        let mut records = stream::iter(keys)
+            .map(|(key, latest_key)| async move {
+                let raw = tx.get(&latest_key, false).await?;
+                let latest = raw
+                    .as_deref()
+                    .map(|raw| LatestRecord::decode(raw, &key))
+                    .transpose()?;
+                Ok::<_, Error>((key, latest_key, latest))
+            })
+            .buffered(super::BG_SCAN_CONCURRENCY);
+        while let Some((key, latest_key, latest)) = records.try_next().await? {
+            if let Some(latest) = latest
+                && latest.header.lease == id
+                && let Some(meta) = latest.view(self.cluster.codec.to_revision(latest.mod_commit))
+            {
+                let event = estimated_event_bytes(key.len(), 0, Some(meta.raw_len as usize));
+                estimated =
+                    estimated.saturating_add(estimate_delete_tx_bytes(&key, latest_key.len()));
+                if (budget.event_bytes > 0
+                    && budget.event_bytes.saturating_add(event) > budget.page_bytes)
+                    || (budget.processed > 0 && estimated > budget.tx_limit)
+                {
+                    break;
+                }
+                budget.event_bytes += event;
+                candidates.push((key, latest_key, meta));
+            }
+            budget.processed += 1;
+        }
+        drop(records);
+        let mut deletes = stream::iter(candidates)
+            .map(|(key, latest_key, meta)| async move {
+                let previous = self.previous_value(tx, &key, &meta, None).await?;
+                Ok::<_, Error>((latest_key, previous))
+            })
+            .buffered(super::BG_SCAN_CONCURRENCY);
+        while let Some((latest_key, previous)) = deletes.try_next().await? {
+            txn.delete(&latest_key, previous)?;
+        }
+        Ok(())
     }
 }

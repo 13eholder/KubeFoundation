@@ -150,7 +150,7 @@ impl<'a> MvccTxn<'a> {
         }
     }
 
-    pub(super) fn tx(&self) -> &Tx {
+    pub(super) fn tx(&self) -> &'a Tx {
         self.tx
     }
 
@@ -251,9 +251,6 @@ impl<'a> MvccTxn<'a> {
                 key: key.clone(),
             },
         )?;
-        if previous.kv.lease != 0 {
-            self.detach(previous.kv.lease, key);
-        }
         counter_add(self.tx, self.layout, key, -1);
         self.events.push(Event {
             kind: EventType::Delete,

@@ -141,6 +141,9 @@ impl Mvcc {
                 let Some(previous) = previous else {
                     return Ok(WriteStep::Done(outcome));
                 };
+                if previous.kv.lease != 0 {
+                    txn.detach(previous.kv.lease, &cas.key);
+                }
                 txn.delete(&latest_key, previous)?;
                 outcome.deleted = 1;
             }
