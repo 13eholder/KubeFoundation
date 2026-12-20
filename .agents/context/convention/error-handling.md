@@ -61,7 +61,17 @@
 - **Fail-fast 不变量检查**：
   - 系统时钟早于 Unix epoch 或超过 `i64` 毫秒上限时在 `now_ms()` 中 `expect` 崩溃（[util.rs](../../../kubefoundation-core/src/util.rs)）；`RevisionCodec::to_commit()` 对负 `revision`、`RevisionCodec::shift()` 在 `commit_version < base` 或 47-bit 版本差（含 `+1` 余量）耗尽时直接 `assert!` 停服（[rev.rs](../../../kubefoundation-core/src/rev.rs)）；`Fdb::write_stamped` 在 `get_versionstamp()` 失败或超时时返回 `Error::Timeout`（不 panic）。
 
-## 5. 持久化损坏规范
+## 5. 存储校验边界
 
-- **已确立规范（持久化损坏返回 `Error::DataLoss`）**：
-  - 持久化数据损坏（键/值反序列化失败、versionstamp 非法、chunk 缺失或长度不匹配、悬空租约到期索引或索引时间戳不匹配等）**必须**返回 `Error::DataLoss`（通过 `Error::data_loss(context, key)` 构造并传入真实 key 或元数据名以输出脱敏摘要，禁止传空 key `&[]`），禁止对持久化读取损坏路径直接 `panic!`。
+KF 将底层持久化数据的正确性委托给 FoundationDB。按校验目的决定是否保留读取和检查。
+
+| 校验目的 | 处理原则 |
+| --- | --- |
+| 探测未读取的底层数据是否损坏 | 删除仅为此目的进行的额外读取和检查 |
+| 确认实际读取的数据可正确解码 | 保留键值解码、versionstamp、所需分块的数量与长度等检查 |
+| 防止并发修改或版本失配 | 保留冲突读、围栏和版本匹配检查 |
+| 保证 MVCC 和 etcd 协议语义 | 保留相应的读取和检查 |
+| 检查程序内部不变量 | 优先使用 `debug_assert!`，运行时安全或正确性依赖的检查仍须在发布构建中生效 |
+| 重复验证已经确认的事实 | 在前提未变化时删除重复检查 |
+
+实际读取的数据无法解码或缺少本次操作所需的分块时，返回 `Error::DataLoss`，禁止直接 `panic!`。使用 `Error::data_loss(context, key)` 构造错误，传入真实 key 或元数据名以输出脱敏摘要，禁止传空 key `&[]`。

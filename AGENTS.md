@@ -5,6 +5,7 @@
 
 ## 项目规范
 - 不允许AGENT新增注释或文档，除非用户主动要求
+- 持久化数据的正确性由 FoundationDB 保证。只校验实际读取的数据，不为探测底层损坏额外读取。并发控制、版本匹配、MVCC 和 etcd 协议所需的检查必须保留，详见[存储校验边界](.agents/context/convention/error-handling.md#5-存储校验边界)。
 
 ## 代码导航
 
