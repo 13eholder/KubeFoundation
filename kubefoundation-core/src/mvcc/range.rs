@@ -162,17 +162,24 @@ enum RowVersion {
     Historical,
 }
 
+#[derive(Clone, Copy)]
+enum PageTotal<'a> {
+    Unknown,
+    Counter(&'a [u8]),
+    Known(i64),
+}
+
 struct ScanArgs<'a> {
     bounds: (&'a [u8], &'a [u8]),
     source: SnapshotSource,
-    counter: Option<&'a [u8]>,
+    total: PageTotal<'a>,
     limit: Option<usize>,
     fetch_value: bool,
 }
 
 enum WindowEnd {
     Continue(Vec<u8>),
-    Full(Vec<u8>),
+    Full(ScanTail),
     Exhausted,
 }
 
@@ -187,7 +194,13 @@ struct ScanOut<S> {
     snapshot: ReadSnapshot,
     known_total: Option<i64>,
     rows: S,
-    rest: Option<Vec<u8>>,
+    rest: Option<ScanTail>,
+}
+
+struct ScanTail {
+    cursor: Vec<u8>,
+    buffered: VecDeque<Row>,
+    source_done: bool,
 }
 
 struct SegmentPage {
@@ -236,7 +249,12 @@ impl<'a> RowFeed<'a> {
         Ok(feed)
     }
 
-    async fn fill(&mut self, min_rows: usize, remaining: Option<usize>) -> Result<(), Error> {
+    async fn fill(
+        &mut self,
+        min_rows: usize,
+        remaining: Option<usize>,
+        batch_size: usize,
+    ) -> Result<(), Error> {
         while self.rows.len() < min_rows {
             match std::mem::replace(&mut self.next, FeedNext::Done) {
                 FeedNext::Done => return Ok(()),
@@ -247,7 +265,7 @@ impl<'a> RowFeed<'a> {
                 FeedNext::Sequential(cursor) => {
                     let batch = self
                         .mvcc
-                        .fetch_latest_batch(self.tx, (&cursor, self.stop))
+                        .fetch_latest_batch(self.tx, (&cursor, self.stop), batch_size)
                         .await?;
                     self.next = self
                         .mvcc
@@ -260,7 +278,10 @@ impl<'a> RowFeed<'a> {
                     tail,
                 } => {
                     let next_tail = if let Some((cur, end)) = tail {
-                        let batch = self.mvcc.fetch_latest_batch(self.tx, (&cur, &end)).await?;
+                        let batch = self
+                            .mvcc
+                            .fetch_latest_batch(self.tx, (&cur, &end), batch_size)
+                            .await?;
                         self.mvcc
                             .decode_rows(&batch, &cur, &mut self.rows)?
                             .map(|next| (next, end))
@@ -527,7 +548,14 @@ impl Mvcc {
             .layout
             .latest_range(span.start(), end.as_deref());
         let out = self
-            .scan::<LiveCount>(begin, stop, snapshot_source(revision), None, None, false)
+            .scan::<LiveCount>(
+                begin,
+                stop,
+                snapshot_source(revision),
+                PageTotal::Unknown,
+                None,
+                false,
+            )
             .await?;
         record_range_scan(RangeScanMode::Unbounded, started.elapsed());
         Ok(RangeResult {
@@ -582,7 +610,7 @@ impl Mvcc {
                 begin,
                 stop,
                 snapshot_source(revision),
-                None,
+                PageTotal::Unknown,
                 None,
                 !keys_only,
             )
@@ -613,52 +641,54 @@ impl Mvcc {
             .layout
             .latest_range(span.start(), end.as_deref());
 
-        let (source, counter, cached_total) = if revision > 0 {
-            let hit = self.lookup_page_count(span.start(), end.as_ref(), revision);
-            (SnapshotSource::Historical(revision), None, hit)
+        let total = if revision > 0 {
+            self.lookup_page_count(span.start(), end.as_ref(), revision)
+                .map_or(PageTotal::Unknown, PageTotal::Known)
         } else {
-            (SnapshotSource::Latest, counter_target(span, 0), None)
+            counter_target(span, 0).map_or(PageTotal::Unknown, PageTotal::Counter)
         };
-
-        let cap = cached_total.map_or(limit, |total| limit.min(total));
         let out = self
             .scan::<Vec<KeyValue>>(
                 begin,
                 stop.clone(),
-                source,
-                counter,
-                Some(usize::try_from(cap).unwrap_or(usize::MAX)),
+                snapshot_source(revision),
+                total,
+                Some(usize::try_from(limit).unwrap_or(usize::MAX)),
                 !keys_only,
             )
             .await?;
         let taken = out.rows.len() as i64;
 
-        let known_total = cached_total.or(out.known_total);
         let mut did_tail_count = false;
-        let count = match known_total {
+        let count = match out.known_total {
             Some(total) => {
                 if out.rest.is_none() && taken != total {
                     return Err(Error::data_loss("range counter mismatch", span.start()));
                 }
                 total
             }
-            None => match out.rest {
-                Some(next) => {
-                    did_tail_count = true;
-                    let tail = self
-                        .scan::<LiveCount>(
-                            next,
-                            stop,
-                            SnapshotSource::Fixed(out.snapshot),
-                            None,
-                            None,
-                            false,
-                        )
-                        .await?;
-                    taken + tail.rows.0 as i64
+            None => {
+                let mut count = taken;
+                if let Some(tail) = out.rest {
+                    let (buffered, next) = self.count_buffered(tail, out.snapshot.read_revision);
+                    count += buffered;
+                    if let Some(next) = next {
+                        did_tail_count = true;
+                        let tail = self
+                            .scan::<LiveCount>(
+                                next,
+                                stop,
+                                SnapshotSource::Fixed(out.snapshot),
+                                PageTotal::Unknown,
+                                None,
+                                false,
+                            )
+                            .await?;
+                        count += tail.rows.0 as i64;
+                    }
                 }
-                None => taken,
-            },
+                count
+            }
         };
 
         let more = count > taken;
@@ -684,12 +714,37 @@ impl Mvcc {
         })
     }
 
+    fn count_buffered(&self, tail: ScanTail, revision: i64) -> (i64, Option<Vec<u8>>) {
+        let mut count = 0;
+        for row in &tail.buffered {
+            match self.row_version(&row.key, &row.latest, revision) {
+                RowVersion::Absent => {}
+                RowVersion::Historical => {
+                    return (count, Some(self.cluster.layout.pack_latest_key(&row.key)));
+                }
+                RowVersion::Live(meta) => {
+                    self.cache
+                        .observe_live(&row.key, &meta, CacheWritePolicy::EvictOnly);
+                    count += 1;
+                }
+            }
+        }
+        if tail.source_done {
+            return (count, None);
+        }
+        let cursor = match tail.buffered.back() {
+            Some(row) => continue_key(&self.cluster.layout.pack_latest_key(&row.key)),
+            None => tail.cursor,
+        };
+        (count, Some(cursor))
+    }
+
     async fn scan<S: Sink>(
         &self,
         mut cursor: Vec<u8>,
         stop: Vec<u8>,
         mut source: SnapshotSource,
-        mut counter: Option<&[u8]>,
+        mut total: PageTotal<'_>,
         mut limit: Option<usize>,
         fetch_value: bool,
     ) -> Result<ScanOut<S>, Error> {
@@ -699,7 +754,6 @@ impl Mvcc {
             return Err(Error::Compacted);
         }
         let mut rows = S::default();
-        let mut known_total = None;
         loop {
             if self.fence.is_lost() {
                 return Err(Error::LeadershipLost);
@@ -707,7 +761,7 @@ impl Mvcc {
             let args = ScanArgs {
                 bounds: (&cursor, &stop),
                 source,
-                counter,
+                total,
                 limit,
                 fetch_value,
             };
@@ -721,35 +775,27 @@ impl Mvcc {
                     |tx, &(mvcc, args)| Box::pin(mvcc.scan_window(tx, args)),
                 )
                 .await?;
-            if let Some(total) = window.counter {
-                known_total = Some(total);
-                limit = limit.map(|cap| cap.min(usize::try_from(total).unwrap_or(0)));
+            if let Some(count) = window.counter {
+                total = PageTotal::Known(count);
+                limit = limit.map(|cap| cap.min(usize::try_from(count).unwrap_or(0)));
             }
             limit = limit.map(|cap| cap.saturating_sub(window.rows.count()));
             rows.append(window.rows);
-            match window.end {
+            let rest = match window.end {
                 WindowEnd::Continue(next) => {
                     cursor = next;
                     source = SnapshotSource::Fixed(window.snapshot);
-                    counter = None;
+                    continue;
                 }
-                WindowEnd::Full(next) => {
-                    return Ok(ScanOut {
-                        snapshot: window.snapshot,
-                        known_total,
-                        rows,
-                        rest: Some(next),
-                    });
-                }
-                WindowEnd::Exhausted => {
-                    return Ok(ScanOut {
-                        snapshot: window.snapshot,
-                        known_total,
-                        rows,
-                        rest: None,
-                    });
-                }
-            }
+                WindowEnd::Full(tail) => Some(tail),
+                WindowEnd::Exhausted => None,
+            };
+            return Ok(ScanOut {
+                snapshot: window.snapshot,
+                known_total: window.counter,
+                rows,
+                rest,
+            });
         }
     }
 
@@ -783,9 +829,11 @@ impl Mvcc {
             let remaining = limit.map(|cap| cap - rows.count());
             if feed.rows.is_empty() {
                 let filled = if consumed {
-                    timeout_at(deadline, feed.fill(1, remaining)).await.ok()
+                    timeout_at(deadline, feed.fill(1, remaining, self.config.scan_batch))
+                        .await
+                        .ok()
                 } else {
-                    Some(feed.fill(1, remaining).await)
+                    Some(feed.fill(1, remaining, self.config.scan_batch).await)
                 };
                 let Some(filled) = filled else {
                     return Ok(window(rows, WindowEnd::Continue(cursor)));
@@ -801,10 +849,16 @@ impl Mvcc {
             let last_key = group.last().map(|(key, _)| key.clone());
             let remaining_after = remaining.map(|rem| rem.saturating_sub(confirmed_live));
             let hit_limit = {
-                let mut prefetch = (feed.rows.len() < self.config.scan_batch
-                    && remaining_after != Some(0)
-                    && !feed.is_source_done())
-                .then(|| AuxFuture::new(feed.fill(self.config.scan_batch, remaining_after)));
+                let target = remaining_after
+                    .unwrap_or(usize::MAX)
+                    .min(self.config.scan_batch);
+                let batch_size = if counter.is_some() && confirmed_live == group.len() {
+                    target
+                } else {
+                    self.config.scan_batch
+                };
+                let mut prefetch = (feed.rows.len() < target && !feed.is_source_done())
+                    .then(|| AuxFuture::new(feed.fill(target, remaining_after, batch_size)));
                 let resolve =
                     S::resolve_group(self, tx, group, snapshot.read_revision, args.fetch_value);
                 let resolved = if consumed {
@@ -843,7 +897,11 @@ impl Mvcc {
                 let end = if prefetched_ok && feed.is_exhausted() {
                     WindowEnd::Exhausted
                 } else {
-                    WindowEnd::Full(cursor)
+                    WindowEnd::Full(ScanTail {
+                        cursor,
+                        source_done: prefetched_ok && feed.is_source_done(),
+                        buffered: feed.rows,
+                    })
                 };
                 return Ok(window(rows, end));
             }
@@ -855,16 +913,25 @@ impl Mvcc {
         tx: &Tx,
         args: &ScanArgs<'_>,
     ) -> Result<(ReadSnapshot, Option<i64>, Option<FdbValues>), Error> {
-        let mut first_aux = (args.limit != Some(0) && args.bounds.0 < args.bounds.1)
-            .then(|| AuxFuture::new(self.fetch_latest_batch(tx, args.bounds)));
+        let cap = self.config.scan_batch.min(args.limit.unwrap_or(usize::MAX));
+        let batch_size = match args.total {
+            PageTotal::Unknown => self.config.scan_batch,
+            PageTotal::Counter(_) => cap,
+            PageTotal::Known(count) => cap.min(usize::try_from(count).unwrap_or(usize::MAX)),
+        };
+        let mut first_aux = (batch_size != 0 && args.bounds.0 < args.bounds.1)
+            .then(|| AuxFuture::new(self.fetch_latest_batch(tx, args.bounds, batch_size)));
         let (snapshot, counter) = race_aux(
             async {
                 futures::try_join!(self.read_snapshot(tx, args.source), async {
-                    match args.counter {
-                        Some(target) => read_counter(tx, &self.cluster.layout, target)
-                            .await
-                            .map(Some),
-                        None => Ok(None),
+                    match args.total {
+                        PageTotal::Counter(target) => {
+                            read_counter(tx, &self.cluster.layout, target)
+                                .await
+                                .map(Some)
+                        }
+                        PageTotal::Known(count) => Ok(Some(count)),
+                        PageTotal::Unknown => Ok(None),
                     }
                 },)
             },
@@ -1026,7 +1093,9 @@ impl Mvcc {
     ) -> Result<SegmentPage, Error> {
         let mut rows = Vec::new();
         for _ in 0..SEGMENT_MAX_BATCHES {
-            let batch = self.fetch_latest_batch(tx, (&cursor, &end)).await?;
+            let batch = self
+                .fetch_latest_batch(tx, (&cursor, &end), self.config.scan_batch)
+                .await?;
             match self.decode_rows(&batch, &cursor, &mut rows)? {
                 Some(next) => cursor = next,
                 None => return Ok(SegmentPage { rows, tail: None }),
@@ -1062,10 +1131,11 @@ impl Mvcc {
         &self,
         tx: &Tx,
         bounds: (&[u8], &[u8]),
+        batch_size: usize,
     ) -> Result<FdbValues, Error> {
         tx.get_range(
             &RangeOption {
-                limit: Some(self.config.scan_batch),
+                limit: Some(batch_size.saturating_add(1).min(self.config.scan_batch)),
                 mode: StreamingMode::WantAll,
                 ..RangeOption::from(bounds)
             },

@@ -371,6 +371,47 @@ async fn test_range_snapshot_before_delete() {
 }
 
 #[tokio::test]
+async fn test_range_page_buffered_tail() {
+    let mut cfg = test_config(random_cluster());
+    cfg.mvcc.scan_batch = 4;
+    let srv = TestServer::start_with_config(cfg).await;
+    let prefix = b"/other/page/";
+    let keys: [&[u8]; 6] = [b"a", b"b", b"c", b"c\0", b"d", b"e"];
+    let mut created = Vec::new();
+    for suffix in keys {
+        let key = [prefix.as_slice(), suffix].concat();
+        let rev = srv.cas_create(&key, b"v").await.unwrap();
+        created.push((key, rev));
+    }
+    let delete = srv.cas_delete(&created[1].0, created[1].1).await.unwrap();
+    let revision = delete.header.unwrap().revision;
+    assert!(
+        srv.cas_delete(&created[2].0, created[2].1)
+            .await
+            .unwrap()
+            .succeeded
+    );
+    for (rev, count) in [(0, 4), (revision, 5)] {
+        let page = srv
+            .range(RangeRequest {
+                key: Bytes::from_static(prefix),
+                range_end: Bytes::from(prefix_end(prefix)),
+                revision: rev,
+                limit: 1,
+                keys_only: true,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(page.count, count);
+        assert!(page.more);
+        assert_eq!(page.kvs.len(), 1);
+        assert_eq!(page.kvs[0].key, created[0].0);
+    }
+    srv.shutdown().await;
+}
+
+#[tokio::test]
 async fn test_range_pagination_and_tombstones() {
     let mut cfg = test_config(random_cluster());
     cfg.mvcc.scan_batch = 4;
@@ -459,6 +500,29 @@ async fn test_range_pagination_and_tombstones() {
         .unwrap();
     assert_eq!(keys_only.kvs.len(), expected.len() + 1);
     assert!(keys_only.kvs.iter().all(|kv| kv.value.is_empty()));
+
+    for i in [0, 2, 3, 5, 6] {
+        let (key, rev) = &revs[i];
+        assert!(
+            srv.cas_delete(key.as_bytes(), *rev)
+                .await
+                .unwrap()
+                .succeeded
+        );
+    }
+    let small = srv
+        .range(RangeRequest {
+            key: Bytes::from_static(prefix),
+            range_end: Bytes::from(end.clone()),
+            limit: 1,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(small.count, expected.len() as i64 + 1 - 5);
+    assert!(small.more);
+    assert_eq!(small.kvs.len(), 1);
+    assert_eq!(small.kvs[0].key, revs[8].0.as_bytes());
 
     srv.compact(r_after, false).await.unwrap();
     let err = srv
