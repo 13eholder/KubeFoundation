@@ -45,11 +45,11 @@ impl Lessor {
         Ok((id, ttl))
     }
 
-    async fn revoke(&self, mut lease: ExpiredLease) -> Result<(), Error> {
+    async fn revoke(&self, lease: ExpiredLease) -> Result<(), Error> {
         loop {
             match self
                 .mvcc
-                .revoke_lease_step(&mut lease, REVOKE_BATCH, REVOKE_PAGE_BYTES)
+                .revoke_lease_step(lease, REVOKE_BATCH, REVOKE_PAGE_BYTES)
                 .await
             {
                 Ok(RevokeStep::Continue) => {}

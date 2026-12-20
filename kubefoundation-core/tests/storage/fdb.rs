@@ -16,7 +16,7 @@ use metrics::{
 use super::ChangeCursor;
 use super::Mvcc;
 use super::compact::ReclaimStep;
-use super::lease::{ExpiredLease, RevokeStep};
+use super::lease::{ExpiredLease, ExpiredLeases, RevokeStep};
 use crate::cluster_meta::ClusterDb;
 use crate::command::{CasTxn, Compare, KeySpan, Mutation, RangeQuery};
 use crate::commit::CommitTracker;
@@ -228,7 +228,7 @@ async fn test_schema_mismatch() {
         |tx, layout| {
             Box::pin(async move {
                 tx.set(&layout.pack_meta_key(Meta::Base), &encode_i64(100));
-                tx.set(&layout.pack_meta_key(Meta::Schema), &encode_u64(20));
+                tx.set(&layout.pack_meta_key(Meta::Schema), &encode_u64(21));
                 Ok(WriteStep::Commit(()))
             })
         },
@@ -412,24 +412,6 @@ async fn test_corrupt_storage_data_loss() {
     assert_eq!(range_tx_ok, 1);
     assert!(splits > 0 && subranges > splits);
     assert!(matches!(res, Err(Error::DataLoss(_))));
-
-    let expiry = now_ms() - 1000;
-    let dangling_id = store.put_lease(expiry).await.unwrap();
-    let tx = store.cluster.db.tx(TxOp::LeaseRevoke).unwrap();
-    tx.clear(
-        &store
-            .cluster
-            .layout
-            .pack_lease_record_key(store.cluster.codec.to_commit(dangling_id)),
-    );
-    tx.commit().await.unwrap();
-    let mut dangling = ExpiredLease::for_test(dangling_id, expiry);
-    assert!(matches!(
-        store
-            .revoke_lease_step(&mut dangling, 16, 1024 * 1024)
-            .await,
-        Err(Error::DataLoss(_))
-    ));
 
     cas_put(&store, b"/registry/page/a", 0, b"a", 0).await;
     cas_put(&store, b"/registry/page/b", 0, b"b", 0).await;
@@ -791,6 +773,49 @@ async fn test_physical_compact_reclaims_fdb_bytes() {
 }
 
 #[tokio::test]
+async fn test_lease_expiry_index() {
+    let store = bootstrap_store(MvccConfig::default()).await;
+    let expiry = now_ms() - 1000;
+    let id = store.put_lease(expiry).await.unwrap();
+    cas_put(&store, b"/registry/events/a", 0, b"a", id).await;
+    cas_put(&store, b"/registry/events/b", 0, b"b", id).await;
+    assert_eq!(
+        store.find_expired_leases(expiry - 1, 16).await.unwrap(),
+        ExpiredLeases::NextExpiry(Some(expiry))
+    );
+    let expired = ExpiredLease::for_test(id, expiry);
+    assert_eq!(
+        store.find_expired_leases(expiry, 16).await.unwrap(),
+        ExpiredLeases::Expired(vec![expired])
+    );
+    assert_eq!(
+        store
+            .revoke_lease_step(expired, 1, 1024 * 1024)
+            .await
+            .unwrap(),
+        RevokeStep::Continue
+    );
+    let revoking = ExpiredLease::for_test(id, 0);
+    assert_eq!(
+        store.find_expired_leases(expiry, 16).await.unwrap(),
+        ExpiredLeases::Expired(vec![revoking])
+    );
+    for lease in [expired, revoking] {
+        assert_eq!(
+            store
+                .revoke_lease_step(lease, 16, 1024 * 1024)
+                .await
+                .unwrap(),
+            RevokeStep::Done
+        );
+    }
+    assert_eq!(
+        store.find_expired_leases(expiry, 16).await.unwrap(),
+        ExpiredLeases::NextExpiry(None)
+    );
+}
+
+#[tokio::test]
 async fn test_stale_lease_attachment_preserved() {
     let store = bootstrap_store(MvccConfig::default()).await;
     let expiry = now_ms() - 1000;
@@ -808,10 +833,10 @@ async fn test_stale_lease_attachment_preserved() {
     );
     tx.commit().await.unwrap();
 
-    let mut expired = ExpiredLease::for_test(lease_id, expiry);
+    let expired = ExpiredLease::for_test(lease_id, expiry);
     while matches!(
         store
-            .revoke_lease_step(&mut expired, 16, 1024 * 1024)
+            .revoke_lease_step(expired, 16, 1024 * 1024)
             .await
             .unwrap(),
         RevokeStep::Continue
@@ -905,10 +930,10 @@ async fn test_conflict_barrier_fencing() {
         .unwrap();
     assert!(matches!(prepared_lease, WriteStep::Commit(_)));
 
-    let mut expired = ExpiredLease::for_test(lease_id, expiry);
+    let expired = ExpiredLease::for_test(lease_id, expiry);
     while matches!(
         store
-            .revoke_lease_step(&mut expired, 16, 1024 * 1024)
+            .revoke_lease_step(expired, 16, 1024 * 1024)
             .await
             .unwrap(),
         RevokeStep::Continue
@@ -1233,12 +1258,12 @@ async fn test_long_key_background_tx_budget() {
         tx.commit().await.unwrap();
     }
 
-    let mut expired = ExpiredLease::for_test(lease_id, lease_expire);
+    let expired = ExpiredLease::for_test(lease_id, lease_expire);
     let mut revoke_steps = 0usize;
     loop {
         revoke_steps += 1;
         match store
-            .revoke_lease_step(&mut expired, 1000, 1024 * 1024)
+            .revoke_lease_step(expired, 1000, 1024 * 1024)
             .await
             .unwrap()
         {
@@ -1257,10 +1282,10 @@ async fn test_long_key_background_tx_budget() {
         let key = format!("/registry/events/mw/k{i:02}").into_bytes();
         cas_put(&store, &key, 0, b"small", multi_win_lease).await;
     }
-    let mut multi_win_expired = ExpiredLease::for_test(multi_win_lease, multi_win_expire);
+    let multi_win_expired = ExpiredLease::for_test(multi_win_lease, multi_win_expire);
     assert_eq!(
         store
-            .revoke_lease_step(&mut multi_win_expired, 1000, 1024 * 1024)
+            .revoke_lease_step(multi_win_expired, 1000, 1024 * 1024)
             .await
             .unwrap(),
         RevokeStep::Done
@@ -1302,12 +1327,12 @@ async fn test_long_key_background_tx_budget() {
             task.await.unwrap();
         }
     }
-    let mut live_long_expired = ExpiredLease::for_test(live_long_lease, live_long_expire);
+    let live_long_expired = ExpiredLease::for_test(live_long_lease, live_long_expire);
     let mut live_revoke_steps = 0usize;
     loop {
         live_revoke_steps += 1;
         match store
-            .revoke_lease_step(&mut live_long_expired, 1000, 1024 * 1024)
+            .revoke_lease_step(live_long_expired, 1000, 1024 * 1024)
             .await
             .unwrap()
         {

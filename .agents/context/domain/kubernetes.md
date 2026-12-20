@@ -77,7 +77,7 @@ Kubernetes 不直接调用裸 `KV.Put` / `KV.DeleteRange`，全部变更均通�
   - **`/registry/leases/*`（`coordination.k8s.io/v1`）**：完全不使用 etcd 租约（`lease = 0`），是普通 KV 对象，由客户端经 CAS Txn 周期更新 `spec.renewTime`。
 - `apiserver/pkg/storage/etcd3/lease_manager.go` 通过 `LeaseManager` 复用租约以减少 `LeaseGrant` 调用：
   - 默认单租约最多复用 **`MaxObjectCount = 1000`** 个对象，并结合 `ReuseDurationSeconds`（默认 60s）窗口复用。
-  - **关键特征**：当单个租约到期时，其下可能集中挂载近 **1000 个对象**同时需要回收删除并产生 Watch `DELETE` 事件（在 KubeFoundation 中由 `LeaseRecord` 非快照读与持久化 `revoking` 标记之间的 FDB 原生 OCC 保护并发写，并由 `Lessor` 经 `Mvcc::revoke_page` 按每事务 `revoke_batch` 批量删除与同 revision 推送）。
+  - **关键特征**：当单个租约到期时，其下可能集中挂载近 **1000 个对象**同时需要回收删除并产生 Watch `DELETE` 事件（在 KubeFoundation 中由 `LeaseRecord` 非快照读与持久化 `revoking` 标记之间的 FDB 原生 OCC 保护并发写，并由 `Lessor` 经 `Mvcc::revoke_lease_step` 分批删除，同一事务的事件共享一个 revision）。
   - Kubernetes 仅使用 `LeaseGrant`（自动分配 ID），常规路径不依赖 `LeaseKeepAlive` / `LeaseRevoke` / `LeaseTimeToLive` / `LeaseLeases`。
 
 ## 5. 压缩（Compaction）行为

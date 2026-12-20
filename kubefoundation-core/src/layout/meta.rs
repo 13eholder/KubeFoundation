@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use super::{Layout, decode_fixed, encode_fixed};
 use crate::Error;
 
-pub(crate) const SCHEMA_VERSION: u64 = 21;
+pub(crate) const SCHEMA_VERSION: u64 = 22;
 pub(crate) const WRITE_BARRIER_SLOTS: u8 = 64;
 const WRITE_BARRIER_PREFIX: &str = "write_barrier";
 

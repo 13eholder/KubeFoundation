@@ -5,9 +5,7 @@ use bytes::Bytes;
 use foundationdb::tuple::Versionstamp;
 use serde::{Deserialize, Serialize};
 
-use super::{
-    Layout, VERSIONSTAMP_USER_VERSION, check_key_len, decode_fixed, encode_fixed, unpack_vs10,
-};
+use super::{Layout, VERSIONSTAMP_USER_VERSION, decode_fixed, encode_fixed, unpack_vs10};
 use crate::Error;
 use crate::rev::CommitVersion;
 
@@ -15,7 +13,7 @@ const LEASE_KEY_RECORD: i64 = 1;
 const LEASE_KEY_EXPIRY: i64 = 2;
 const LEASE_KEY_ATTACHMENT: i64 = 3;
 pub(crate) const LEASE_REVOKING_EXPIRY_MS: i64 = 0;
-pub(crate) const LEASE_RECORD_LEN: usize = 9;
+const LEASE_RECORD_LEN: usize = 1;
 
 impl Layout {
     pub(crate) fn pack_lease_record_key(&self, commit: CommitVersion) -> Vec<u8> {
@@ -106,7 +104,7 @@ impl Layout {
             ))
             .unpack::<(Vec<u8>,)>(key)
             .map_err(|_| Error::data_loss("bad lease attachment key", key))?;
-        if unpacked.is_empty() || check_key_len(&unpacked).is_err() {
+        if unpacked.is_empty() {
             return Err(Error::data_loss("bad lease attachment key", key));
         }
         Ok(Bytes::from(unpacked))
@@ -115,7 +113,6 @@ impl Layout {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct LeaseRecord {
-    pub(crate) expire_at_ms: i64,
     pub(crate) revoking: bool,
 }
 

@@ -18,27 +18,17 @@ use crate::rev::{CommitVersion, RevisionCodec};
 fn test_lease_record_codec() {
     let key = b"lease-key";
     for (revoking, flag) in [(false, 0u8), (true, 1u8)] {
-        let record = LeaseRecord {
-            expire_at_ms: 1_700_000_060_000,
-            revoking,
-        };
+        let record = LeaseRecord { revoking };
         let encoded = record.encode();
-        let mut expected = [0u8; 9];
-        expected[..8].copy_from_slice(&1_700_000_060_000i64.to_le_bytes());
-        expected[8] = flag;
-        assert_eq!(encoded, expected);
+        assert_eq!(encoded, [flag]);
         assert_eq!(LeaseRecord::decode(&encoded, key).unwrap(), record);
     }
-    assert!(matches!(
-        LeaseRecord::decode(&[0u8; 8], key),
-        Err(Error::DataLoss(_))
-    ));
-    let mut bad_flag = [0u8; 9];
-    bad_flag[8] = 2;
-    assert!(matches!(
-        LeaseRecord::decode(&bad_flag, key),
-        Err(Error::DataLoss(_))
-    ));
+    for invalid in [&[][..], &[2], &[0; 9]] {
+        assert!(matches!(
+            LeaseRecord::decode(invalid, key),
+            Err(Error::DataLoss(_))
+        ));
+    }
 }
 
 #[test]
@@ -260,9 +250,8 @@ fn test_change_value_and_latest_codec() {
         layout.unpack_lease_attachment_key(commit, &empty_attach),
         Err(Error::DataLoss(_))
     ));
-    let over_attach = layout.pack_lease_attachment_key(commit, &vec![b'k'; MAX_KEY_BYTES + 1]);
     assert!(matches!(
-        layout.unpack_lease_attachment_key(commit, &over_attach),
+        layout.unpack_lease_attachment_key(commit, b"corrupt-attachment-key"),
         Err(Error::DataLoss(_))
     ));
 

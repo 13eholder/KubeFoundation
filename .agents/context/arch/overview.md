@@ -36,7 +36,7 @@
 
 ### 3.2 FDB 子空间布局（[layout.rs](../../../kubefoundation-core/src/layout.rs) 与 `layout/*.rs`）
 
-全部键位于 `Subspace::from(cluster_id)` 下，当前 `SCHEMA_VERSION = 21`：
+全部键位于 `Subspace::from(cluster_id)` 下，当前 `SCHEMA_VERSION = 22`：
 
 | 子空间常量    | ID  | Key Tuple 结构                     | Value / 用途                                                                                                                     |
 | ------------- | --- | ---------------------------------- | -------------------------------------------------------------------------------------------------------------------------------- |
@@ -45,7 +45,7 @@
 | `SUB_CHANGE`  | `3` | `(Versionstamp,)`                  | 单一全局按提交版本严格定序的 `ChangeRecord`（`op`、`prev_commit`（无存活前值时为零）、`value_len`、`prev_value_len`、`key`），`Versionstamp.user_version` 为事务内递增事件序号（`0..u16::MAX`），支撑水合前按字节装箱的同事务多事件有序 Watch 与分片物理压缩 |
 | `SUB_COUNTER` | `4` | `(suffix: &[u8],)`                 | 针对 `/registry/` 下全部键（保留首尾 `/` 的原始字节后缀，根键为 `b"/"`，有界深度 `MAX_COUNTER_DEPTH = 3` 属 Schema 契约）使用 FDB `MutationType::Add` 维护计数，支撑根与深度 ≤ 3 前缀 O(1) 单键快照点查 |
 | `SUB_META`    | `5` | `(name,)` / `("write_barrier", slot)` | `schema`、`base`、`compact_revision`、`leader_epoch`（33B）、`leader_heartbeat`（16B）以及 `WRITE_BARRIER_SLOTS = 64` 个纯冲突槽位键（正常 KV/租约写仅加读冲突不加写冲突，`UnknownCommit` 恢复仅对脏槽加写冲突） |
-| `SUB_LEASE`   | `6` | `(kind, ...)`                      | `1`: `(vs,)` → 租约记录 `LeaseRecord`（9B 定长 `{ expire_at_ms, revoking }`）；`2`: `(expiry_ms, vs)` → 持久到期索引（Active 存 `expire_at_ms`，Revoking 迁移至 `0` 置顶）；`3`: `(vs, key)` 绑定键集合 |
+| `SUB_LEASE`   | `6` | `(kind, ...)`                      | `1`: `(vs,)` → 租约记录 `LeaseRecord`（1B 定长 `{ revoking }`）；`2`: `(expiry_ms, vs)` → 持久到期索引（Active 存 `expire_at_ms`，Revoking 迁移至 `0` 置顶）；`3`: `(vs, key)` 绑定键集合 |
 
 ## 4. 配置分段与关键设计取舍
 
