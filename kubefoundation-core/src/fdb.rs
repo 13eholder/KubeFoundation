@@ -17,7 +17,7 @@ pub(crate) use foundationdb::options::{
     MutationType, NetworkOption, StreamingMode, TransactionOption,
 };
 use foundationdb::{Database, Transaction, TransactionMetrics};
-pub(crate) use foundationdb::{FdbError, KeySelector, RangeOption};
+pub(crate) use foundationdb::{FdbError, RangeOption};
 use futures::future::{BoxFuture, try_join_all};
 use tokio::time::{Instant, timeout, timeout_at};
 pub(crate) use tx::{Tx, TxOp};

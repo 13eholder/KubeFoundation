@@ -114,7 +114,7 @@ FDB 通过在提交阶段检查 **read conflict ranges** 与 **write conflict ra
 
 - **左闭右开区间**：FDB 所有范围均遵循 `[begin, end)`。单个完整 key 的排他后继为 `key + 0x00`；整个前缀的上界应使用前缀后继（如 Tuple Subspace range）而非仅追加 `0x00`。
 - **分批返回**：`get_range` 单次仅返回网络与大小预算内的一批结果，即使使用 `StreamingMode::WantAll` 也必须检查 `more` 标志循环续扫。
-- **`KeySelector`**：`first_greater_or_equal`、`first_greater_than`、`last_less_or_equal`、`last_less_than` 等允许偏移定位，避免为找边界而读取整个 payload；使用后须校验返回 key 未越出目标逻辑子空间上下界。历史分块的元数据读取以版本子空间下界的 `first_greater_or_equal` 校验末块键。
+- **`KeySelector`**：`first_greater_or_equal`、`first_greater_than`、`last_less_or_equal`、`last_less_than` 等允许偏移定位，避免为找边界而读取整个 payload；使用后须校验返回 key 未越出目标逻辑子空间上下界。
 - **字节序与编码**：Tuple Layer 对整数、字节串、字符串及 Versionstamp 的编码天然保序；自定义二进制结构若需参与 key 字典序比较，须显式采用固定宽度大端（且有符号补码不直接跨越正负保序），普通 value 编码与 key 编码职责应清晰分离。
 
 ## 7. 参考来源

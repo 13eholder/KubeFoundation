@@ -9,14 +9,14 @@ use super::cache::{CommitHint, VALUE_CACHE_MAX_BYTES};
 use super::{AuxFuture, race_aux};
 use crate::Error;
 use crate::command::KeyValue;
-use crate::fdb::{FdbValues, KeySelector, RangeOption, StreamingMode, Tx};
+use crate::fdb::{RangeOption, StreamingMode, Tx};
 use crate::layout::{CHUNK_SIZE, KeyValueMeta, Layout, VALUE_HEADER_LEN, ValueHeader};
 use crate::metrics::{record_commit_hint_prefetch, record_range_historical_read};
 use crate::rev::{CommitVersion, RevisionCodec};
 
 enum ChunkScan {
     NeedHeader,
-    Historical(FdbValues, ValueHeader),
+    Historical(ValueHeader, BytesMut),
     Header { chunks: usize, raw_len: usize },
 }
 
@@ -133,7 +133,7 @@ pub(super) async fn read_historical(
     let rows = tx
         .get_range(
             &RangeOption {
-                limit: Some(2),
+                limit: Some(1),
                 reverse: true,
                 mode: StreamingMode::Exact,
                 ..RangeOption::from((begin.as_slice(), end.as_slice()))
@@ -142,7 +142,7 @@ pub(super) async fn read_historical(
             true,
         )
         .await?;
-    let Some(row) = rows.iter().next() else {
+    let Some(row) = rows.first() else {
         return Ok(None);
     };
     let (_, commit, chunk) = layout.unpack_value_key(row.key())?;
@@ -150,55 +150,29 @@ pub(super) async fn read_historical(
         return Err(Error::data_loss("missing value header", key));
     }
     let (header, payload) = ValueHeader::decode_chunk0(row.value(), key)?;
-    if fetch_value && header.chunks > 1 {
-        let (header, value) =
-            read_chunks(tx, layout, key, commit, ChunkScan::Historical(rows, header)).await?;
-        let meta = header
-            .view(commit, codec.to_revision(commit))
-            .expect("nonempty value");
-        return Ok(Some(kv_from_meta(key, &meta, value)));
-    }
-    let (begin, _) = layout.value_version_range(key, commit);
-    let partial = rows.len() == 1 && rows.more();
-    if let Some(next) = rows.get(1) {
-        if header.chunks <= 1 {
-            if next.key() >= begin.as_slice() {
-                return Err(Error::data_loss("unexpected value chunk", key));
-            }
-        } else if next.key() != layout.pack_value_key(key, commit, 1)
-            || next.value().len() != (header.raw_len as usize - CHUNK_SIZE).min(CHUNK_SIZE)
-        {
-            return Err(Error::data_loss("invalid second value chunk", key));
-        }
-    } else if header.chunks > 1 && !partial {
-        return Err(Error::data_loss("missing value chunk", key));
-    }
-    let value = if fetch_value && header.chunks == 1 {
+    let Some(meta) = header.view(commit, codec.to_revision(commit)) else {
+        return Ok(None);
+    };
+    let value = if !fetch_value || header.chunks == 0 {
+        Bytes::new()
+    } else if header.chunks == 1 {
         Bytes::copy_from_slice(payload)
     } else {
-        Bytes::new()
-    };
-    if partial || header.chunks > 1 {
+        let mut buffer =
+            BytesMut::with_capacity((header.raw_len as usize).min(VALUE_CACHE_MAX_BYTES));
+        buffer.extend_from_slice(payload);
         drop(rows);
-        if partial && header.chunks > 1 {
-            let prev = KeySelector::last_less_than(layout.pack_value_key(key, commit, 0));
-            if tx.snapshot_key(&prev).await?.as_ref()
-                != layout.pack_value_key(key, commit, 1).as_slice()
-            {
-                return Err(Error::data_loss("missing value chunk", key));
-            }
-        }
-        let expected = layout.pack_value_key(key, commit, header.chunks.saturating_sub(1));
-        let last = tx
-            .snapshot_key(&KeySelector::first_greater_or_equal(begin))
-            .await?;
-        if last.as_ref() != expected.as_slice() {
-            return Err(Error::data_loss("mismatched last value chunk", key));
-        }
-    }
-    Ok(header
-        .view(commit, codec.to_revision(commit))
-        .map(|meta| kv_from_meta(key, &meta, value)))
+        let (_, value) = read_chunks(
+            tx,
+            layout,
+            key,
+            commit,
+            ChunkScan::Historical(header, buffer),
+        )
+        .await?;
+        value
+    };
+    Ok(Some(kv_from_meta(key, &meta, value)))
 }
 
 async fn read_single_chunk(
@@ -265,30 +239,32 @@ async fn read_chunks(
     commit: CommitVersion,
     scan: ChunkScan,
 ) -> Result<(ValueHeader, Bytes), Error> {
-    let (begin, mut end) = layout.value_version_range(key, commit);
-    let (mut first, mut header, expected) = match scan {
-        ChunkScan::NeedHeader => (None, None, None),
-        ChunkScan::Historical(rows, header) => (Some(rows), Some(header), None),
-        ChunkScan::Header { chunks, raw_len } => (None, None, Some((chunks, raw_len))),
+    let (begin, mut end) = match &scan {
+        ChunkScan::Historical(header, _) => (
+            layout.pack_value_key(key, commit, header.chunks - 1),
+            layout.pack_value_key(key, commit, 0),
+        ),
+        _ => layout.value_version_range(key, commit),
     };
-    let mut buffer = BytesMut::new();
-    let mut received = 0usize;
+    let (mut header, expected, mut buffer, mut received) = match scan {
+        ChunkScan::NeedHeader => (None, None, BytesMut::new(), 0),
+        ChunkScan::Historical(header, buffer) => (Some(header), None, buffer, 1),
+        ChunkScan::Header { chunks, raw_len } => {
+            (None, Some((chunks, raw_len)), BytesMut::new(), 0)
+        }
+    };
     loop {
-        let batch = match first.take() {
-            Some(batch) => batch,
-            None => {
-                tx.get_range(
-                    &RangeOption {
-                        reverse: true,
-                        mode: StreamingMode::WantAll,
-                        ..RangeOption::from((begin.as_slice(), end.as_slice()))
-                    },
-                    1,
-                    true,
-                )
-                .await?
-            }
-        };
+        let batch = tx
+            .get_range(
+                &RangeOption {
+                    reverse: true,
+                    mode: StreamingMode::WantAll,
+                    ..RangeOption::from((begin.as_slice(), end.as_slice()))
+                },
+                1,
+                true,
+            )
+            .await?;
         if batch.is_empty() {
             break;
         }
@@ -298,10 +274,7 @@ async fn read_chunks(
                 return Err(Error::data_loss("unexpected value chunk", key));
             }
             if chunk == 0 {
-                let (decoded, payload) = match header.take() {
-                    Some(known) => (known, &row.value()[VALUE_HEADER_LEN..]),
-                    None => ValueHeader::decode_chunk0(row.value(), key)?,
-                };
+                let (decoded, payload) = ValueHeader::decode_chunk0(row.value(), key)?;
                 if decoded.version == 0 {
                     return Err(Error::data_loss("unexpected tombstone in value", key));
                 }

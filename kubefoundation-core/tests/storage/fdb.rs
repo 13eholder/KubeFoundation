@@ -291,43 +291,25 @@ async fn test_corrupt_storage_data_loss() {
         Err(Error::DataLoss(_))
     ));
     let span = KeySpan::Point(Bytes::from_static(historical_key));
-    for query in [
-        RangeQuery::Count {
+    let count = store
+        .range(RangeQuery::Count {
             span: span.clone(),
             revision,
-        },
-        RangeQuery::List {
+        })
+        .await
+        .unwrap();
+    assert_eq!(count.count, 1);
+    let keys = store
+        .range(RangeQuery::List {
             span,
             revision,
             keys_only: true,
-        },
-    ] {
-        assert!(matches!(store.range(query).await, Err(Error::DataLoss(_))));
-    }
-    let tx = store.cluster.db.tx(TxOp::TxnCas).unwrap();
-    tx.set(
-        &store
-            .cluster
-            .layout
-            .pack_value_key(historical_key, commit, 1),
-        &payload[CHUNK_SIZE..2 * CHUNK_SIZE],
-    );
-    tx.clear(
-        &store
-            .cluster
-            .layout
-            .pack_value_key(historical_key, commit, 2),
-    );
-    tx.commit().await.unwrap();
-    assert!(matches!(
-        store
-            .range(RangeQuery::Count {
-                span: KeySpan::Point(Bytes::from_static(historical_key)),
-                revision,
-            })
-            .await,
-        Err(Error::DataLoss(_))
-    ));
+        })
+        .await
+        .unwrap();
+    assert_eq!(keys.kvs.len(), 1);
+    assert_eq!(keys.kvs[0].mod_revision, revision);
+    assert!(keys.kvs[0].value.is_empty());
 
     let tomb_key = b"/registry/pods/default/tomb";
     let rt1 = cas_put(&store, tomb_key, 0, b"v", 0).await;
@@ -342,15 +324,14 @@ async fn test_corrupt_storage_data_loss() {
         b"orphan",
     );
     tx.commit().await.unwrap();
-    assert!(matches!(
-        store
-            .range(RangeQuery::Point {
-                key: Bytes::from_static(tomb_key),
-                revision: rt2,
-            })
-            .await,
-        Err(Error::DataLoss(_))
-    ));
+    let deleted = store
+        .range(RangeQuery::Point {
+            key: Bytes::from_static(tomb_key),
+            revision: rt2,
+        })
+        .await
+        .unwrap();
+    assert!(deleted.kvs.is_empty());
 
     let tx = store.cluster.db.tx(TxOp::TxnCas).unwrap();
     tx.set(

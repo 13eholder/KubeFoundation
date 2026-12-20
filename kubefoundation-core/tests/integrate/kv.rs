@@ -195,6 +195,7 @@ async fn test_commit_hint_chunk_boundaries() {
         assert_eq!(current.mod_revision, revision);
         assert!(srv.cas_delete(key, revision).await.unwrap().succeeded);
         assert!(srv.get(key, 0).await.unwrap().1.is_none());
+        assert_eq!(srv.get(key, created).await.unwrap().1.unwrap(), kv);
     }
     srv.shutdown().await;
 }
