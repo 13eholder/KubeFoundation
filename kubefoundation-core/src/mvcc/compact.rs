@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 
 use bytes::Bytes;
 use futures::{StreamExt, TryStreamExt, stream};
@@ -27,6 +28,72 @@ pub(crate) enum ReclaimStep {
     Empty,
     Done { rows: usize },
     More { rows: usize, next_cursor: Vec<u8> },
+}
+
+struct ReclaimKey {
+    clear_through: CommitVersion,
+    delete_latest: bool,
+}
+
+impl ReclaimKey {
+    fn cost(&self, bound: usize) -> usize {
+        let values = Tx::cost_clear_range(bound, bound);
+        if self.delete_latest {
+            values + Tx::cost_read_conflict(bound) + Tx::cost_clear(bound)
+        } else {
+            values
+        }
+    }
+}
+
+struct ReclaimBatch {
+    keys: HashMap<Bytes, ReclaimKey>,
+    bytes: usize,
+    rows: usize,
+}
+
+impl ReclaimBatch {
+    fn new(bytes: usize) -> Self {
+        Self {
+            keys: HashMap::new(),
+            bytes,
+            rows: 0,
+        }
+    }
+
+    fn try_add(&mut self, commit: CommitVersion, change: ChangeRecord) -> bool {
+        let entry = self.keys.entry(change.key);
+        let old = match &entry {
+            Entry::Occupied(entry) => Some(entry.get()),
+            Entry::Vacant(_) => None,
+        };
+        let delete_latest = change.op == OP_DELETE;
+        let through = if delete_latest {
+            commit
+        } else {
+            change.prev_commit
+        };
+        let next = ReclaimKey {
+            clear_through: old.map_or(through, |key| key.clear_through.max(through)),
+            delete_latest,
+        };
+        let mut bytes = self.bytes;
+        if next.clear_through != CommitVersion::ZERO
+            && old.is_none_or(|key| key.delete_latest != delete_latest)
+        {
+            let bound = storage_key_len_upper_bound(encoded_key_len(entry.key()));
+            bytes = bytes - old.map_or(0, |key| key.cost(bound)) + next.cost(bound);
+        }
+        if self.rows > 0 && bytes > FDB_BATCH_TX_BYTES {
+            return false;
+        }
+        if next.clear_through != CommitVersion::ZERO {
+            entry.insert_entry(next);
+        }
+        self.bytes = bytes;
+        self.rows += 1;
+        true
+    }
 }
 
 impl Mvcc {
@@ -178,89 +245,42 @@ impl Mvcc {
             return Ok(ReclaimStep::Empty);
         }
 
-        let tx_base_bytes = tx
-            .estimated_bytes()
-            .saturating_add(Tx::cost_clear_range(cursor.len(), end.len()));
-        let mut pending_bytes = 0usize;
-        let mut taken_rows = 0usize;
-        let mut truncated = false;
-        let mut clear_values: HashMap<Bytes, CommitVersion> = HashMap::new();
-        let mut delete_candidates: HashMap<Bytes, CommitVersion> = HashMap::new();
+        let layout = &self.cluster.layout;
+        let clear_end_len = end.len().max(batch[0].key().len() + 1);
+        let mut reclaim = ReclaimBatch::new(
+            tx.estimated_bytes() + Tx::cost_clear_range(cursor.len(), clear_end_len),
+        );
         for row in batch.iter() {
-            let (commit, _) = self.cluster.layout.unpack_change_key(row.key())?;
+            let (commit, _) = layout.unpack_change_key(row.key())?;
             let change = ChangeRecord::decode(row.value(), row.key())?;
-            let clear_through = if change.op == OP_DELETE {
-                commit
-            } else {
-                change.prev_commit
-            };
-            let clear_value =
-                clear_through != CommitVersion::ZERO && !clear_values.contains_key(&change.key);
-            let check_latest =
-                change.op == OP_DELETE && !delete_candidates.contains_key(&change.key);
-            let mut delta = 0usize;
-            if clear_value || check_latest {
-                let bound = storage_key_len_upper_bound(encoded_key_len(&change.key));
-                if clear_value {
-                    delta = Tx::cost_clear_range(bound, bound);
-                }
-                if check_latest {
-                    delta = delta
-                        .saturating_add(Tx::cost_read_conflict(bound))
-                        .saturating_add(Tx::cost_clear(bound));
-                }
-            }
-            if taken_rows > 0
-                && tx_base_bytes
-                    .saturating_add(pending_bytes)
-                    .saturating_add(delta)
-                    > FDB_BATCH_TX_BYTES
-            {
-                truncated = true;
+            if !reclaim.try_add(commit, change) {
                 break;
             }
-            pending_bytes = pending_bytes.saturating_add(delta);
-            taken_rows += 1;
-            if clear_through != CommitVersion::ZERO {
-                clear_values
-                    .entry(change.key.clone())
-                    .and_modify(|max| *max = (*max).max(clear_through))
-                    .or_insert(clear_through);
-            }
-            if change.op == OP_DELETE {
-                delete_candidates.insert(change.key, commit);
-            } else {
-                delete_candidates.remove(&change.key);
-            }
         }
 
-        for (key, max_commit) in clear_values {
-            let (val_begin, _) = self.cluster.layout.value_range(&key);
-            let (_, val_end) = self.cluster.layout.value_version_range(&key, max_commit);
-            tx.clear_range(&val_begin, &val_end);
-        }
-
-        let doomed = stream::iter(delete_candidates)
+        let deletes = reclaim.keys.into_iter().filter_map(|(key, plan)| {
+            let (begin, _) = layout.value_range(&key);
+            let (_, end) = layout.value_version_range(&key, plan.clear_through);
+            tx.clear_range(&begin, &end);
+            plan.delete_latest.then_some((key, plan.clear_through))
+        });
+        stream::iter(deletes)
             .map(|(key, delete_commit)| async move {
-                let latest_key = self.cluster.layout.pack_latest_key(&key);
-                let Some(raw) = tx.get(&latest_key, false).await? else {
-                    return Ok::<_, Error>(None);
-                };
-                let latest = LatestRecord::decode(&raw, &key)?;
-                Ok(
-                    (latest.is_tombstone() && latest.mod_commit == delete_commit)
-                        .then_some(latest_key),
-                )
+                let latest_key = layout.pack_latest_key(&key);
+                if let Some(raw) = tx.get(&latest_key, false).await? {
+                    let latest = LatestRecord::decode(&raw, &key)?;
+                    if latest.is_tombstone() && latest.mod_commit == delete_commit {
+                        tx.clear(&latest_key);
+                    }
+                }
+                Ok::<_, Error>(())
             })
-            .buffered(super::BG_SCAN_CONCURRENCY)
-            .try_collect::<Vec<_>>()
+            .buffer_unordered(super::BG_SCAN_CONCURRENCY)
+            .try_collect::<()>()
             .await?;
 
-        for latest_key in doomed.into_iter().flatten() {
-            tx.clear(&latest_key);
-        }
-
-        let step = if truncated || batch.more() {
+        let taken_rows = reclaim.rows;
+        let step = if taken_rows < batch.len() || batch.more() {
             ReclaimStep::More {
                 rows: taken_rows,
                 next_cursor: continue_key(batch[taken_rows - 1].key()),
@@ -296,3 +316,19 @@ impl Mvcc {
         Ok(current)
     }
 }
+
+#[cfg(all(test, feature = "fdb-tests"))]
+impl Mvcc {
+    pub(super) async fn prepare_reclaim_for_test(
+        &self,
+        tx: &Tx,
+        cursor: &[u8],
+        end: &[u8],
+    ) -> Result<ReclaimStep, Error> {
+        self.prepare_reclaim_range(tx, cursor, end).await
+    }
+}
+
+#[cfg(test)]
+#[path = "../../tests/unit/compact.rs"]
+mod tests;

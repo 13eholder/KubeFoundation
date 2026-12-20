@@ -632,6 +632,110 @@ async fn test_deposed_leader_background_reads() {
 }
 
 #[tokio::test]
+async fn test_reclaim_recreation_conflict() {
+    let store = bootstrap_store(MvccConfig::default()).await;
+    let live = b"/registry/pods/reclaim/live";
+    let dead = b"/registry/pods/reclaim/dead";
+    let race = b"/registry/pods/reclaim/race";
+    let later = b"/registry/pods/reclaim/late";
+    for key in [live, dead, race, later] {
+        let rev = cas_put(&store, key, 0, b"old", 0).await;
+        cas_del(&store, key, rev).await;
+    }
+    let live_rev = cas_put(&store, live, 0, b"new", 0).await;
+    let dead_rev = cas_put(&store, dead, 0, b"temporary", 0).await;
+    cas_del(&store, dead, dead_rev).await;
+    let boundary = cas_put(&store, later, 0, b"keep", 0).await;
+    let later_del = cas_del(&store, later, boundary).await;
+    store.compact(boundary).await.unwrap();
+
+    let layout = &store.cluster.layout;
+    let codec = store.cluster.codec;
+    let (begin, end) = layout.change_compact_range(codec.to_commit(boundary));
+    let stale = store.cluster.db.tx(TxOp::CompactReclaim).unwrap();
+    let prepared = store
+        .prepare_reclaim_for_test(&stale, &begin, &end)
+        .await
+        .unwrap();
+    assert_eq!(prepared, ReclaimStep::Done { rows: 11 });
+    let race_rev = cas_put(&store, race, 0, b"after", 0).await;
+    assert_eq!(stale.commit().await.unwrap_err().code(), NOT_COMMITTED);
+    assert_eq!(store.reclaim_step(&begin, &end).await.unwrap(), prepared);
+    assert!(range_empty(&store, begin, end).await);
+
+    let tx = store.cluster.db.tx(TxOp::Range).unwrap();
+    assert!(
+        tx.get(&layout.pack_latest_key(dead), true)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let (begin, end) = layout.value_range(dead);
+    assert!(range_empty(&store, begin, end).await);
+    for (key, rev) in [(live, live_rev), (race, race_rev), (later, later_del)] {
+        let raw = tx
+            .get(&layout.pack_latest_key(key), true)
+            .await
+            .unwrap()
+            .unwrap();
+        let latest = LatestRecord::decode(&raw, key).unwrap();
+        assert_eq!(latest.mod_commit, codec.to_commit(rev));
+        assert_eq!(latest.is_tombstone(), key == later);
+        let retained = if key == later { boundary } else { rev };
+        let (start, _) = layout.value_range(key);
+        let (keep, end) = layout.value_version_range(key, codec.to_commit(retained));
+        assert!(range_empty(&store, start, keep.clone()).await);
+        assert!(!range_empty(&store, keep, end).await);
+    }
+}
+
+#[tokio::test]
+async fn test_reclaim_split_history() {
+    let store = bootstrap_store(MvccConfig {
+        value_cache_bytes: 1,
+        ..Default::default()
+    })
+    .await;
+    let key = b"/registry/pods/reclaim/split";
+    let first = cas_put(&store, key, 0, b"old", 0).await;
+    let deleted = cas_del(&store, key, first).await;
+    let reborn = cas_put(&store, key, 0, b"reborn", 0).await;
+    let updated = cas_put(&store, key, reborn, b"kept", 0).await;
+    let boundary = cas_put(&store, key, updated, b"latest", 0).await;
+    store.compact(boundary).await.unwrap();
+
+    let layout = &store.cluster.layout;
+    let codec = store.cluster.codec;
+    let (begin, end) = layout.change_compact_range(codec.to_commit(boundary));
+    let split = layout.change_commit_end(codec.to_commit(deleted));
+    for (start, stop) in [(&split, &end), (&begin, &split)] {
+        assert_eq!(
+            store.reclaim_step(start, stop).await.unwrap(),
+            ReclaimStep::Done { rows: 2 }
+        );
+    }
+    assert!(range_empty(&store, begin, end).await);
+    let (start, _) = layout.value_range(key);
+    let (keep, _) = layout.value_version_range(key, codec.to_commit(updated));
+    assert!(range_empty(&store, start, keep).await);
+    let page = store
+        .change_page(
+            boundary,
+            boundary,
+            1024 * 1024,
+            &mut ChangeCursor::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(page.events.len(), 1);
+    let event = &page.events[0];
+    assert_eq!(event.kv.value.as_ref(), b"latest");
+    let prev = event.prev_kv.as_ref().unwrap();
+    assert_eq!(prev.value.as_ref(), b"kept");
+    assert_eq!((prev.create_revision, prev.mod_revision), (reborn, updated));
+}
+
+#[tokio::test]
 async fn test_physical_compact_reclaims_fdb_bytes() {
     let store = Arc::new(bootstrap_store(MvccConfig::default()).await);
     let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);

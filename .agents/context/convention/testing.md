@@ -4,7 +4,7 @@
 
 - 当前阶段不做注入测试与冒烟测试。
 - 禁止在生产逻辑中加入 `#[cfg(test)]` 测试分支、埋点或注入钩子；仅为测试开放内部入口时须使用独立的 `#[cfg(test)] impl ...` 块且控制在最小范围。
-- **单元测试（白盒 / 门面纯逻辑）**：公开门面单测挂在 `tests/unit/main.rs`（`config.rs`）；内部纯逻辑白盒单测（`tests/unit/{backend,cache,commit_status,election,election_observe,election_renew,error,fdb,layout,range,service,watch_change,watch_progress,watch_ring,watch_stream}.rs`）通过 `#[cfg(test)] #[path = "..."]` 挂载在对应模块下；源文件内不放 `#[cfg(test)] mod tests` 内联测试块。
+- **单元测试（白盒 / 门面纯逻辑）**：公开门面单测挂在 `tests/unit/main.rs`（`config.rs`）；内部纯逻辑白盒单测（`tests/unit/{backend,cache,commit_status,compact,election,election_observe,election_renew,error,fdb,layout,range,service,watch_change,watch_progress,watch_ring,watch_stream}.rs`）通过 `#[cfg(test)] #[path = "..."]` 挂载在对应模块下；源文件内不放 `#[cfg(test)] mod tests` 内联测试块。
 - **集成测试（黑盒）**：位于 `tests/integrate/`（`main.rs` + `{cluster,kv,lease,watch}.rs`），在 `kubefoundation-core/Cargo.toml` 声明为独立 `[[test]]` target（`required-features = ["fdb-tests"]`），**编译期强约束仅通过 `kubefoundation_core` 公开门面与 gRPC 协议验证端到端行为**，严禁访问 crate 内部实现。
 - **存储持久层契约测试（极瘦白盒 FDB 子集）**：位于 `tests/storage/fdb.rs`（经 `#[cfg(all(test, feature = "fdb-tests"))]` 挂在 `src/mvcc.rs` 下），严格限定仅覆盖公开 gRPC API 无法构造或观测的底层持久层契约（[实际读取的数据校验](./error-handling.md#5-存储校验边界)、物理 compact 字节清理、租约索引状态转换、FDB conflict barrier fencing 与不可重试系统键错误）。
 - 测试代码同受仓库规则约束：不新增注释。
