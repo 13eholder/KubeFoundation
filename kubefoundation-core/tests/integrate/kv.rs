@@ -162,6 +162,44 @@ async fn test_kv_crud_and_cas() {
 }
 
 #[tokio::test]
+async fn test_commit_hint_chunk_boundaries() {
+    let mut cfg = test_config(random_cluster());
+    cfg.mvcc.commit_cache_entries = 1024;
+    cfg.mvcc.value_cache_bytes = 0;
+    let srv = TestServer::start_with_config(cfg).await;
+    let key = b"/registry/configmaps/default/prefetch";
+
+    for len in [0, 1, 65_024, 65_025, 130_048, 131_072, 131_073] {
+        let value: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
+        let created = srv.cas_create(key, &value).await.unwrap();
+        let kv = srv.get(key, 0).await.unwrap().1.unwrap();
+        assert_eq!(kv.value, value);
+        assert_eq!(kv.version, 1);
+        assert_eq!(kv.create_revision, created);
+        assert_eq!(kv.mod_revision, created);
+
+        let replacement = vec![0xff; len];
+        let updated = srv.cas_update(key, created, &replacement, 0).await.unwrap();
+        assert!(updated.succeeded);
+        let revision = updated.header.unwrap().revision;
+        let stale = srv.cas_update(key, created, b"stale", 0).await.unwrap();
+        assert!(!stale.succeeded);
+        let Some(OpResponse::ResponseRange(range)) = stale.responses[0].response.as_ref() else {
+            panic!("expected else-get range response");
+        };
+        assert_eq!(range.kvs.len(), 1);
+        let current = &range.kvs[0];
+        assert_eq!(current.value, replacement);
+        assert_eq!(current.version, 2);
+        assert_eq!(current.create_revision, created);
+        assert_eq!(current.mod_revision, revision);
+        assert!(srv.cas_delete(key, revision).await.unwrap().succeeded);
+        assert!(srv.get(key, 0).await.unwrap().1.is_none());
+    }
+    srv.shutdown().await;
+}
+
+#[tokio::test]
 async fn test_large_value_chunking() {
     let srv = TestServer::start().await;
     let key = b"/registry/configmaps/default/big";

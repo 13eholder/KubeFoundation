@@ -13,7 +13,7 @@ use super::cache::{
     CachePrefetch, CacheWritePolicy, CachedMeta, CommitHint, MvccCache, SPECULATIVE_MAX_BYTES,
     VALUE_CACHE_MAX_BYTES,
 };
-use super::value::{LivePrefetch, Speculation, SpeculativeValue, race_prefetch};
+use super::value::{LivePrefetch, Speculation, race_prefetch};
 use super::write::{DraftEvent, finalize_and_cache_events};
 use crate::Error;
 use crate::command::{Event, EventType, KeyValue};
@@ -335,7 +335,7 @@ struct PendingSpecFuture {
 }
 
 impl Future for PendingSpecFuture {
-    type Output = Result<SpeculativeValue, Error>;
+    type Output = Result<Bytes, Error>;
 
     fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Self::Output> {
         Poll::Pending
@@ -371,7 +371,7 @@ async fn test_speculative_discard_and_error() {
     assert!(dropped.load(Ordering::Acquire));
 
     let mut failed = Some(LivePrefetch::Speculate(Speculation::new(hint, async {
-        Err::<SpeculativeValue, Error>(Error::Timeout)
+        Err(Error::Timeout)
     })));
     let auth_val = race_prefetch(async { Ok::<_, Error>(99u32) }, &mut failed)
         .await

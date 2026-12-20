@@ -235,12 +235,9 @@ impl Mvcc {
         let held = match prefetch {
             Some(LivePrefetch::Cached { commit, value }) => Some((commit, value)),
             Some(LivePrefetch::Speculate(spec)) if spec.matches(meta) => {
-                let spec = spec.finish().await?;
-                if spec.raw_len != meta.raw_len || spec.value.len() != meta.raw_len as usize {
-                    return Err(Error::data_loss("mismatched value header", key));
-                }
-                self.cache.record_live_read(key, meta, &spec.value, policy);
-                return Ok(spec.value);
+                let value = spec.finish().await?;
+                self.cache.record_live_read(key, meta, &value, policy);
+                return Ok(value);
             }
             Some(LivePrefetch::Speculate(spec)) => {
                 spec.miss();

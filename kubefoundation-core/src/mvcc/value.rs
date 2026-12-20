@@ -18,24 +18,18 @@ use crate::util::continue_key;
 enum ChunkScan {
     NeedHeader,
     Header { chunks: usize, raw_len: usize },
-    Speculative { chunks: usize },
-}
-
-pub(super) struct SpeculativeValue {
-    pub(super) raw_len: u32,
-    pub(super) value: Bytes,
 }
 
 pub(super) struct Speculation<'a> {
     hint: CommitHint,
-    aux: AuxFuture<'a, Result<SpeculativeValue, Error>>,
+    aux: AuxFuture<'a, Result<Bytes, Error>>,
     settled: bool,
 }
 
 impl<'a> Speculation<'a> {
     pub(super) fn new(
         hint: CommitHint,
-        fut: impl Future<Output = Result<SpeculativeValue, Error>> + Send + 'a,
+        fut: impl Future<Output = Result<Bytes, Error>> + Send + 'a,
     ) -> Self {
         Self {
             hint,
@@ -47,7 +41,14 @@ impl<'a> Speculation<'a> {
     pub(super) fn start(tx: &'a Tx, layout: &'a Layout, key: &'a Bytes, hint: CommitHint) -> Self {
         Self::new(
             hint,
-            read_value_speculative(tx, layout, key, hint.commit, hint.chunks),
+            read_value(
+                tx,
+                layout,
+                key,
+                hint.commit,
+                hint.raw_len as usize,
+                hint.chunks as usize,
+            ),
         )
     }
 
@@ -62,7 +63,7 @@ impl<'a> Speculation<'a> {
         record_commit_hint_prefetch("miss");
     }
 
-    pub(super) async fn finish(mut self) -> Result<SpeculativeValue, Error> {
+    pub(super) async fn finish(mut self) -> Result<Bytes, Error> {
         self.settled = true;
         record_commit_hint_prefetch("hit");
         self.aux.finish().await
@@ -218,38 +219,6 @@ async fn read_single_chunk(
     ))
 }
 
-pub(super) async fn read_value_speculative(
-    tx: &Tx,
-    layout: &Layout,
-    key: &Bytes,
-    commit: CommitVersion,
-    chunks: u16,
-) -> Result<SpeculativeValue, Error> {
-    if chunks == 0 {
-        return Err(Error::data_loss("invalid speculative chunk count", key));
-    }
-    if chunks == 1 {
-        let (raw_len, value) = read_single_chunk(tx, layout, key, commit).await?;
-        return Ok(SpeculativeValue { raw_len, value });
-    }
-
-    let (header, value) = read_chunks(
-        tx,
-        layout,
-        key,
-        commit,
-        ChunkScan::Speculative {
-            chunks: chunks as usize,
-        },
-    )
-    .await?;
-    let header = header.expect("speculative scan produces ValueHeader");
-    Ok(SpeculativeValue {
-        raw_len: header.raw_len,
-        value,
-    })
-}
-
 pub(super) async fn read_value(
     tx: &Tx,
     layout: &Layout,
@@ -292,21 +261,18 @@ async fn read_chunks(
     scan: ChunkScan,
 ) -> Result<(Option<ValueHeader>, Bytes), Error> {
     let (mut cursor, stop) = layout.value_version_range(key, commit);
-    let initial_limit = match scan {
-        ChunkScan::NeedHeader => None,
-        ChunkScan::Header { chunks, .. } | ChunkScan::Speculative { chunks } => Some(chunks),
-    };
     let mut header = None;
     let mut expected = match scan {
-        ChunkScan::NeedHeader | ChunkScan::Speculative { .. } => None,
+        ChunkScan::NeedHeader => None,
         ChunkScan::Header { chunks, raw_len } => Some((chunks, raw_len)),
     };
+    let initial_limit = expected.map(|(chunks, _)| chunks);
     let mut buffer = BytesMut::new();
     let mut expected_chunk = 0i64;
     let mut received_chunks = 0usize;
 
     loop {
-        let limit = initial_limit.map(|cap| expected.map_or(cap, |(c, _)| c) - received_chunks);
+        let limit = initial_limit.map(|cap| cap - received_chunks);
         let batch = tx
             .get_range(
                 &RangeOption {
@@ -331,31 +297,17 @@ async fn read_chunks(
                 if decoded.version == 0 {
                     return Err(Error::data_loss("unexpected tombstone in value", key));
                 }
-                match scan {
-                    ChunkScan::Header {
-                        chunks: exp_chunks,
-                        raw_len: exp_len,
-                    } => {
-                        if decoded.chunks as usize != exp_chunks
-                            || decoded.raw_len as usize != exp_len
-                        {
-                            return Err(Error::data_loss("mismatched value header", key));
-                        }
+                let chunks = decoded.chunks as usize;
+                let raw_len = decoded.raw_len as usize;
+                if let Some(expected) = expected {
+                    if expected != (chunks, raw_len) {
+                        return Err(Error::data_loss("mismatched value header", key));
                     }
-                    ChunkScan::Speculative { chunks: exp_chunks } => {
-                        if decoded.chunks as usize != exp_chunks {
-                            return Err(Error::data_loss("mismatched value header", key));
-                        }
-                        expected = Some((decoded.chunks as usize, decoded.raw_len as usize));
-                        header = Some(decoded.clone());
-                    }
-                    ChunkScan::NeedHeader => {
-                        expected = Some((decoded.chunks as usize, decoded.raw_len as usize));
-                        header = Some(decoded.clone());
-                    }
+                } else {
+                    expected = Some((chunks, raw_len));
+                    header = Some(decoded);
                 }
-                if decoded.chunks > 0 {
-                    let raw_len = decoded.raw_len as usize;
+                if chunks > 0 {
                     if raw_len <= VALUE_CACHE_MAX_BYTES {
                         buffer.reserve(raw_len);
                     }
