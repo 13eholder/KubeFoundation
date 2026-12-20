@@ -93,7 +93,7 @@ async fn publish_loop(watcher: &Watcher) -> Result<(), Error> {
                     compact_revision: watcher.mvcc.cached_compact_revision(),
                     compacted: false,
                 });
-                tracker.advance_head(target, true);
+                tracker.advance_head(target);
             }
             CommitAction::WaitUntil(deadline) => {
                 turn_pages = 0;
@@ -150,7 +150,7 @@ fn publish_batches(watcher: &Watcher, batches: Vec<CommitBatch>) {
         });
     }
 
-    tracker.finish_drain(published_rev);
+    tracker.advance_head(published_rev);
 }
 
 async fn recover_dirty(
@@ -206,7 +206,7 @@ async fn recover_dirty(
             return Err(Error::Internal("change page made no progress".into()));
         }
         watcher.publish(page);
-        tracker.advance_head(swept, false);
+        tracker.advance_head(swept);
         swept_to = swept;
         cursor = swept + 1;
     }

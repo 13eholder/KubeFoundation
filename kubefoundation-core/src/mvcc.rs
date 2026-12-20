@@ -8,7 +8,6 @@ mod compact;
 mod counter;
 mod kv;
 mod lease;
-mod page_cache;
 mod range;
 mod value;
 mod watch_head;
@@ -27,7 +26,7 @@ pub(crate) use change::ChangeCursor;
 use change_log::ChangeLogCache;
 pub(crate) use compact::ReclaimStep;
 pub(crate) use lease::{ExpiredLease, ExpiredLeases, RevokeStep};
-use page_cache::PageCountCache;
+use quick_cache::sync::Cache;
 use value::{LivePrefetch, Speculation, kv_from_meta, read_value};
 use write::PreviousValue;
 
@@ -45,6 +44,7 @@ use crate::metrics::record_storage_status;
 
 const SCAN_WINDOW: Duration = Duration::from_secs(2);
 const BG_SCAN_CONCURRENCY: usize = 8;
+const PAGE_COUNT_CACHE_CAPACITY: usize = 1024;
 
 pub(super) struct AuxFuture<'a, T> {
     fut: Option<Pin<Box<dyn Future<Output = T> + Send + 'a>>>,
@@ -101,7 +101,7 @@ pub(crate) struct Mvcc {
     config: MvccConfig,
     commit_tracker: Arc<CommitTracker>,
     compact_rev: AtomicI64,
-    page_counts: PageCountCache,
+    page_counts: Cache<range::PageCountKey, i64>,
     cache: MvccCache,
     change_log: ChangeLogCache,
 }
@@ -140,9 +140,9 @@ impl Mvcc {
             config,
             commit_tracker,
             compact_rev: AtomicI64::new(compact),
-            page_counts: PageCountCache::new(),
+            page_counts: Cache::new(PAGE_COUNT_CACHE_CAPACITY),
             cache: MvccCache::new(config.commit_cache_entries, config.value_cache_bytes),
-            change_log: ChangeLogCache::default(),
+            change_log: ChangeLogCache::new(compact),
         }
     }
 
@@ -159,8 +159,11 @@ impl Mvcc {
     }
 
     pub(super) fn advance_compact_revision(&self, revision: i64) {
-        self.compact_rev.fetch_max(revision, Ordering::AcqRel);
-        self.change_log.evict_compacted(revision);
+        if revision > self.cached_compact_revision()
+            && revision > self.compact_rev.fetch_max(revision, Ordering::AcqRel)
+        {
+            self.change_log.evict_compacted(revision);
+        }
     }
 
     pub(super) async fn refresh_compact_revision(

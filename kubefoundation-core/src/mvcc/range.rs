@@ -11,7 +11,6 @@ use tokio::time::{Instant, timeout_at};
 
 use super::cache::CacheWritePolicy;
 use super::counter::{counter_target, read_counter};
-use super::page_cache::PageCountKey;
 use super::value::{kv_from_meta, race_prefetch, read_historical};
 use super::{AuxFuture, Mvcc, race_aux};
 use crate::Error;
@@ -160,6 +159,13 @@ enum RowVersion {
     Absent,
     Live(KeyValueMeta),
     Historical,
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub(super) struct PageCountKey {
+    start: Bytes,
+    end: Option<Bytes>,
+    revision: i64,
 }
 
 #[derive(Clone, Copy)]

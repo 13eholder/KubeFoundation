@@ -14,14 +14,13 @@ use kubefoundation_proto::etcdserverpb::{
     DeleteRangeResponse, PutRequest, PutResponse, RangeRequest, RangeResponse, ResponseOp,
     TxnRequest, TxnResponse,
 };
-use tokio::time::Instant;
 use tonic::{Request, Response, Status};
 
-use super::{HeaderCtx, into_proto_kv, into_status, status_code_label};
+use super::{HeaderCtx, into_proto_kv, into_status, unary};
 use crate::Error;
 use crate::command::{CasTxn, Compare, KeySpan, Mutation, RangeQuery};
 use crate::compactor::Compactor;
-use crate::metrics::{record_grpc_request, record_txn_cas};
+use crate::metrics::record_txn_cas;
 use crate::mvcc::Mvcc;
 
 pub struct KvService {
@@ -248,14 +247,7 @@ impl Kv for KvService {
         &self,
         request: Request<RangeRequest>,
     ) -> Result<Response<RangeResponse>, Status> {
-        let started = Instant::now();
-        let res = self.range_inner(request.into_inner()).await;
-        let code = match &res {
-            Ok(_) => "ok",
-            Err(status) => status_code_label(status.code()),
-        };
-        record_grpc_request("range", code, started.elapsed());
-        res.map(Response::new)
+        unary("range", self.range_inner(request.into_inner())).await
     }
 
     async fn put(&self, _request: Request<PutRequest>) -> Result<Response<PutResponse>, Status> {
@@ -274,43 +266,28 @@ impl Kv for KvService {
     }
 
     async fn txn(&self, request: Request<TxnRequest>) -> Result<Response<TxnResponse>, Status> {
-        let started = Instant::now();
-        let res = self.txn_inner(request.into_inner()).await;
-        let code = match &res {
-            Ok(_) => "ok",
-            Err(status) => status_code_label(status.code()),
-        };
-        record_grpc_request("txn", code, started.elapsed());
-        res.map(Response::new)
+        unary("txn", self.txn_inner(request.into_inner())).await
     }
 
     async fn compact(
         &self,
         request: Request<CompactionRequest>,
     ) -> Result<Response<CompactionResponse>, Status> {
-        let started = Instant::now();
-        let req = request.into_inner();
-        let res = self
-            .compactor
-            .compact(req.revision, req.physical)
-            .await
-            .map(|revision| CompactionResponse {
+        unary("compact", async {
+            let req = request.into_inner();
+            let revision = self.compactor.compact(req.revision, req.physical).await?;
+            Ok(CompactionResponse {
                 header: Some(self.header.header(revision)),
             })
-            .map_err(into_status);
-        let code = match &res {
-            Ok(_) => "ok",
-            Err(status) => status_code_label(status.code()),
-        };
-        record_grpc_request("compact", code, started.elapsed());
-        res.map(Response::new)
+        })
+        .await
     }
 }
 
 impl KvService {
-    async fn range_inner(&self, inner: RangeRequest) -> Result<RangeResponse, Status> {
-        let query = to_query(&inner).map_err(into_status)?;
-        let result = self.mvcc.range(query).await.map_err(into_status)?;
+    async fn range_inner(&self, inner: RangeRequest) -> Result<RangeResponse, Error> {
+        let query = to_query(&inner)?;
+        let result = self.mvcc.range(query).await?;
         let header = self.header.header(result.revision);
         Ok(RangeResponse {
             header: Some(header),
@@ -320,11 +297,11 @@ impl KvService {
         })
     }
 
-    async fn txn_inner(&self, inner: TxnRequest) -> Result<TxnResponse, Status> {
-        let cas = to_cas(&inner, self.max_request_bytes).map_err(into_status)?;
+    async fn txn_inner(&self, inner: TxnRequest) -> Result<TxnResponse, Error> {
+        let cas = to_cas(&inner, self.max_request_bytes)?;
         let get_on_failure = cas.get_on_failure;
         let is_put = matches!(cas.then, Mutation::Put { .. });
-        let outcome = self.mvcc.cas_txn(cas).await.map_err(into_status)?;
+        let outcome = self.mvcc.cas_txn(cas).await?;
         record_txn_cas(is_put, outcome.succeeded);
         let header = self.header.header(outcome.revision);
         let responses = if outcome.succeeded {

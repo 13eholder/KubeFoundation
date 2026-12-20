@@ -39,7 +39,6 @@ struct ChangeLogInner {
     compact: i64,
 }
 
-#[derive(Default)]
 pub(super) struct ChangeLogCache {
     inner: Arc<Mutex<ChangeLogInner>>,
 }
@@ -133,6 +132,15 @@ impl ChangeLogInner {
 }
 
 impl ChangeLogCache {
+    pub(super) fn new(compact: i64) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(ChangeLogInner {
+                compact,
+                ..Default::default()
+            })),
+        }
+    }
+
     pub(super) fn evict_compacted(&self, compact: i64) {
         let mut inner = self.inner.lock().expect("change log cache poisoned");
         inner.compact = inner.compact.max(compact);

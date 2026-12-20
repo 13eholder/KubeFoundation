@@ -68,7 +68,7 @@ fn test_commit_tracker_failed_attempt() {
         CommitAction::Publish { batches } => {
             assert_eq!(batches.len(), 1);
             assert_eq!(batches[0].revision, 10);
-            tracker.finish_drain(10);
+            tracker.advance_head(10);
         }
         _ => panic!("expected publication after failed attempt release"),
     }
@@ -135,7 +135,7 @@ async fn test_commit_tracker_stall_recovery() {
         CommitAction::Publish { batches } => {
             assert_eq!(batches.len(), 1);
             assert_eq!(batches[0].revision, 10);
-            clean.finish_drain(10);
+            clean.advance_head(10);
         }
         _ => panic!("expected buffered rev 10 after slow guard release"),
     }
@@ -208,7 +208,7 @@ fn test_commit_tracker_prev_bytes_budget() {
             assert!(batches[0].bytes >= 1024 * 1024);
             let (total_bytes, _) = tracker.metrics_snapshot();
             assert!(total_bytes > batches[0].bytes);
-            tracker.finish_drain(1);
+            tracker.advance_head(1);
         }
         _ => panic!("expected single prev-kv budgeted batch"),
     }
@@ -260,7 +260,7 @@ async fn test_commit_tracker_progress() {
         tracker.poll_action(1024, Duration::from_millis(50)),
         CommitAction::AdvanceProgress { target: 15 }
     ));
-    tracker.advance_head(15, true);
+    tracker.advance_head(15);
 
     let g_late = tracker.register_inflight(12, 1);
     g_late.complete(make_batch(12, 16, 0));
@@ -311,7 +311,7 @@ async fn test_commit_tracker_draining_lag_and_recovery() {
     assert_eq!(during_bytes, drained_bytes);
     assert_eq!(during_lag, Duration::from_millis(45));
 
-    tracker.finish_drain(6);
+    tracker.advance_head(6);
     tokio::time::advance(Duration::from_millis(15)).await;
     assert_eq!(tracker.metrics_snapshot(), (0, Duration::ZERO));
 
@@ -335,7 +335,7 @@ async fn test_commit_tracker_draining_lag_and_recovery() {
         CommitAction::Publish { batches } => {
             assert_eq!(batches.len(), 1);
             assert_eq!(batches[0].revision, 10);
-            tracker.finish_drain(10);
+            tracker.advance_head(10);
         }
         _ => panic!("expected rev 10 after recovery pruned rev 8"),
     }
@@ -354,7 +354,7 @@ fn test_commit_tracker_advance_head() {
         .register_inflight(9, 2)
         .complete(make_batch(12, 32, 0));
 
-    tracker.advance_head(8, false);
+    tracker.advance_head(8);
 
     assert!(matches!(
         tracker.poll_action(4096, Duration::from_millis(50)),
@@ -369,9 +369,39 @@ fn test_commit_tracker_advance_head() {
         CommitAction::Publish { batches } => {
             assert_eq!(batches.len(), 1);
             assert_eq!(batches[0].revision, 12);
-            tracker.finish_drain(12);
+            tracker.advance_head(12);
         }
         _ => panic!("expected rev 12 after advance_head pruned rev 8"),
     }
     assert_eq!(tracker.metrics_snapshot().0, 0);
+}
+
+#[test]
+fn test_commit_tracker_late_registration() {
+    let tracker = Arc::new(CommitTracker::new(5, 4096));
+    let slow = tracker.register_inflight(6, 1);
+    tracker
+        .register_inflight(6, 2)
+        .complete(make_batch(10, 16, 0));
+    slow.complete(make_batch(7, 16, 0));
+    let next = tracker.register_inflight(6, 4);
+    let CommitAction::Publish { batches } = tracker.poll_action(4096, Duration::from_secs(1))
+    else {
+        panic!("later registration must not block completed commits")
+    };
+    assert_eq!(
+        batches.iter().map(|b| b.revision).collect::<Vec<_>>(),
+        [7, 10]
+    );
+    tracker.advance_head(10);
+    tracker.request_progress(11);
+    assert!(matches!(
+        tracker.poll_action(4096, Duration::from_secs(1)),
+        CommitAction::WaitUntil(_)
+    ));
+    next.release();
+    assert!(matches!(
+        tracker.poll_action(4096, Duration::from_secs(1)),
+        CommitAction::AdvanceProgress { target: 11 }
+    ));
 }

@@ -9,13 +9,11 @@ use kubefoundation_proto::etcdserverpb::{
     LeaseLeasesRequest, LeaseLeasesResponse, LeaseRevokeRequest, LeaseRevokeResponse,
     LeaseTimeToLiveRequest, LeaseTimeToLiveResponse,
 };
-use tokio::time::Instant;
 use tonic::{Request, Response, Status, Streaming};
 
-use super::{HeaderCtx, into_status, status_code_label};
+use super::{HeaderCtx, into_status, unary};
 use crate::Error;
 use crate::lessor::Lessor;
-use crate::metrics::record_grpc_request;
 
 pub struct LeaseService {
     lessor: Arc<Lessor>,
@@ -36,30 +34,20 @@ impl Lease for LeaseService {
         &self,
         request: Request<LeaseGrantRequest>,
     ) -> Result<Response<LeaseGrantResponse>, Status> {
-        let started = Instant::now();
-        let request = request.into_inner();
-        let res = if request.id != 0 {
-            Err(into_status(Error::Unsupported(
-                "explicit lease ID is not supported",
-            )))
-        } else {
-            self.lessor
-                .grant(request.ttl)
-                .await
-                .map(|(id, ttl)| LeaseGrantResponse {
-                    header: Some(self.header.header(id)),
-                    id,
-                    ttl,
-                    error: String::new(),
-                })
-                .map_err(into_status)
-        };
-        let code = match &res {
-            Ok(_) => "ok",
-            Err(status) => status_code_label(status.code()),
-        };
-        record_grpc_request("lease_grant", code, started.elapsed());
-        res.map(Response::new)
+        unary("lease_grant", async {
+            let request = request.into_inner();
+            if request.id != 0 {
+                return Err(Error::Unsupported("explicit lease ID is not supported"));
+            }
+            let (id, ttl) = self.lessor.grant(request.ttl).await?;
+            Ok(LeaseGrantResponse {
+                header: Some(self.header.header(id)),
+                id,
+                ttl,
+                error: String::new(),
+            })
+        })
+        .await
     }
 
     async fn lease_revoke(

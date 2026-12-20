@@ -13,9 +13,27 @@ use kubefoundation_proto::mvccpb;
 pub use kv::KvService;
 pub use lease::LeaseService;
 pub use maintenance::MaintenanceService;
+use tokio::time::Instant;
+use tonic::{Response, Status};
 pub use watch::WatchService;
 
+use crate::Error;
 use crate::command::KeyValue;
+use crate::metrics::record_grpc_request;
+
+async fn unary<T>(
+    method: &'static str,
+    call: impl Future<Output = Result<T, Error>>,
+) -> Result<Response<T>, Status> {
+    let started = Instant::now();
+    let result = call.await.map_err(into_status);
+    let code = match &result {
+        Ok(_) => "ok",
+        Err(status) => status_code_label(status.code()),
+    };
+    record_grpc_request(method, code, started.elapsed());
+    result.map(Response::new)
+}
 
 #[derive(Clone, Copy)]
 pub(crate) struct HeaderCtx {

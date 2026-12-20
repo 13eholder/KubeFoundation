@@ -57,7 +57,7 @@ fn revision_group(
 
 #[tokio::test]
 async fn test_change_log_singleflight_self_and_post_prefix() {
-    let cache = ChangeLogCache::default();
+    let cache = ChangeLogCache::new(0);
     let LogAccess::Load(guard) = cache.acquire(10, 100) else {
         panic!("expected leader")
     };
@@ -108,7 +108,7 @@ async fn test_change_log_singleflight_self_and_post_prefix() {
 
 #[tokio::test]
 async fn test_change_log_disjoint_overlapping_grants() {
-    let cache = ChangeLogCache::default();
+    let cache = ChangeLogCache::new(0);
     let LogAccess::Load(tail) = cache.acquire(50, 100) else {
         panic!("expected tail")
     };
@@ -262,4 +262,23 @@ fn test_change_cursor_state_transitions() {
     assert_eq!(cur.start_floor, 0);
     assert_eq!(cur.covered_rev, 0);
     assert!(cur.groups.is_empty());
+}
+
+#[test]
+fn test_change_log_compact_floor() {
+    let cache = ChangeLogCache::new(50);
+    let LogAccess::Load(guard) = cache.acquire(10, 60) else {
+        panic!("expected load")
+    };
+    let guard = guard.publish(49, Arc::from([])).unwrap();
+    assert_eq!(cache.total_bytes(), 0);
+    assert!(guard.publish(60, Arc::from([])).is_none());
+    assert!(matches!(cache.acquire(50, 60), LogAccess::Cached(_)));
+    cache.evict_compacted(70);
+    cache.evict_compacted(55);
+    let LogAccess::Load(guard) = cache.acquire(60, 69) else {
+        panic!("expected load")
+    };
+    assert!(guard.publish(69, Arc::from([])).is_none());
+    assert_eq!(cache.total_bytes(), 0);
 }

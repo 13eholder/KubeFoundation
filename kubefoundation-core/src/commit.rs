@@ -2,7 +2,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -76,6 +75,7 @@ struct InflightSlot {
 
 struct Inner {
     ordered_head: i64,
+    local_committed_max: i64,
     barrier_floor: i64,
     progress_target: i64,
     next_id: u64,
@@ -92,6 +92,7 @@ impl Inner {
     fn new(initial_head: i64, max_buffered_bytes: usize) -> Self {
         Self {
             ordered_head: initial_head,
+            local_committed_max: initial_head,
             barrier_floor: initial_head + 1,
             progress_target: initial_head,
             next_id: 1,
@@ -145,6 +146,7 @@ impl Inner {
         batch: CommitBatch,
     ) -> (Option<CommitBatch>, BTreeMap<i64, CommitBatch>) {
         let revision = batch.revision;
+        self.local_committed_max = self.local_committed_max.max(revision);
         self.inflight.remove(&id);
         if revision <= self.ordered_head {
             return (Some(batch), BTreeMap::new());
@@ -281,7 +283,6 @@ pub(crate) enum CommitAction {
 
 pub(crate) struct CommitTracker {
     inner: Mutex<Inner>,
-    local_committed_max: AtomicI64,
     notify: Notify,
 }
 
@@ -289,17 +290,12 @@ impl CommitTracker {
     pub(crate) fn new(initial_head: i64, max_buffered_bytes: usize) -> Self {
         Self {
             inner: Mutex::new(Inner::new(initial_head, max_buffered_bytes)),
-            local_committed_max: AtomicI64::new(initial_head),
             notify: Notify::new(),
         }
     }
 
     pub(crate) fn notify(&self) -> &Notify {
         &self.notify
-    }
-
-    fn observe_committed(&self, rev: i64) {
-        self.local_committed_max.fetch_max(rev, Ordering::Release);
     }
 
     pub(crate) fn request_progress(&self, target: i64) {
@@ -318,11 +314,12 @@ impl CommitTracker {
         raw_min_rev: i64,
         barrier_slots: u64,
     ) -> CommitGuard {
-        let local_min = self.local_committed_max.load(Ordering::Acquire) + 1;
         let mut inner = self.inner.lock().expect("commit tracker lock poisoned");
         let id = inner.next_id;
         inner.next_id += 1;
-        let min_rev = raw_min_rev.max(local_min).max(inner.barrier_floor);
+        let min_rev = raw_min_rev
+            .max(inner.local_committed_max + 1)
+            .max(inner.barrier_floor);
         inner.inflight.insert(
             id,
             InflightSlot {
@@ -339,7 +336,6 @@ impl CommitTracker {
     }
 
     fn complete_batch(&self, id: u64, batch: CommitBatch) {
-        self.observe_committed(batch.revision);
         let (stale, offloaded) = {
             let mut inner = self.inner.lock().expect("commit tracker lock poisoned");
             inner.complete_batch(id, batch)
@@ -370,7 +366,7 @@ impl CommitTracker {
         inner.poll_action(page_bytes, stall_delay, Instant::now())
     }
 
-    pub(crate) fn finish_drain(&self, head_rev: i64) {
+    pub(crate) fn advance_head(&self, head_rev: i64) {
         let mut dropped = Vec::new();
         {
             let mut inner = self.inner.lock().expect("commit tracker lock poisoned");
@@ -378,19 +374,6 @@ impl CommitTracker {
             inner.advance_head(head_rev, &mut dropped);
         }
         drop(dropped);
-        self.notify.notify_one();
-    }
-
-    pub(crate) fn advance_head(&self, rev: i64, notify: bool) {
-        let mut dropped = Vec::new();
-        {
-            let mut inner = self.inner.lock().expect("commit tracker lock poisoned");
-            inner.advance_head(rev, &mut dropped);
-        }
-        drop(dropped);
-        if notify {
-            self.notify.notify_one();
-        }
     }
 
     pub(crate) fn finish_recovery(&self, swept_to: i64, barrier_target: i64) {
@@ -400,7 +383,6 @@ impl CommitTracker {
             inner.finish_recovery(swept_to, barrier_target, Instant::now(), &mut dropped);
         }
         drop(dropped);
-        self.notify.notify_one();
     }
 
     pub(crate) fn metrics_snapshot(&self) -> (usize, Duration) {
