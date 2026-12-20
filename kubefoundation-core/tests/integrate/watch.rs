@@ -881,3 +881,67 @@ async fn test_watch_history_projection() {
     }
     srv.shutdown().await;
 }
+
+#[tokio::test]
+async fn test_watch_interleaved_history() {
+    let mut cfg = test_config(random_cluster());
+    cfg.watch.recent_bytes = 0;
+    cfg.mvcc.value_cache_bytes = 1;
+    let srv = TestServer::start_with_config(cfg).await;
+    let prefix = b"/registry/pods/history/";
+    let keys = [b"/registry/pods/history/a", b"/registry/pods/history/b"];
+    let mut last = [0; 2];
+    let mut expected = Vec::new();
+    for i in 0..36 {
+        let idx = i % 2;
+        let key = keys[idx];
+        let len = match i {
+            0 | 32 => 0,
+            1 | 29 => 65_024,
+            2 | 31 => 65_025,
+            _ => 64,
+        };
+        let value = vec![i as u8; len];
+        let revision = if last[idx] == 0 {
+            srv.cas_create(key, &value).await.unwrap()
+        } else {
+            let res = srv.cas_update(key, last[idx], &value, 0).await.unwrap();
+            assert!(res.succeeded);
+            res.header.unwrap().revision
+        };
+        last[idx] = revision;
+        expected.push((idx, revision, value));
+    }
+    let (tx, mut rx) = srv.watch_stream().await;
+    tx.send(watch_create(
+        prefix,
+        &prefix_end(prefix),
+        expected[0].1,
+        true,
+    ))
+    .await
+    .unwrap();
+    assert!(recv_watch(&mut rx).await.created);
+    tx.send(watch_progress()).await.unwrap();
+    let mut previous = [None, None];
+    let mut expected = expected.into_iter();
+    loop {
+        let msg = recv_watch(&mut rx).await;
+        assert!(!msg.canceled);
+        if msg.events.is_empty() {
+            assert!(msg.header.unwrap().revision >= last[1]);
+            break;
+        }
+        for event in msg.events {
+            let (idx, revision, value) = expected.next().expect("unexpected event");
+            let kv = event.kv.unwrap();
+            assert_eq!(kv.key.as_ref(), keys[idx]);
+            assert_eq!(kv.mod_revision, revision);
+            assert_eq!(kv.value, value);
+            assert_eq!(event.prev_kv, previous[idx]);
+            previous[idx] = Some(kv);
+        }
+    }
+    assert!(expected.next().is_none());
+    srv.shutdown().await;
+}

@@ -265,7 +265,6 @@ impl Mvcc {
             key,
             meta.commit,
             meta.raw_len as usize,
-            meta.chunks as usize,
         )
         .await?;
         self.cache.record_live_read(key, meta, &value, policy);

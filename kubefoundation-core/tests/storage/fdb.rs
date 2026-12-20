@@ -70,6 +70,8 @@ struct RangeMetrics {
     split_subranges: Arc<CounterCell>,
     range_reads: Arc<CounterCell>,
     cas_reads: Arc<CounterCell>,
+    watch_gets: Arc<CounterCell>,
+    watch_ranges: Arc<CounterCell>,
 }
 
 impl RangeMetrics {
@@ -89,14 +91,21 @@ impl Recorder for RangeMetrics {
 
     fn register_counter(&self, key: &Key, _: &Metadata<'_>) -> Counter {
         match key.name() {
-            "kubefoundation_tx_fdb_ops_total"
-                if key
-                    .labels()
-                    .any(|l| l.key() == "cmd" && l.value() == "get_range") =>
-            {
-                match key.labels().find(|l| l.key() == "op").map(|l| l.value()) {
-                    Some("range") => Counter::from_arc(Arc::clone(&self.range_reads)),
-                    Some("txn_cas") => Counter::from_arc(Arc::clone(&self.cas_reads)),
+            "kubefoundation_tx_fdb_ops_total" => {
+                let label = |name| key.labels().find(|l| l.key() == name).map(|l| l.value());
+                match (label("op"), label("cmd")) {
+                    (Some("range"), Some("get_range")) => {
+                        Counter::from_arc(Arc::clone(&self.range_reads))
+                    }
+                    (Some("txn_cas"), Some("get_range")) => {
+                        Counter::from_arc(Arc::clone(&self.cas_reads))
+                    }
+                    (Some("watch_sync"), Some("get")) => {
+                        Counter::from_arc(Arc::clone(&self.watch_gets))
+                    }
+                    (Some("watch_sync"), Some("get_range")) => {
+                        Counter::from_arc(Arc::clone(&self.watch_ranges))
+                    }
                     _ => Counter::noop(),
                 }
             }
@@ -1572,4 +1581,56 @@ async fn test_long_key_background_tx_budget() {
         let (vb, ve) = store.cluster.layout.value_range(key);
         assert!(range_empty(&store, vb, ve).await);
     }
+}
+
+#[tokio::test]
+async fn test_watch_version_reads() {
+    let store = bootstrap_store(MvccConfig {
+        value_cache_bytes: 1,
+        ..Default::default()
+    })
+    .await;
+    let key = b"/registry/pods/versions/hot";
+    let span = KeySpan::Point(Bytes::from_static(key));
+    let first = cas_put(&store, key, 0, b"", 0).await;
+    let mut last = first;
+    for i in 1..32 {
+        last = cas_put(&store, key, last, &vec![i; 4096], 0).await;
+    }
+    let read = async |prev| {
+        store
+            .sync_change_page(
+                first,
+                last,
+                &span,
+                prev,
+                1024 * 1024,
+                &mut ChangeCursor::default(),
+            )
+            .await
+            .unwrap()
+    };
+    let warm = read(false).await;
+    assert_eq!(warm.events.len(), 32);
+    let recorder = RangeMetrics::default();
+    let _guard = metrics::set_default_local_recorder(&recorder);
+    let plain = read(false).await;
+    let plain_gets = recorder.watch_gets.0.load(Ordering::Relaxed);
+    let with_prev = read(true).await;
+    assert_eq!(plain.events.len(), 32);
+    assert_eq!(with_prev.events.len(), 32);
+    assert!(plain.events.iter().all(|event| event.prev_kv.is_none()));
+    for (idx, event) in with_prev.events.iter().enumerate() {
+        assert_eq!(event.kv, plain.events[idx].kv);
+        assert_eq!(
+            event.prev_kv.as_ref(),
+            idx.checked_sub(1).map(|i| &plain.events[i].kv)
+        );
+    }
+    assert_eq!(recorder.watch_ranges.0.load(Ordering::Relaxed), 0);
+    assert!(plain_gets >= 32);
+    assert_eq!(
+        recorder.watch_gets.0.load(Ordering::Relaxed),
+        2 * plain_gets
+    );
 }

@@ -15,9 +15,8 @@ use crate::metrics::{record_commit_hint_prefetch, record_range_historical_read};
 use crate::rev::{CommitVersion, RevisionCodec};
 
 enum ChunkScan {
-    NeedHeader,
     Historical(ValueHeader, BytesMut),
-    Header { chunks: usize, raw_len: usize },
+    Full { raw_len: usize },
 }
 
 pub(super) struct Speculation<'a> {
@@ -41,14 +40,7 @@ impl<'a> Speculation<'a> {
     pub(super) fn start(tx: &'a Tx, layout: &'a Layout, key: &'a Bytes, hint: CommitHint) -> Self {
         Self::new(
             hint,
-            read_value(
-                tx,
-                layout,
-                key,
-                hint.commit,
-                hint.raw_len as usize,
-                (hint.raw_len as usize).div_ceil(CHUNK_SIZE),
-            ),
+            read_value(tx, layout, key, hint.commit, hint.raw_len as usize),
         )
     }
 
@@ -101,20 +93,6 @@ pub(super) fn kv_from_meta(key: &Bytes, meta: &KeyValueMeta, value: Bytes) -> Ke
         version: meta.version,
         lease: meta.lease,
     }
-}
-
-pub(super) async fn read_version_value(
-    tx: &Tx,
-    layout: &Layout,
-    codec: RevisionCodec,
-    key: &Bytes,
-    commit: CommitVersion,
-) -> Result<KeyValue, Error> {
-    let (header, value) = read_chunks(tx, layout, key, commit, ChunkScan::NeedHeader).await?;
-    let meta = header
-        .view(commit, codec.to_revision(commit))
-        .expect("header scan rejects tombstones");
-    Ok(kv_from_meta(key, &meta, value))
 }
 
 pub(super) async fn read_historical(
@@ -173,12 +151,16 @@ pub(super) async fn read_historical(
     Ok(Some(kv_from_meta(key, &meta, value)))
 }
 
-async fn read_single_chunk(
+pub(super) async fn read_version(
     tx: &Tx,
     layout: &Layout,
     key: &Bytes,
     commit: CommitVersion,
-) -> Result<(u32, Bytes), Error> {
+    raw_len: usize,
+) -> Result<(ValueHeader, Bytes), Error> {
+    if raw_len > CHUNK_SIZE {
+        return read_chunks(tx, layout, key, commit, ChunkScan::Full { raw_len }).await;
+    }
     let raw = tx
         .get(&layout.pack_value_key(key, commit, 0), true)
         .await?
@@ -187,13 +169,10 @@ async fn read_single_chunk(
     if header.version == 0 {
         return Err(Error::data_loss("unexpected tombstone in value", key));
     }
-    if header.chunks != 1 {
+    if header.raw_len as usize != raw_len {
         return Err(Error::data_loss("mismatched value header", key));
     }
-    Ok((
-        header.raw_len,
-        Bytes::from_owner(raw).slice(VALUE_HEADER_LEN..),
-    ))
+    Ok((header, Bytes::from_owner(raw).slice(VALUE_HEADER_LEN..)))
 }
 
 pub(super) async fn read_value(
@@ -202,31 +181,11 @@ pub(super) async fn read_value(
     key: &Bytes,
     commit: CommitVersion,
     raw_len: usize,
-    chunks: usize,
 ) -> Result<Bytes, Error> {
-    if chunks == 0 {
-        if raw_len != 0 {
-            return Err(Error::data_loss("missing value chunks", key));
-        }
+    if raw_len == 0 {
         return Ok(Bytes::new());
     }
-
-    if chunks == 1 {
-        let (actual_len, value) = read_single_chunk(tx, layout, key, commit).await?;
-        if actual_len as usize != raw_len {
-            return Err(Error::data_loss("mismatched value header", key));
-        }
-        return Ok(value);
-    }
-
-    let (_, value) = read_chunks(
-        tx,
-        layout,
-        key,
-        commit,
-        ChunkScan::Header { chunks, raw_len },
-    )
-    .await?;
+    let (_, value) = read_version(tx, layout, key, commit, raw_len).await?;
     Ok(value)
 }
 
@@ -242,14 +201,11 @@ async fn read_chunks(
             layout.pack_value_key(key, commit, header.chunks - 1),
             layout.pack_value_key(key, commit, 0),
         ),
-        _ => layout.value_version_range(key, commit),
+        ChunkScan::Full { .. } => layout.value_version_range(key, commit),
     };
-    let (mut header, expected, mut buffer, mut received) = match scan {
-        ChunkScan::NeedHeader => (None, None, BytesMut::new(), 0),
+    let (mut header, expected_len, mut buffer, mut received) = match scan {
         ChunkScan::Historical(header, buffer) => (Some(header), None, buffer, 1),
-        ChunkScan::Header { chunks, raw_len } => {
-            (None, Some((chunks, raw_len)), BytesMut::new(), 0)
-        }
+        ChunkScan::Full { raw_len } => (None, Some(raw_len), BytesMut::new(), 0),
     };
     loop {
         let batch = tx
@@ -276,9 +232,8 @@ async fn read_chunks(
                 if decoded.version == 0 {
                     return Err(Error::data_loss("unexpected tombstone in value", key));
                 }
-                let chunks = usize::from(decoded.chunks);
                 let raw_len = decoded.raw_len as usize;
-                if expected.is_some_and(|expected| expected != (chunks, raw_len)) {
+                if expected_len != Some(raw_len) {
                     return Err(Error::data_loss("mismatched value header", key));
                 }
                 header = Some(decoded);

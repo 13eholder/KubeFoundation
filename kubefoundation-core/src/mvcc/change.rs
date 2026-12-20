@@ -1,6 +1,7 @@
 // Copyright 2026 13eholder
 // SPDX-License-Identifier: Apache-2.0
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -10,7 +11,7 @@ use tokio::time::Instant;
 
 use super::Mvcc;
 use super::change_log::{LogAccess, RawChangeRow, Waiter};
-use super::value::read_version_value;
+use super::value::{kv_from_meta, read_version};
 use crate::Error;
 use crate::command::{
     ChangePage, Event, EventType, KV_OVERHEAD_BYTES, KeySpan, KeyValue, estimated_event_bytes,
@@ -44,6 +45,25 @@ impl RevisionGroup {
             ))
         })
     }
+}
+
+fn append_event(
+    events: &mut Vec<Event>,
+    mut event: Event,
+    reuse: Option<(usize, u32)>,
+) -> Result<(), Error> {
+    if let Some((index, prev_len)) = reuse {
+        let prev = &events[index].kv;
+        if prev.value.len() != prev_len as usize {
+            return Err(Error::data_loss(
+                "mismatched previous value length",
+                &prev.key,
+            ));
+        }
+        event.prev_kv = Some(prev.clone());
+    }
+    events.push(event);
+    Ok(())
 }
 
 fn select_hydration_window(
@@ -484,17 +504,37 @@ impl Mvcc {
         need_prev_kv: bool,
         events: &mut Vec<Event>,
     ) -> Result<(), Error> {
+        let mut latest = HashMap::new();
         let mut pending = FuturesOrdered::new();
         for group in groups {
             for change in &group.changes {
-                pending.push_back(self.read_watch_event(tx, group, change, need_prev_kv));
+                let reuse = if need_prev_kv && groups.len() > 1 {
+                    let prior = if change.op == OP_PUT {
+                        let index = events.len() + pending.len();
+                        latest.insert(&change.key, (group.commit, index))
+                    } else {
+                        latest.remove(&change.key)
+                    };
+                    prior
+                        .filter(|(commit, _)| *commit == change.prev_commit)
+                        .map(|(_, index)| (index, change.prev_value_len))
+                } else {
+                    None
+                };
+                pending.push_back(async move {
+                    let event = self
+                        .read_watch_event(tx, group, change, need_prev_kv && reuse.is_none())
+                        .await?;
+                    Ok::<_, Error>((event, reuse))
+                });
                 if pending.len() == WATCH_EVENT_CONCURRENCY {
-                    events.push(pending.try_next().await?.expect("full hydration window"));
+                    let (event, reuse) = pending.try_next().await?.expect("full hydration window");
+                    append_event(events, event, reuse)?;
                 }
             }
         }
-        while let Some(event) = pending.try_next().await? {
-            events.push(event);
+        while let Some((event, reuse)) = pending.try_next().await? {
+            append_event(events, event, reuse)?;
         }
         Ok(())
     }
@@ -567,6 +607,28 @@ impl Mvcc {
         Ok((covered, events))
     }
 
+    async fn read_watch_kv(
+        &self,
+        tx: &Tx,
+        key: &Bytes,
+        commit: CommitVersion,
+        revision: i64,
+        raw_len: u32,
+    ) -> Result<KeyValue, Error> {
+        if let Some(kv) = self.cache.lookup_version_kv(key, commit, revision) {
+            if kv.value.len() != raw_len as usize {
+                return Err(Error::data_loss("mismatched cached value length", key));
+            }
+            return Ok(kv);
+        }
+        let (header, value) =
+            read_version(tx, &self.cluster.layout, key, commit, raw_len as usize).await?;
+        let meta = header
+            .view(commit, revision)
+            .expect("version read rejects tombstones");
+        Ok(kv_from_meta(key, &meta, value))
+    }
+
     async fn read_watch_event(
         &self,
         tx: &Tx,
@@ -574,27 +636,21 @@ impl Mvcc {
         change: &ChangeRecord,
         need_prev_kv: bool,
     ) -> Result<Event, Error> {
-        let commit = group.commit;
-        let revision = group.revision;
         let current = async {
             if change.op == OP_PUT {
-                if let Some(kv) = self.cache.lookup_version_kv(&change.key, commit, revision) {
-                    Ok(kv)
-                } else {
-                    read_version_value(
-                        tx,
-                        &self.cluster.layout,
-                        self.cluster.codec,
-                        &change.key,
-                        commit,
-                    )
-                    .await
-                }
+                self.read_watch_kv(
+                    tx,
+                    &change.key,
+                    group.commit,
+                    group.revision,
+                    change.value_len,
+                )
+                .await
             } else {
                 Ok(KeyValue {
                     key: change.key.clone(),
                     create_revision: 0,
-                    mod_revision: revision,
+                    mod_revision: group.revision,
                     version: 0,
                     value: Bytes::new(),
                     lease: 0,
@@ -603,26 +659,18 @@ impl Mvcc {
         };
         let previous = async {
             if !need_prev_kv || change.prev_commit == CommitVersion::ZERO {
-                Ok(None)
-            } else {
-                let prev_rev = self.cluster.codec.to_revision(change.prev_commit);
-                if let Some(kv) =
-                    self.cache
-                        .lookup_version_kv(&change.key, change.prev_commit, prev_rev)
-                {
-                    Ok(Some(kv))
-                } else {
-                    read_version_value(
-                        tx,
-                        &self.cluster.layout,
-                        self.cluster.codec,
-                        &change.key,
-                        change.prev_commit,
-                    )
-                    .await
-                    .map(Some)
-                }
+                return Ok(None);
             }
+            let revision = self.cluster.codec.to_revision(change.prev_commit);
+            self.read_watch_kv(
+                tx,
+                &change.key,
+                change.prev_commit,
+                revision,
+                change.prev_value_len,
+            )
+            .await
+            .map(Some)
         };
         let (kv, prev_kv) = futures::try_join!(current, previous)?;
         Ok(Event {
