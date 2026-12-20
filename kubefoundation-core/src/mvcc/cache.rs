@@ -45,10 +45,9 @@ impl CommitHint {
         }
     }
 
-    pub(super) fn can_speculate(self) -> bool {
+    fn can_speculate(self) -> bool {
         let len = self.raw_len as usize;
-        self.chunks > 0
-            && len > 0
+        len > 0
             && len <= SPECULATIVE_MAX_BYTES
             && (self.chunks as usize) == len.div_ceil(CHUNK_SIZE)
     }
@@ -135,9 +134,7 @@ impl MvccCache {
             let min_commit = hint.expect("checked Some").commit;
             values.remove_if(key, |cur| cur.commit < min_commit);
         }
-        let hint = hint?;
-        hint.can_speculate()
-            .then_some(CachePrefetch::Speculate(hint))
+        hint.map(CachePrefetch::Speculate)
     }
 
     pub(super) fn lookup_value(
@@ -145,18 +142,13 @@ impl MvccCache {
         key: &[u8],
         commit: CommitVersion,
         raw_len: u32,
-        chunks: u16,
     ) -> Option<Bytes> {
         let values = self.value_cache.as_ref()?;
-        let len = raw_len as usize;
-        if chunks == 0 || len == 0 || (chunks as usize) != len.div_ceil(CHUNK_SIZE) {
-            return None;
-        }
         let Some(entry) = values.get(key) else {
             record_value_cache_lookup(false);
             return None;
         };
-        self.validate_cached(key, commit, len, entry.commit, entry.value)
+        self.validate_cached(key, commit, raw_len as usize, entry.commit, entry.value)
     }
 
     fn validate_cached(
@@ -187,7 +179,7 @@ impl MvccCache {
         } else if let Some((commit, value)) = held {
             self.validate_cached(key, meta.commit, meta.raw_len as usize, commit, value)?
         } else {
-            self.lookup_value(key, meta.commit, meta.raw_len, meta.chunks)?
+            self.lookup_value(key, meta.commit, meta.raw_len)?
         };
         self.observe_live(key, meta, policy);
         Some(value)

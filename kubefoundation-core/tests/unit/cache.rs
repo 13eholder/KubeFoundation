@@ -56,7 +56,7 @@ fn test_cache_disabled() {
     );
     put_slice(&both_off, key, c1, b"v1", 1);
     assert!(both_off.prefetch(key).is_none());
-    assert!(both_off.lookup_value(key, c1, 2, 1).is_none());
+    assert!(both_off.lookup_value(key, c1, 2).is_none());
     assert!(both_off.lookup_version_kv(key, c1, 10).is_none());
 
     let hints_only = MvccCache::new(64, 0);
@@ -69,7 +69,7 @@ fn test_cache_disabled() {
             chunks: 1,
         }))
     );
-    assert!(hints_only.lookup_value(key, c1, 2, 1).is_none());
+    assert!(hints_only.lookup_value(key, c1, 2).is_none());
     assert!(hints_only.lookup_version_kv(key, c1, 10).is_none());
 
     let values_only = MvccCache::new(0, 64 * 1024);
@@ -82,7 +82,7 @@ fn test_cache_disabled() {
         })
     );
     assert_eq!(
-        values_only.lookup_value(key, c1, 2, 1).as_deref(),
+        values_only.lookup_value(key, c1, 2).as_deref(),
         Some(b"v1".as_slice())
     );
 }
@@ -98,7 +98,7 @@ fn test_cache_bounds() {
 
     put_slice(&cache, key, c1, b"a", 1);
     assert_eq!(
-        cache.lookup_value(key, c1, 1, 1).as_deref(),
+        cache.lookup_value(key, c1, 1).as_deref(),
         Some(b"a".as_slice())
     );
     assert_eq!(
@@ -109,21 +109,19 @@ fn test_cache_bounds() {
         })
     );
 
-    assert!(cache.lookup_value(key, c1, 0, 0).is_none());
-    assert!(cache.lookup_value(key, c1, 0, 1).is_none());
-    assert!(cache.lookup_value(key, c1, 1, 0).is_none());
-    assert!(cache.lookup_value(key, c1, 1, 2).is_none());
-    assert!(cache.lookup_value(key, commit(0, 1), 1, 1).is_none());
+    assert!(cache.lookup_value(key, commit(0, 1), 1).is_none());
     assert_eq!(
-        cache.lookup_value(key, c1, 1, 1).as_deref(),
+        cache.lookup_value(key, c1, 1).as_deref(),
         Some(b"a".as_slice())
     );
+    assert!(cache.lookup_value(key, c1, 2).is_none());
+    assert!(cache.lookup_value(key, c1, 1).is_none());
 
     let max_val = vec![0x5a; VALUE_CACHE_MAX_BYTES];
     let max_chunks = max_val.len().div_ceil(CHUNK_SIZE) as u16;
     put_slice(&cache, key, c2, &max_val, max_chunks);
     assert_eq!(
-        cache.lookup_value(key, c2, max_val.len() as u32, max_chunks),
+        cache.lookup_value(key, c2, max_val.len() as u32),
         Some(Bytes::from(max_val.clone()))
     );
     assert!(matches!(
@@ -134,31 +132,23 @@ fn test_cache_bounds() {
     let over_val = vec![0x7b; VALUE_CACHE_MAX_BYTES + 1];
     let over_chunks = over_val.len().div_ceil(CHUNK_SIZE) as u16;
     put_slice(&cache, key, c3, &over_val, over_chunks);
-    assert!(
-        cache
-            .lookup_value(key, c2, max_val.len() as u32, max_chunks)
-            .is_none()
-    );
-    assert!(
-        cache
-            .lookup_value(key, c3, over_val.len() as u32, over_chunks)
-            .is_none()
-    );
+    assert!(cache.lookup_value(key, c2, max_val.len() as u32).is_none());
+    assert!(cache.lookup_value(key, c3, over_val.len() as u32).is_none());
     assert!(cache.prefetch(key).is_none());
 
     put_slice(&cache, key, c3, b"x", 1);
     assert_eq!(
-        cache.lookup_value(key, c3, 1, 1).as_deref(),
+        cache.lookup_value(key, c3, 1).as_deref(),
         Some(b"x".as_slice())
     );
     put_slice(&cache, key, c4, b"", 0);
-    assert!(cache.lookup_value(key, c3, 1, 1).is_none());
+    assert!(cache.lookup_value(key, c3, 1).is_none());
     assert!(cache.prefetch(key).is_none());
 
     let key2 = b"/registry/pods/stale";
     put_slice(&cache, key2, c1, b"old", 1);
-    assert!(cache.lookup_value(key2, c2, 3, 1).is_none());
-    assert!(cache.lookup_value(key2, c1, 3, 1).is_none());
+    assert!(cache.lookup_value(key2, c2, 3).is_none());
+    assert!(cache.lookup_value(key2, c1, 3).is_none());
 
     let key3 = b"/registry/pods/spec";
     let max_spec_chunks = SPECULATIVE_MAX_BYTES.div_ceil(CHUNK_SIZE) as u16;
@@ -220,7 +210,7 @@ fn test_cache_monotonic_order() {
     put_slice(&cache, key, c2, b"newer", 1);
     put_slice(&cache, key, c1, b"older", 1);
     assert_eq!(
-        cache.lookup_value(key, c2, 5, 1).as_deref(),
+        cache.lookup_value(key, c2, 5).as_deref(),
         Some(b"newer".as_slice())
     );
     let newer_multi = vec![0xaa; CHUNK_SIZE + 1];
@@ -237,7 +227,7 @@ fn test_cache_monotonic_order() {
 
     cache.record_delete(key, c1);
     assert_eq!(
-        cache.lookup_value(key, c2, 5, 1).as_deref(),
+        cache.lookup_value(key, c2, 5).as_deref(),
         Some(b"newer".as_slice())
     );
     hints.record_delete(key, c1);
@@ -251,7 +241,7 @@ fn test_cache_monotonic_order() {
     );
 
     cache.record_delete(key, c2);
-    assert!(cache.lookup_value(key, c2, 5, 1).is_none());
+    assert!(cache.lookup_value(key, c2, 5).is_none());
     hints.record_delete(key, c2);
     assert!(hints.prefetch(key).is_none());
 
@@ -260,7 +250,7 @@ fn test_cache_monotonic_order() {
     cache.evict_up_to(key, c2);
     hints.evict_up_to(key, c2);
     assert_eq!(
-        cache.lookup_value(key, c3, 9, 1).as_deref(),
+        cache.lookup_value(key, c3, 9).as_deref(),
         Some(b"recreated".as_slice())
     );
     assert_eq!(
@@ -273,7 +263,7 @@ fn test_cache_monotonic_order() {
     );
     cache.evict_up_to(key, c3);
     hints.evict_up_to(key, c3);
-    assert!(cache.lookup_value(key, c3, 9, 1).is_none());
+    assert!(cache.lookup_value(key, c3, 9).is_none());
     assert!(hints.prefetch(key).is_none());
 }
 
@@ -293,41 +283,27 @@ fn test_cache_budget_eviction() {
     let v_grow = vec![2u8; 1500];
     put_slice(&cache, k1, c2, &v_grow, 1);
     assert_eq!(
-        cache
-            .lookup_value(k1, c2, v_grow.len() as u32, 1)
-            .as_deref(),
+        cache.lookup_value(k1, c2, v_grow.len() as u32).as_deref(),
         Some(v_grow.as_slice())
     );
 
     let v_second = vec![3u8; 1500];
     put_slice(&cache, k2, c2, &v_second, 1);
-    let both_present = cache.lookup_value(k1, c2, v_grow.len() as u32, 1).is_some()
-        && cache
-            .lookup_value(k2, c2, v_second.len() as u32, 1)
-            .is_some();
+    let both_present = cache.lookup_value(k1, c2, v_grow.len() as u32).is_some()
+        && cache.lookup_value(k2, c2, v_second.len() as u32).is_some();
     assert!(!both_present);
 
     let v_shrink = vec![4u8; 100];
     put_slice(&cache, k2, c3, &v_shrink, 1);
     assert_eq!(
-        cache
-            .lookup_value(k2, c3, v_shrink.len() as u32, 1)
-            .as_deref(),
+        cache.lookup_value(k2, c3, v_shrink.len() as u32).as_deref(),
         Some(v_shrink.as_slice())
     );
 
     let v_too_big = vec![5u8; budget + 128];
     put_slice(&cache, k2, c4, &v_too_big, 1);
-    assert!(
-        cache
-            .lookup_value(k2, c3, v_shrink.len() as u32, 1)
-            .is_none()
-    );
-    assert!(
-        cache
-            .lookup_value(k2, c4, v_too_big.len() as u32, 1)
-            .is_none()
-    );
+    assert!(cache.lookup_value(k2, c3, v_shrink.len() as u32).is_none());
+    assert!(cache.lookup_value(k2, c4, v_too_big.len() as u32).is_none());
 }
 
 struct PendingSpecFuture {
@@ -480,15 +456,9 @@ fn test_cache_version_kv_and_compact_sharing() {
     let del_ev = &events[1];
     assert!(!buf_range.contains(&del_ev.kv.key.as_ptr()));
     assert!(!buf_range.contains(&del_ev.prev_kv.as_ref().unwrap().key.as_ptr()));
-    assert!(
-        cache
-            .lookup_value(key_del_bytes, commit(8, 0), 4, 1)
-            .is_none()
-    );
+    assert!(cache.lookup_value(key_del_bytes, commit(8, 0), 4).is_none());
 
-    let cached = cache
-        .lookup_value(key_bytes, c2, pod_len as u32, chunks)
-        .unwrap();
+    let cached = cache.lookup_value(key_bytes, c2, pod_len as u32).unwrap();
     assert_eq!(put_ev.kv.value.as_ptr(), cached.as_ptr());
 
     assert!(
@@ -549,7 +519,7 @@ fn test_cache_version_kv_and_compact_sharing() {
         &single_chunk_src,
         CacheWritePolicy::FillValue,
     );
-    let small_cached = cache.lookup_value(key_bytes, c5, 128, 1).unwrap();
+    let small_cached = cache.lookup_value(key_bytes, c5, 128).unwrap();
     assert!(!buf_range.contains(&small_cached.as_ptr()));
 }
 
@@ -584,7 +554,7 @@ fn test_cache_write_policy_and_atomic_prefetch() {
         &Bytes::from(vec![0xbb; 800]),
         CacheWritePolicy::HintOnly,
     );
-    assert!(cache.lookup_value(cold, c1, 800, 1).is_none());
+    assert!(cache.lookup_value(cold, c1, 800).is_none());
     assert_eq!(
         cache.prefetch(cold),
         Some(CachePrefetch::Speculate(CommitHint {
@@ -593,7 +563,7 @@ fn test_cache_write_policy_and_atomic_prefetch() {
             chunks: 1,
         }))
     );
-    assert!(cache.lookup_value(hot, c1, 600, 1).is_some());
+    assert!(cache.lookup_value(hot, c1, 600).is_some());
 
     let hot_newer_meta = KeyValueMeta {
         commit: c2,
@@ -610,7 +580,7 @@ fn test_cache_write_policy_and_atomic_prefetch() {
         &Bytes::from(vec![0xcc; 600]),
         CacheWritePolicy::HintOnly,
     );
-    assert!(cache.lookup_value(hot, c1, 600, 1).is_none());
+    assert!(cache.lookup_value(hot, c1, 600).is_none());
     assert_eq!(
         cache.prefetch(hot),
         Some(CachePrefetch::Speculate(CommitHint {
@@ -635,14 +605,14 @@ fn test_cache_write_policy_and_atomic_prefetch() {
         &Bytes::from(vec![0xdd; 700]),
         CacheWritePolicy::EvictOnly,
     );
-    assert!(cache.lookup_value(doomed, c2, 700, 1).is_none());
+    assert!(cache.lookup_value(doomed, c2, 700).is_none());
     assert!(cache.prefetch(doomed).is_none());
 
     put_slice(&cache, doomed, c2, &[0xdd; 700], 1);
     cache.observe_live(doomed, &cold_meta, CacheWritePolicy::EvictOnly);
-    assert!(cache.lookup_value(doomed, c2, 700, 1).is_some());
+    assert!(cache.lookup_value(doomed, c2, 700).is_some());
     cache.evict_up_to(doomed, c1);
-    assert!(cache.lookup_value(doomed, c2, 700, 1).is_some());
+    assert!(cache.lookup_value(doomed, c2, 700).is_some());
     cache.evict_before(doomed, commit(30, 0));
     assert!(cache.prefetch(doomed).is_none());
 
