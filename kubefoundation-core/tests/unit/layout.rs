@@ -207,6 +207,28 @@ fn test_change_value_and_latest_codec() {
         Err(Error::DataLoss(_))
     ));
 
+    let key = b"/registry/pods/p1".as_slice();
+    let (begin, end) = layout.value_version_range(key, commit);
+    let mut previous = end;
+    for chunk in [0, 1, 2, 255, 256, u16::MAX - 1] {
+        let packed = layout.pack_value_key(key, commit, chunk);
+        assert!(begin < packed && packed < previous);
+        assert_eq!(
+            layout.unpack_value_key(&packed).unwrap(),
+            (Bytes::from_static(key), commit, chunk)
+        );
+        previous = packed;
+    }
+    for index in [1i64, i64::MIN, -65_536] {
+        let packed = layout
+            .value
+            .pack(&(key, Versionstamp::complete(*commit.as_vs10(), 0), index));
+        assert!(matches!(
+            layout.unpack_value_key(&packed),
+            Err(Error::DataLoss(_))
+        ));
+    }
+
     let bad_val_key = layout.value.pack(&(
         b"/registry/pods/p1".as_slice(),
         Versionstamp::complete(*commit.as_vs10(), 1),
@@ -448,7 +470,7 @@ fn test_storage_key_budget() {
     let bound = super::storage_key_len_upper_bound(MAX_KEY_BYTES);
     for packed in [
         layout.pack_latest_key(&key),
-        layout.pack_value_versionstamped_key(&key, i64::MAX),
+        layout.pack_value_versionstamped_key(&key, u16::MAX),
         layout.pack_lease_attachment_key(commit, &key),
         layout.value_version_range(&key, commit).1,
         layout.pack_counter_key(&key),

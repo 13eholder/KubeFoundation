@@ -204,7 +204,7 @@ async fn test_large_value_chunking() {
     let srv = TestServer::start().await;
     let key = b"/registry/configmaps/default/big";
 
-    let big_a = vec![0x61u8; 300 * 1024 + 137];
+    let big_a: Vec<u8> = (0..300 * 1024 + 137).map(|i| (i % 251) as u8).collect();
     let r1 = srv.cas_create(key, &big_a).await.unwrap();
     assert_eq!(srv.get(key, 0).await.unwrap().1.unwrap().value, big_a);
 
@@ -228,6 +228,21 @@ async fn test_large_value_chunking() {
         .revision;
     assert_eq!(srv.get(key, 0).await.unwrap().1.unwrap().value, big_b);
     assert_eq!(srv.get(key, r1).await.unwrap().1.unwrap().value, big_a);
+    let end = prefix_end(key);
+    let keys = srv
+        .range(RangeRequest {
+            key: Bytes::from_static(key),
+            range_end: Bytes::copy_from_slice(&end),
+            revision: r1,
+            keys_only: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(keys.kvs.len(), 1);
+    assert!(keys.kvs[0].value.is_empty());
+    assert_eq!(keys.kvs[0].mod_revision, r1);
+    assert_eq!(srv.count(key, &end, r1).await.unwrap().1, 1);
     assert_eq!(srv.get(key, r2).await.unwrap().1.unwrap().value, small);
     assert_eq!(srv.get(key, r3).await.unwrap().1.unwrap().value, big_b);
 

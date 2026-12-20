@@ -363,10 +363,10 @@ impl<'a> MvccTxn<'a> {
         let param0 = self.layout.pack_value_versionstamped_key(key, 0);
         self.tx
             .atomic_op(&param0, &chunk0, MutationType::SetVersionstampedKey);
-        for chunk in 1..value.len().div_ceil(CHUNK_SIZE) {
-            let start = chunk * CHUNK_SIZE;
+        for chunk in 1..header.chunks {
+            let start = usize::from(chunk) * CHUNK_SIZE;
             let end = (start + CHUNK_SIZE).min(value.len());
-            let param = self.layout.pack_value_versionstamped_key(key, chunk as i64);
+            let param = self.layout.pack_value_versionstamped_key(key, chunk);
             self.tx.atomic_op(
                 &param,
                 &value[start..end],

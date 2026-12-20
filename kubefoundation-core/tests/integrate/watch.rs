@@ -681,8 +681,9 @@ async fn test_watch_physical_compact_prev_kv() {
 
     let pkey = b"/registry/pods/phys-prev/k1";
     let pr0 = srv.cas_create(pkey, b"oldest-v0").await.unwrap();
+    let previous: Vec<u8> = (0..300 * 1024 + 17).map(|i| (i % 251) as u8).collect();
     let pr1 = srv
-        .cas_update(pkey, pr0, b"old-v1", 0)
+        .cas_update(pkey, pr0, &previous, 0)
         .await
         .unwrap()
         .header
@@ -712,7 +713,7 @@ async fn test_watch_physical_compact_prev_kv() {
     assert_eq!(kv.mod_revision, pr2);
     assert_eq!(kv.value, b"new-v2".as_slice());
     assert_eq!(prev.mod_revision, pr1);
-    assert_eq!(prev.value, b"old-v1".as_slice());
+    assert_eq!(prev.value, previous);
 
     srv.shutdown().await;
 }

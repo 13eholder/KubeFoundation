@@ -228,7 +228,7 @@ async fn test_schema_mismatch() {
         |tx, layout| {
             Box::pin(async move {
                 tx.set(&layout.pack_meta_key(Meta::Base), &encode_i64(100));
-                tx.set(&layout.pack_meta_key(Meta::Schema), &encode_u64(19));
+                tx.set(&layout.pack_meta_key(Meta::Schema), &encode_u64(20));
                 Ok(WriteStep::Commit(()))
             })
         },
@@ -264,6 +264,45 @@ async fn test_corrupt_storage_data_loss() {
             .range(RangeQuery::Point {
                 key: Bytes::from_static(chunked_key),
                 revision: 0,
+            })
+            .await,
+        Err(Error::DataLoss(_))
+    ));
+
+    let historical_key = b"/registry/pods/default/chunked-history";
+    let revision = cas_put(&store, historical_key, 0, &payload, 0).await;
+    let commit = store.cluster.codec.to_commit(revision);
+    cas_put(&store, historical_key, revision, b"new", 0).await;
+    let tx = store.cluster.db.tx(TxOp::TxnCas).unwrap();
+    tx.clear(
+        &store
+            .cluster
+            .layout
+            .pack_value_key(historical_key, commit, 1),
+    );
+    tx.commit().await.unwrap();
+    assert!(matches!(
+        store
+            .range(RangeQuery::Point {
+                key: Bytes::from_static(historical_key),
+                revision,
+            })
+            .await,
+        Err(Error::DataLoss(_))
+    ));
+    let tx = store.cluster.db.tx(TxOp::TxnCas).unwrap();
+    tx.clear(
+        &store
+            .cluster
+            .layout
+            .pack_value_key(historical_key, commit, 2),
+    );
+    tx.commit().await.unwrap();
+    assert!(matches!(
+        store
+            .range(RangeQuery::Count {
+                span: KeySpan::Point(Bytes::from_static(historical_key)),
+                revision,
             })
             .await,
         Err(Error::DataLoss(_))

@@ -15,11 +15,11 @@ pub(crate) const VALUE_HEADER_LEN: usize = 30;
 pub(crate) const CHUNK_SIZE: usize = 65_024;
 
 impl Layout {
-    pub(crate) fn pack_value_versionstamped_key(&self, key: &[u8], chunk: i64) -> Vec<u8> {
+    pub(crate) fn pack_value_versionstamped_key(&self, key: &[u8], chunk: u16) -> Vec<u8> {
         self.value.pack_with_versionstamp(&(
             key,
             &Versionstamp::incomplete(VERSIONSTAMP_USER_VERSION),
-            chunk,
+            -i64::from(chunk),
         ))
     }
 
@@ -27,17 +27,17 @@ impl Layout {
         &self,
         key: &[u8],
         commit_version: CommitVersion,
-        chunk: i64,
+        chunk: u16,
     ) -> Vec<u8> {
         let versionstamp =
             Versionstamp::complete(*commit_version.as_vs10(), VERSIONSTAMP_USER_VERSION);
-        self.value.pack(&(key, versionstamp, chunk))
+        self.value.pack(&(key, versionstamp, -i64::from(chunk)))
     }
 
     pub(crate) fn unpack_value_key(
         &self,
         key: &[u8],
-    ) -> Result<(Bytes, CommitVersion, i64), Error> {
+    ) -> Result<(Bytes, CommitVersion, u16), Error> {
         let (raw_key, versionstamp, chunk) = self
             .value
             .unpack::<(Vec<u8>, Versionstamp, i64)>(key)
@@ -46,7 +46,10 @@ impl Layout {
         if user_version != VERSIONSTAMP_USER_VERSION {
             return Err(Error::data_loss("bad value versionstamp", key));
         }
-        Ok((Bytes::from(raw_key), commit, chunk))
+        if !(-i64::from(u16::MAX)..=0).contains(&chunk) {
+            return Err(Error::data_loss("invalid value chunk index", key));
+        }
+        Ok((Bytes::from(raw_key), commit, (-chunk) as u16))
     }
 
     pub(crate) fn value_range(&self, key: &[u8]) -> (Vec<u8>, Vec<u8>) {
@@ -58,21 +61,9 @@ impl Layout {
         key: &[u8],
         commit_version: CommitVersion,
     ) -> (Vec<u8>, Vec<u8>) {
-        self.value_chunks_range(key, commit_version, 0)
-    }
-
-    pub(crate) fn value_chunks_range(
-        &self,
-        key: &[u8],
-        commit_version: CommitVersion,
-        chunk: i64,
-    ) -> (Vec<u8>, Vec<u8>) {
         let versionstamp =
             Versionstamp::complete(*commit_version.as_vs10(), VERSIONSTAMP_USER_VERSION);
-        (
-            self.value.pack(&(key, versionstamp.clone(), chunk)),
-            self.value.subspace(&(key, versionstamp)).range().1,
-        )
+        self.value.subspace(&(key, versionstamp)).range()
     }
 }
 
