@@ -25,7 +25,6 @@ use crate::util::continue_key;
 
 const SPLIT_CHUNK_BYTES: i64 = 512 * 1024;
 const SPLIT_CONCURRENCY: usize = 12;
-const EST_ROWS_PER_SPLIT: usize = 1500;
 const SEGMENT_MAX_BATCHES: usize = 8;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -215,7 +214,11 @@ struct SegmentPage {
 }
 
 enum FeedNext<'a> {
-    Undecided(Vec<u8>),
+    Split {
+        cursor: Vec<u8>,
+        max_segments: usize,
+        segment_rows: usize,
+    },
     Sequential(Vec<u8>),
     Segments {
         stream: BoxStream<'a, Result<SegmentPage, Error>>,
@@ -239,6 +242,8 @@ impl<'a> RowFeed<'a> {
         tx: &'a Tx,
         bounds: (&'a [u8], &'a [u8]),
         first: Option<FdbValues>,
+        limit: Option<usize>,
+        total: Option<usize>,
     ) -> Result<Self, Error> {
         let mut feed = Self {
             mvcc,
@@ -247,26 +252,43 @@ impl<'a> RowFeed<'a> {
             rows: VecDeque::new(),
             next: FeedNext::Done,
         };
-        if let Some(batch) = first {
-            feed.next = mvcc
-                .decode_rows(&batch, bounds.0, &mut feed.rows)?
-                .map_or(FeedNext::Done, FeedNext::Undecided);
+        if let Some(batch) = first
+            && let Some(cursor) = mvcc.decode_rows(&batch, bounds.0, &mut feed.rows)?
+        {
+            let remaining = limit.map(|cap| cap.saturating_sub(batch.len()));
+            let segment_rows = batch.len() * SEGMENT_MAX_BATCHES;
+            feed.next = match remaining {
+                Some(n) if n <= mvcc.config.scan_batch => FeedNext::Sequential(cursor),
+                _ if limit == total => FeedNext::Split {
+                    cursor,
+                    max_segments: usize::MAX,
+                    segment_rows: usize::MAX,
+                },
+                Some(n) if total.is_some() && n / segment_rows >= 2 => FeedNext::Split {
+                    cursor,
+                    max_segments: (n / segment_rows).min(SPLIT_CONCURRENCY),
+                    segment_rows,
+                },
+                _ => FeedNext::Sequential(cursor),
+            };
         }
         Ok(feed)
     }
 
-    async fn fill(
-        &mut self,
-        min_rows: usize,
-        remaining: Option<usize>,
-        batch_size: usize,
-    ) -> Result<(), Error> {
+    async fn fill(&mut self, min_rows: usize, budget: Option<usize>) -> Result<(), Error> {
+        debug_assert!(budget.is_none_or(|limit| min_rows <= limit));
+        let scan_batch = self.mvcc.config.scan_batch;
         while self.rows.len() < min_rows {
+            let batch_size =
+                budget.map_or(scan_batch, |limit| scan_batch.min(limit - self.rows.len()));
             match std::mem::replace(&mut self.next, FeedNext::Done) {
                 FeedNext::Done => return Ok(()),
-                FeedNext::Undecided(cursor) => {
-                    self.next =
-                        Self::plan(self.mvcc, self.tx, self.stop, cursor, remaining).await?;
+                FeedNext::Split {
+                    cursor,
+                    max_segments,
+                    segment_rows,
+                } => {
+                    self.next = self.plan(cursor, max_segments, segment_rows).await?;
                 }
                 FeedNext::Sequential(cursor) => {
                     let batch = self
@@ -322,29 +344,21 @@ impl<'a> RowFeed<'a> {
     }
 
     async fn plan(
-        mvcc: &'a Mvcc,
-        tx: &'a Tx,
-        stop: &[u8],
+        &mut self,
         cursor: Vec<u8>,
-        remaining_limit: Option<usize>,
+        max_segments: usize,
+        segment_rows: usize,
     ) -> Result<FeedNext<'a>, Error> {
-        if remaining_limit.is_some_and(|rem| rem <= mvcc.config.scan_batch) {
-            return Ok(FeedNext::Sequential(cursor));
-        }
-        let subranges = split_subranges(tx, (&cursor, stop)).await?;
+        let (mvcc, tx) = (self.mvcc, self.tx);
+        let subranges = split_subranges(tx, (&cursor, self.stop), max_segments).await?;
         if subranges.len() <= 1 {
             return Ok(FeedNext::Sequential(cursor));
         }
         let remaining = subranges.len();
-        let prefetch = match remaining_limit {
-            None => SPLIT_CONCURRENCY,
-            Some(rem) => rem.div_ceil(EST_ROWS_PER_SPLIT).clamp(2, SPLIT_CONCURRENCY),
-        }
-        .min(remaining);
         Ok(FeedNext::Segments {
             stream: stream::iter(subranges)
-                .map(move |(begin, end)| mvcc.read_segment(tx, begin, end))
-                .buffered(prefetch)
+                .map(move |(begin, end)| mvcc.read_segment(tx, begin, end, segment_rows))
+                .buffered(SPLIT_CONCURRENCY.min(remaining))
                 .boxed(),
             remaining,
             tail: None,
@@ -386,12 +400,18 @@ impl<'a> RowFeed<'a> {
 async fn split_subranges(
     tx: &Tx,
     bounds: (&[u8], &[u8]),
+    max_segments: usize,
 ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, Error> {
     let split_keys = tx
         .get_range_split_points(bounds.0, bounds.1, SPLIT_CHUNK_BYTES)
         .await?;
     let subranges = {
-        let raw_points: Vec<&[u8]> = split_keys.iter().map(|k| k.key()).collect();
+        let raw_points: Vec<&[u8]> = split_keys
+            .iter()
+            .map(|k| k.key())
+            .filter(|point| *point > bounds.0)
+            .take(max_segments - 1)
+            .collect();
         build_subranges(bounds.0, bounds.1, &raw_points)
     };
     drop(split_keys);
@@ -760,6 +780,7 @@ impl Mvcc {
             return Err(Error::Compacted);
         }
         let mut rows = S::default();
+        let mut known_total = None;
         loop {
             if self.fence.is_lost() {
                 return Err(Error::LeadershipLost);
@@ -782,8 +803,8 @@ impl Mvcc {
                 )
                 .await?;
             if let Some(count) = window.counter {
-                total = PageTotal::Known(count);
-                limit = limit.map(|cap| cap.min(usize::try_from(count).unwrap_or(0)));
+                known_total.get_or_insert(count);
+                total = PageTotal::Known(count - window.rows.count() as i64);
             }
             limit = limit.map(|cap| cap.saturating_sub(window.rows.count()));
             rows.append(window.rows);
@@ -798,7 +819,7 @@ impl Mvcc {
             };
             return Ok(ScanOut {
                 snapshot: window.snapshot,
-                known_total: window.counter,
+                known_total,
                 rows,
                 rest,
             });
@@ -808,11 +829,10 @@ impl Mvcc {
     async fn scan_window<S: Sink>(&self, tx: &Tx, args: &ScanArgs<'_>) -> Result<Window<S>, Error> {
         let deadline = Instant::now() + super::SCAN_WINDOW;
         let (snapshot, counter, first) = self.open_window(tx, args).await?;
-        let limit = match (args.limit, counter) {
-            (Some(cap), Some(total)) => Some(cap.min(usize::try_from(total).unwrap_or(0))),
-            (Some(cap), None) => Some(cap),
-            (None, Some(total)) => Some(usize::try_from(total).unwrap_or(0)),
-            (None, None) => None,
+        let total = counter.map(|count| usize::try_from(count).unwrap_or(usize::MAX));
+        let limit = match (args.limit, total) {
+            (Some(cap), Some(total)) => Some(cap.min(total)),
+            _ => args.limit.or(total),
         };
         let mut rows = S::default();
         let window = |rows, end| Window {
@@ -825,7 +845,7 @@ impl Mvcc {
             return Ok(window(rows, WindowEnd::Exhausted));
         }
 
-        let mut feed = RowFeed::new(self, tx, args.bounds, first)?;
+        let mut feed = RowFeed::new(self, tx, args.bounds, first, limit, total)?;
         let mut cursor = args.bounds.0.to_vec();
         let mut consumed = false;
         loop {
@@ -835,11 +855,9 @@ impl Mvcc {
             let remaining = limit.map(|cap| cap - rows.count());
             if feed.rows.is_empty() {
                 let filled = if consumed {
-                    timeout_at(deadline, feed.fill(1, remaining, self.config.scan_batch))
-                        .await
-                        .ok()
+                    timeout_at(deadline, feed.fill(1, remaining)).await.ok()
                 } else {
-                    Some(feed.fill(1, remaining, self.config.scan_batch).await)
+                    Some(feed.fill(1, remaining).await)
                 };
                 let Some(filled) = filled else {
                     return Ok(window(rows, WindowEnd::Continue(cursor)));
@@ -858,13 +876,10 @@ impl Mvcc {
                 let target = remaining_after
                     .unwrap_or(usize::MAX)
                     .min(self.config.scan_batch);
-                let batch_size = if counter.is_some() && confirmed_live == group.len() {
-                    target
-                } else {
-                    self.config.scan_batch
-                };
+                let budget =
+                    remaining_after.filter(|_| counter.is_some() && confirmed_live == group.len());
                 let mut prefetch = (feed.rows.len() < target && !feed.is_source_done())
-                    .then(|| AuxFuture::new(feed.fill(target, remaining_after, batch_size)));
+                    .then(|| AuxFuture::new(feed.fill(target, budget)));
                 let resolve =
                     S::resolve_group(self, tx, group, snapshot.read_revision, args.fetch_value);
                 let resolved = if consumed {
@@ -1096,11 +1111,16 @@ impl Mvcc {
         tx: &Tx,
         mut cursor: Vec<u8>,
         end: Vec<u8>,
+        segment_rows: usize,
     ) -> Result<SegmentPage, Error> {
         let mut rows = Vec::new();
         for _ in 0..SEGMENT_MAX_BATCHES {
+            let remaining = segment_rows - rows.len();
+            if remaining == 0 {
+                break;
+            }
             let batch = self
-                .fetch_latest_batch(tx, (&cursor, &end), self.config.scan_batch)
+                .fetch_latest_batch(tx, (&cursor, &end), self.config.scan_batch.min(remaining))
                 .await?;
             match self.decode_rows(&batch, &cursor, &mut rows)? {
                 Some(next) => cursor = next,

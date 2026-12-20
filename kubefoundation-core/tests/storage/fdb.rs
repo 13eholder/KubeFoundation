@@ -69,6 +69,7 @@ struct RangeMetrics {
     splits: Arc<CounterCell>,
     split_subranges: Arc<CounterCell>,
     range_reads: Arc<CounterCell>,
+    range_keys: Arc<CounterCell>,
     cas_reads: Arc<CounterCell>,
     watch_gets: Arc<CounterCell>,
     watch_ranges: Arc<CounterCell>,
@@ -91,6 +92,13 @@ impl Recorder for RangeMetrics {
 
     fn register_counter(&self, key: &Key, _: &Metadata<'_>) -> Counter {
         match key.name() {
+            "kubefoundation_tx_keys_fetched_total"
+                if key
+                    .labels()
+                    .any(|l| l.key() == "op" && l.value() == "range") =>
+            {
+                Counter::from_arc(Arc::clone(&self.range_keys))
+            }
             "kubefoundation_tx_fdb_ops_total" => {
                 let label = |name| key.labels().find(|l| l.key() == name).map(|l| l.value());
                 match (label("op"), label("cmd")) {
@@ -1238,6 +1246,69 @@ async fn test_multichunk_range_metrics() {
 }
 
 #[tokio::test]
+async fn test_range_page_read_budget() {
+    let store = Arc::new(
+        bootstrap_store(MvccConfig {
+            scan_batch: 128,
+            ..Default::default()
+        })
+        .await,
+    );
+    let pad = "p".repeat(2000);
+    let key = |i| format!("/registry/pods/budget/{pad}/{i:04}");
+    for start in (0..768).step_by(32) {
+        let mut writes = Vec::new();
+        for i in start..start + 32 {
+            let store = Arc::clone(&store);
+            let key = key(i);
+            writes.push(tokio::spawn(async move {
+                cas_put(&store, key.as_bytes(), 0, b"v", 0).await
+            }));
+        }
+        for task in writes {
+            task.await.unwrap();
+        }
+    }
+    let mut start = Bytes::from_static(b"/registry/pods/budget/");
+    let mut revision = 0;
+    let mut seen = 0;
+    for limit in [391, 275, 102] {
+        let recorder = RangeMetrics::default();
+        let _guard = metrics::set_default_local_recorder(&recorder);
+        let page = store
+            .range(RangeQuery::Page {
+                span: KeySpan::Range {
+                    start,
+                    end: Bytes::from_static(b"/registry/pods/budget0"),
+                },
+                revision,
+                limit,
+                keys_only: true,
+            })
+            .await
+            .unwrap();
+        assert_eq!(page.count, 768 - seen);
+        assert_eq!(page.kvs.len() as i64, limit);
+        for kv in &page.kvs {
+            assert_eq!(kv.key.as_ref(), key(seen).as_bytes());
+            seen += 1;
+        }
+        assert_eq!(page.more, seen < 768);
+        if page.more {
+            assert_eq!(
+                recorder.range_keys.0.load(Ordering::Relaxed),
+                limit as u64 + 2
+            );
+            assert_eq!(recorder.snapshot().1, 0);
+        }
+        if revision == 0 {
+            revision = page.revision;
+        }
+        start = crate::util::continue_key(&page.kvs.last().unwrap().key).into();
+    }
+}
+
+#[tokio::test]
 async fn test_range_multi_window_split() {
     let store = Arc::new(
         bootstrap_store(MvccConfig {
@@ -1278,6 +1349,31 @@ async fn test_range_multi_window_split() {
             let (key, val, rev) = task.await.unwrap();
             base.insert(key, (val, rev, rev, 1));
         }
+    }
+
+    let bounded = observe_range_metrics(store.range(RangeQuery::Page {
+        span: KeySpan::Range {
+            start: Bytes::from_static(b"/registry/pods/mw/"),
+            end: Bytes::from_static(b"/registry/pods/mw0"),
+        },
+        revision: 0,
+        limit: 501,
+        keys_only: true,
+    }));
+    tokio::pin!(bounded);
+    tokio::time::pause();
+    assert!(futures::poll!(&mut bounded).is_pending());
+    tokio::time::advance(super::SCAN_WINDOW).await;
+    tokio::time::resume();
+    let (page, (windows, splits, subranges)) = bounded.await;
+    let page = page.unwrap();
+    assert!(windows >= 2);
+    assert!(splits > 0 && subranges > splits);
+    assert_eq!(page.count, total as i64);
+    assert!(page.more);
+    assert_eq!(page.kvs.len(), 501);
+    for (i, kv) in page.kvs.iter().enumerate() {
+        assert_eq!(kv.key, key_of(i));
     }
 
     let stop = Arc::new(AtomicBool::new(false));
