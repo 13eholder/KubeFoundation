@@ -43,10 +43,6 @@ enum SnapshotSource {
 }
 
 impl SnapshotSource {
-    fn need_compact(self) -> bool {
-        matches!(self, Self::Historical(_) | Self::Fixed(_))
-    }
-
     fn fixed_revision(self) -> Option<i64> {
         match self {
             Self::Historical(rev) => Some(rev),
@@ -56,27 +52,12 @@ impl SnapshotSource {
     }
 }
 
-fn span_source(revision: i64) -> SnapshotSource {
+fn snapshot_source(revision: i64) -> SnapshotSource {
     if revision > 0 {
         SnapshotSource::Historical(revision)
     } else {
         SnapshotSource::Latest
     }
-}
-
-fn resolve_read_revision(requested: i64, current: i64, compact: Option<i64>) -> Result<i64, Error> {
-    if requested == 0 {
-        return Ok(current);
-    }
-    if requested > current {
-        return Err(Error::FutureRevision);
-    }
-    if let Some(compact) = compact
-        && requested < compact
-    {
-        return Err(Error::Compacted);
-    }
-    Ok(requested)
 }
 
 pub(super) fn build_subranges(
@@ -481,34 +462,22 @@ impl Mvcc {
         } else {
             None
         };
-        let ((), rv, latest_raw, compact) = race_prefetch(
+        let (snapshot, latest_raw) = race_prefetch(
             async {
-                futures::try_join!(
-                    self.fence_read(tx),
-                    async { tx.get_read_version().await.map_err(Error::from) },
-                    async {
-                        tx.get(&self.cluster.layout.pack_latest_key(key), true)
-                            .await
-                            .map_err(Error::from)
-                    },
-                    async {
-                        if revision > 0 {
-                            self.refresh_compact_revision(tx, true).await.map(Some)
-                        } else {
-                            Ok(None)
-                        }
-                    },
-                )
+                futures::try_join!(self.read_snapshot(tx, snapshot_source(revision)), async {
+                    tx.get(&self.cluster.layout.pack_latest_key(key), true)
+                        .await
+                        .map_err(Error::from)
+                },)
             },
             &mut prefetch,
         )
         .await?;
-        let current = self.cluster.codec.max_revision(rv);
-        let read_revision = resolve_read_revision(revision, current, compact)?;
+        let read_revision = snapshot.read_revision;
         let kv = match latest_raw {
             None => {
                 self.cache
-                    .evict_up_to(key, self.cluster.codec.to_commit(current));
+                    .evict_up_to(key, self.cluster.codec.to_commit(snapshot.header_revision));
                 None
             }
             Some(raw) => {
@@ -539,7 +508,7 @@ impl Mvcc {
             count: i64::from(kv.is_some()),
             kvs: kv.into_iter().collect(),
             more: false,
-            revision: current,
+            revision: snapshot.header_revision,
         })
     }
 
@@ -558,7 +527,7 @@ impl Mvcc {
             .layout
             .latest_range(span.start(), end.as_deref());
         let out = self
-            .scan::<LiveCount>(begin, stop, span_source(revision), None, None, false)
+            .scan::<LiveCount>(begin, stop, snapshot_source(revision), None, None, false)
             .await?;
         record_range_scan(RangeScanMode::Unbounded, started.elapsed());
         Ok(RangeResult {
@@ -570,7 +539,7 @@ impl Mvcc {
     }
 
     async fn range_fast_count(&self, target: &[u8]) -> Result<RangeResult, Error> {
-        let ((), rv, count) = self
+        let (snapshot, count) = self
             .cluster
             .db
             .read(
@@ -580,8 +549,7 @@ impl Mvcc {
                 |tx, &(mvcc, target)| {
                     Box::pin(async move {
                         futures::try_join!(
-                            mvcc.fence_read(tx),
-                            async { tx.get_read_version().await.map_err(Error::from) },
+                            mvcc.read_snapshot(tx, SnapshotSource::Latest),
                             read_counter(tx, &mvcc.cluster.layout, target),
                         )
                     })
@@ -593,7 +561,7 @@ impl Mvcc {
             kvs: Vec::new(),
             more: false,
             count,
-            revision: self.cluster.codec.max_revision(rv),
+            revision: snapshot.header_revision,
         })
     }
 
@@ -610,7 +578,14 @@ impl Mvcc {
             .layout
             .latest_range(span.start(), end.as_deref());
         let out = self
-            .scan::<Vec<KeyValue>>(begin, stop, span_source(revision), None, None, !keys_only)
+            .scan::<Vec<KeyValue>>(
+                begin,
+                stop,
+                snapshot_source(revision),
+                None,
+                None,
+                !keys_only,
+            )
             .await?;
         record_range_scan(RangeScanMode::Unbounded, started.elapsed());
         Ok(RangeResult {
@@ -882,44 +857,20 @@ impl Mvcc {
     ) -> Result<(ReadSnapshot, Option<i64>, Option<FdbValues>), Error> {
         let mut first_aux = (args.limit != Some(0) && args.bounds.0 < args.bounds.1)
             .then(|| AuxFuture::new(self.fetch_latest_batch(tx, args.bounds)));
-        let ((), rv, counter, compact) = race_aux(
+        let (snapshot, counter) = race_aux(
             async {
-                futures::try_join!(
-                    async {
-                        if matches!(args.source, SnapshotSource::Fixed(_)) {
-                            Ok(())
-                        } else {
-                            self.fence_read(tx).await
-                        }
-                    },
-                    async {
-                        if matches!(args.source, SnapshotSource::Fixed(_)) {
-                            Ok(None)
-                        } else {
-                            tx.get_read_version().await.map(Some).map_err(Error::from)
-                        }
-                    },
-                    async {
-                        match args.counter {
-                            Some(target) => read_counter(tx, &self.cluster.layout, target)
-                                .await
-                                .map(Some),
-                            None => Ok(None),
-                        }
-                    },
-                    async {
-                        if args.source.need_compact() {
-                            self.refresh_compact_revision(tx, true).await.map(Some)
-                        } else {
-                            Ok(None)
-                        }
-                    },
-                )
+                futures::try_join!(self.read_snapshot(tx, args.source), async {
+                    match args.counter {
+                        Some(target) => read_counter(tx, &self.cluster.layout, target)
+                            .await
+                            .map(Some),
+                        None => Ok(None),
+                    }
+                },)
             },
             first_aux.as_mut(),
         )
         .await?;
-        let snapshot = self.resolve_snapshot(args.source, rv, compact)?;
         let first = match first_aux {
             Some(mut aux) if counter != Some(0) => Some(aux.finish().await?),
             _ => None,
@@ -927,42 +878,36 @@ impl Mvcc {
         Ok((snapshot, counter, first))
     }
 
-    fn resolve_snapshot(
-        &self,
-        source: SnapshotSource,
-        rv: Option<i64>,
-        compact: Option<i64>,
-    ) -> Result<ReadSnapshot, Error> {
-        match source {
-            SnapshotSource::Fixed(snapshot) => {
-                if let Some(compact) = compact
-                    && snapshot.read_revision < compact
-                {
-                    return Err(Error::Compacted);
-                }
-                Ok(snapshot)
+    async fn read_snapshot(&self, tx: &Tx, source: SnapshotSource) -> Result<ReadSnapshot, Error> {
+        if let SnapshotSource::Fixed(snapshot) = source {
+            if snapshot.read_revision < self.refresh_compact_revision(tx, true).await? {
+                return Err(Error::Compacted);
             }
-            SnapshotSource::Latest => {
-                let current = self
-                    .cluster
-                    .codec
-                    .max_revision(rv.expect("latest snapshot requires read version"));
-                Ok(ReadSnapshot {
-                    read_revision: current,
-                    header_revision: current,
-                })
-            }
-            SnapshotSource::Historical(requested) => {
-                let current = self
-                    .cluster
-                    .codec
-                    .max_revision(rv.expect("historical snapshot requires read version"));
-                Ok(ReadSnapshot {
-                    read_revision: resolve_read_revision(requested, current, compact)?,
-                    header_revision: current,
-                })
-            }
+            return Ok(snapshot);
         }
+        let ((), rv, compact) = futures::try_join!(
+            self.fence_read(tx),
+            async { tx.get_read_version().await.map_err(Error::from) },
+            async {
+                if matches!(source, SnapshotSource::Historical(_)) {
+                    self.refresh_compact_revision(tx, true).await
+                } else {
+                    Ok(0)
+                }
+            },
+        )?;
+        let header_revision = self.cluster.codec.max_revision(rv);
+        let read_revision = source.fixed_revision().unwrap_or(header_revision);
+        if read_revision > header_revision {
+            return Err(Error::FutureRevision);
+        }
+        if read_revision < compact {
+            return Err(Error::Compacted);
+        }
+        Ok(ReadSnapshot {
+            read_revision,
+            header_revision,
+        })
     }
 
     async fn count_group(

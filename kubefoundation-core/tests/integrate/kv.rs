@@ -295,6 +295,24 @@ async fn test_historical_read_and_compact() {
     let far_future = i64::MAX / 2;
     let future_err = srv.get(key, far_future).await.unwrap_err();
     assert_eq!(future_err.code(), Code::OutOfRange);
+    let end = prefix_end(key);
+    let (header, count) = srv.count(key, &end, r1).await.unwrap();
+    assert!(header >= r5);
+    assert_eq!(count, 1);
+    for (limit, count_only) in [(0, true), (0, false), (1, false)] {
+        let err = srv
+            .range(RangeRequest {
+                key: Bytes::from_static(key),
+                range_end: Bytes::copy_from_slice(&end),
+                revision: far_future,
+                limit,
+                count_only,
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), Code::OutOfRange);
+    }
 
     let compact_future = srv.compact(far_future, false).await.unwrap_err();
     assert_eq!(compact_future.code(), Code::OutOfRange);
