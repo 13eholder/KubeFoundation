@@ -42,49 +42,34 @@ fn put_slice(cache: &MvccCache, key: &[u8], commit: CommitVersion, value: &[u8],
 }
 
 #[test]
-fn test_cache_disabled() {
-    let both_off = MvccCache::new(0, 0);
+fn test_cache_prefetch_budget() {
     let key = b"/registry/pods/a";
+    let cache = MvccCache::new(1, 64);
     let c1 = commit(10, 0);
-    both_off.record_commit_hint(
-        key,
-        CommitHint {
-            commit: c1,
-            raw_len: 2,
-            chunks: 1,
-        },
-    );
-    put_slice(&both_off, key, c1, b"v1", 1);
-    assert!(both_off.prefetch(key).is_none());
-    assert!(both_off.lookup_value(key, c1, 2).is_none());
-    assert!(both_off.lookup_version_kv(key, c1, 10).is_none());
+    assert!(cache.prefetch(key).is_none());
 
-    let hints_only = MvccCache::new(64, 0);
-    put_slice(&hints_only, key, c1, b"v1", 1);
+    put_slice(&cache, key, c1, &[0; 65], 1);
     assert_eq!(
-        hints_only.prefetch(key),
+        cache.prefetch(key),
         Some(CachePrefetch::Speculate(CommitHint {
             commit: c1,
-            raw_len: 2,
+            raw_len: 65,
             chunks: 1,
         }))
     );
-    assert!(hints_only.lookup_value(key, c1, 2).is_none());
-    assert!(hints_only.lookup_version_kv(key, c1, 10).is_none());
+    assert!(cache.lookup_value(key, c1, 65).is_none());
+    assert!(cache.lookup_version_kv(key, c1, 10).is_none());
 
-    let values_only = MvccCache::new(0, 64 * 1024);
-    put_slice(&values_only, key, c1, b"v1", 1);
+    let c2 = commit(11, 0);
+    put_slice(&cache, key, c2, b"v", 1);
     assert_eq!(
-        values_only.prefetch(key),
+        cache.prefetch(key),
         Some(CachePrefetch::Value {
-            commit: c1,
-            value: Bytes::from_static(b"v1"),
+            commit: c2,
+            value: Bytes::from_static(b"v"),
         })
     );
-    assert_eq!(
-        values_only.lookup_value(key, c1, 2).as_deref(),
-        Some(b"v1".as_slice())
-    );
+    assert_eq!(cache.value_cache_bytes(), (key.len() + 1) as u64);
 }
 
 #[test]
@@ -201,7 +186,7 @@ fn test_cache_bounds() {
 #[test]
 fn test_cache_monotonic_order() {
     let cache = MvccCache::new(64, 64 * 1024);
-    let hints = MvccCache::new(64, 0);
+    let hints = MvccCache::new(64, 1);
     let key = b"/registry/pods/order";
     let c1 = commit(10, 0);
     let c2 = commit(20, 0);

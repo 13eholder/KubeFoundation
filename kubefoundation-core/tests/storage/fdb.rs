@@ -246,8 +246,7 @@ async fn test_schema_mismatch() {
 async fn test_corrupt_storage_data_loss() {
     let store = bootstrap_store(MvccConfig {
         scan_batch: 32,
-        commit_cache_entries: 0,
-        value_cache_bytes: 0,
+        value_cache_bytes: CHUNK_SIZE,
         ..MvccConfig::default()
     })
     .await;
@@ -1056,8 +1055,7 @@ async fn test_fdb_invalid_system_key_error() {
 #[tokio::test]
 async fn test_multichunk_range_metrics() {
     let store = bootstrap_store(MvccConfig {
-        value_cache_bytes: 0,
-        commit_cache_entries: 0,
+        value_cache_bytes: CHUNK_SIZE,
         ..Default::default()
     })
     .await;
@@ -1086,8 +1084,8 @@ async fn test_range_multi_window_split() {
         bootstrap_store(MvccConfig {
             scan_batch: 16,
             scan_concurrency: 4,
-            commit_cache_entries: 0,
-            value_cache_bytes: 0,
+            commit_cache_entries: 64,
+            value_cache_bytes: 64 * 1024,
         })
         .await,
     );

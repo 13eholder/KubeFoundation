@@ -87,52 +87,52 @@ impl Weighter<Bytes, CachedValue> for ValueWeighter {
 }
 
 pub(super) struct MvccCache {
-    commit_hints: Option<Cache<Bytes, CommitHint>>,
-    value_cache: Option<Cache<Bytes, CachedValue, ValueWeighter>>,
+    commit_hints: Cache<Bytes, CommitHint>,
+    value_cache: Cache<Bytes, CachedValue, ValueWeighter>,
 }
 
 impl MvccCache {
     pub(super) fn new(commit_entries: usize, value_bytes: usize) -> Self {
+        debug_assert!(commit_entries > 0 && value_bytes > 0);
+        let estimated_items = (value_bytes / VALUE_CACHE_ESTIMATED_ENTRY_BYTES).max(1);
+        let max_shards =
+            (value_bytes / VALUE_CACHE_MIN_SHARD_BYTES).clamp(1, VALUE_CACHE_MAX_SHARDS);
+        let shards = 1usize << (usize::BITS - 1 - max_shards.leading_zeros());
+        let options = OptionsBuilder::new()
+            .shards(shards)
+            .estimated_items_capacity(estimated_items)
+            .weight_capacity(value_bytes as u64)
+            .build()
+            .expect("valid value cache options");
         Self {
-            commit_hints: (commit_entries > 0).then(|| Cache::new(commit_entries)),
-            value_cache: (value_bytes > 0).then(|| {
-                let estimated_items = (value_bytes / VALUE_CACHE_ESTIMATED_ENTRY_BYTES).max(1);
-                let max_shards =
-                    (value_bytes / VALUE_CACHE_MIN_SHARD_BYTES).clamp(1, VALUE_CACHE_MAX_SHARDS);
-                let shards = 1usize << (usize::BITS - 1 - max_shards.leading_zeros());
-                let options = OptionsBuilder::new()
-                    .shards(shards)
-                    .estimated_items_capacity(estimated_items)
-                    .weight_capacity(value_bytes as u64)
-                    .build()
-                    .expect("valid value cache options");
-                Cache::with_options(
-                    options,
-                    ValueWeighter,
-                    DefaultHashBuilder::default(),
-                    DefaultLifecycle::default(),
-                )
-            }),
+            commit_hints: Cache::new(commit_entries),
+            value_cache: Cache::with_options(
+                options,
+                ValueWeighter,
+                DefaultHashBuilder::default(),
+                DefaultLifecycle::default(),
+            ),
         }
     }
 
     pub(super) fn value_cache_bytes(&self) -> u64 {
-        self.value_cache.as_ref().map_or(0, Cache::weight)
+        self.value_cache.weight()
     }
 
     pub(super) fn prefetch(&self, key: &[u8]) -> Option<CachePrefetch> {
-        let hint = self.commit_hints.as_ref().and_then(|hints| hints.get(key));
-        if let Some(values) = &self.value_cache
-            && let Some(entry) = values.get(key)
-        {
-            if hint.is_none_or(|h| entry.commit >= h.commit) {
+        let hint = self.commit_hints.get(key);
+        if let Some(entry) = self.value_cache.get(key) {
+            if let Some(hint) = hint
+                && entry.commit < hint.commit
+            {
+                self.value_cache
+                    .remove_if(key, |cur| cur.commit < hint.commit);
+            } else {
                 return Some(CachePrefetch::Value {
                     commit: entry.commit,
                     value: entry.value,
                 });
             }
-            let min_commit = hint.expect("checked Some").commit;
-            values.remove_if(key, |cur| cur.commit < min_commit);
         }
         hint.map(CachePrefetch::Speculate)
     }
@@ -143,8 +143,7 @@ impl MvccCache {
         commit: CommitVersion,
         raw_len: u32,
     ) -> Option<Bytes> {
-        let values = self.value_cache.as_ref()?;
-        let Some(entry) = values.get(key) else {
+        let Some(entry) = self.value_cache.get(key) else {
             record_value_cache_lookup(false);
             return None;
         };
@@ -191,8 +190,7 @@ impl MvccCache {
         commit: CommitVersion,
         mod_rev: i64,
     ) -> Option<KeyValue> {
-        let values = self.value_cache.as_ref()?;
-        let Some(entry) = values.get(key) else {
+        let Some(entry) = self.value_cache.get(key) else {
             record_value_cache_lookup(false);
             return None;
         };
@@ -208,28 +206,26 @@ impl MvccCache {
             });
         }
         if entry.commit < commit {
-            values.remove_if(key, |cur| cur.commit < commit);
+            self.value_cache.remove_if(key, |cur| cur.commit < commit);
         }
         record_value_cache_lookup(false);
         None
     }
 
-    fn should_upsert_hint(hints: &Cache<Bytes, CommitHint>, key: &[u8], hint: CommitHint) -> bool {
+    fn should_upsert_hint(&self, key: &[u8], hint: CommitHint) -> bool {
         if !hint.can_speculate() {
-            hints.remove_if(key, |cur| cur.commit <= hint.commit);
+            self.commit_hints
+                .remove_if(key, |cur| cur.commit <= hint.commit);
             return false;
         }
-        !hints
+        !self
+            .commit_hints
             .peek(key)
             .is_some_and(|cur| cur.commit > hint.commit || cur == hint)
     }
 
-    fn insert_hint_unchecked(
-        hints: &Cache<Bytes, CommitHint>,
-        compact_key: &Bytes,
-        hint: CommitHint,
-    ) {
-        if let EntryResult::Vacant(guard) = hints.entry(compact_key, None, |_k, cur| {
+    fn insert_hint_unchecked(&self, compact_key: &Bytes, hint: CommitHint) {
+        if let EntryResult::Vacant(guard) = self.commit_hints.entry(compact_key, None, |_k, cur| {
             if hint.commit >= cur.commit {
                 *cur = hint;
             }
@@ -240,17 +236,11 @@ impl MvccCache {
     }
 
     pub(super) fn record_commit_hint(&self, key: &[u8], hint: CommitHint) {
-        if let Some(values) = &self.value_cache {
-            values.remove_if(key, |cur| cur.commit < hint.commit);
+        self.value_cache
+            .remove_if(key, |cur| cur.commit < hint.commit);
+        if self.should_upsert_hint(key, hint) {
+            self.insert_hint_unchecked(&Bytes::copy_from_slice(key), hint);
         }
-        let Some(hints) = &self.commit_hints else {
-            return;
-        };
-        if !Self::should_upsert_hint(hints, key, hint) {
-            return;
-        }
-        let owned = Bytes::copy_from_slice(key);
-        Self::insert_hint_unchecked(hints, &owned, hint);
     }
 
     pub(super) fn record_put_compact(
@@ -267,37 +257,37 @@ impl MvccCache {
             raw_len,
             chunks,
         };
-        if let Some(hints) = &self.commit_hints
-            && Self::should_upsert_hint(hints, &compact_key, hint)
-        {
-            Self::insert_hint_unchecked(hints, &compact_key, hint);
+        if self.should_upsert_hint(&compact_key, hint) {
+            self.insert_hint_unchecked(&compact_key, hint);
         }
-        let Some(values) = &self.value_cache else {
-            return;
-        };
         if compact_value.is_empty() || compact_value.len() > VALUE_CACHE_MAX_BYTES {
-            values.remove_if(compact_key.as_ref(), |cur| cur.commit <= commit);
+            self.evict_stale_value(&compact_key, commit);
             return;
         }
-        if values
+        if self
+            .value_cache
             .peek(compact_key.as_ref())
             .is_some_and(|cur| cur.commit > commit)
         {
             return;
         }
-        Self::insert_value_unchecked(values, compact_key, commit, meta, compact_value);
+        self.insert_value_unchecked(compact_key, commit, meta, compact_value);
     }
 
     pub(super) fn evict_before(&self, key: &[u8], commit: CommitVersion) {
-        if let Some(hints) = &self.commit_hints
-            && hints.peek(key).is_some_and(|cur| cur.commit < commit)
+        if self
+            .commit_hints
+            .peek(key)
+            .is_some_and(|cur| cur.commit < commit)
         {
-            hints.remove_if(key, |cur| cur.commit < commit);
+            self.commit_hints.remove_if(key, |cur| cur.commit < commit);
         }
-        if let Some(values) = &self.value_cache
-            && values.peek(key).is_some_and(|cur| cur.commit < commit)
+        if self
+            .value_cache
+            .peek(key)
+            .is_some_and(|cur| cur.commit < commit)
         {
-            values.remove_if(key, |cur| cur.commit < commit);
+            self.value_cache.remove_if(key, |cur| cur.commit < commit);
         }
     }
 
@@ -325,10 +315,8 @@ impl MvccCache {
         {
             return;
         }
-        let Some(values) = &self.value_cache else {
-            return;
-        };
-        if values
+        if self
+            .value_cache
             .peek(key)
             .is_some_and(|cur| cur.commit >= meta.commit)
         {
@@ -339,8 +327,7 @@ impl MvccCache {
         } else {
             value.clone()
         };
-        Self::insert_value_unchecked(
-            values,
+        self.insert_value_unchecked(
             Bytes::copy_from_slice(key),
             meta.commit,
             CachedMeta::from_kv_meta(meta),
@@ -349,7 +336,7 @@ impl MvccCache {
     }
 
     fn insert_value_unchecked(
-        values: &Cache<Bytes, CachedValue, ValueWeighter>,
+        &self,
         compact_key: Bytes,
         commit: CommitVersion,
         meta: CachedMeta,
@@ -361,7 +348,7 @@ impl MvccCache {
             meta,
             value: compact_value,
         });
-        match values.entry(&compact_key, None, |_k, cur| {
+        match self.value_cache.entry(&compact_key, None, |_k, cur| {
             if commit < cur.commit {
                 EntryAction::Retain(())
             } else if new_len <= cur.value.len() {
@@ -379,9 +366,8 @@ impl MvccCache {
     }
 
     fn evict_stale_value(&self, key: &[u8], max_commit: CommitVersion) {
-        if let Some(values) = &self.value_cache {
-            values.remove_if(key, |cur| cur.commit <= max_commit);
-        }
+        self.value_cache
+            .remove_if(key, |cur| cur.commit <= max_commit);
     }
 
     pub(super) fn record_delete(&self, key: &[u8], commit: CommitVersion) {
@@ -389,9 +375,8 @@ impl MvccCache {
     }
 
     pub(super) fn evict_up_to(&self, key: &[u8], max_commit: CommitVersion) {
-        if let Some(hints) = &self.commit_hints {
-            hints.remove_if(key, |cur| cur.commit <= max_commit);
-        }
+        self.commit_hints
+            .remove_if(key, |cur| cur.commit <= max_commit);
         self.evict_stale_value(key, max_commit);
     }
 }

@@ -247,6 +247,14 @@ impl Config {
                 "mvcc.scan_concurrency must be positive",
             ),
             (
+                self.mvcc.commit_cache_entries as u64,
+                "mvcc.commit_cache_entries must be positive",
+            ),
+            (
+                self.mvcc.value_cache_bytes as u64,
+                "mvcc.value_cache_bytes must be positive",
+            ),
+            (
                 self.compactor.interval_ms,
                 "compactor.interval_ms must be positive",
             ),

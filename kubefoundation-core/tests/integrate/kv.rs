@@ -164,8 +164,8 @@ async fn test_kv_crud_and_cas() {
 #[tokio::test]
 async fn test_commit_hint_chunk_boundaries() {
     let mut cfg = test_config(random_cluster());
-    cfg.mvcc.commit_cache_entries = 1024;
-    cfg.mvcc.value_cache_bytes = 0;
+    cfg.mvcc.commit_cache_entries = 1;
+    cfg.mvcc.value_cache_bytes = 1;
     let srv = TestServer::start_with_config(cfg).await;
     let key = b"/registry/configmaps/default/prefetch";
 
@@ -970,8 +970,8 @@ async fn test_range_window_snapshot() {
     let mut cfg = test_config(random_cluster());
     cfg.mvcc.scan_batch = 16;
     cfg.mvcc.scan_concurrency = 4;
-    cfg.mvcc.value_cache_bytes = 0;
-    cfg.mvcc.commit_cache_entries = 0;
+    cfg.mvcc.value_cache_bytes = 64 * 1024;
+    cfg.mvcc.commit_cache_entries = 64;
     let srv = std::sync::Arc::new(TestServer::start_with_config(cfg).await);
     let prefix = b"/registry/pods/win/";
     let end = prefix_end(prefix);
