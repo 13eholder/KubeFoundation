@@ -14,7 +14,7 @@ use super::cache::{
     VALUE_CACHE_MAX_BYTES,
 };
 use super::value::{LivePrefetch, Speculation, race_prefetch};
-use super::write::{DraftEvent, finalize_and_cache_events};
+use super::write::finalize_and_cache_events;
 use crate::Error;
 use crate::command::{Event, EventType, KeyValue};
 use crate::layout::{CHUNK_SIZE, KeyValueMeta};
@@ -27,7 +27,7 @@ fn commit(ver: i64, batch: u16) -> CommitVersion {
     CommitVersion::from_vs10(&vs)
 }
 
-fn put_slice(cache: &MvccCache, key: &[u8], commit: CommitVersion, value: &[u8], chunks: u16) {
+fn put_slice(cache: &MvccCache, key: &[u8], commit: CommitVersion, value: &[u8]) {
     cache.record_put_compact(
         Bytes::copy_from_slice(key),
         commit,
@@ -37,7 +37,6 @@ fn put_slice(cache: &MvccCache, key: &[u8], commit: CommitVersion, value: &[u8],
             lease: 0,
         },
         Bytes::copy_from_slice(value),
-        chunks,
     );
 }
 
@@ -48,20 +47,19 @@ fn test_cache_prefetch_budget() {
     let c1 = commit(10, 0);
     assert!(cache.prefetch(key).is_none());
 
-    put_slice(&cache, key, c1, &[0; 65], 1);
+    put_slice(&cache, key, c1, &[0; 65]);
     assert_eq!(
         cache.prefetch(key),
         Some(CachePrefetch::Speculate(CommitHint {
             commit: c1,
             raw_len: 65,
-            chunks: 1,
         }))
     );
     assert!(cache.lookup_value(key, c1, 65).is_none());
     assert!(cache.lookup_version_kv(key, c1, 10).is_none());
 
     let c2 = commit(11, 0);
-    put_slice(&cache, key, c2, b"v", 1);
+    put_slice(&cache, key, c2, b"v");
     assert_eq!(
         cache.prefetch(key),
         Some(CachePrefetch::Value {
@@ -81,7 +79,7 @@ fn test_cache_bounds() {
     let c3 = commit(3, 0);
     let c4 = commit(4, 0);
 
-    put_slice(&cache, key, c1, b"a", 1);
+    put_slice(&cache, key, c1, b"a");
     assert_eq!(
         cache.lookup_value(key, c1, 1).as_deref(),
         Some(b"a".as_slice())
@@ -103,8 +101,7 @@ fn test_cache_bounds() {
     assert!(cache.lookup_value(key, c1, 1).is_none());
 
     let max_val = vec![0x5a; VALUE_CACHE_MAX_BYTES];
-    let max_chunks = max_val.len().div_ceil(CHUNK_SIZE) as u16;
-    put_slice(&cache, key, c2, &max_val, max_chunks);
+    put_slice(&cache, key, c2, &max_val);
     assert_eq!(
         cache.lookup_value(key, c2, max_val.len() as u32),
         Some(Bytes::from(max_val.clone()))
@@ -115,34 +112,31 @@ fn test_cache_bounds() {
     ));
 
     let over_val = vec![0x7b; VALUE_CACHE_MAX_BYTES + 1];
-    let over_chunks = over_val.len().div_ceil(CHUNK_SIZE) as u16;
-    put_slice(&cache, key, c3, &over_val, over_chunks);
+    put_slice(&cache, key, c3, &over_val);
     assert!(cache.lookup_value(key, c2, max_val.len() as u32).is_none());
     assert!(cache.lookup_value(key, c3, over_val.len() as u32).is_none());
     assert!(cache.prefetch(key).is_none());
 
-    put_slice(&cache, key, c3, b"x", 1);
+    put_slice(&cache, key, c3, b"x");
     assert_eq!(
         cache.lookup_value(key, c3, 1).as_deref(),
         Some(b"x".as_slice())
     );
-    put_slice(&cache, key, c4, b"", 0);
+    put_slice(&cache, key, c4, b"");
     assert!(cache.lookup_value(key, c3, 1).is_none());
     assert!(cache.prefetch(key).is_none());
 
     let key2 = b"/registry/pods/stale";
-    put_slice(&cache, key2, c1, b"old", 1);
+    put_slice(&cache, key2, c1, b"old");
     assert!(cache.lookup_value(key2, c2, 3).is_none());
     assert!(cache.lookup_value(key2, c1, 3).is_none());
 
     let key3 = b"/registry/pods/spec";
-    let max_spec_chunks = SPECULATIVE_MAX_BYTES.div_ceil(CHUNK_SIZE) as u16;
     cache.record_commit_hint(
         key3,
         CommitHint {
             commit: c1,
             raw_len: SPECULATIVE_MAX_BYTES as u32,
-            chunks: max_spec_chunks,
         },
     );
     assert_eq!(
@@ -150,7 +144,6 @@ fn test_cache_bounds() {
         Some(CachePrefetch::Speculate(CommitHint {
             commit: c1,
             raw_len: SPECULATIVE_MAX_BYTES as u32,
-            chunks: max_spec_chunks,
         }))
     );
     let over_spec_len = SPECULATIVE_MAX_BYTES + 1;
@@ -159,7 +152,6 @@ fn test_cache_bounds() {
         CommitHint {
             commit: c2,
             raw_len: over_spec_len as u32,
-            chunks: over_spec_len.div_ceil(CHUNK_SIZE) as u16,
         },
     );
     assert!(cache.prefetch(key3).is_none());
@@ -168,16 +160,6 @@ fn test_cache_bounds() {
         CommitHint {
             commit: c3,
             raw_len: 0,
-            chunks: 0,
-        },
-    );
-    assert!(cache.prefetch(key3).is_none());
-    cache.record_commit_hint(
-        key3,
-        CommitHint {
-            commit: c4,
-            raw_len: 10,
-            chunks: 2,
         },
     );
     assert!(cache.prefetch(key3).is_none());
@@ -192,21 +174,20 @@ fn test_cache_monotonic_order() {
     let c2 = commit(20, 0);
     let c3 = commit(30, 0);
 
-    put_slice(&cache, key, c2, b"newer", 1);
-    put_slice(&cache, key, c1, b"older", 1);
+    put_slice(&cache, key, c2, b"newer");
+    put_slice(&cache, key, c1, b"older");
     assert_eq!(
         cache.lookup_value(key, c2, 5).as_deref(),
         Some(b"newer".as_slice())
     );
     let newer_multi = vec![0xaa; CHUNK_SIZE + 1];
-    put_slice(&hints, key, c2, &newer_multi, 2);
-    put_slice(&hints, key, c1, b"older", 1);
+    put_slice(&hints, key, c2, &newer_multi);
+    put_slice(&hints, key, c1, b"older");
     assert_eq!(
         hints.prefetch(key),
         Some(CachePrefetch::Speculate(CommitHint {
             commit: c2,
             raw_len: newer_multi.len() as u32,
-            chunks: 2,
         }))
     );
 
@@ -221,7 +202,6 @@ fn test_cache_monotonic_order() {
         Some(CachePrefetch::Speculate(CommitHint {
             commit: c2,
             raw_len: newer_multi.len() as u32,
-            chunks: 2,
         }))
     );
 
@@ -230,8 +210,8 @@ fn test_cache_monotonic_order() {
     hints.record_delete(key, c2);
     assert!(hints.prefetch(key).is_none());
 
-    put_slice(&cache, key, c3, b"recreated", 1);
-    put_slice(&hints, key, c3, b"recreated", 1);
+    put_slice(&cache, key, c3, b"recreated");
+    put_slice(&hints, key, c3, b"recreated");
     cache.evict_up_to(key, c2);
     hints.evict_up_to(key, c2);
     assert_eq!(
@@ -243,7 +223,6 @@ fn test_cache_monotonic_order() {
         Some(CachePrefetch::Speculate(CommitHint {
             commit: c3,
             raw_len: 9,
-            chunks: 1,
         }))
     );
     cache.evict_up_to(key, c3);
@@ -264,29 +243,29 @@ fn test_cache_budget_eviction() {
     let c4 = commit(4, 0);
 
     let v_small = vec![1u8; 512];
-    put_slice(&cache, k1, c1, &v_small, 1);
+    put_slice(&cache, k1, c1, &v_small);
     let v_grow = vec![2u8; 1500];
-    put_slice(&cache, k1, c2, &v_grow, 1);
+    put_slice(&cache, k1, c2, &v_grow);
     assert_eq!(
         cache.lookup_value(k1, c2, v_grow.len() as u32).as_deref(),
         Some(v_grow.as_slice())
     );
 
     let v_second = vec![3u8; 1500];
-    put_slice(&cache, k2, c2, &v_second, 1);
+    put_slice(&cache, k2, c2, &v_second);
     let both_present = cache.lookup_value(k1, c2, v_grow.len() as u32).is_some()
         && cache.lookup_value(k2, c2, v_second.len() as u32).is_some();
     assert!(!both_present);
 
     let v_shrink = vec![4u8; 100];
-    put_slice(&cache, k2, c3, &v_shrink, 1);
+    put_slice(&cache, k2, c3, &v_shrink);
     assert_eq!(
         cache.lookup_value(k2, c3, v_shrink.len() as u32).as_deref(),
         Some(v_shrink.as_slice())
     );
 
     let v_too_big = vec![5u8; budget + 128];
-    put_slice(&cache, k2, c4, &v_too_big, 1);
+    put_slice(&cache, k2, c4, &v_too_big);
     assert!(cache.lookup_value(k2, c3, v_shrink.len() as u32).is_none());
     assert!(cache.lookup_value(k2, c4, v_too_big.len() as u32).is_none());
 }
@@ -314,7 +293,6 @@ async fn test_speculative_discard_and_error() {
     let hint = CommitHint {
         commit: commit(7, 0),
         raw_len: 10,
-        chunks: 1,
     };
     let dropped = Arc::new(AtomicBool::new(false));
     let mut pending = Some(LivePrefetch::Speculate(Speculation::new(
@@ -377,58 +355,51 @@ fn test_cache_version_kv_and_compact_sharing() {
     let key_slice = req_buf.slice(100..100 + key_bytes.len());
     let key_del_slice = req_buf.slice(300..300 + key_del_bytes.len());
     let val_slice = req_buf.slice(1024..1024 + pod_len);
-    let chunks = pod_len.div_ceil(CHUNK_SIZE) as u16;
 
     let c2 = commit(20, 0);
-    let drafts = vec![
-        DraftEvent {
-            event: Event {
-                kind: EventType::Put,
-                kv: KeyValue {
-                    key: key_slice.clone(),
-                    create_revision: 0,
-                    mod_revision: 0,
-                    version: 1,
-                    value: val_slice,
-                    lease: 77,
-                },
-                prev_kv: Some(KeyValue {
-                    key: key_slice.clone(),
-                    create_revision: 5,
-                    mod_revision: 9,
-                    version: 2,
-                    value: Bytes::from_static(b"prev"),
-                    lease: 0,
-                }),
+    let mut events = vec![
+        Event {
+            kind: EventType::Put,
+            kv: KeyValue {
+                key: key_slice.clone(),
+                create_revision: 0,
+                mod_revision: 0,
+                version: 1,
+                value: val_slice,
+                lease: 77,
             },
-            chunks,
+            prev_kv: Some(KeyValue {
+                key: key_slice.clone(),
+                create_revision: 5,
+                mod_revision: 9,
+                version: 2,
+                value: Bytes::from_static(b"prev"),
+                lease: 0,
+            }),
         },
-        DraftEvent {
-            event: Event {
-                kind: EventType::Delete,
-                kv: KeyValue {
-                    key: key_del_slice.clone(),
-                    create_revision: 0,
-                    mod_revision: 0,
-                    version: 0,
-                    value: Bytes::new(),
-                    lease: 0,
-                },
-                prev_kv: Some(KeyValue {
-                    key: key_del_slice.clone(),
-                    create_revision: 3,
-                    mod_revision: 8,
-                    version: 1,
-                    value: Bytes::from_static(b"gone"),
-                    lease: 0,
-                }),
+        Event {
+            kind: EventType::Delete,
+            kv: KeyValue {
+                key: key_del_slice.clone(),
+                create_revision: 0,
+                mod_revision: 0,
+                version: 0,
+                value: Bytes::new(),
+                lease: 0,
             },
-            chunks: 0,
+            prev_kv: Some(KeyValue {
+                key: key_del_slice.clone(),
+                create_revision: 3,
+                mod_revision: 8,
+                version: 1,
+                value: Bytes::from_static(b"gone"),
+                lease: 0,
+            }),
         },
     ];
 
-    put_slice(&cache, key_del_bytes, commit(8, 0), b"gone", 1);
-    let (events, _) = finalize_and_cache_events(&cache, c2, 200, drafts);
+    put_slice(&cache, key_del_bytes, commit(8, 0), b"gone");
+    finalize_and_cache_events(&cache, c2, 200, &mut events);
     assert_eq!(events.len(), 2);
 
     let put_ev = &events[0];
@@ -517,7 +488,7 @@ fn test_cache_write_policy_and_atomic_prefetch() {
     let c1 = commit(10, 0);
     let c2 = commit(20, 0);
 
-    put_slice(&cache, hot, c1, &[0xaa; 600], 1);
+    put_slice(&cache, hot, c1, &[0xaa; 600]);
     let prefetched = cache.prefetch(hot);
     assert!(matches!(
         &prefetched,
@@ -545,7 +516,6 @@ fn test_cache_write_policy_and_atomic_prefetch() {
         Some(CachePrefetch::Speculate(CommitHint {
             commit: c1,
             raw_len: 800,
-            chunks: 1,
         }))
     );
     assert!(cache.lookup_value(hot, c1, 600).is_some());
@@ -571,7 +541,6 @@ fn test_cache_write_policy_and_atomic_prefetch() {
         Some(CachePrefetch::Speculate(CommitHint {
             commit: c2,
             raw_len: 600,
-            chunks: 1,
         }))
     );
 
@@ -593,7 +562,7 @@ fn test_cache_write_policy_and_atomic_prefetch() {
     assert!(cache.lookup_value(doomed, c2, 700).is_none());
     assert!(cache.prefetch(doomed).is_none());
 
-    put_slice(&cache, doomed, c2, &[0xdd; 700], 1);
+    put_slice(&cache, doomed, c2, &[0xdd; 700]);
     cache.observe_live(doomed, &cold_meta, CacheWritePolicy::EvictOnly);
     assert!(cache.lookup_value(doomed, c2, 700).is_some());
     cache.evict_up_to(doomed, c1);
@@ -601,8 +570,8 @@ fn test_cache_write_policy_and_atomic_prefetch() {
     cache.evict_before(doomed, commit(30, 0));
     assert!(cache.prefetch(doomed).is_none());
 
-    put_slice(&cache, b"evictor-1", c2, &[0xee; 600], 1);
-    put_slice(&cache, b"evictor-2", c2, &[0xff; 600], 1);
+    put_slice(&cache, b"evictor-1", c2, &[0xee; 600]);
+    put_slice(&cache, b"evictor-2", c2, &[0xff; 600]);
     let Some(CachePrefetch::Value { commit, value }) = prefetched else {
         panic!("expected held prefetch value");
     };

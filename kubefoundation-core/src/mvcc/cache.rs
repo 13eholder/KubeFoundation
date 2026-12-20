@@ -6,7 +6,7 @@ use quick_cache::sync::{Cache, DefaultLifecycle, EntryAction, EntryResult};
 use quick_cache::{DefaultHashBuilder, OptionsBuilder, Weighter};
 
 use crate::command::KeyValue;
-use crate::layout::{CHUNK_SIZE, KeyValueMeta};
+use crate::layout::KeyValueMeta;
 use crate::metrics::record_value_cache_lookup;
 use crate::rev::CommitVersion;
 
@@ -33,7 +33,6 @@ pub(super) enum CachePrefetch {
 pub(super) struct CommitHint {
     pub(super) commit: CommitVersion,
     pub(super) raw_len: u32,
-    pub(super) chunks: u16,
 }
 
 impl CommitHint {
@@ -41,15 +40,12 @@ impl CommitHint {
         Self {
             commit: meta.commit,
             raw_len: meta.raw_len,
-            chunks: meta.chunks,
         }
     }
 
     fn can_speculate(self) -> bool {
         let len = self.raw_len as usize;
-        len > 0
-            && len <= SPECULATIVE_MAX_BYTES
-            && (self.chunks as usize) == len.div_ceil(CHUNK_SIZE)
+        len > 0 && len <= SPECULATIVE_MAX_BYTES
     }
 }
 
@@ -249,14 +245,9 @@ impl MvccCache {
         commit: CommitVersion,
         meta: CachedMeta,
         compact_value: Bytes,
-        chunks: u16,
     ) {
         let raw_len = u32::try_from(compact_value.len()).unwrap_or(u32::MAX);
-        let hint = CommitHint {
-            commit,
-            raw_len,
-            chunks,
-        };
+        let hint = CommitHint { commit, raw_len };
         if self.should_upsert_hint(&compact_key, hint) {
             self.insert_hint_unchecked(&compact_key, hint);
         }

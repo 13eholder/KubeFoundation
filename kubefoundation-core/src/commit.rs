@@ -47,10 +47,11 @@ impl CommitBatch {
         bytes: usize,
         events: Vec<Event>,
     ) -> Self {
+        let spare_bytes = (events.capacity() - events.len()) * size_of::<Event>();
         Self {
             revision,
             committed_at,
-            bytes,
+            bytes: bytes.saturating_add(spare_bytes),
             events,
         }
     }
@@ -141,9 +142,9 @@ impl Inner {
     fn complete_batch(
         &mut self,
         id: u64,
-        revision: i64,
         batch: CommitBatch,
     ) -> (Option<CommitBatch>, BTreeMap<i64, CommitBatch>) {
+        let revision = batch.revision;
         self.inflight.remove(&id);
         if revision <= self.ordered_head {
             return (Some(batch), BTreeMap::new());
@@ -337,11 +338,11 @@ impl CommitTracker {
         }
     }
 
-    fn complete_batch(&self, id: u64, revision: i64, batch: CommitBatch) {
-        self.observe_committed(revision);
+    fn complete_batch(&self, id: u64, batch: CommitBatch) {
+        self.observe_committed(batch.revision);
         let (stale, offloaded) = {
             let mut inner = self.inner.lock().expect("commit tracker lock poisoned");
-            inner.complete_batch(id, revision, batch)
+            inner.complete_batch(id, batch)
         };
         drop(stale);
         drop(offloaded);
@@ -436,10 +437,10 @@ impl CommitGuard {
         }
     }
 
-    pub(crate) fn complete(mut self, revision: i64, batch: CommitBatch) {
+    pub(crate) fn complete(mut self, batch: CommitBatch) {
         if self.active {
             self.active = false;
-            self.tracker.complete_batch(self.id, revision, batch);
+            self.tracker.complete_batch(self.id, batch);
         }
     }
 }

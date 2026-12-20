@@ -3,7 +3,7 @@
 
 use super::Mvcc;
 use super::cache::{CacheWritePolicy, CommitHint};
-use super::value::race_prefetch;
+use super::value::{kv_from_meta, race_prefetch};
 use super::write::{MvccTxn, validate_cas};
 use crate::Error;
 use crate::command::{CasTxn, Compare, Mutation, TxnOutcome};
@@ -32,7 +32,8 @@ impl Mvcc {
         txn: &mut MvccTxn<'_>,
         cas: &CasTxn,
     ) -> Result<WriteStep<TxnOutcome>, Error> {
-        let (rv, latest, mut outcome, prev_kv) = {
+        let latest_key = self.cluster.layout.pack_latest_key(&cas.key);
+        let (mut outcome, previous) = {
             let tx = txn.tx();
             let lease_key = match &cas.then {
                 Mutation::Put { lease, .. } if *lease > 0 => Some(
@@ -52,11 +53,7 @@ impl Mvcc {
                     futures::try_join!(
                         async { tx.get_read_version().await.map_err(Error::from) },
                         self.fence_leader(tx),
-                        async {
-                            tx.get(&self.cluster.layout.pack_latest_key(&cas.key), false)
-                                .await
-                                .map_err(Error::from)
-                        },
+                        async { tx.get(&latest_key, false).await.map_err(Error::from) },
                         async {
                             match lease_key.as_deref() {
                                 Some(key) => tx.get(key, false).await.map_err(Error::from),
@@ -74,26 +71,24 @@ impl Mvcc {
                 .map(|raw| LatestRecord::decode(raw, &cas.key))
                 .transpose()?;
             let current = self.cluster.codec.max_revision(rv);
-            match &latest {
-                None => self
-                    .cache
-                    .evict_up_to(&cas.key, self.cluster.codec.to_commit(current)),
-                Some(record) if record.is_tombstone() => {
-                    self.cache.evict_up_to(&cas.key, record.mod_commit);
+            let live = match latest {
+                Some(record) => {
+                    let meta = record.view(self.cluster.codec.to_revision(record.mod_commit));
+                    if meta.is_none() {
+                        self.cache.evict_up_to(&cas.key, record.mod_commit);
+                    }
+                    meta
                 }
-                Some(_) => {}
-            }
-            let live = latest.as_ref().filter(|record| !record.is_tombstone());
+                None => {
+                    self.cache
+                        .evict_up_to(&cas.key, self.cluster.codec.to_commit(current));
+                    None
+                }
+            };
             let matched = match cas.compare {
                 Compare::Always => true,
-                Compare::Mod(expected) => {
-                    live.map_or(0, |record| {
-                        self.cluster.codec.to_revision(record.mod_commit)
-                    }) == expected
-                }
-                Compare::Version(expected) => {
-                    live.map_or(0, |record| record.header.version) == expected
-                }
+                Compare::Mod(expected) => live.map_or(0, |meta| meta.mod_rev) == expected,
+                Compare::Version(expected) => live.map_or(0, |meta| meta.version) == expected,
             };
             let mut outcome = TxnOutcome {
                 succeeded: matched,
@@ -104,26 +99,15 @@ impl Mvcc {
 
             if !matched {
                 match live {
-                    Some(record) if cas.get_on_failure => {
-                        outcome.kv = Some(
-                            self.live_kv(
-                                tx,
-                                &cas.key,
-                                record,
-                                prefetch,
-                                CacheWritePolicy::FillValue,
-                            )
-                            .await?,
-                        );
+                    Some(meta) if cas.get_on_failure => {
+                        let value = self
+                            .live_value(tx, &cas.key, &meta, prefetch, CacheWritePolicy::FillValue)
+                            .await?;
+                        outcome.kv = Some(kv_from_meta(&cas.key, &meta, value));
                     }
-                    Some(record) => self.cache.record_commit_hint(
-                        &cas.key,
-                        CommitHint {
-                            commit: record.mod_commit,
-                            raw_len: record.header.raw_len,
-                            chunks: record.header.chunks,
-                        },
-                    ),
+                    Some(meta) => self
+                        .cache
+                        .record_commit_hint(&cas.key, CommitHint::from_meta(&meta)),
                     None => {}
                 }
                 return Ok(WriteStep::Done(outcome));
@@ -144,32 +128,24 @@ impl Mvcc {
                     }
                 }
             }
-            let prev_kv = match live {
-                Some(record) => Some(
-                    self.live_kv(tx, &cas.key, record, prefetch, CacheWritePolicy::EvictOnly)
-                        .await?,
-                ),
-                None if matches!(cas.then, Mutation::Delete) => {
-                    return Ok(WriteStep::Done(outcome));
-                }
+            let previous = match live {
+                Some(meta) => Some(self.previous_value(tx, &cas.key, &meta, prefetch).await?),
                 None => None,
             };
-            (rv, latest, outcome, prev_kv)
+            (outcome, previous)
         };
 
-        txn.set_read_version(rv);
+        txn.set_read_revision(outcome.revision);
         match &cas.then {
             Mutation::Delete => {
-                let record = latest
-                    .as_ref()
-                    .filter(|record| !record.is_tombstone())
-                    .expect("delete live record checked");
-                let prev_kv = prev_kv.expect("delete prev_kv loaded");
-                txn.delete(&cas.key, record, prev_kv)?;
+                let Some(previous) = previous else {
+                    return Ok(WriteStep::Done(outcome));
+                };
+                txn.delete(&latest_key, previous)?;
                 outcome.deleted = 1;
             }
             Mutation::Put { value, lease } => {
-                txn.put(&cas.key, value, *lease, latest.as_ref(), prev_kv)?;
+                txn.put(&cas.key, &latest_key, value, *lease, previous)?;
             }
         }
         Ok(WriteStep::Commit(outcome))

@@ -30,7 +30,7 @@ const DEFAULT_WATCH_RECENT_BYTES: usize = 512 * 1024 * 1024;
 
 const DEFAULT_MAX_REQUEST_BYTES: usize = 1_572_864;
 const MIN_MAX_REQUEST_BYTES: usize = 64 * 1024;
-const MAX_MAX_REQUEST_BYTES: usize = 4 * 1024 * 1024;
+pub(crate) const MAX_MAX_REQUEST_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]

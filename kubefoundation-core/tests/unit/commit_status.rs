@@ -40,7 +40,7 @@ fn test_commit_tracker_dirty_priority() {
     drop(unknown2);
 
     let g1 = tracker.register_inflight(16, 1 << 5);
-    g1.complete(16, make_batch(16, 400, 0));
+    g1.complete(make_batch(16, 400, 0));
 
     assert!(matches!(
         tracker.poll_action(1024, Duration::from_millis(50)),
@@ -61,7 +61,7 @@ fn test_commit_tracker_failed_attempt() {
     let tracker = Arc::new(CommitTracker::new(5, 1024 * 1024));
     let failed = tracker.register_inflight(6, 1);
     let ready = tracker.register_inflight(7, 2);
-    ready.complete(10, make_batch(10, 16, 0));
+    ready.complete(make_batch(10, 16, 0));
 
     failed.release();
     match tracker.poll_action(1024, Duration::from_millis(50)) {
@@ -84,9 +84,9 @@ fn test_commit_tracker_failed_attempt() {
 fn test_commit_tracker_buffer_offload() {
     let tracker = Arc::new(CommitTracker::new(0, 300));
     let g1 = tracker.register_inflight(1, 1);
-    g1.complete(10, make_batch(10, 64, 0));
+    g1.complete(make_batch(10, 64, 0));
     let g2 = tracker.register_inflight(1, 2);
-    g2.complete(20, make_batch(20, 256, 0));
+    g2.complete(make_batch(20, 256, 0));
 
     assert_eq!(tracker.metrics_snapshot().0, 0);
     assert!(matches!(
@@ -108,7 +108,7 @@ async fn test_commit_tracker_stall_recovery() {
     let clean = Arc::new(CommitTracker::new(5, 1024 * 1024));
     let slow_clean = clean.register_inflight(6, 1);
     let fast_clean = clean.register_inflight(7, 2);
-    fast_clean.complete(10, make_batch(10, 16, 0));
+    fast_clean.complete(make_batch(10, 16, 0));
 
     assert!(matches!(
         clean.poll_action(1024, Duration::from_millis(50)),
@@ -143,7 +143,7 @@ async fn test_commit_tracker_stall_recovery() {
     let dirty = Arc::new(CommitTracker::new(5, 1024 * 1024));
     let slow_dirty = dirty.register_inflight(6, 1 << 7);
     let fast_dirty = dirty.register_inflight(7, 1 << 2);
-    fast_dirty.complete(10, make_batch(10, 16, 0));
+    fast_dirty.complete(make_batch(10, 16, 0));
 
     tokio::time::advance(Duration::from_millis(60)).await;
     assert!(matches!(
@@ -177,11 +177,28 @@ async fn test_commit_tracker_stall_recovery() {
 }
 
 #[test]
+fn test_commit_tracker_spare_capacity() {
+    let mut events = Vec::with_capacity(16);
+    events.extend(make_batch(1, 32, 0).events);
+    let tracker = Arc::new(CommitTracker::new(0, 1024));
+    tracker
+        .register_inflight(1, 1)
+        .complete(CommitBatch::for_test(1, Instant::now(), events));
+    assert!(matches!(
+        tracker.poll_action(1024, Duration::from_millis(50)),
+        CommitAction::Recover {
+            reason: DirtyReason::BufferOffload,
+            ..
+        }
+    ));
+}
+
+#[test]
 fn test_commit_tracker_prev_bytes_budget() {
     let tracker = Arc::new(CommitTracker::new(0, 128 * 1024 * 1024));
     for rev in 1..=5i64 {
         let g = tracker.register_inflight(rev, 1);
-        g.complete(rev, make_batch(rev, 32, 1024 * 1024));
+        g.complete(make_batch(rev, 32, 1024 * 1024));
     }
 
     match tracker.poll_action(1024 * 1024, Duration::from_millis(50)) {
@@ -199,7 +216,7 @@ fn test_commit_tracker_prev_bytes_budget() {
     let tight = Arc::new(CommitTracker::new(0, 600));
     for rev in 1..=2i64 {
         let g = tight.register_inflight(rev, 1);
-        g.complete(rev, make_batch(rev, 40, 204));
+        g.complete(make_batch(rev, 40, 204));
     }
     assert_eq!(tight.metrics_snapshot().0, 0);
     assert!(matches!(
@@ -213,7 +230,7 @@ fn test_commit_tracker_prev_bytes_budget() {
 
     let huge_prev = Arc::new(CommitTracker::new(0, 600));
     let g = huge_prev.register_inflight(1, 1);
-    g.complete(1, make_batch(1, 40, 804));
+    g.complete(make_batch(1, 40, 804));
     assert_eq!(huge_prev.metrics_snapshot().0, 0);
     assert!(matches!(
         huge_prev.poll_action(600, Duration::from_millis(50)),
@@ -246,7 +263,7 @@ async fn test_commit_tracker_progress() {
     tracker.advance_head(15, true);
 
     let g_late = tracker.register_inflight(12, 1);
-    g_late.complete(12, make_batch(12, 16, 0));
+    g_late.complete(make_batch(12, 16, 0));
     assert_eq!(tracker.metrics_snapshot().0, 0);
     assert!(matches!(
         tracker.poll_action(1024, Duration::from_millis(50)),
@@ -259,9 +276,9 @@ async fn test_commit_tracker_out_of_order_lag() {
     let tracker = Arc::new(CommitTracker::new(5, 4096));
     let first = tracker.register_inflight(6, 1);
     let second = tracker.register_inflight(6, 2);
-    second.complete(7, make_batch(7, 32, 0));
+    second.complete(make_batch(7, 32, 0));
     tokio::time::advance(Duration::from_millis(12)).await;
-    first.complete(6, make_batch(6, 32, 0));
+    first.complete(make_batch(6, 32, 0));
     assert_eq!(tracker.metrics_snapshot().1, Duration::from_millis(12));
     assert!(matches!(
         tracker.poll_action(1, Duration::from_secs(1)),
@@ -275,7 +292,7 @@ async fn test_commit_tracker_draining_lag_and_recovery() {
     let tracker = Arc::new(CommitTracker::new(5, 1024 * 1024));
 
     let g1 = tracker.register_inflight(6, 1);
-    g1.complete(6, make_batch(6, 32, 0));
+    g1.complete(make_batch(6, 32, 0));
     tokio::time::advance(Duration::from_millis(12)).await;
     let (bytes, lag) = tracker.metrics_snapshot();
     assert!(bytes > 0);
@@ -299,9 +316,9 @@ async fn test_commit_tracker_draining_lag_and_recovery() {
     assert_eq!(tracker.metrics_snapshot(), (0, Duration::ZERO));
 
     let g2 = tracker.register_inflight(7, 1);
-    g2.complete(8, make_batch(8, 32, 0));
+    g2.complete(make_batch(8, 32, 0));
     let g3 = tracker.register_inflight(9, 2);
-    g3.complete(10, make_batch(10, 32, 0));
+    g3.complete(make_batch(10, 32, 0));
     let g_bad = tracker.register_inflight(7, 1 << 4);
     drop(g_bad);
 
@@ -332,10 +349,10 @@ fn test_commit_tracker_advance_head() {
     drop(g_bad);
     tracker
         .register_inflight(7, 1)
-        .complete(8, make_batch(8, 32, 0));
+        .complete(make_batch(8, 32, 0));
     tracker
         .register_inflight(9, 2)
-        .complete(12, make_batch(12, 32, 0));
+        .complete(make_batch(12, 32, 0));
 
     tracker.advance_head(8, false);
 

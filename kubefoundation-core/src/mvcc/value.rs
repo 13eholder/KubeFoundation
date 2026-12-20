@@ -47,15 +47,13 @@ impl<'a> Speculation<'a> {
                 key,
                 hint.commit,
                 hint.raw_len as usize,
-                hint.chunks as usize,
+                (hint.raw_len as usize).div_ceil(CHUNK_SIZE),
             ),
         )
     }
 
     pub(super) fn matches(&self, meta: &KeyValueMeta) -> bool {
-        self.hint.commit == meta.commit
-            && self.hint.raw_len == meta.raw_len
-            && self.hint.chunks == meta.chunks
+        self.hint.commit == meta.commit && self.hint.raw_len == meta.raw_len
     }
 
     pub(super) fn miss(mut self) {

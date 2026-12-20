@@ -230,7 +230,9 @@ impl Tx {
     }
 
     fn record_bytes(&self, bytes: usize) {
-        self.estimated_bytes.fetch_add(bytes, Ordering::Relaxed);
+        if !matches!(self.op, TxOp::TxnCas | TxOp::LeaseGrant | TxOp::Compact) {
+            self.estimated_bytes.fetch_add(bytes, Ordering::Relaxed);
+        }
     }
 
     pub(crate) fn estimated_bytes(&self) -> usize {

@@ -5,13 +5,13 @@ use bytes::Bytes;
 use foundationdb::tuple::Versionstamp;
 
 use super::{
-    CHUNK_SIZE, ChangeRecord, LATEST_RECORD_LEN, LEADER_STATE_ACTIVE, LEADER_STATE_VACANT,
-    LatestRecord, Layout, LeaderEpochRecord, LeaseRecord, MAX_KEY_BYTES, Meta, OP_DELETE, OP_PUT,
-    ValueHeader, WRITE_BARRIER_SLOTS, check_bound_len, check_key_len,
+    ChangeRecord, LATEST_RECORD_LEN, LEADER_STATE_ACTIVE, LEADER_STATE_VACANT, LatestRecord,
+    Layout, LeaderEpochRecord, LeaseRecord, MAX_KEY_BYTES, Meta, OP_DELETE, OP_PUT, ValueHeader,
+    WRITE_BARRIER_SLOTS, check_bound_len, check_key_len,
 };
 use crate::Error;
 use crate::command::{Event, EventType, KeyValue, estimated_event_bytes, event_bytes};
-use crate::mvcc::estimate_put_tx_bytes;
+
 use crate::rev::{CommitVersion, RevisionCodec};
 
 #[test]
@@ -321,7 +321,7 @@ fn test_change_value_and_latest_codec() {
         mod_commit: commit,
         header: header.clone(),
     };
-    let versionstamped = latest.encode_versionstamped();
+    let versionstamped = LatestRecord::encode_versionstamped(header.clone());
     let offset_pos = versionstamped.len() - 4;
     assert_eq!(offset_pos, 40);
     let offset = u32::from_le_bytes(versionstamped[offset_pos..].try_into().unwrap()) as usize;
@@ -484,7 +484,7 @@ fn test_storage_key_budget() {
 }
 
 #[test]
-fn test_key_and_put_budget_bounds() {
+fn test_key_bounds() {
     let exact_key = vec![b'k'; MAX_KEY_BYTES];
     assert_eq!(check_key_len(&exact_key).unwrap(), MAX_KEY_BYTES);
     assert!(matches!(
@@ -504,7 +504,4 @@ fn test_key_and_put_budget_bounds() {
         check_bound_len(&cursor_bound),
         Err(Error::Invalid("key is too large"))
     ));
-
-    assert!(estimate_put_tx_bytes(b"k", CHUNK_SIZE * 2) > CHUNK_SIZE * 2);
-    assert!(estimate_put_tx_bytes(&exact_key, 1024) > estimate_put_tx_bytes(b"k", 1024));
 }

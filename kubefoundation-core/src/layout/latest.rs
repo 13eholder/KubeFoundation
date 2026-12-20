@@ -48,12 +48,14 @@ impl LatestRecord {
         encode_fixed(self)
     }
 
-    pub(crate) fn encode_versionstamped(&self) -> Vec<u8> {
-        let mut record = self.clone();
-        record.mod_commit = CommitVersion::PLACEHOLDER;
-        let mut buf = Vec::with_capacity(LATEST_RECORD_LEN + 4);
-        buf.extend_from_slice(&record.encode());
-        buf.extend_from_slice(&LATEST_VERSIONSTAMP_OFFSET.to_le_bytes());
+    pub(crate) fn encode_versionstamped(header: ValueHeader) -> [u8; LATEST_RECORD_LEN + 4] {
+        let record = Self {
+            mod_commit: CommitVersion::PLACEHOLDER,
+            header,
+        };
+        let mut buf = [0; LATEST_RECORD_LEN + 4];
+        buf[..LATEST_RECORD_LEN].copy_from_slice(&record.encode());
+        buf[LATEST_RECORD_LEN..].copy_from_slice(&LATEST_VERSIONSTAMP_OFFSET.to_le_bytes());
         buf
     }
 

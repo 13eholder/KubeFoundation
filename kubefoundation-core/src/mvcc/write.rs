@@ -15,16 +15,13 @@ use crate::command::{
     BATCH_OVERHEAD_BYTES, CasTxn, Event, EventType, KeyValue, Mutation, event_bytes,
 };
 use crate::commit::{CommitBatch, CommitGuard, CommitTracker};
+use crate::config::MAX_MAX_REQUEST_BYTES;
 use crate::fdb::{
-    CommitHook, FDB_MAX_TX_BYTES, MutationType, StampedWrite, Tx, TxBudget, TxOp, WritePolicy,
-    WriteStep,
+    CommitHook, MutationType, StampedWrite, Tx, TxBudget, TxOp, WritePolicy, WriteStep,
 };
-#[cfg(test)]
-use crate::layout::encoded_key_len;
 use crate::layout::{
     CHUNK_SIZE, ChangeRecord, LATEST_RECORD_LEN, LatestRecord, Layout, OP_DELETE, OP_PUT,
-    STORAGE_KEY_OVERHEAD, VALUE_HEADER_LEN, ValueHeader, WRITE_BARRIER_SLOTS, check_key_len,
-    storage_key_len_upper_bound,
+    STORAGE_KEY_OVERHEAD, ValueHeader, WRITE_BARRIER_SLOTS, check_key_len,
 };
 use crate::metrics::record_revision_current;
 use crate::rev::{CommitVersion, RevisionCodec};
@@ -40,49 +37,27 @@ pub(super) fn estimate_record_tx_bytes(key: &[u8], latest_key_len: usize) -> usi
         .saturating_add(estimate_counter_tx_bytes(key, latest_key_len))
 }
 
-fn estimate_put_tx_bytes_with_encoded(encoded_len: usize, key: &[u8], value_len: usize) -> usize {
-    let ekey = storage_key_len_upper_bound(encoded_len);
-    let chunks = value_len.div_ceil(CHUNK_SIZE).max(1);
-    let value_ops = chunks
-        .saturating_mul(Tx::cost_atomic_op(ekey, 0))
-        .saturating_add(value_len)
-        .saturating_add(VALUE_HEADER_LEN);
-    let read_latest = Tx::cost_read_conflict(ekey);
-    let lease_ops = Tx::cost_set(ekey, 0).saturating_add(Tx::cost_clear(ekey));
-    value_ops
-        .saturating_add(estimate_record_tx_bytes(key, ekey))
-        .saturating_add(read_latest)
-        .saturating_add(lease_ops)
-        .saturating_add(4096)
-}
-
-#[cfg(test)]
-pub(crate) fn estimate_put_tx_bytes(key: &[u8], value_len: usize) -> usize {
-    estimate_put_tx_bytes_with_encoded(encoded_key_len(key), key, value_len)
-}
-
 pub(super) fn validate_cas(cas: &CasTxn) -> Result<(), Error> {
     if cas.key.is_empty() {
         return Err(Error::Invalid("key is not provided"));
     }
-    let encoded_len = check_key_len(&cas.key)?;
+    check_key_len(&cas.key)?;
     if let Mutation::Put { value, .. } = &cas.then
-        && estimate_put_tx_bytes_with_encoded(encoded_len, &cas.key, value.len())
-            > FDB_MAX_TX_BYTES as usize
+        && value.len() > MAX_MAX_REQUEST_BYTES
     {
         return Err(Error::RequestTooLarge);
     }
     Ok(())
 }
 
-pub(super) struct DraftEvent {
-    pub(super) event: Event,
-    pub(super) chunks: u16,
+pub(super) struct PreviousValue {
+    pub(super) commit: CommitVersion,
+    pub(super) kv: KeyValue,
 }
 
 struct PreparedWrite<T> {
     value: T,
-    drafts: Vec<DraftEvent>,
+    events: Vec<Event>,
     raw_min_rev: Option<i64>,
     barrier_slots: u64,
 }
@@ -113,57 +88,54 @@ pub(super) fn finalize_and_cache_events(
     cache: &MvccCache,
     commit: CommitVersion,
     rev: i64,
-    drafts: Vec<DraftEvent>,
-) -> (Vec<Event>, usize) {
-    let mut events = Vec::with_capacity(drafts.len());
+    events: &mut [Event],
+) -> usize {
     let mut buf_bytes = BATCH_OVERHEAD_BYTES;
-    for mut draft in drafts {
-        let compact_key = Bytes::copy_from_slice(&draft.event.kv.key);
-        draft.event.kv.key = compact_key.clone();
-        if let Some(prev) = draft.event.prev_kv.as_mut() {
+    for event in events {
+        let compact_key = Bytes::copy_from_slice(&event.kv.key);
+        event.kv.key = compact_key.clone();
+        if let Some(prev) = event.prev_kv.as_mut() {
             prev.key = compact_key.clone();
         }
-        draft.event.kv.mod_revision = rev;
-        if draft.event.kv.version == 1 {
-            draft.event.kv.create_revision = rev;
+        event.kv.mod_revision = rev;
+        if event.kv.version == 1 {
+            event.kv.create_revision = rev;
         }
-        match draft.event.kind {
+        match event.kind {
             EventType::Put => {
-                let compact_val = if draft.event.kv.value.is_empty() {
+                let compact_val = if event.kv.value.is_empty() {
                     Bytes::new()
                 } else {
-                    Bytes::copy_from_slice(&draft.event.kv.value)
+                    Bytes::copy_from_slice(&event.kv.value)
                 };
-                draft.event.kv.value = compact_val.clone();
+                event.kv.value = compact_val.clone();
                 cache.record_put_compact(
                     compact_key,
                     commit,
                     CachedMeta {
-                        create_rev: draft.event.kv.create_revision,
-                        version: draft.event.kv.version,
-                        lease: draft.event.kv.lease,
+                        create_rev: event.kv.create_revision,
+                        version: event.kv.version,
+                        lease: event.kv.lease,
                     },
                     compact_val,
-                    draft.chunks,
                 );
             }
             EventType::Delete => {
                 cache.record_delete(&compact_key, commit);
             }
         }
-        buf_bytes = buf_bytes.saturating_add(event_bytes(&draft.event));
-        events.push(draft.event);
+        buf_bytes = buf_bytes.saturating_add(event_bytes(event));
     }
-    (events, buf_bytes)
+    buf_bytes
 }
 
 pub(crate) struct MvccTxn<'a> {
     tx: &'a Tx,
     layout: &'a Layout,
     codec: RevisionCodec,
-    rv: Option<i64>,
+    read_revision: Option<i64>,
     barrier_slots: u64,
-    events: Vec<DraftEvent>,
+    events: Vec<Event>,
 }
 
 impl<'a> MvccTxn<'a> {
@@ -172,7 +144,7 @@ impl<'a> MvccTxn<'a> {
             tx,
             layout,
             codec,
-            rv: None,
+            read_revision: None,
             barrier_slots: 0,
             events: Vec::new(),
         }
@@ -182,8 +154,8 @@ impl<'a> MvccTxn<'a> {
         self.tx
     }
 
-    pub(super) fn set_read_version(&mut self, rv: i64) {
-        self.rv = Some(rv);
+    pub(super) fn set_read_revision(&mut self, revision: i64) {
+        self.read_revision = Some(revision);
     }
 
     fn next_event_seq(&self) -> Result<u16, Error> {
@@ -194,20 +166,14 @@ impl<'a> MvccTxn<'a> {
     pub(super) fn put(
         &mut self,
         key: &Bytes,
+        latest_key: &[u8],
         value: &Bytes,
         lease: i64,
-        old: Option<&LatestRecord>,
-        prev_kv: Option<KeyValue>,
+        previous: Option<PreviousValue>,
     ) -> Result<(), Error> {
         debug_assert!(!key.is_empty() && check_key_len(key).is_ok());
-        let prev_live = old.filter(|prev| !prev.is_tombstone());
-        if prev_kv.is_some() != prev_live.is_some() {
-            return Err(Error::Internal(
-                "put prev_kv mismatch with old state".into(),
-            ));
-        }
-        let (version, create_rev, old_lease) = match prev_kv.as_ref() {
-            Some(prev) => (prev.version + 1, prev.create_revision, prev.lease),
+        let (version, create_rev, old_lease) = match previous.as_ref() {
+            Some(prev) => (prev.kv.version + 1, prev.kv.create_revision, prev.kv.lease),
             None => (1, 0, 0),
         };
         let chunks = u16::try_from(value.len().div_ceil(CHUNK_SIZE))
@@ -223,18 +189,21 @@ impl<'a> MvccTxn<'a> {
         };
         self.write_chunks(key, value, &header);
 
-        let record = LatestRecord {
-            mod_commit: CommitVersion::PLACEHOLDER,
+        self.write_records(
+            latest_key,
             header,
-        };
-        let change = ChangeRecord {
-            op: OP_PUT,
-            prev_commit: prev_live.map_or(CommitVersion::ZERO, |prev| prev.mod_commit),
-            value_len: raw_len,
-            prev_value_len: prev_live.map_or(0, |prev| prev.header.raw_len),
-            key: key.clone(),
-        };
-        self.write_records(key, &record, &change)?;
+            ChangeRecord {
+                op: OP_PUT,
+                prev_commit: previous
+                    .as_ref()
+                    .map_or(CommitVersion::ZERO, |prev| prev.commit),
+                value_len: raw_len,
+                prev_value_len: previous
+                    .as_ref()
+                    .map_or(0, |prev| prev.kv.value.len() as u32),
+                key: key.clone(),
+            },
+        )?;
 
         if old_lease != lease {
             if old_lease != 0 {
@@ -244,69 +213,59 @@ impl<'a> MvccTxn<'a> {
                 self.attach(lease, key);
             }
         }
-        if prev_live.is_none() {
+        if previous.is_none() {
             counter_add(self.tx, self.layout, key, 1);
         }
-        self.events.push(DraftEvent {
-            event: Event {
-                kind: EventType::Put,
-                kv: KeyValue {
-                    key: key.clone(),
-                    create_revision: create_rev,
-                    mod_revision: 0,
-                    version,
-                    value: value.clone(),
-                    lease,
-                },
-                prev_kv,
+        self.events.push(Event {
+            kind: EventType::Put,
+            kv: KeyValue {
+                key: key.clone(),
+                create_revision: create_rev,
+                mod_revision: 0,
+                version,
+                value: value.clone(),
+                lease,
             },
-            chunks,
+            prev_kv: previous.map(|prev| prev.kv),
         });
         Ok(())
     }
 
     pub(super) fn delete(
         &mut self,
-        key: &Bytes,
-        old: &LatestRecord,
-        prev_kv: KeyValue,
+        latest_key: &[u8],
+        previous: PreviousValue,
     ) -> Result<(), Error> {
+        let key = &previous.kv.key;
         debug_assert!(!key.is_empty() && check_key_len(key).is_ok());
-        if old.is_tombstone() {
-            return Err(Error::Internal("delete requires live old record".into()));
-        }
         let header = ValueHeader::tombstone();
         self.write_chunks(key, &[], &header);
-        let record = LatestRecord {
-            mod_commit: CommitVersion::PLACEHOLDER,
+        self.write_records(
+            latest_key,
             header,
-        };
-        let change = ChangeRecord {
-            op: OP_DELETE,
-            prev_commit: old.mod_commit,
-            value_len: 0,
-            prev_value_len: old.header.raw_len,
-            key: key.clone(),
-        };
-        self.write_records(key, &record, &change)?;
-        if old.header.lease != 0 {
-            self.detach(old.header.lease, key);
+            ChangeRecord {
+                op: OP_DELETE,
+                prev_commit: previous.commit,
+                value_len: 0,
+                prev_value_len: previous.kv.value.len() as u32,
+                key: key.clone(),
+            },
+        )?;
+        if previous.kv.lease != 0 {
+            self.detach(previous.kv.lease, key);
         }
         counter_add(self.tx, self.layout, key, -1);
-        self.events.push(DraftEvent {
-            event: Event {
-                kind: EventType::Delete,
-                kv: KeyValue {
-                    key: key.clone(),
-                    create_revision: 0,
-                    mod_revision: 0,
-                    version: 0,
-                    value: Bytes::new(),
-                    lease: 0,
-                },
-                prev_kv: Some(prev_kv),
+        self.events.push(Event {
+            kind: EventType::Delete,
+            kv: KeyValue {
+                key: key.clone(),
+                create_revision: 0,
+                mod_revision: 0,
+                version: 0,
+                value: Bytes::new(),
+                lease: 0,
             },
-            chunks: 0,
+            prev_kv: Some(previous.kv),
         });
         Ok(())
     }
@@ -330,22 +289,24 @@ impl<'a> MvccTxn<'a> {
 
     fn write_records(
         &mut self,
-        key: &[u8],
-        record: &LatestRecord,
-        change: &ChangeRecord,
+        latest_key: &[u8],
+        header: ValueHeader,
+        change: ChangeRecord,
     ) -> Result<(), Error> {
         let seq = self.next_event_seq()?;
-        let slot = (fnv1a32(key) % u32::from(WRITE_BARRIER_SLOTS)) as u8;
+        if self.events.is_empty() {
+            self.events.reserve_exact(1);
+        }
+        let slot = (fnv1a32(&change.key) % u32::from(WRITE_BARRIER_SLOTS)) as u8;
         let bit = 1u64 << slot;
         if self.barrier_slots & bit == 0 {
             self.tx
                 .add_read_conflict(&self.layout.pack_write_barrier_key(slot))?;
             self.barrier_slots |= bit;
         }
-        let latest_key = self.layout.pack_latest_key(key);
         self.tx.atomic_op(
-            &latest_key,
-            &record.encode_versionstamped(),
+            latest_key,
+            &LatestRecord::encode_versionstamped(header),
             MutationType::SetVersionstampedValue,
         );
         let change_key = self.layout.pack_change_versionstamped_key(seq);
@@ -424,20 +385,23 @@ impl Mvcc {
                         match prepare(mvcc, user_ctx, &mut txn).await? {
                             WriteStep::Done(value) => Ok(WriteStep::Done(PreparedWrite {
                                 value,
-                                drafts: Vec::new(),
+                                events: Vec::new(),
                                 raw_min_rev: None,
                                 barrier_slots: 0,
                             })),
                             WriteStep::Commit(value) => {
                                 let raw_min_rev = if !txn.events.is_empty() {
-                                    let rv = txn.rv.expect("tracked event write must read version");
-                                    Some(mvcc.cluster.codec.max_revision(rv) + 1)
+                                    Some(
+                                        txn.read_revision
+                                            .expect("tracked event write must read version")
+                                            + 1,
+                                    )
                                 } else {
                                     None
                                 };
                                 Ok(WriteStep::Commit(PreparedWrite {
                                     value,
-                                    drafts: txn.events,
+                                    events: txn.events,
                                     raw_min_rev,
                                     barrier_slots: txn.barrier_slots,
                                 }))
@@ -451,18 +415,20 @@ impl Mvcc {
         match res {
             StampedWrite::Skipped(prepared) => Ok((prepared.value, None)),
             StampedWrite::Committed {
-                value: prepared,
+                value: mut prepared,
                 commit,
             } => {
-                let rev = self.cluster.codec.to_revision(commit);
-                let (events, buf_bytes) =
-                    finalize_and_cache_events(&self.cache, commit, rev, prepared.drafts);
                 let revision = if let Some(guard) = hook.guard.take() {
+                    let rev = self.cluster.codec.to_revision(commit);
+                    let buf_bytes =
+                        finalize_and_cache_events(&self.cache, commit, rev, &mut prepared.events);
                     record_revision_current(rev);
-                    guard.complete(
+                    guard.complete(CommitBatch::new(
                         rev,
-                        CommitBatch::new(rev, Instant::now(), buf_bytes, events),
-                    );
+                        Instant::now(),
+                        buf_bytes,
+                        prepared.events,
+                    ));
                     Some(rev)
                 } else {
                     None

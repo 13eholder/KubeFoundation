@@ -5,8 +5,7 @@ use bytes::Bytes;
 use futures::{StreamExt, TryStreamExt, stream};
 
 use super::Mvcc;
-use super::cache::CacheWritePolicy;
-use super::write::{MvccTxn, estimate_record_tx_bytes};
+use super::write::{MvccTxn, PreviousValue, estimate_record_tx_bytes};
 use crate::Error;
 use crate::command::estimated_event_bytes;
 use crate::fdb::{
@@ -14,8 +13,8 @@ use crate::fdb::{
     WritePolicy, WriteStep,
 };
 use crate::layout::{
-    LEASE_REVOKING_EXPIRY_MS, LatestRecord, LeaseRecord, VALUE_HEADER_LEN, encoded_key_len,
-    storage_key_len_upper_bound,
+    KeyValueMeta, LEASE_REVOKING_EXPIRY_MS, LatestRecord, LeaseRecord, VALUE_HEADER_LEN,
+    encoded_key_len, storage_key_len_upper_bound,
 };
 use crate::metrics::record_revision_current;
 
@@ -69,7 +68,7 @@ struct ExpiredScanBounds<'a> {
 }
 
 enum RevokeAction {
-    Delete(Bytes, LatestRecord),
+    Delete(Bytes, Vec<u8>, KeyValueMeta),
     Detach(Bytes),
 }
 
@@ -267,7 +266,7 @@ impl Mvcc {
             (rv, record, more, keys)
         };
 
-        txn.set_read_version(rv);
+        txn.set_read_revision(self.cluster.codec.max_revision(rv));
 
         let mut deleted = 0usize;
         let mut processed = 0usize;
@@ -293,13 +292,12 @@ impl Mvcc {
                 let records = stream::iter(window.iter().cloned())
                     .map(|key| async move {
                         let latest_key = layout.pack_latest_key(&key);
-                        let latest_key_len = latest_key.len();
                         let raw = tx.get(&latest_key, false).await?;
                         let latest = raw
                             .as_deref()
                             .map(|raw| LatestRecord::decode(raw, &key))
                             .transpose()?;
-                        Ok::<_, Error>((key, latest_key_len, latest))
+                        Ok::<_, Error>((key, latest_key, latest))
                     })
                     .buffered(super::BG_SCAN_CONCURRENCY)
                     .try_collect::<Vec<_>>()
@@ -309,17 +307,15 @@ impl Mvcc {
                 let mut window_tx_bytes = 0usize;
                 let mut window_truncated = false;
                 let mut actions = Vec::with_capacity(records.len());
-                for (key, latest_key_len, current) in records {
+                for (key, latest_key, current) in records {
                     if let Some(latest) = current
-                        && !latest.is_tombstone()
                         && latest.header.lease == id
+                        && let Some(meta) =
+                            latest.view(self.cluster.codec.to_revision(latest.mod_commit))
                     {
-                        let est_event = estimated_event_bytes(
-                            key.len(),
-                            0,
-                            Some(latest.header.raw_len as usize),
-                        );
-                        let est_tx = estimate_delete_tx_bytes(&key, latest_key_len);
+                        let est_event =
+                            estimated_event_bytes(key.len(), 0, Some(meta.raw_len as usize));
+                        let est_tx = estimate_delete_tx_bytes(&key, latest_key.len());
                         if (deleted > 0 && est_event_bytes.saturating_add(est_event) > page_bytes)
                             || (processed > 0
                                 && tx_base_bytes
@@ -334,7 +330,7 @@ impl Mvcc {
                         window_tx_bytes = window_tx_bytes.saturating_add(est_tx);
                         deleted += 1;
                         processed += 1;
-                        actions.push(RevokeAction::Delete(key, latest));
+                        actions.push(RevokeAction::Delete(key, latest_key, meta));
                     } else {
                         let est_tx = estimate_detach_tx_bytes(&key);
                         if processed > 0
@@ -352,10 +348,10 @@ impl Mvcc {
                     }
                 }
 
-                let refs: Vec<(&Bytes, &LatestRecord)> = actions
+                let refs: Vec<(&Bytes, &KeyValueMeta)> = actions
                     .iter()
                     .filter_map(|action| match action {
-                        RevokeAction::Delete(key, latest) => Some((key, latest)),
+                        RevokeAction::Delete(key, _, meta) => Some((key, meta)),
                         RevokeAction::Detach(_) => None,
                     })
                     .collect();
@@ -366,9 +362,9 @@ impl Mvcc {
             let mut prev_kvs = prev_kvs.into_iter();
             for action in window_actions {
                 match action {
-                    RevokeAction::Delete(key, latest) => {
+                    RevokeAction::Delete(_, latest_key, _) => {
                         let prev_kv = prev_kvs.next().expect("prefetched prev_kv count matches");
-                        txn.delete(&key, &latest, prev_kv)?;
+                        txn.delete(&latest_key, prev_kv)?;
                     }
                     RevokeAction::Detach(key) => {
                         txn.detach(id, &key);
@@ -404,10 +400,10 @@ impl Mvcc {
     async fn prefetch_revoke_prev_kvs(
         &self,
         tx: &crate::fdb::Tx,
-        refs: &[(&Bytes, &LatestRecord)],
-    ) -> Result<Vec<crate::command::KeyValue>, Error> {
+        refs: &[(&Bytes, &KeyValueMeta)],
+    ) -> Result<Vec<PreviousValue>, Error> {
         stream::iter(0..refs.len())
-            .map(|i| self.live_kv(tx, refs[i].0, refs[i].1, None, CacheWritePolicy::EvictOnly))
+            .map(|i| self.previous_value(tx, refs[i].0, refs[i].1, None))
             .buffered(super::BG_SCAN_CONCURRENCY)
             .try_collect()
             .await

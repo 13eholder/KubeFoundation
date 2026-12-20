@@ -6,9 +6,12 @@ use bytes::Bytes;
 use super::MAX_KEY_BYTES;
 use super::counter::counter_target;
 use super::range::{build_subranges, validate_range};
-use super::write::validate_cas;
+use super::write::{estimate_record_tx_bytes, validate_cas};
 use crate::Error;
 use crate::command::{CasTxn, Compare, KeySpan, Mutation, RangeQuery};
+use crate::config::MAX_MAX_REQUEST_BYTES;
+use crate::fdb::{FDB_MAX_TX_BYTES, Tx};
+use crate::layout::{CHUNK_SIZE, VALUE_HEADER_LEN, storage_key_len_upper_bound};
 
 fn span(start: &[u8], end: Option<&[u8]>) -> KeySpan {
     let start = Bytes::copy_from_slice(start);
@@ -103,6 +106,23 @@ fn test_subrange_partition() {
 }
 
 #[test]
+fn test_max_put_budget() {
+    let mut key = b"/registry/services/specs/default/".to_vec();
+    key.resize(MAX_KEY_BYTES, b'k');
+    let bound = storage_key_len_upper_bound(MAX_KEY_BYTES);
+    let value_ops = MAX_MAX_REQUEST_BYTES.div_ceil(CHUNK_SIZE) * Tx::cost_atomic_op(bound, 0)
+        + MAX_MAX_REQUEST_BYTES
+        + VALUE_HEADER_LEN;
+    let worst_case = value_ops
+        + estimate_record_tx_bytes(&key, bound)
+        + Tx::cost_read_conflict(bound)
+        + Tx::cost_set(bound, 0)
+        + Tx::cost_clear(bound)
+        + 4096;
+    assert!(worst_case <= FDB_MAX_TX_BYTES as usize);
+}
+
+#[test]
 fn test_mvcc_request_guardrails() {
     let max_key = Bytes::from(vec![b'k'; MAX_KEY_BYTES]);
     let over_key = Bytes::from(vec![b'k'; MAX_KEY_BYTES + 1]);
@@ -121,7 +141,7 @@ fn test_mvcc_request_guardrails() {
         validate_cas(&cas_put(Bytes::new(), 1)),
         Err(Error::Invalid("key is not provided"))
     ));
-    assert!(validate_cas(&cas_put(max_key.clone(), 1)).is_ok());
+    assert!(validate_cas(&cas_put(max_key.clone(), MAX_MAX_REQUEST_BYTES)).is_ok());
     assert!(matches!(
         validate_cas(&cas_put(over_key, 1)),
         Err(Error::Invalid("key is too large"))
@@ -131,7 +151,7 @@ fn test_mvcc_request_guardrails() {
         Err(Error::Invalid("key is too large"))
     ));
     assert!(matches!(
-        validate_cas(&cas_put(max_key.clone(), 7 * 1024 * 1024)),
+        validate_cas(&cas_put(max_key.clone(), MAX_MAX_REQUEST_BYTES + 1)),
         Err(Error::RequestTooLarge)
     ));
     assert!(

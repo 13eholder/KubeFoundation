@@ -29,12 +29,10 @@ pub(crate) use compact::ReclaimStep;
 pub(crate) use lease::{ExpiredLease, ExpiredLeases, RevokeStep};
 use page_cache::PageCountCache;
 use value::{LivePrefetch, Speculation, kv_from_meta, read_value};
-#[cfg(test)]
-pub(crate) use write::estimate_put_tx_bytes;
+use write::PreviousValue;
 
 use crate::Error;
 use crate::cluster_meta::ClusterDb;
-use crate::command::KeyValue;
 use crate::commit::CommitTracker;
 use crate::config::MvccConfig;
 use crate::election::LeaderFence;
@@ -42,7 +40,7 @@ use crate::fdb::{Tx, TxBudget, TxOp};
 #[cfg(test)]
 pub(crate) use crate::layout::MAX_KEY_BYTES;
 pub(crate) use crate::layout::check_bound_len;
-use crate::layout::{KeyValueMeta, LatestRecord, Layout, Meta, decode_i64};
+use crate::layout::{KeyValueMeta, Layout, Meta, decode_i64};
 use crate::metrics::record_storage_status;
 
 const SCAN_WINDOW: Duration = Duration::from_secs(2);
@@ -271,20 +269,20 @@ impl Mvcc {
         Ok(value)
     }
 
-    async fn live_kv(
+    async fn previous_value(
         &self,
         tx: &Tx,
         key: &Bytes,
-        latest: &LatestRecord,
+        meta: &KeyValueMeta,
         prefetch: Option<LivePrefetch<'_>>,
-        policy: CacheWritePolicy,
-    ) -> Result<KeyValue, Error> {
-        let mod_rev = self.cluster.codec.to_revision(latest.mod_commit);
-        let meta = latest
-            .view(mod_rev)
-            .ok_or_else(|| Error::data_loss("live record without view", key))?;
-        let value = self.live_value(tx, key, &meta, prefetch, policy).await?;
-        Ok(kv_from_meta(key, &meta, value))
+    ) -> Result<PreviousValue, Error> {
+        let value = self
+            .live_value(tx, key, meta, prefetch, CacheWritePolicy::EvictOnly)
+            .await?;
+        Ok(PreviousValue {
+            commit: meta.commit,
+            kv: kv_from_meta(key, meta, value),
+        })
     }
 }
 
