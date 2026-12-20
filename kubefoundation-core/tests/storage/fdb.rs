@@ -290,7 +290,28 @@ async fn test_corrupt_storage_data_loss() {
             .await,
         Err(Error::DataLoss(_))
     ));
+    let span = KeySpan::Point(Bytes::from_static(historical_key));
+    for query in [
+        RangeQuery::Count {
+            span: span.clone(),
+            revision,
+        },
+        RangeQuery::List {
+            span,
+            revision,
+            keys_only: true,
+        },
+    ] {
+        assert!(matches!(store.range(query).await, Err(Error::DataLoss(_))));
+    }
     let tx = store.cluster.db.tx(TxOp::TxnCas).unwrap();
+    tx.set(
+        &store
+            .cluster
+            .layout
+            .pack_value_key(historical_key, commit, 1),
+        &payload[CHUNK_SIZE..2 * CHUNK_SIZE],
+    );
     tx.clear(
         &store
             .cluster

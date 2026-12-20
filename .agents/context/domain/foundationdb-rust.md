@@ -74,9 +74,10 @@
 - 提前 `await` 会挂起直至事务提交或失败；若提交未发生任何写操作（或优化为只读），`vs.await` 将返回错误。
 - **重要边界**：若 `commit()` 成功但 `vs.await` 失败，不代表提交失败，不得重做业务写入；对于 `AtMostOnce` 外部请求直接返回未知超时错误，仅在内部状态机具备明确幂等屏障键时查回提交结果。
 
-### 4.3 `get_range` 与 `RangeOption`
+### 4.3 `get_range`、`RangeOption` 与 `get_key`
 
 - `tx.get_range(&opt, iteration, snapshot)` **只返回单个批次** `FdbValues`，不是全范围结果；须检查 `values.more()` 并配合 `RangeOption::next_range(&values)` 或手动构造排他续扫起点（如 `last_key + 0x00`）翻页。
+- `Tx::snapshot_key` 封装 `get_key(selector, true)`，用于历史分块边界校验，仅返回键。
 - 以 `StreamingMode::Iterator` 手动翻页时，`iteration` 应从 `1` 开始随翻页递增；也可直接使用 `tx.get_ranges(opt, snapshot)` 或 `tx.get_ranges_keyvalues(opt, snapshot)` 流式接口。
 
 ### 4.4 `watch(key)`

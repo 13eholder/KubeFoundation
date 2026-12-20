@@ -9,7 +9,7 @@ use super::cache::{CommitHint, VALUE_CACHE_MAX_BYTES};
 use super::{AuxFuture, race_aux};
 use crate::Error;
 use crate::command::KeyValue;
-use crate::fdb::{FdbValues, RangeOption, StreamingMode, Tx};
+use crate::fdb::{FdbValues, KeySelector, RangeOption, StreamingMode, Tx};
 use crate::layout::{CHUNK_SIZE, KeyValueMeta, Layout, VALUE_HEADER_LEN, ValueHeader};
 use crate::metrics::{record_commit_hint_prefetch, record_range_historical_read};
 use crate::rev::{CommitVersion, RevisionCodec};
@@ -149,15 +149,7 @@ pub(super) async fn read_historical(
     if chunk != 0 {
         return Err(Error::data_loss("missing value header", key));
     }
-    let (begin, _) = layout.value_version_range(key, commit);
-    let has_tail = rows
-        .get(1)
-        .is_some_and(|next| next.key() >= begin.as_slice());
-    let partial = rows.len() == 1 && rows.more();
     let (header, payload) = ValueHeader::decode_chunk0(row.value(), key)?;
-    if header.chunks > 1 && !has_tail && !partial {
-        return Err(Error::data_loss("missing value chunk", key));
-    }
     if fetch_value && header.chunks > 1 {
         let (header, value) =
             read_chunks(tx, layout, key, commit, ChunkScan::Historical(rows, header)).await?;
@@ -166,34 +158,43 @@ pub(super) async fn read_historical(
             .expect("nonempty value");
         return Ok(Some(kv_from_meta(key, &meta, value)));
     }
+    let (begin, _) = layout.value_version_range(key, commit);
+    let partial = rows.len() == 1 && rows.more();
+    if let Some(next) = rows.get(1) {
+        if header.chunks <= 1 {
+            if next.key() >= begin.as_slice() {
+                return Err(Error::data_loss("unexpected value chunk", key));
+            }
+        } else if next.key() != layout.pack_value_key(key, commit, 1)
+            || next.value().len() != (header.raw_len as usize - CHUNK_SIZE).min(CHUNK_SIZE)
+        {
+            return Err(Error::data_loss("invalid second value chunk", key));
+        }
+    } else if header.chunks > 1 && !partial {
+        return Err(Error::data_loss("missing value chunk", key));
+    }
     let value = if fetch_value && header.chunks == 1 {
         Bytes::copy_from_slice(payload)
     } else {
         Bytes::new()
     };
-    if header.chunks > 1 || partial {
-        let end = row.key().to_vec();
+    if partial || header.chunks > 1 {
         drop(rows);
-        let tail = tx
-            .get_range(
-                &RangeOption {
-                    limit: Some(1),
-                    mode: StreamingMode::Exact,
-                    ..RangeOption::from((begin, end))
-                },
-                1,
-                true,
-            )
+        if partial && header.chunks > 1 {
+            let prev = KeySelector::last_less_than(layout.pack_value_key(key, commit, 0));
+            if tx.snapshot_key(&prev).await?.as_ref()
+                != layout.pack_value_key(key, commit, 1).as_slice()
+            {
+                return Err(Error::data_loss("missing value chunk", key));
+            }
+        }
+        let expected = layout.pack_value_key(key, commit, header.chunks.saturating_sub(1));
+        let last = tx
+            .snapshot_key(&KeySelector::first_greater_or_equal(begin))
             .await?;
-        let last = tail
-            .first()
-            .map(|row| layout.unpack_value_key(row.key()))
-            .transpose()?;
-        if last.map_or(0, |(_, _, index)| index) != header.chunks.saturating_sub(1) {
+        if last.as_ref() != expected.as_slice() {
             return Err(Error::data_loss("mismatched last value chunk", key));
         }
-    } else if has_tail {
-        return Err(Error::data_loss("unexpected value chunk", key));
     }
     Ok(header
         .view(commit, codec.to_revision(commit))
@@ -292,8 +293,8 @@ async fn read_chunks(
             break;
         }
         for row in batch.iter() {
-            let (_, _, chunk) = layout.unpack_value_key(row.key())?;
-            if usize::from(chunk) != received {
+            let (_, row_commit, chunk) = layout.unpack_value_key(row.key())?;
+            if row_commit != commit || usize::from(chunk) != received {
                 return Err(Error::data_loss("unexpected value chunk", key));
             }
             if chunk == 0 {

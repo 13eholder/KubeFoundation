@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use foundationdb::future::{FdbKeys, FdbSlice, FdbValues};
 use foundationdb::options::{ConflictRangeType, MutationType, TransactionOption};
 use foundationdb::{
-    FdbError, RangeOption, Transaction, TransactionCommitError, TransactionCommitted,
+    FdbError, KeySelector, RangeOption, Transaction, TransactionCommitError, TransactionCommitted,
     TransactionMetrics,
 };
 use tokio::time::Instant;
@@ -258,6 +258,14 @@ impl Tx {
             self.record_bytes(Self::cost_read_conflict(key.len()));
         }
         self.inner.get(key, snapshot)
+    }
+
+    pub(crate) async fn snapshot_key(
+        &self,
+        selector: &KeySelector<'_>,
+    ) -> Result<FdbSlice, FdbError> {
+        record_cmd(self.op.as_str(), "get_key", 1);
+        self.inner.get_key(selector, true).await
     }
 
     pub(crate) async fn get_range(
