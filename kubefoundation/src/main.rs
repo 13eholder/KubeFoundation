@@ -88,6 +88,7 @@ fn run(config_path: &str) -> Result<(), String> {
     let result = runtime.block_on(serve(config, metrics_handle));
 
     drop(runtime);
+    kubefoundation_core::shutdown();
     result
 }
 

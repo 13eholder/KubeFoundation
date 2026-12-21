@@ -70,8 +70,7 @@ impl ClusterSession {
     /// Validates `config`, boots the FDB network singleton, and verifies cluster metadata.
     pub async fn open(config: &Config) -> Result<Self, Error> {
         config.validate()?;
-        let databases = fdb::start(&config.fdb)?;
-        let db = Fdb::new(databases);
+        let db = fdb::start(&config.fdb)?;
         let cluster = ClusterDb::open(db, config.cluster_id).await?;
         Ok(Self {
             cluster,

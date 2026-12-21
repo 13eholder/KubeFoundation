@@ -9,7 +9,7 @@ use super::cache::{CommitHint, VALUE_CACHE_MAX_BYTES};
 use super::{AuxFuture, race_aux};
 use crate::Error;
 use crate::command::KeyValue;
-use crate::fdb::{RangeOption, StreamingMode, Tx};
+use crate::fdb::{RangeOption, StreamingMode, Tx, slice_into_bytes};
 use crate::layout::{CHUNK_SIZE, KeyValueMeta, Layout, VALUE_HEADER_LEN, ValueHeader};
 use crate::metrics::{record_commit_hint_prefetch, record_range_historical_read};
 use crate::rev::{CommitVersion, RevisionCodec};
@@ -177,7 +177,7 @@ pub(super) async fn read_version(
     if header.raw_len as usize != raw_len {
         return Err(Error::data_loss("mismatched value header", key));
     }
-    Ok((header, Bytes::from_owner(raw).slice(VALUE_HEADER_LEN..)))
+    Ok((header, slice_into_bytes(raw).slice(VALUE_HEADER_LEN..)))
 }
 
 pub(super) async fn read_value(

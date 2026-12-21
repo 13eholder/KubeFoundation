@@ -45,7 +45,7 @@ FDB 事务错误与未知提交的底层内核语义见 [foundationdb.md](../dom
 ## 3. 日志、Panic 与 Abort 边界
 
 - **日志责任**：仅进程入口 [main.rs](../../../kubefoundation/src/main.rs) 初始化全局 JSON `tracing_subscriber`（输出至 `stderr`）；核心库仅用 `tracing::warn!` / `tracing::error!` 记录内部异常，不在常规 RPC 错误返回路径重复打日志。
-- **FDB 网络线程边界**：`NetworkAutoStop::drop` 停止失败会 `abort()`；本仓库将其托管于进程级 `static` 单例，随进程退出回收。
+- **FDB 网络线程边界**：FDB 网络线程停机失败，或进程退出兜底时仍残留未释放的 FDB 句柄，均直接 `abort()`，详见 [foundationdb-rust.md](../domain/foundationdb-rust.md#12-networkautostop-与进程约束)。
 - **Panic 与 Fail-fast 边界**：
   - 后台任务或 Watch 会话任务 panic 经 `std::panic::resume_unwind` 向上传播；互斥锁 poisoned 时直接 `.expect(...)`。
   - 系统时钟异常（`now_ms()`）或 `RevisionCodec` 负 revision / 47-bit 版本空间耗尽时直接 fail-fast；`get_versionstamp()` 失败或超时返回 `Error::Timeout`（不 panic）。

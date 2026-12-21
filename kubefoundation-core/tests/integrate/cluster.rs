@@ -3,11 +3,13 @@
 
 use futures::future::join_all;
 use kubefoundation_core::ClusterSession;
+use kubefoundation_proto::etcdserverpb::RangeRequest;
+use kubefoundation_proto::etcdserverpb::kv_server::Kv;
 use std::time::Duration;
 use tokio::sync::watch;
-use tonic::{Code, Status};
+use tonic::{Code, Request, Status};
 
-use crate::{Control, TestServer, bounded, random_cluster, test_config};
+use crate::{Control, TestServer, bounded, put_txn, random_cluster, test_config};
 
 #[tokio::test]
 async fn test_cluster_isolation() {
@@ -269,4 +271,138 @@ async fn test_backend_restart() {
     assert!(next.revision >= header.revision);
 
     restarted.shutdown().await;
+}
+
+#[test]
+fn test_network_shutdown() {
+    const CHILD_ENV: &str = "KF_NETWORK_SHUTDOWN_CHILD";
+    const DONE_MARKER: &str = "KF_NETWORK_SHUTDOWN_OK";
+    if std::env::var_os(CHILD_ENV).is_none() {
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .env(CHILD_ENV, "1")
+            .args(["--exact", "cluster::test_network_shutdown", "--nocapture"])
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn shutdown child");
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        loop {
+            if child.try_wait().expect("poll shutdown child").is_some() {
+                break;
+            }
+            if std::time::Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("shutdown child timed out");
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        let output = child.wait_with_output().expect("collect shutdown child");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success() && stdout.contains(DONE_MARKER),
+            "shutdown child failed ({:?}):\n{stdout}\n{stderr}",
+            output.status
+        );
+        return;
+    }
+
+    kubefoundation_core::shutdown();
+
+    let cfg = test_config(random_cluster());
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+
+    let retained_value = runtime.block_on(async {
+        let session = bounded("open", ClusterSession::open(&cfg)).await.unwrap();
+        let (_stop_tx, stop_rx) = watch::channel(false);
+        let backend = bounded("campaign", session.campaign(stop_rx))
+            .await
+            .unwrap()
+            .unwrap();
+        let kv = backend.kv_service();
+        let key = b"/registry/pods/shutdown";
+
+        let r1 = bounded(
+            "put1",
+            Kv::txn(&kv, Request::new(put_txn(key, 0, b"v1", 0))),
+        )
+        .await
+        .unwrap()
+        .into_inner()
+        .header
+        .unwrap()
+        .revision;
+        assert!(r1 > 0);
+        drop(kv);
+        bounded("writer shutdown", backend.shutdown())
+            .await
+            .unwrap();
+
+        let reader_session = bounded("reader open", ClusterSession::open(&cfg))
+            .await
+            .unwrap();
+        let (_stop_tx2, stop_rx2) = watch::channel(false);
+        let reader_backend = bounded("reader campaign", reader_session.campaign(stop_rx2))
+            .await
+            .unwrap()
+            .unwrap();
+        let reader_kv = reader_backend.kv_service();
+
+        kubefoundation_core::shutdown();
+
+        let live = bounded(
+            "cold live range",
+            Kv::range(
+                &reader_kv,
+                Request::new(RangeRequest {
+                    key: bytes::Bytes::from_static(key),
+                    ..Default::default()
+                }),
+            ),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+        let value = live.kvs.into_iter().next().unwrap().value;
+        assert_eq!(value.as_ref(), b"v1");
+
+        drop(reader_kv);
+        bounded("reader shutdown", reader_backend.shutdown())
+            .await
+            .unwrap();
+        value
+    });
+
+    kubefoundation_core::shutdown();
+
+    runtime.block_on(async {
+        let reopened = bounded("reopen while slice live", ClusterSession::open(&cfg))
+            .await
+            .unwrap();
+        bounded("probe", reopened.admin_probe().health_check())
+            .await
+            .unwrap();
+    });
+
+    assert_eq!(retained_value.as_ref(), b"v1");
+    drop(retained_value);
+    drop(runtime);
+
+    kubefoundation_core::shutdown();
+    kubefoundation_core::shutdown();
+
+    let after_stop = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(ClusterSession::open(&cfg));
+    assert!(matches!(
+        after_stop,
+        Err(kubefoundation_core::Error::Internal(_))
+    ));
+    println!("{DONE_MARKER}");
 }

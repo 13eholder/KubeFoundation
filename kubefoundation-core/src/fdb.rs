@@ -12,12 +12,14 @@ mod tx;
 
 use std::future::Future;
 use std::path::Path;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
+use bytes::Bytes;
 use error::retry_reason_from_fdb;
 use foundationdb::api::{FdbApiBuilder, NetworkAutoStop};
+use foundationdb::future::FdbSlice;
 pub(crate) use foundationdb::future::FdbValues;
 pub(crate) use foundationdb::options::{
     MutationType, NetworkOption, StreamingMode, TransactionOption,
@@ -313,13 +315,160 @@ struct FdbNetworkKey {
     client_tmp_dir: Option<String>,
 }
 
+enum FdbNetworkState {
+    Uninit,
+    Failed,
+    Running(FdbNetworkKey, NetworkAutoStop),
+    Stopping(Option<NetworkAutoStop>),
+    Stopped,
+}
+
+static NET: Mutex<FdbNetworkState> = Mutex::new(FdbNetworkState::Uninit);
+static NET_STOP_CV: Condvar = Condvar::new();
+static ACTIVE_HANDLES: AtomicUsize = AtomicUsize::new(0);
+static DRAIN_HOOK_REGISTERED: AtomicBool = AtomicBool::new(false);
+
+unsafe extern "C" {
+    fn atexit(cb: extern "C" fn()) -> std::ffi::c_int;
+}
+
+extern "C" fn stop_network_at_exit() {
+    stop_network(true);
+}
+
+fn stop_network(abort_if_busy: bool) {
+    {
+        let mut slot = NET.lock().expect("fdb network lock poisoned");
+        match &*slot {
+            FdbNetworkState::Uninit | FdbNetworkState::Failed | FdbNetworkState::Stopped => return,
+            FdbNetworkState::Stopping(_) => {
+                while matches!(&*slot, FdbNetworkState::Stopping(_)) {
+                    slot = NET_STOP_CV.wait(slot).expect("fdb network lock poisoned");
+                }
+                return;
+            }
+            FdbNetworkState::Running(_, _) => {
+                if ACTIVE_HANDLES.load(Ordering::Acquire) != 0 {
+                    if abort_if_busy {
+                        std::process::abort();
+                    }
+                    return;
+                }
+                let FdbNetworkState::Running(_, net) =
+                    std::mem::replace(&mut *slot, FdbNetworkState::Stopped)
+                else {
+                    unreachable!();
+                };
+                *slot = FdbNetworkState::Stopping(Some(net));
+            }
+        }
+    }
+
+    let spawned = std::thread::Builder::new()
+        .name("fdb-stop".into())
+        .spawn(|| {
+            let net = {
+                let mut slot = NET.lock().expect("fdb network lock poisoned");
+                match &mut *slot {
+                    FdbNetworkState::Stopping(net) => net.take(),
+                    _ => None,
+                }
+            };
+            drop(net);
+            let mut slot = NET.lock().expect("fdb network lock poisoned");
+            *slot = FdbNetworkState::Stopped;
+            NET_STOP_CV.notify_all();
+        });
+
+    match spawned {
+        Ok(handle) => {
+            if handle.join().is_err() {
+                std::process::abort();
+            }
+        }
+        Err(_) => std::process::abort(),
+    }
+}
+
+/// Irreversibly stops and joins the process-wide FDB network singleton if all FDB handles
+/// have been dropped; returns without stopping if handles remain live, and blocks until
+/// completion if shutdown is already in progress.
+pub fn shutdown() {
+    stop_network(false);
+}
+
+fn release_handle() {
+    if ACTIVE_HANDLES.fetch_sub(1, Ordering::AcqRel) == 1
+        && !DRAIN_HOOK_REGISTERED.swap(true, Ordering::AcqRel)
+        && unsafe { atexit(stop_network_at_exit) } != 0
+    {
+        std::process::abort();
+    }
+}
+
+struct PoolReservation(bool);
+
+impl PoolReservation {
+    fn acquire() -> Self {
+        ACTIVE_HANDLES.fetch_add(1, Ordering::AcqRel);
+        Self(true)
+    }
+
+    fn into_pool(mut self, dbs: Vec<Database>) -> DbPool {
+        assert!(!dbs.is_empty(), "fdb requires at least one database");
+        self.0 = false;
+        DbPool { dbs }
+    }
+}
+
+impl Drop for PoolReservation {
+    fn drop(&mut self) {
+        if self.0 {
+            ACTIVE_HANDLES.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+}
+
+struct DbPool {
+    dbs: Vec<Database>,
+}
+
+impl Drop for DbPool {
+    fn drop(&mut self) {
+        self.dbs.clear();
+        release_handle();
+    }
+}
+
+struct TrackedSlice(Option<FdbSlice>);
+
+impl AsRef<[u8]> for TrackedSlice {
+    fn as_ref(&self) -> &[u8] {
+        self.0.as_ref().expect("tracked fdb slice alive").as_ref()
+    }
+}
+
+impl Drop for TrackedSlice {
+    fn drop(&mut self) {
+        drop(self.0.take());
+        release_handle();
+    }
+}
+
+pub(crate) fn slice_into_bytes(slice: FdbSlice) -> Bytes {
+    let prev = ACTIVE_HANDLES.fetch_add(1, Ordering::AcqRel);
+    assert!(prev > 0, "fdb slice created without an active pool");
+    Bytes::from_owner(TrackedSlice(Some(slice)))
+}
+
 /// Boots the process-wide FDB network singleton and opens `client_threads` database handles.
 ///
-/// `NetworkAutoStop` is kept in a process `static` because dropping it aborts on stop failure.
-/// When `client_threads > 1` or `external_client_library` is set, the local client is disabled
-/// and `libfdb_c` is loaded as an external client with `ClientThreadsPerVersion`.
-pub(crate) fn start(config: &FdbConfig) -> Result<Vec<Database>, Error> {
-    static NET: Mutex<Option<(FdbNetworkKey, NetworkAutoStop)>> = Mutex::new(None);
+/// Tracks live database pools and zero-copy value slices so [`shutdown`] (or the `atexit`
+/// fallback) stops and joins the FDB network threads before process teardown, aborting if
+/// live handles remain at exit. When `client_threads > 1` or `external_client_library` is
+/// set, the local client is disabled and `libfdb_c` is loaded as an external client with
+/// `ClientThreadsPerVersion`.
+pub(crate) fn start(config: &FdbConfig) -> Result<Fdb, Error> {
     if let Some(tmp_dir) = config.client_tmp_dir.as_deref()
         && !Path::new(tmp_dir).is_dir()
     {
@@ -339,60 +488,76 @@ pub(crate) fn start(config: &FdbConfig) -> Result<Vec<Database>, Error> {
         external_client_library: ext_lib.clone(),
         client_tmp_dir: config.client_tmp_dir.clone(),
     };
-    {
+    let reservation = {
         let mut slot = NET.lock().expect("fdb network lock poisoned");
-        if let Some((active, _)) = slot.as_ref() {
-            if *active != desired {
-                return Err(Error::Config(
-                    "fdb network already started with different options".into(),
+        match &*slot {
+            FdbNetworkState::Running(active, _) => {
+                if *active != desired {
+                    return Err(Error::Config(
+                        "fdb network already started with different options".into(),
+                    ));
+                }
+            }
+            FdbNetworkState::Failed => {
+                return Err(Error::Internal(
+                    "fdb network initialization previously failed".into(),
                 ));
             }
-        } else {
-            let mut builder = FdbApiBuilder::default().build()?;
-            if let Some(tmp_dir) = config.client_tmp_dir.as_deref() {
-                builder = builder.set_option(NetworkOption::ClientTmpDir(tmp_dir.to_string()))?;
+            FdbNetworkState::Stopping(_) | FdbNetworkState::Stopped => {
+                return Err(Error::Internal("fdb network already stopped".into()));
             }
-            if let Some(lib_path) = ext_lib {
-                builder = builder
-                    .set_option(NetworkOption::DisableLocalClient)?
-                    .set_option(NetworkOption::ExternalClientLibrary(lib_path))?
-                    .set_option(NetworkOption::ClientThreadsPerVersion(
-                        config.client_threads as i32,
-                    ))?;
+            FdbNetworkState::Uninit => {
+                *slot = FdbNetworkState::Failed;
+                let mut builder = FdbApiBuilder::default().build()?;
+                if let Some(tmp_dir) = config.client_tmp_dir.as_deref() {
+                    builder =
+                        builder.set_option(NetworkOption::ClientTmpDir(tmp_dir.to_string()))?;
+                }
+                if let Some(lib_path) = ext_lib {
+                    builder = builder
+                        .set_option(NetworkOption::DisableLocalClient)?
+                        .set_option(NetworkOption::ExternalClientLibrary(lib_path))?
+                        .set_option(NetworkOption::ClientThreadsPerVersion(
+                            config.client_threads as i32,
+                        ))?;
+                }
+                let net = unsafe { builder.boot()? };
+                if unsafe { atexit(stop_network_at_exit) } != 0 {
+                    std::process::abort();
+                }
+                *slot = FdbNetworkState::Running(desired, net);
             }
-            let net = unsafe { builder.boot()? };
-            *slot = Some((desired, net));
         }
-    }
+        PoolReservation::acquire()
+    };
     let mut databases = Vec::with_capacity(config.client_threads);
     for _ in 0..config.client_threads {
         databases.push(Database::new(Some(&config.cluster_file))?);
     }
-    Ok(databases)
+    Ok(Fdb::new(reservation.into_pool(databases)))
 }
 
 /// Round-robin pool of FoundationDB [`Database`] handles with bounded retry execution.
 #[derive(Clone)]
 pub(crate) struct Fdb {
-    dbs: Arc<[Database]>,
+    pool: Arc<DbPool>,
     next: Arc<AtomicUsize>,
 }
 
 impl Fdb {
-    pub(crate) fn new(dbs: Vec<Database>) -> Self {
-        assert!(!dbs.is_empty(), "fdb requires at least one database");
+    fn new(pool: DbPool) -> Self {
         Self {
-            dbs: dbs.into(),
+            pool: Arc::new(pool),
             next: Arc::new(AtomicUsize::new(0)),
         }
     }
 
     fn pick_db(&self) -> &Database {
-        if self.dbs.len() == 1 {
-            &self.dbs[0]
+        if self.pool.dbs.len() == 1 {
+            &self.pool.dbs[0]
         } else {
-            let idx = self.next.fetch_add(1, Ordering::Relaxed) % self.dbs.len();
-            &self.dbs[idx]
+            let idx = self.next.fetch_add(1, Ordering::Relaxed) % self.pool.dbs.len();
+            &self.pool.dbs[idx]
         }
     }
 
@@ -614,12 +779,13 @@ impl Fdb {
     }
 
     pub(crate) async fn main_thread_busyness(&self) -> Result<f64, FdbError> {
-        let values = try_join_all(self.dbs.iter().map(Database::get_main_thread_busyness)).await?;
+        let values =
+            try_join_all(self.pool.dbs.iter().map(Database::get_main_thread_busyness)).await?;
         Ok(values.into_iter().fold(0.0_f64, f64::max))
     }
 
     pub(crate) async fn health_check(&self) -> Result<(), FdbError> {
-        try_join_all(self.dbs.iter().map(Database::perform_no_op)).await?;
+        try_join_all(self.pool.dbs.iter().map(Database::perform_no_op)).await?;
         Ok(())
     }
 }

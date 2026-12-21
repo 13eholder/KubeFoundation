@@ -164,8 +164,7 @@ fn open_fdb() -> Fdb {
         cluster_file: CLUSTER_FILE.to_string(),
         ..FdbConfig::default()
     };
-    let dbs = start(&cfg).expect("var/fdb.cluster unreachable; run scripts/start-fdb.sh");
-    Fdb::new(dbs)
+    start(&cfg).expect("var/fdb.cluster unreachable; run scripts/start-fdb.sh")
 }
 
 async fn bootstrap_store(mvcc: MvccConfig) -> Mvcc {

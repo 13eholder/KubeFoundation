@@ -6,7 +6,7 @@
 //! Implements the etcd v3.6.5 protocol subset required by Kubernetes v1.35.5 over FoundationDB 7.3.
 //! Internal modules remain private; external callers interact solely through the re-exported
 //! facade types ([`ClusterSession`], [`Backend`], [`AdminProbe`], [`Config`], [`Error`],
-//! [`register_metric_descriptions`], and the four tonic gRPC services).
+//! [`register_metric_descriptions`], [`shutdown`], and the four tonic gRPC services).
 
 #![deny(unreachable_pub)]
 
@@ -33,5 +33,6 @@ pub use config::{
     CompactorConfig, Config, ElectionConfig, FdbConfig, MvccConfig, ServerConfig, WatchConfig,
 };
 pub use error::Error;
+pub use fdb::shutdown;
 pub use metrics::register_metric_descriptions;
 pub use service::{KvService, LeaseService, MaintenanceService, WatchService};

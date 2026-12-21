@@ -9,7 +9,7 @@
 2. **最小直接依赖**：各 crate 的 `Cargo.toml` 仅声明源码直接使用的依赖，禁止保留冗余传递依赖。
 3. **`kubefoundation-core` 公开门面**（[lib.rs](../../../kubefoundation-core/src/lib.rs)，启用 `#![deny(unreachable_pub)]`）：
    - 全部 17 个内部模块保持私有 `mod`，仅通过 `lib.rs` 显式 `pub use` 暴露最小公开 API：
-     - 会话与装配：`AdminProbe`、`Backend`、`ClusterSession`
+     - 会话与装配：`AdminProbe`、`Backend`、`ClusterSession`、`shutdown`
      - 配置与错误：`CompactorConfig`、`Config`、`ElectionConfig`、`FdbConfig`、`MvccConfig`、`ServerConfig`、`WatchConfig`、`Error`
      - 指标注册：`register_metric_descriptions`
      - gRPC 服务：`KvService`、`LeaseService`、`MaintenanceService`、`WatchService`
