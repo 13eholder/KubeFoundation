@@ -63,13 +63,14 @@ Rust 测试函数统一命名为 `test_<场景>_<行为>`：
 
 ## 门槛
 
-提交与合入前：必须执行 `cargo +nightly fmt` 格式化并运行全量测试（纯逻辑单元测试、存储契约测试与外部黑盒 FDB 集成测试），同时普通与 `fdb-tests` 两套 clippy 全部通过。
+提交与合入前：必须执行 `hawkeye check`（新增 `.rs` 文件须先用 `hawkeye format` 补齐版权头）、`cargo +nightly fmt` 格式化并运行全量测试（纯逻辑单元测试、存储契约测试与外部黑盒 FDB 集成测试），同时普通与 `fdb-tests` 两套 clippy 全部通过。
 
 ## 执行命令与前置条件
 
 - **工作目录**：仓库根目录（Cargo workspace 根）。
 - **FDB 集成测试前置条件**：宿主机需安装 `libfdb_c`（兼容 `fdb-7_3`），并通过 [scripts/start-fdb.sh](../../../scripts/start-fdb.sh) 启动单节点 `fdbserver`（监听 `127.0.0.1:14500` 并生成 `var/fdb.cluster`；测试以 `../var/fdb.cluster` 相对 crate 目录读取）。
-- **参考命令**（对应 [Cargo.toml](../../../Cargo.toml) 与 [kubefoundation-core/Cargo.toml](../../../kubefoundation-core/Cargo.toml)）：
+- **参考命令**（对应 [Cargo.toml](../../../Cargo.toml)、[kubefoundation-core/Cargo.toml](../../../kubefoundation-core/Cargo.toml) 与 [licenserc.toml](../../../licenserc.toml)）：
+  - 版权头：`hawkeye format`（检查：`hawkeye check`）
   - 格式化：`cargo +nightly fmt --all`（检查：`cargo +nightly fmt --all -- --check`）
   - Clippy（默认）：`cargo clippy --workspace --all-targets -- -D warnings`
   - Clippy（含 FDB 测试）：`cargo clippy -p kubefoundation-core --features fdb-tests --all-targets -- -D warnings`

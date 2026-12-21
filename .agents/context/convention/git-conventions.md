@@ -21,4 +21,4 @@
 
 ## 2. 已确立规范
 
-- **提交前门控**：提交代码前**必须**执行 `cargo +nightly fmt` 格式化并运行全量测试（含纯逻辑单元测试与 `--features fdb-tests` 真实 FDB 测试）及 clippy 检查，详细命令与前置条件见 [testing.md](./testing.md)。
+- **提交前门控**：提交代码前**必须**执行 `hawkeye check`（新增 `.rs` 文件先用 `hawkeye format` 补齐版权头）、`cargo +nightly fmt` 格式化并运行全量测试（含纯逻辑单元测试与 `--features fdb-tests` 真实 FDB 测试）及 clippy 检查，详细命令与前置条件见 [testing.md](./testing.md)。

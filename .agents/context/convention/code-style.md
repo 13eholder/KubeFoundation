@@ -8,6 +8,7 @@
 
 - **强制规则**（[AGENTS.md](../../../AGENTS.md)）：不允许 AGENT 新增注释或文档，除非用户主动要求。
 - 包括测试代码在内的全部新增/修改代码同受约束（[testing.md](./testing.md)）。
+- **版权头例外（由工具统一维护）**：全部 `.rs` 源码与测试文件须包含 [licenserc.toml](../../../licenserc.toml) 定义的 Apache-2.0 SPDX 版权头；新增 `.rs` 文件统一通过 `hawkeye format` 自动补齐，合入前通过 `hawkeye check` 校验，不手工编写注释。
 
 ### 1.2 工具链与语言版本
 
