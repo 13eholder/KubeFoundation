@@ -16,7 +16,7 @@ KubeFoundation delegates **multi-replica durability, linearizable transactions, 
 - **Benefits**: A single leader can maintain strongly validated in-process hot caches without cross-node invalidation protocols, perform lock-free-on-write in-memory Watch ordering and fanout, and eliminate cross-instance metadata write contention.
 - **Boundaries and Mitigations**: Throughput and memory are bounded by a single leader instance, and failover causes brief Watch reconnects. KubeFoundation mitigates this with strict dual-path fencing in FDB and sub-second graceful step-down.
 
-![KubeFoundation System Architecture](../assets/en/system-architecture.svg)
+![KubeFoundation System Architecture](../assets/system-architecture.svg)
 
 The workspace forms a strict one-way dependency DAG across three crates: `kubefoundation` (daemon binary) depends on `kubefoundation-core` (storage and service engine) and `kubefoundation-proto` (vendored etcd v3.6.5 Protobuf / gRPC definitions).
 
@@ -69,7 +69,7 @@ All persistent keys live under `Subspace::from(cluster_id)` (current `SCHEMA_VER
 
 ## 3. Active-Standby Election and Dual-Path Fencing
 
-![Active-Standby Election and Dual-Path Fencing](../assets/en/election-fencing.svg)
+![Active-Standby Election and Dual-Path Fencing](../assets/election-fencing.svg)
 
 KubeFoundation runs in single-leader Active-Standby mode. All instances coordinate exclusively through `leader_epoch` and `leader_heartbeat` in `SUB_META` and never trust process-local state to determine cluster leadership.
 
@@ -154,7 +154,7 @@ All FoundationDB transactions run through the `fdb` retry driver, strictly separ
 
 ## 6. Linearizable Read Path (Range/List/Page)
 
-![Linearizable Read Path](../assets/en/range-list-path.svg)
+![Linearizable Read Path](../assets/range-list-path.svg)
 
 ### 6.1 Dispatch and Shared Constraints
 
@@ -209,7 +209,7 @@ Large lists and deep paginations can therefore span multiple FDB transactions wh
 
 ## 7. Linearizable Write Path (Single-Key CAS)
 
-![KV.Txn Single-Key CAS Write Path](../assets/en/cas-write-path.svg)
+![KV.Txn Single-Key CAS Write Path](../assets/cas-write-path.svg)
 
 ### 7.1 Entry Boundaries and Concurrent Non-Snapshot Reads
 
@@ -241,7 +241,7 @@ On compare success, all persistent mutations and conflict ranges are staged in o
 
 ## 8. Watch Engine
 
-![Watch Global Ordering and Recovery](../assets/en/watch-ordering.svg)
+![Watch Global Ordering and Recovery](../assets/watch-ordering.svg)
 
 The Watch subsystem combines a **write-lock-free commit ordering bridge**, a **shared in-memory ring buffer**, and **ordered change-log replay and recovery** to guarantee strictly monotonic revisions, deterministic intra-revision event ordering, and safe progress watermarks.
 

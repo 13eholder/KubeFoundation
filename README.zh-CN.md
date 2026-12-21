@@ -10,6 +10,8 @@
 
 KubeFoundation 将 Kubernetes `apiserver` 的 `etcd3` 存储语义直接映射到 FoundationDB 的分布式事务、MVCC 键空间与原子版本号之上，由 FDB 承担多副本容灾与横向扩展，上层保持精简的 Active-Standby 无状态计算层。
 
+> **设计与实践专栏**：项目动机、架构取舍与深度实现解析见作者的[知乎专栏](https://www.zhihu.com/column/c_2112127246655923862)。
+
 ---
 
 ## 核心特性
@@ -108,7 +110,6 @@ etcdctl --endpoints=127.0.0.1:2379 get /registry/ --prefix --count-only
 - [系统架构与核心机制](docs/zh-CN/architecture.md)：分层架构、Revision 映射、FDB 6 子空间布局、选主围栏、缓存重试与读写/Watch/回收原理
 - [协议兼容与边界](docs/zh-CN/protocol.md)：etcd v3.6.5 API 支持与拒绝矩阵、Kubernetes `etcd3` 语义对齐与已知差异
 - [部署、配置与可观测性](docs/zh-CN/operations.md)：全量 TOML 配置参考、Admin 探针、主备切换与优雅停机、Prometheus 指标说明
-- [设计与实践专栏（知乎）](https://www.zhihu.com/column/c_2112127246655923862)：项目动机、架构取舍与开发实践文章
 
 ---
 

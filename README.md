@@ -10,6 +10,8 @@ A Rust implementation of the **etcd v3.6.5** protocol subset required by **Kuber
 
 KubeFoundation maps Kubernetes `apiserver`'s `etcd3` storage semantics directly onto FoundationDB distributed transactions, MVCC key spaces, and atomic versionstamps. FoundationDB handles multi-replica durability and horizontal scaling, while KubeFoundation stays a lean, active-standby stateless compute tier.
 
+> **Design & Engineering Column**: For project motivation, architectural trade-offs, and implementation deep dives, see the author's [Zhihu Column (Chinese)](https://www.zhihu.com/column/c_2112127246655923862).
+
 ---
 
 ## Key Features
@@ -33,7 +35,7 @@ KubeFoundation is scoped to the API subset actually used by Kubernetes `etcd3` a
 
 ## Architecture
 
-![KubeFoundation System Architecture](docs/assets/en/system-architecture.svg)
+![KubeFoundation System Architecture](docs/assets/system-architecture.svg)
 
 The workspace consists of three crates in a strict one-way dependency DAG:
 
@@ -108,7 +110,6 @@ etcdctl --endpoints=127.0.0.1:2379 get /registry/ --prefix --count-only
 - [Architecture & Core Mechanisms](docs/en/architecture.md): Layered design, revision mapping, 6-subspace FDB layout, election fencing, caching, retry semantics, and Read/Write/Watch/Reclaim pipelines
 - [Protocol Compatibility & Boundaries](docs/en/protocol.md): etcd v3.6.5 API support/rejection matrix, Kubernetes `etcd3` semantic alignment, and known differences from upstream etcd
 - [Deployment, Configuration & Observability](docs/en/operations.md): Full TOML reference, Admin HTTP probes, failover and graceful shutdown, and Prometheus metrics
-- [Design & Engineering Column (Zhihu, Chinese)](https://www.zhihu.com/column/c_2112127246655923862): Project motivation, architectural trade-offs, and implementation notes
 
 ---
 
