@@ -1,0 +1,113 @@
+# KubeFoundation
+
+[English](README.md) | 简体中文
+
+面向 **Kubernetes v1.35.5** 的 **etcd v3.6.5** 协议子集实现，以 **FoundationDB 7.3** 作为唯一持久化与线性一致协调底座，使用 Rust 编写。
+
+KubeFoundation 将 Kubernetes `apiserver` 的 `etcd3` 存储语义直接映射到 FoundationDB 的分布式事务、MVCC 键空间与原子版本号之上，由 FDB 承担多副本容灾与横向扩展，上层保持精简的 Active-Standby 无状态计算层。
+
+---
+
+## 核心特性
+
+- **线性一致 KV 与单键 CAS**：基于 FDB 事务与 `LeaderFence` 非快照围栏实现 `KV.Txn` 与 `KV.Range`（`Point` / `Count` / `List` / `Page`），对 `/registry/` 前缀计数提供 O(1) 原子计数快路径。
+- **无损 Revision 映射**：将 FDB 10 字节 `CommitVersion` 与 etcd 64 位 `revision` 无损双向编解码，无需额外部署全局发号器。
+- **高吞吐 Watch 与历史追赶**：正常路径经内存环形缓冲扇出，滞后或断连订阅者通过全局有序变更日志（`SUB_CHANGE`）与区间去重缓存回读追赶，支持 `prev_kv` 与周期/手动 `ProgressRequest`。
+- **Active-Standby 选主与围栏**：基于 FDB 元数据键完成竞选、租约续期、自围栏与主动卸任，防脑裂并支持无缝故障切换。
+- **持久化租约与限速物理压缩**：租约到期索引完全持久化于 FDB（无内存状态表），`KV.Compact` 支持逻辑推进与 `physical = true` 阻塞等待，后台分片限速回收历史版本。
+- **云原生可观测性**：结构化 JSON 日志、Admin HTTP（`/healthz`、`/readyz`、`/metrics`）与 Prometheus 指标导出。
+
+## 明确非目标
+
+KubeFoundation 面向 Kubernetes `etcd3` 实际调用子集裁减，**并非**通用全量 etcd 替代品：
+
+- **不实现独立 KV 写 RPC**：拒绝 `KV.Put` 与 `KV.DeleteRange`，写入统一经 `KV.Txn` 执行（与 Kubernetes `etcd3` 行为一致）。
+- **不实现完整 Lease / Maintenance / Auth / Cluster 集群管理 API**：租约仅支持自动分配 ID 的 `LeaseGrant`（无 `LeaseRevoke` / `LeaseKeepAlive`），运维接口仅支持 `Maintenance.Status`。
+- **不做实例间 Raft 复制**：持久性与一致性由底层 FoundationDB 集群保障，KubeFoundation 进程间仅以单活 Active-Standby 协作。
+
+---
+
+## 系统架构
+
+![KubeFoundation 系统架构](docs/assets/system-architecture.svg)
+
+工作区为严格单向依赖的三个 crate：
+
+| Crate | 职责 |
+| --- | --- |
+| `kubefoundation-proto` | 编译并导出 vendored etcd v3.6.5 Protobuf / gRPC 服务定义 |
+| `kubefoundation-core` | FDB 事务驱动、Revision 映射、6 子空间布局、MVCC 存储与缓存、Watch 引擎、选主围栏、租约回收、物理压缩、指标与 gRPC Service |
+| `kubefoundation` | CLI 与守护进程入口：TOML 配置加载、JSON 日志、Admin HTTP、选主启动、tonic gRPC 服务与优雅停机 |
+
+---
+
+## 快速开始
+
+### 环境要求
+
+- **Rust**：`1.96.1`（见 [rust-toolchain.toml](rust-toolchain.toml)，Edition 2024）
+- **FoundationDB**：7.3.x 集群，且运行主机已安装兼容 `fdb-7_3` 的 `libfdb_c` 动态库
+
+### 构建
+
+```bash
+cargo build --release
+```
+
+编译产物位于 `target/release/kubefoundation`。
+
+### 最小配置
+
+创建 `kubefoundation.toml`（仅以下 3 项为必填，其余分段使用默认值；未知字段将被拒绝）：
+
+```toml
+cluster_id = 1
+
+[listen]
+client = "127.0.0.1:2379"
+admin = "127.0.0.1:2381"
+
+[fdb]
+cluster_file = "/etc/foundationdb/fdb.cluster"
+```
+
+本地开发调试可使用仓库自带脚本快速拉起单节点内存 FDB（默认生成 `var/fdb.cluster`）：
+
+```bash
+./scripts/start-fdb.sh
+```
+
+### 启动与验证
+
+```bash
+./target/release/kubefoundation --config kubefoundation.toml
+```
+
+当实例赢得选主并完成 gRPC 监听后，`/readyz` 返回 `200 OK`：
+
+```bash
+# 探针检查
+curl -sf http://127.0.0.1:2381/healthz
+curl -sf http://127.0.0.1:2381/readyz
+
+# 使用 etcdctl (v3.6.5) 验证服务状态与前缀计数读
+etcdctl --endpoints=127.0.0.1:2379 endpoint status -w table
+etcdctl --endpoints=127.0.0.1:2379 get /registry/ --prefix --count-only
+```
+
+> 写入操作请使用 `KV.Txn`（例如 `etcdctl txn` 或 Kubernetes `apiserver`），直接调用 `KV.Put` / `KV.DeleteRange` 会按协议裁减规则被拒绝。
+
+---
+
+## 文档导航
+
+- [系统架构与核心机制](docs/zh-CN/architecture.md)：分层架构、Revision 映射、FDB 6 子空间布局、选主围栏、缓存重试与读写/Watch/回收原理
+- [协议兼容与边界](docs/zh-CN/protocol.md)：etcd v3.6.5 API 支持与拒绝矩阵、Kubernetes `etcd3` 语义对齐与已知差异
+- [部署、配置与可观测性](docs/zh-CN/operations.md)：全量 TOML 配置参考、Admin 探针、主备切换与优雅停机、Prometheus 指标说明
+- [设计与实践专栏（知乎）](https://www.zhihu.com/column/c_2112127246655923862)：项目动机、架构取舍与开发实践文章
+
+---
+
+## 许可证
+
+本项目采用 [Apache License 2.0](LICENSE) 开源许可。
