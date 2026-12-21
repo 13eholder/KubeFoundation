@@ -1,6 +1,11 @@
 // Copyright 2026 13eholder
 // SPDX-License-Identifier: Apache-2.0
 
+//! Low-cardinality Prometheus metric definitions and recording helpers.
+//!
+//! Metric names and units are grouped by subsystem and registered once at process startup
+//! via [`register_metric_descriptions`].
+
 mod kv;
 mod leader;
 mod lease;
@@ -34,6 +39,9 @@ pub(crate) use watch::{
     record_watch_recent_lookup, record_watch_session_killed, record_watch_snapshot,
 };
 
+/// Registers units and descriptions for all `kubefoundation_*` metrics.
+///
+/// Call once after installing the global `metrics` recorder.
 pub fn register_metric_descriptions() {
     kv::register_descriptions();
     tx::register_descriptions();

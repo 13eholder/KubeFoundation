@@ -1,6 +1,11 @@
 // Copyright 2026 13eholder
 // SPDX-License-Identifier: Apache-2.0
 
+//! TOML configuration loading and strict startup validation.
+//!
+//! Files are parsed with `deny_unknown_fields`; only `cluster_id`, `[listen]`, and
+//! `[fdb].cluster_file` are required, while all remaining sections carry validated defaults.
+
 use std::net::SocketAddr;
 
 use serde::Deserialize;
@@ -57,6 +62,10 @@ struct ListenFile {
     admin: Option<SocketAddr>,
 }
 
+/// FoundationDB cluster connection and client-thread settings.
+///
+/// `cluster_file` must be non-empty, `client_threads` must be in `1..=1024`, and any
+/// provided optional path must not be blank.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct FdbConfig {
@@ -77,6 +86,12 @@ impl Default for FdbConfig {
     }
 }
 
+/// Active-standby leader election timing parameters.
+///
+/// # Invariants
+/// - `renew_interval_ms > 0`
+/// - `renew_interval_ms < self_fence_ms < lease_ms`
+/// - `lease_ms >= 3 * renew_interval_ms`
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ElectionConfig {
@@ -95,6 +110,7 @@ impl Default for ElectionConfig {
     }
 }
 
+/// MVCC range-scan concurrency and in-process cache budgets; all fields must be positive.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct MvccConfig {
@@ -115,6 +131,7 @@ impl Default for MvccConfig {
     }
 }
 
+/// Background physical compaction cadence, worker concurrency, and pacing; all fields must be positive.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct CompactorConfig {
@@ -133,6 +150,11 @@ impl Default for CompactorConfig {
     }
 }
 
+/// Watch progress cadence, per-stream queueing, and publish/history buffer budgets.
+///
+/// `progress_interval_ms` and `event_queue` must be positive, and `publish_buffer_bytes`
+/// must be at least 1 MiB. Setting `recent_bytes` to `0` disables the in-memory ring so
+/// lagging watchers replay directly from storage.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct WatchConfig {
@@ -153,6 +175,7 @@ impl Default for WatchConfig {
     }
 }
 
+/// gRPC server request-size limits; `max_request_bytes` must lie in `64 KiB..=4 MiB`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ServerConfig {
@@ -167,6 +190,7 @@ impl Default for ServerConfig {
     }
 }
 
+/// Validated runtime configuration for a KubeFoundation instance.
 #[derive(Debug, Clone)]
 pub struct Config {
     pub cluster_id: u64,
@@ -181,6 +205,11 @@ pub struct Config {
 }
 
 impl Config {
+    /// Parses a TOML configuration document and validates all cross-field invariants.
+    ///
+    /// # Errors
+    /// Returns [`Error::Config`] on TOML syntax or unknown-field errors, and
+    /// [`Error::Invalid`] when any field or timing invariant is violated.
     pub fn load(text: &str) -> Result<Self, Error> {
         let file: ConfigFile = toml::from_str(text).map_err(|e| Error::Config(e.to_string()))?;
         let cfg = Self {
