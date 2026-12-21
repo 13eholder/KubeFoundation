@@ -6,6 +6,8 @@ use std::collections::HashMap;
 use super::StreamMsg;
 use super::state::WatcherEntry;
 
+/// Coalesces manual `ProgressRequest` targets and emits progress frames once every non-future
+/// watcher on the stream reaches `cur_rev >= target` (merging into `watch_id = -1` when aligned).
 #[derive(Default)]
 pub(super) struct ProgressTracker {
     manual_target: Option<i64>,

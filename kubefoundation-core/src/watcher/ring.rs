@@ -60,6 +60,10 @@ pub(super) enum ReplayStep {
     Page(Arc<ChangePage>),
 }
 
+/// Byte-bounded ring buffer of complete-revision [`ChangePage`] entries indexed by monotonic `seq`.
+///
+/// Setting `max_bytes == 0` disables in-memory retention so lagging watchers replay from storage.
+/// Eviction always retains at least the latest page and drops evicted pages outside the `RwLock`.
 pub(super) struct PageRing {
     max_bytes: usize,
     head: AtomicI64,

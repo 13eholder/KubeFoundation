@@ -1,6 +1,12 @@
 // Copyright 2026 13eholder
 // SPDX-License-Identifier: Apache-2.0
 
+//! Watch publication, shared ring-buffer fanout, progress notifications, and storage catch-up.
+//!
+//! A serial publisher drains ordered commits from [`CommitTracker`] into [`PageRing`]; each gRPC
+//! stream runs a `WatchSession` that consumes live pages by sequence number and falls back to
+//! `SUB_CHANGE` replay when lagging behind the ring.
+
 mod background;
 mod output;
 mod progress;
@@ -59,6 +65,8 @@ pub(crate) enum StreamMsg {
     },
 }
 
+/// Shared Watch coordinator owning [`PageRing`], global catch-up concurrency limits, and
+/// periodic progress / drain broadcast channels.
 pub(crate) struct Watcher {
     mvcc: Arc<Mvcc>,
     commit_tracker: Arc<CommitTracker>,

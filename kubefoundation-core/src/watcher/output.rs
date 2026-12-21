@@ -16,6 +16,7 @@ struct OutQueueInner {
     closed: bool,
 }
 
+/// Bounded mutex-backed handoff queue between a `WatchSession` task and its tonic output stream.
 pub(super) struct OutQueue {
     capacity: usize,
     inner: Mutex<OutQueueInner>,

@@ -49,6 +49,7 @@ impl Watcher {
         );
         let task = tokio::spawn(async move {
             let res = session.run().await;
+            // Clear buffered events on terminal error so the gRPC stream reports the error promptly.
             if res.is_err() {
                 session.out_tx.close_and_clear();
             }
@@ -66,6 +67,7 @@ enum CatchUpOutcome {
     Closed,
 }
 
+/// Per-stream Watch loop balancing commands, storage catch-up, ring replay, live pages, and progress.
 struct WatchSession<S> {
     state: StreamState,
     progress: ProgressTracker,

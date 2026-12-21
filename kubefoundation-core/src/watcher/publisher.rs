@@ -118,6 +118,7 @@ async fn publish_loop(watcher: &Watcher) -> Result<(), Error> {
 
 pub(super) fn publish_batches(ring: &PageRing, batches: Vec<CommitBatch>, compact: i64) -> i64 {
     let max_rev = batches.last().expect("nonempty publish batches").revision;
+    // Emit a compaction boundary sentinel page whenever any drained batch precedes `compact`.
     if batches[0].revision < compact {
         ring.push(ChangePage {
             events: Vec::new(),
@@ -158,6 +159,10 @@ pub(super) fn publish_batches(ring: &PageRing, batches: Vec<CommitBatch>, compac
     max_rev.max(compact - 1)
 }
 
+/// Recovers missed revisions from `SUB_CHANGE` and raises `barrier_floor` on completion.
+///
+/// `UnknownCommit` establishes an upper bound via a write-conflict barrier on `barrier_slots`;
+/// `Stall` and `BufferOffload` bound recovery with a read-only snapshot revision.
 async fn recover_dirty(
     watcher: &Watcher,
     reason: DirtyReason,

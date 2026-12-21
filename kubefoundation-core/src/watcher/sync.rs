@@ -51,6 +51,8 @@ struct SyncSlot {
     state: SyncSlotState,
 }
 
+/// Bounded (`SYNC_CONCURRENCY = 8`) round-robin pool of per-stream storage catch-up tasks,
+/// additionally throttled globally by `Watcher::sync_semaphore`.
 pub(super) struct SyncPool {
     slots: [Option<SyncSlot>; SYNC_CONCURRENCY],
     wait_queue: VecDeque<i64>,
