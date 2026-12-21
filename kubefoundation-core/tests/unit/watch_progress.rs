@@ -87,25 +87,39 @@ fn test_progress_manual_broadcast_and_future_boundary() {
 #[test]
 fn test_progress_manual_queue() {
     let mut tracker = ProgressTracker::new();
-    let mut watchers = HashMap::new();
-    watchers.insert(1, watcher(20, 90, true));
+    let mut watchers = watchers_from(&[(1, 20, 90)]);
+    for target in [100, 120, 110] {
+        tracker.request_manual(target);
+    }
 
+    let mut advance = |revision| {
+        watchers.get_mut(&1).unwrap().cur_rev = revision;
+        progress_pairs(tracker.collect_ready(&watchers))
+    };
+    let before = advance(99);
+    let first = advance(100);
+    let intermediate = advance(119);
+    let latest = advance(120);
+    let after = advance(125);
+
+    assert!(before.is_empty());
+    assert_eq!(first, [(-1, 100)]);
+    assert!(intermediate.is_empty());
+    assert_eq!(latest, [(-1, 120)]);
+    assert!(after.is_empty());
+    assert!(!tracker.has_pending_manual());
+}
+
+#[test]
+fn test_progress_coalesces_ready_requests() {
+    let mut tracker = ProgressTracker::new();
+    let watchers = watchers_from(&[(1, 20, 125)]);
     tracker.request_manual(100);
     tracker.request_manual(110);
     tracker.request_manual(120);
-    assert!(tracker.collect_ready(&watchers).is_empty());
 
-    watchers.get_mut(&1).unwrap().cur_rev = 100;
-    assert_eq!(
-        progress_pairs(tracker.collect_ready(&watchers)),
-        vec![(-1, 100)]
-    );
-    assert!(tracker.has_pending_manual());
+    let messages = tracker.collect_ready(&watchers);
 
-    watchers.get_mut(&1).unwrap().cur_rev = 125;
-    assert_eq!(
-        progress_pairs(tracker.collect_ready(&watchers)),
-        vec![(-1, 125)]
-    );
+    assert_eq!(progress_pairs(messages), [(-1, 125)]);
     assert!(!tracker.has_pending_manual());
 }

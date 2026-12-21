@@ -8,12 +8,11 @@ use bytes::Bytes;
 use super::super::change_log::ChangeLogCache;
 use super::*;
 use crate::layout::{OP_DELETE, OP_PUT};
+use crate::rev::RevisionCodec;
 
-fn raw_row(ver: i64, key: &'static [u8]) -> RawChangeRow {
-    let mut vs10 = [0u8; 10];
-    vs10[..8].copy_from_slice(&ver.to_be_bytes());
+fn raw_row(revision: i64, key: &'static [u8]) -> RawChangeRow {
     (
-        CommitVersion::from_vs10(&vs10),
+        RevisionCodec::new(100).to_commit(revision),
         0,
         ChangeRecord {
             op: OP_PUT,
@@ -31,11 +30,10 @@ fn revision_group(
     prev_value_len: u32,
     count: usize,
 ) -> RevisionGroup {
-    let mut vs10 = [0u8; 10];
-    vs10[..8].copy_from_slice(&revision.to_be_bytes());
-    let commit = CommitVersion::from_vs10(&vs10);
+    let codec = RevisionCodec::new(100);
+    let commit = codec.to_commit(revision);
     let prev_commit = if prev_value_len > 0 {
-        commit
+        codec.to_commit(revision - 1)
     } else {
         CommitVersion::ZERO
     };
@@ -45,7 +43,7 @@ fn revision_group(
             prev_commit,
             value_len,
             prev_value_len,
-            key: Bytes::from_static(b"/registry/pods/default/p"),
+            key: Bytes::from_static(b"k"),
         })
         .collect();
     RevisionGroup {
@@ -55,8 +53,8 @@ fn revision_group(
     }
 }
 
-#[tokio::test]
-async fn test_change_log_singleflight_self_and_post_prefix() {
+#[tokio::test(start_paused = true)]
+async fn test_change_log_partial_publication() {
     let cache = ChangeLogCache::new(0);
     let LogAccess::Load(guard) = cache.acquire(10, 100) else {
         panic!("expected leader")
@@ -68,16 +66,42 @@ async fn test_change_log_singleflight_self_and_post_prefix() {
         panic!("expected tail waiter")
     };
     let deadline = Instant::now() + std::time::Duration::from_secs(1);
-    let guard = guard
-        .publish(49, Arc::from([raw_row(1, b"/registry/pods/a")]))
-        .unwrap();
-    prefix.wait(deadline).await.unwrap();
-    assert!(matches!(cache.acquire(20, 100), LogAccess::Cached(seg) if seg.end_rev == 49));
+    let row = raw_row(32, b"/registry/pods/a");
+    let mut prefix = std::pin::pin!(prefix.wait(deadline));
     let mut tail = std::pin::pin!(tail.wait(deadline));
+    assert!(futures::poll!(&mut prefix).is_pending());
+    assert!(futures::poll!(&mut tail).is_pending());
+
+    let guard = guard.publish(49, Arc::from([row.clone()])).unwrap();
+
+    assert!(matches!(
+        futures::poll!(&mut prefix),
+        std::task::Poll::Ready(Ok(()))
+    ));
+    let LogAccess::Cached(segment) = cache.acquire(20, 100) else {
+        panic!("missing published prefix")
+    };
+    assert_eq!(segment.end_rev, 49);
+    assert_eq!(&*segment.rows, &[row]);
     assert!(futures::poll!(&mut tail).is_pending());
     assert!(matches!(cache.acquire(50, 100), LogAccess::Wait(_)));
     drop(guard);
-    tail.await.unwrap();
+    assert!(matches!(
+        futures::poll!(&mut tail),
+        std::task::Poll::Ready(Ok(()))
+    ));
+}
+
+#[tokio::test(start_paused = true)]
+async fn test_change_log_singleflight_after_cancellation() {
+    let cache = ChangeLogCache::new(0);
+    let LogAccess::Load(guard) = cache.acquire(10, 100) else {
+        panic!("expected leader")
+    };
+    let tail = guard.publish(49, Arc::from([raw_row(32, b"a")])).unwrap();
+    drop(tail);
+    let deadline = Instant::now() + std::time::Duration::from_secs(1);
+    let row = raw_row(70, b"b");
 
     let mut leaders = Vec::new();
     let mut waiters = Vec::new();
@@ -90,23 +114,39 @@ async fn test_change_log_singleflight_self_and_post_prefix() {
     }
     assert_eq!(leaders.len(), 1);
     assert_eq!(waiters.len(), 15);
-    assert!(
-        leaders
-            .pop()
-            .unwrap()
-            .publish(100, Arc::from([raw_row(2, b"/registry/pods/b")]))
-            .is_none()
-    );
+    let remaining = leaders
+        .pop()
+        .unwrap()
+        .publish(100, Arc::from([row.clone()]));
+
+    assert!(remaining.is_none());
     for waiter in waiters {
         waiter.wait(deadline).await.unwrap();
-        assert!(matches!(cache.acquire(50, 100), LogAccess::Cached(seg) if seg.end_rev == 100));
+        let LogAccess::Cached(segment) = cache.acquire(50, 100) else {
+            panic!("missing tail")
+        };
+        assert_eq!(segment.end_rev, 100);
+        assert_eq!(&*segment.rows, std::slice::from_ref(&row));
     }
-    cache.evict_compacted(60);
-    assert!(matches!(cache.acquire(20, 100), LogAccess::Load(_)));
-    assert!(matches!(cache.acquire(60, 100), LogAccess::Cached(_)));
 }
 
-#[tokio::test]
+#[test]
+fn test_change_log_compaction_preserves_overlapping_segment() {
+    let cache = ChangeLogCache::new(0);
+    let LogAccess::Load(guard) = cache.acquire(10, 100) else {
+        panic!("expected leader")
+    };
+    let tail = guard.publish(49, Arc::from([raw_row(32, b"a")])).unwrap();
+    let row = raw_row(70, b"b");
+    tail.publish(100, Arc::from([row.clone()]));
+
+    cache.evict_compacted(60);
+
+    assert!(matches!(cache.acquire(20, 100), LogAccess::Load(_)));
+    assert!(matches!(cache.acquire(60, 100), LogAccess::Cached(seg) if seg.rows.as_ref() == [row]));
+}
+
+#[tokio::test(start_paused = true)]
 async fn test_change_log_disjoint_overlapping_grants() {
     let cache = ChangeLogCache::new(0);
     let LogAccess::Load(tail) = cache.acquire(50, 100) else {
@@ -140,128 +180,128 @@ async fn test_change_log_disjoint_overlapping_grants() {
     assert_eq!(cache.total_bytes(), 0);
 }
 
-fn delete_group(revision: i64, prev_value_len: u32) -> RevisionGroup {
-    let mut vs10 = [0u8; 10];
-    vs10[..8].copy_from_slice(&revision.to_be_bytes());
-    let commit = CommitVersion::from_vs10(&vs10);
-    RevisionGroup {
-        revision,
-        commit,
-        changes: vec![ChangeRecord {
-            op: OP_DELETE,
-            prev_commit: commit,
-            value_len: 0,
-            prev_value_len,
-            key: Bytes::from_static(b"/registry/pods/default/p"),
-        }],
+#[test]
+fn test_hydration_window_byte_budget() {
+    let cases = [
+        (1_500_000, true, 0, false, 1),
+        (1_500_000, true, 600_000, false, 0),
+        (400_000, false, 0, false, 2),
+        (400_000, true, 0, false, 1),
+        (400_000, false, 0, true, 1),
+    ];
+    for (len, prev, used, single, expected) in cases {
+        let groups: Vec<_> = (2..=9)
+            .map(|rev| revision_group(rev, len, len, 1))
+            .collect();
+
+        let selected = select_hydration_window(&groups, prev, used, 1024 * 1024, single);
+
+        assert_eq!(
+            selected, expected,
+            "len {len}, prev {prev}, used {used}, single {single}"
+        );
     }
 }
 
 #[test]
-fn test_hydration_window_byte_budget() {
-    assert_eq!(select_hydration_window(&[], false, 0, 1024, false), 0);
-
-    let page_bytes = 1024 * 1024;
-    let large_groups: Vec<RevisionGroup> = (1..=8)
-        .map(|rev| revision_group(rev, 1_500_000, 1_500_000, 1))
-        .collect();
-    assert_eq!(
-        select_hydration_window(&large_groups, true, 0, page_bytes, false),
-        1
-    );
-    assert_eq!(
-        select_hydration_window(&large_groups, true, 600_000, page_bytes, false),
-        0
-    );
-
-    let mid_groups: Vec<RevisionGroup> = (1..=8)
-        .map(|rev| revision_group(rev, 400_000, 400_000, 1))
-        .collect();
-    assert_eq!(
-        select_hydration_window(&mid_groups, false, 0, page_bytes, false),
-        2
-    );
-    assert_eq!(
-        select_hydration_window(&mid_groups, true, 0, page_bytes, false),
-        1
-    );
-    assert_eq!(
-        select_hydration_window(&mid_groups, false, 0, page_bytes, true),
-        1
-    );
-
-    let exact_one = mid_groups[0].estimated_bytes(false);
-    assert_eq!(
-        select_hydration_window(&mid_groups, false, 0, exact_one * 2, false),
-        2
-    );
-    assert_eq!(
-        select_hydration_window(&mid_groups, false, 0, exact_one * 2 - 1, false),
-        1
-    );
-
-    let del_groups: Vec<RevisionGroup> = (1..=4).map(|rev| delete_group(rev, 600_000)).collect();
-    assert_eq!(
-        select_hydration_window(&del_groups, false, 0, page_bytes, false),
-        4
-    );
-    assert_eq!(
-        select_hydration_window(&del_groups, true, 0, page_bytes, false),
-        1
-    );
-
-    let small_groups: Vec<RevisionGroup> = (1..=40)
-        .map(|rev| revision_group(rev, 1024, 0, 1))
-        .collect();
-    assert_eq!(
-        select_hydration_window(&small_groups, false, 0, page_bytes, false),
-        WATCH_EVENT_CONCURRENCY
-    );
-
-    let multi_event_rev = vec![
-        revision_group(1, 1024, 0, WATCH_EVENT_CONCURRENCY + 8),
-        revision_group(2, 1024, 0, 1),
+fn test_hydration_exact_page() {
+    let groups = [
+        revision_group(1, 400_000, 0, 1),
+        revision_group(2, 400_000, 0, 1),
     ];
-    assert_eq!(
-        select_hydration_window(&multi_event_rev, false, 0, page_bytes, false),
-        1
-    );
+    for (budget, expected) in [(800_194, 2), (800_193, 1)] {
+        let selected = select_hydration_window(&groups, false, 0, budget, false);
+
+        assert_eq!(selected, expected, "budget {budget}");
+    }
 }
 
 #[test]
-fn test_change_cursor_state_transitions() {
-    let mut cur = ChangeCursor {
-        start_floor: 10,
-        covered_rev: 30,
-        groups: Arc::from(vec![
+fn test_hydration_empty_previous_value() {
+    let mut update = revision_group(2, 10, 0, 1);
+    update.changes[0].prev_commit = RevisionCodec::new(100).to_commit(1);
+    let groups = [revision_group(1, 0, 0, 1), update];
+
+    let with_prev = select_hydration_window(&groups, true, 0, 240, false);
+    let without_prev = select_hydration_window(&groups, false, 0, 240, false);
+
+    assert_eq!(with_prev, 1);
+    assert_eq!(without_prev, 2);
+}
+
+#[test]
+fn test_hydration_delete_budget() {
+    let groups: Vec<_> = (2..=5)
+        .map(|rev| {
+            let mut group = revision_group(rev, 0, 600_000, 1);
+            group.changes[0].op = OP_DELETE;
+            group
+        })
+        .collect();
+
+    let without_prev = select_hydration_window(&groups, false, 0, 1024 * 1024, false);
+    let with_prev = select_hydration_window(&groups, true, 0, 1024 * 1024, false);
+
+    assert_eq!(without_prev, 4);
+    assert_eq!(with_prev, 1);
+}
+
+#[test]
+fn test_hydration_revision_atomicity() {
+    let page_bytes = 1024 * 1024;
+    let small: Vec<_> = (1..=WATCH_EVENT_CONCURRENCY as i64 + 1)
+        .map(|rev| revision_group(rev, 1024, 0, 1))
+        .collect();
+    let multi = [
+        revision_group(1, 1024, 0, WATCH_EVENT_CONCURRENCY + 8),
+        revision_group(2, 1024, 0, 1),
+    ];
+
+    let empty = select_hydration_window(&[], false, 0, page_bytes, false);
+    let limited = select_hydration_window(&small, false, 0, page_bytes, false);
+    let complete = select_hydration_window(&multi, false, 0, page_bytes, false);
+
+    assert_eq!(empty, 0);
+    assert_eq!(limited, WATCH_EVENT_CONCURRENCY);
+    assert_eq!(complete, 1);
+}
+
+#[test]
+fn test_change_cursor_coverage() {
+    for (start, expected) in [
+        (9, None),
+        (10, Some(10)),
+        (15, Some(15)),
+        (28, Some(28)),
+        (29, Some(29)),
+        (30, Some(30)),
+        (31, None),
+    ] {
+        let groups: Arc<[_]> = Arc::from([
             revision_group(12, 16, 0, 1),
             revision_group(20, 16, 0, 1),
             revision_group(28, 16, 0, 1),
-        ]),
-        next_group: 0,
-    };
-    assert!(!cur.can_serve(9));
-    assert!(cur.can_serve(10));
-    assert!(cur.can_serve(30));
-    assert!(!cur.can_serve(31));
+        ]);
+        let retained = Arc::downgrade(&groups);
+        let mut cur = ChangeCursor {
+            start_floor: 10,
+            covered_rev: 30,
+            groups,
+            next_group: 0,
+        };
 
-    cur.advance_to(15);
-    assert_eq!(cur.start_floor, 15);
-    assert_eq!(cur.next_group, 1);
-    cur.normalize();
-    assert_eq!(cur.groups.len(), 3);
+        cur.advance_to(start);
+        cur.normalize();
 
-    cur.advance_to(29);
-    assert_eq!(cur.next_group, 3);
-    cur.normalize();
-    assert!(cur.groups.is_empty());
-    assert_eq!(cur.next_group, 0);
-    assert!(cur.can_serve(30));
-
-    cur.advance_to(31);
-    assert_eq!(cur.start_floor, 0);
-    assert_eq!(cur.covered_rev, 0);
-    assert!(cur.groups.is_empty());
+        let covered: Vec<_> = (9..=31).filter(|&rev| cur.can_serve(rev)).collect();
+        let expected: Vec<_> = expected.into_iter().flat_map(|first| first..=30).collect();
+        assert_eq!(covered, expected, "start {start}");
+        assert_eq!(
+            retained.upgrade().is_some(),
+            (10..=28).contains(&start),
+            "start {start}"
+        );
+    }
 }
 
 #[test]

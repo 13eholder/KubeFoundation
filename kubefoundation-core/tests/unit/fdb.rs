@@ -11,60 +11,77 @@ use crate::config::FdbConfig;
 
 #[test]
 fn test_start_single_thread_options() {
-    let missing_lib = FdbConfig {
-        cluster_file: "var/fdb.cluster".into(),
-        client_threads: 1,
-        external_client_library: Some("/nonexistent/libfdb_c.so".into()),
-        ..FdbConfig::default()
-    };
-    assert!(matches!(start(&missing_lib), Err(Error::Config(_))));
+    let missing = concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml/missing");
+    for (field, library, tmp_dir) in [
+        ("external_client_library", Some(missing.into()), None),
+        ("client_tmp_dir", None, Some(missing.into())),
+    ] {
+        let config = FdbConfig {
+            client_threads: 1,
+            external_client_library: library,
+            client_tmp_dir: tmp_dir,
+            ..FdbConfig::default()
+        };
 
-    let missing_tmp = FdbConfig {
-        cluster_file: "var/fdb.cluster".into(),
-        client_threads: 1,
-        client_tmp_dir: Some("/nonexistent/fdb-tmp".into()),
-        ..FdbConfig::default()
-    };
-    assert!(matches!(start(&missing_tmp), Err(Error::Config(_))));
+        let result = start(&config);
+
+        assert!(
+            matches!(result, Err(Error::Config(msg)) if msg.contains(field) && msg.contains(missing)),
+            "{field}"
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn test_run_at_success_deadline() {
+    for (elapsed, expected) in [(4, Some(7)), (5, None), (6, None)] {
+        let deadline = Instant::now() + Duration::from_secs(5);
+
+        let result = run_at(deadline, async {
+            tokio::time::advance(Duration::from_secs(elapsed)).await;
+            Ok(7)
+        })
+        .await;
+
+        match expected {
+            Some(value) => assert_eq!(result.unwrap(), value),
+            None => assert!(matches!(result, Err(Error::Timeout)), "{elapsed}s"),
+        }
+    }
 }
 
 #[tokio::test(start_paused = true)]
 async fn test_run_at_deadline_error_fidelity() {
-    let start = Instant::now();
-    let deadline = start + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(5);
 
-    let ok_before = run_at(deadline, async {
-        tokio::time::advance(Duration::from_secs(4)).await;
-        Ok::<_, Error>(7u32)
-    })
-    .await;
-    assert_eq!(ok_before.unwrap(), 7);
-
-    let deadline2 = Instant::now() + Duration::from_secs(5);
-    let err_at_deadline = run_at(deadline2, async {
+    let result = run_at(deadline, async {
         tokio::time::advance(Duration::from_secs(5)).await;
-        Err::<u32, Error>(Error::LeadershipLost)
+        Err::<(), _>(Error::LeadershipLost)
     })
     .await;
-    assert!(matches!(err_at_deadline, Err(Error::LeadershipLost)));
 
-    let deadline3 = Instant::now() + Duration::from_secs(5);
-    let data_loss_past = run_at(deadline3, async {
+    assert!(matches!(result, Err(Error::LeadershipLost)));
+}
+
+#[tokio::test(start_paused = true)]
+async fn test_run_at_late_data_loss() {
+    let deadline = Instant::now() + Duration::from_secs(5);
+
+    let result = run_at(deadline, async {
         tokio::time::advance(Duration::from_secs(6)).await;
-        Err::<u32, Error>(Error::data_loss("corrupt", b"k"))
+        Err::<(), _>(Error::data_loss("corrupt", b"k"))
     })
     .await;
-    assert!(matches!(data_loss_past, Err(Error::DataLoss(_))));
 
-    let deadline4 = Instant::now() + Duration::from_secs(5);
-    let ok_at_deadline = run_at(deadline4, async {
-        tokio::time::advance(Duration::from_secs(5)).await;
-        Ok::<_, Error>(9u32)
-    })
-    .await;
-    assert!(matches!(ok_at_deadline, Err(Error::Timeout)));
+    assert!(matches!(result, Err(Error::DataLoss(_))));
+}
 
-    let deadline5 = Instant::now() + Duration::from_secs(5);
-    let hung = run_at(deadline5, std::future::pending::<Result<u32, Error>>()).await;
-    assert!(matches!(hung, Err(Error::Timeout)));
+#[tokio::test(start_paused = true)]
+async fn test_run_at_pending_timeout() {
+    let deadline = Instant::now() + Duration::from_secs(5);
+
+    let result = run_at(deadline, std::future::pending::<Result<(), Error>>()).await;
+
+    assert!(matches!(result, Err(Error::Timeout)));
+    assert_eq!(Instant::now(), deadline);
 }

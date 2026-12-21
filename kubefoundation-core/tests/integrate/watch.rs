@@ -899,6 +899,7 @@ async fn test_watch_interleaved_history() {
             0 | 32 => 0,
             1 | 29 => 65_024,
             2 | 31 => 65_025,
+            33..=35 => 350 * 1024,
             _ => 64,
         };
         let value = vec![i as u8; len];

@@ -8,34 +8,64 @@ use tokio::time::{Instant, advance};
 use super::Observation;
 use crate::layout::{LEADER_STATE_ACTIVE, LEADER_STATE_VACANT, LeaderEpochRecord};
 
-#[tokio::test(start_paused = true)]
-async fn test_heartbeat_deadline() {
-    let record = LeaderEpochRecord {
+fn active() -> LeaderEpochRecord {
+    LeaderEpochRecord {
         epoch: 7,
         owner: [1; 16],
         lease_ms: 500,
         state: LEADER_STATE_ACTIVE,
-    };
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn test_heartbeat_deadline() {
+    let record = active();
     let owner = [2; 16];
     let start = Instant::now();
     let (first, deadline) = Observation::wait_deadline(None, &record, 1, owner, 300).unwrap();
-    assert_eq!(deadline, start + Duration::from_millis(500));
+
     advance(Duration::from_millis(499)).await;
     let (same, unchanged) =
         Observation::wait_deadline(Some(first), &record, 1, owner, 300).unwrap();
-    assert_eq!(unchanged, deadline);
     advance(Duration::from_millis(1)).await;
-    assert!(Observation::wait_deadline(Some(same), &record, 1, owner, 300).is_none());
+    let expired = Observation::wait_deadline(Some(same), &record, 1, owner, 300);
 
-    let (_, renewed) = Observation::wait_deadline(Some(same), &record, 2, owner, 600).unwrap();
-    assert_eq!(renewed, Instant::now() + Duration::from_millis(600));
-    let next = LeaderEpochRecord { epoch: 8, ..record };
-    let (_, replaced) = Observation::wait_deadline(Some(same), &next, 1, owner, 300).unwrap();
-    assert_eq!(replaced, Instant::now() + Duration::from_millis(500));
-    assert!(Observation::wait_deadline(None, &record, 1, record.owner, 300).is_none());
+    assert_eq!(deadline, start + Duration::from_millis(500));
+    assert_eq!(unchanged, deadline);
+    assert!(expired.is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn test_heartbeat_progress() {
+    let record = active();
+    let owner = [2; 16];
+    let (first, _) = Observation::wait_deadline(None, &record, 1, owner, 300).unwrap();
+    advance(Duration::from_millis(500)).await;
+
+    for (epoch, seq, lease_ms, expected_ms) in [(7, 2, 600, 600), (8, 1, 300, 500)] {
+        let next = LeaderEpochRecord { epoch, ..record };
+
+        let (_, deadline) =
+            Observation::wait_deadline(Some(first), &next, seq, owner, lease_ms).unwrap();
+
+        assert_eq!(
+            deadline,
+            Instant::now() + Duration::from_millis(expected_ms)
+        );
+    }
+}
+
+#[test]
+fn test_immediate_campaign() {
+    let record = active();
     let vacant = LeaderEpochRecord {
         state: LEADER_STATE_VACANT,
         ..record
     };
-    assert!(Observation::wait_deadline(None, &vacant, 1, owner, 300).is_none());
+
+    for (leader, owner) in [(record, record.owner), (vacant, [2; 16])] {
+        let wait = Observation::wait_deadline(None, &leader, 1, owner, 300);
+
+        assert!(wait.is_none(), "{leader:?}");
+    }
 }

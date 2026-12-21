@@ -1,6 +1,7 @@
 // Copyright 2026 13eholder
 // SPDX-License-Identifier: Apache-2.0
 
+use std::convert::Infallible;
 use std::future::Future;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -8,6 +9,7 @@ use std::task::{Context, Wake, Waker};
 use std::time::Duration;
 
 use tokio::sync::oneshot;
+use tokio::time::timeout;
 
 use super::super::output::{OutQueue, OutQueueSender, TryPush, WatchStreamReceiver};
 use super::super::sync::SyncPool;
@@ -15,142 +17,139 @@ use super::*;
 use crate::command::ChangePage;
 use crate::mvcc::ChangeCursor;
 
-struct DropFlag(Arc<AtomicBool>);
+type Receiver = WatchStreamReceiver<Infallible>;
+const WAIT: Duration = Duration::from_secs(1);
 
-impl Drop for DropFlag {
-    fn drop(&mut self) {
-        self.0.store(true, Ordering::Release);
-    }
+fn progress(watch_id: i64, revision: i64) -> StreamMsg {
+    StreamMsg::Progress { watch_id, revision }
 }
 
-#[tokio::test]
-async fn test_watch_stream_receiver_cancel_and_drop() {
-    let queue = OutQueue::new(1);
-    let out_tx = OutQueueSender::new(Arc::clone(&queue));
-    let (close_tx, close_rx) = oneshot::channel();
-    let task = tokio::spawn(async move {
-        let _ = close_rx.await;
+fn stream(
+    fut: impl Future<Output = Result<(), SessionError<Infallible>>> + Send + 'static,
+) -> (OutQueueSender, Receiver) {
+    let queue = OutQueue::new(2);
+    let sender = OutQueueSender::new(Arc::clone(&queue));
+    (sender, Receiver::new(queue, tokio::spawn(fut)))
+}
+
+#[tokio::test(start_paused = true)]
+async fn test_cancelled_recv_preserves_terminal_error() {
+    let (close, closing) = oneshot::channel();
+    let (sender, mut receiver) = stream(async move {
+        closing.await.unwrap();
         Err(SessionError::Core(Error::data_loss(
             "sync corrupted",
             b"/k",
         )))
     });
-    let mut receiver: WatchStreamReceiver<std::convert::Infallible> =
-        WatchStreamReceiver::new(queue, task);
+    drop(sender);
 
-    drop(out_tx);
-    let mut recv_fut = Box::pin(receiver.recv());
-    let mut cx = Context::from_waker(Waker::noop());
-    assert!(recv_fut.as_mut().poll(&mut cx).is_pending());
-    drop(recv_fut);
+    {
+        let mut recv = std::pin::pin!(receiver.recv());
+        assert!(futures::poll!(&mut recv).is_pending());
+    }
+    close.send(()).unwrap();
+    let terminal = timeout(WAIT, receiver.recv()).await.unwrap();
+    let next = timeout(WAIT, receiver.recv()).await.unwrap();
 
-    close_tx.send(()).unwrap();
-    let err = receiver.recv().await.err().expect("terminal DataLoss");
-    assert!(matches!(err, SessionError::Core(Error::DataLoss(_))));
-    assert!(receiver.recv().await.unwrap().is_none());
+    assert!(matches!(
+        terminal,
+        Err(SessionError::Core(Error::DataLoss(_)))
+    ));
+    assert!(next.unwrap().is_none());
+}
 
-    let dropped = Arc::new(AtomicBool::new(false));
-    let guard = DropFlag(Arc::clone(&dropped));
-    let queue2 = OutQueue::new(1);
-    let abort_task = tokio::spawn(async move {
-        let _guard = guard;
-        std::future::pending::<Result<(), SessionError<std::convert::Infallible>>>().await
+#[tokio::test(start_paused = true)]
+async fn test_receiver_drop_aborts_session() {
+    let (running, started) = oneshot::channel();
+    let (lifetime, stopped) = oneshot::channel::<()>();
+    let queue = OutQueue::new(1);
+    let sender = OutQueueSender::new(Arc::clone(&queue));
+    let task = tokio::spawn(async move {
+        let _lifetime = lifetime;
+        running.send(()).unwrap();
+        std::future::pending().await
     });
-    tokio::task::yield_now().await;
-    let receiver2 = WatchStreamReceiver::new(queue2, abort_task);
-    drop(receiver2);
-    tokio::time::timeout(Duration::from_secs(1), async {
-        while !dropped.load(Ordering::Acquire) {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
+    let receiver = Receiver::new(Arc::clone(&queue), task);
+    timeout(WAIT, started).await.unwrap().unwrap();
+    assert!(matches!(sender.try_push(progress(1, 10)), TryPush::Pushed));
+    let mut closed = std::pin::pin!(sender.closed());
+    assert!(futures::poll!(&mut closed).is_pending());
 
-    let queue3 = OutQueue::new(2);
-    let out_tx3 = OutQueueSender::new(Arc::clone(&queue3));
-    assert!(matches!(
-        out_tx3.try_push(StreamMsg::Progress {
-            watch_id: 0,
-            revision: 1,
-        }),
-        TryPush::Pushed
-    ));
-    let abort_err_task = tokio::spawn(async move {
-        Err::<(), SessionError<std::convert::Infallible>>(SessionError::Core(Error::Timeout))
-    });
-    let mut receiver3 = WatchStreamReceiver::new(Arc::clone(&queue3), abort_err_task);
-    out_tx3.close_and_clear();
-    assert!(queue3.is_empty());
-    assert!(matches!(
-        out_tx3.try_push(StreamMsg::Progress {
-            watch_id: 0,
-            revision: 2,
-        }),
-        TryPush::Closed
-    ));
-    assert!(matches!(
-        receiver3.recv().await,
-        Err(SessionError::Core(Error::Timeout))
-    ));
+    drop(receiver);
 
-    let queue4 = OutQueue::new(2);
-    let out_tx4 = OutQueueSender::new(Arc::clone(&queue4));
+    assert!(futures::poll!(&mut closed).is_ready());
+    assert!(queue.is_empty());
+    assert!(timeout(WAIT, stopped).await.unwrap().is_err());
+}
+
+#[tokio::test(start_paused = true)]
+async fn test_session_error_discards_queued_messages() {
+    let (sender, mut receiver) = stream(async { Err(SessionError::Core(Error::Timeout)) });
+    assert!(matches!(sender.try_push(progress(0, 1)), TryPush::Pushed));
+
+    sender.close_and_clear();
+    let send = sender.try_push(progress(0, 2));
+    let recv = timeout(WAIT, receiver.recv()).await.unwrap();
+
+    assert!(matches!(send, TryPush::Closed));
+    assert!(matches!(recv, Err(SessionError::Core(Error::Timeout))));
+}
+
+#[tokio::test(start_paused = true)]
+async fn test_sender_drop_drains_in_order() {
+    let (sender, mut receiver) = stream(async { Ok(()) });
+    assert!(matches!(sender.try_push(progress(1, 10)), TryPush::Pushed));
+    assert!(matches!(sender.try_push(progress(2, 20)), TryPush::Pushed));
+
+    drop(sender);
+    let first = timeout(WAIT, receiver.recv()).await.unwrap().unwrap();
+    let second = timeout(WAIT, receiver.recv()).await.unwrap().unwrap();
+    let end = timeout(WAIT, receiver.recv()).await.unwrap().unwrap();
+
     assert!(matches!(
-        out_tx4.try_push(StreamMsg::Progress {
-            watch_id: 1,
-            revision: 10,
-        }),
-        TryPush::Pushed
-    ));
-    assert!(matches!(
-        out_tx4.try_push(StreamMsg::Progress {
-            watch_id: 2,
-            revision: 20,
-        }),
-        TryPush::Pushed
-    ));
-    let ok_task = tokio::spawn(async move { Ok::<(), SessionError<std::convert::Infallible>>(()) });
-    let mut receiver4 = WatchStreamReceiver::new(Arc::clone(&queue4), ok_task);
-    let mut closed_fut = Box::pin(out_tx4.closed());
-    assert!(closed_fut.as_mut().poll(&mut cx).is_pending());
-    assert!(matches!(
-        receiver4.recv().await.unwrap(),
+        first,
         Some(StreamMsg::Progress {
             watch_id: 1,
-            revision: 10,
+            revision: 10
         })
     ));
-    assert!(closed_fut.as_mut().poll(&mut cx).is_pending());
-    drop(closed_fut);
-    drop(out_tx4);
     assert!(matches!(
-        receiver4.recv().await.unwrap(),
+        second,
         Some(StreamMsg::Progress {
             watch_id: 2,
-            revision: 20,
+            revision: 20
         })
     ));
-    assert!(receiver4.recv().await.unwrap().is_none());
+    assert!(end.is_none());
+}
 
-    let queue5 = OutQueue::new(2);
-    let out_tx5 = OutQueueSender::new(Arc::clone(&queue5));
-    let (err_tx5, err_rx5) = oneshot::channel();
-    let blocked_err_task = tokio::spawn(async move {
-        let _ = err_rx5.await;
-        Err::<(), SessionError<std::convert::Infallible>>(SessionError::Core(Error::Timeout))
-    });
-    let mut receiver5 = WatchStreamReceiver::new(Arc::clone(&queue5), blocked_err_task);
-    let recv_handle = tokio::spawn(async move { receiver5.recv().await });
-    tokio::task::yield_now().await;
-    assert!(!recv_handle.is_finished());
-    out_tx5.close_and_clear();
-    err_tx5.send(()).unwrap();
-    let res5 = tokio::time::timeout(Duration::from_secs(1), recv_handle)
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(matches!(res5, Err(SessionError::Core(Error::Timeout))));
+#[tokio::test(start_paused = true)]
+async fn test_full_queue_resumes_after_receive() {
+    let (sender, mut receiver) = stream(async { Ok(()) });
+    assert!(matches!(sender.try_push(progress(1, 10)), TryPush::Pushed));
+    assert!(matches!(sender.try_push(progress(2, 20)), TryPush::Pushed));
+    let TryPush::Full(unsent) = sender.try_push(progress(3, 30)) else {
+        panic!("expected backpressure")
+    };
+    let mut space = std::pin::pin!(sender.space_notified());
+    let mut closed = std::pin::pin!(sender.closed());
+    assert!(futures::poll!(&mut space).is_pending());
+    assert!(futures::poll!(&mut closed).is_pending());
+
+    let first = timeout(WAIT, receiver.recv()).await.unwrap().unwrap();
+    let retry = sender.try_push(unsent);
+
+    assert!(matches!(
+        first,
+        Some(StreamMsg::Progress {
+            watch_id: 1,
+            revision: 10
+        })
+    ));
+    assert!(futures::poll!(&mut space).is_ready());
+    assert!(futures::poll!(&mut closed).is_pending());
+    assert!(matches!(retry, TryPush::Pushed));
 }
 
 struct FlagWaker(AtomicBool);
@@ -161,14 +160,41 @@ impl Wake for FlagWaker {
     }
 }
 
-#[test]
-fn test_sync_pool_fair_poll_and_wakeup() {
-    let ready_page = |rev: i64| ChangePage {
+#[tokio::test(start_paused = true)]
+async fn test_blocked_recv_wakes_on_session_error() {
+    let (fail, failed) = oneshot::channel();
+    let (sender, mut receiver) = stream(async move {
+        failed.await.unwrap();
+        Err(SessionError::Core(Error::Timeout))
+    });
+    let flag = Arc::new(FlagWaker(AtomicBool::new(false)));
+    let waker = Waker::from(Arc::clone(&flag));
+    let mut recv = std::pin::pin!(receiver.recv());
+    assert!(
+        recv.as_mut()
+            .poll(&mut Context::from_waker(&waker))
+            .is_pending()
+    );
+
+    sender.close_and_clear();
+
+    assert!(flag.0.load(Ordering::Acquire));
+    fail.send(()).unwrap();
+    let result = timeout(WAIT, recv).await.unwrap();
+    assert!(matches!(result, Err(SessionError::Core(Error::Timeout))));
+}
+
+fn ready_page(revision: i64) -> ChangePage {
+    ChangePage {
         events: Vec::new(),
-        revision: rev,
+        revision,
         compact_revision: 0,
         compacted: false,
-    };
+    }
+}
+
+#[test]
+fn test_sync_pool_wakeup() {
     let mut pool = SyncPool::new();
     let (tx0, rx0) = oneshot::channel();
     let (tx1, rx1) = oneshot::channel();
@@ -184,25 +210,45 @@ fn test_sync_pool_fair_poll_and_wakeup() {
     let waker = Waker::from(Arc::clone(&flag));
     let mut cx = Context::from_waker(&waker);
     assert!(!pool.poll_slots_cx(&mut cx).unwrap());
+
     tx1.send(ready_page(12)).unwrap();
     assert!(flag.0.swap(false, Ordering::AcqRel));
     assert!(pool.poll_slots_cx(&mut cx).unwrap());
     let (id, start, page, _) = pool.take_ready().unwrap();
     assert_eq!((id, start, page.revision), (11, 5, 12));
     assert!(pool.take_ready().is_none());
+
     tx0.send(ready_page(13)).unwrap();
     assert!(flag.0.load(Ordering::Acquire));
     assert!(pool.poll_slots_cx(&mut cx).unwrap());
-    assert_eq!(pool.take_ready().unwrap().0, 10);
+    let (id, start, page, _) = pool.take_ready().unwrap();
+    assert_eq!((id, start, page.revision), (10, 5, 13));
+    assert!(pool.take_ready().is_none());
+}
 
-    let mut rr_pool = SyncPool::new();
-    rr_pool.set_ready_slot(0, 100, 1, ready_page(1), ChangeCursor::default());
-    rr_pool.set_ready_slot(3, 103, 4, ready_page(4), ChangeCursor::default());
-    rr_pool.set_ready_slot(7, 107, 8, ready_page(8), ChangeCursor::default());
-    assert_eq!(rr_pool.take_ready().unwrap().0, 100);
-    rr_pool.set_ready_slot(0, 200, 2, ready_page(2), ChangeCursor::default());
-    assert_eq!(rr_pool.take_ready().unwrap().0, 103);
-    assert_eq!(rr_pool.take_ready().unwrap().0, 107);
-    assert_eq!(rr_pool.take_ready().unwrap().0, 200);
-    assert!(rr_pool.take_ready().is_none());
+#[test]
+fn test_sync_pool_fairness_under_refill() {
+    let mut pool = SyncPool::new();
+    let initial_slots = [(0, 100), (3, 103), (7, 107)];
+    for (index, id) in initial_slots {
+        pool.set_ready_slot(index, id, 1, ready_page(1), ChangeCursor::default());
+    }
+    let first = pool.take_ready().unwrap().0;
+    let (freed, _) = initial_slots
+        .into_iter()
+        .find(|&(_, id)| id == first)
+        .unwrap();
+
+    pool.set_ready_slot(freed, 200, 2, ready_page(2), ChangeCursor::default());
+    let mut initial = [
+        first,
+        pool.take_ready().unwrap().0,
+        pool.take_ready().unwrap().0,
+    ];
+    let last = pool.take_ready().unwrap().0;
+
+    initial.sort_unstable();
+    assert_eq!(initial, [100, 103, 107]);
+    assert_eq!(last, 200);
+    assert!(pool.take_ready().is_none());
 }

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use bytes::Bytes;
+use kubefoundation_proto::Message;
 use kubefoundation_proto::etcdserverpb::compare::{CompareResult, CompareTarget, TargetUnion};
 use kubefoundation_proto::etcdserverpb::request_op::Request as OpRequest;
 use kubefoundation_proto::etcdserverpb::response_op::Response as OpResponse;
@@ -1183,6 +1184,47 @@ async fn test_range_window_snapshot() {
         .expect("server still shared")
         .shutdown()
         .await;
+}
+
+#[tokio::test]
+async fn test_maximum_encoded_txn() {
+    let mut cfg = test_config(random_cluster());
+    let limit = 4 * 1024 * 1024;
+    cfg.server.max_request_bytes = limit;
+    let srv = TestServer::start_with_config(cfg).await;
+    let mut key = b"/registry/services/specs/default/".to_vec();
+    key.resize(8192, b'k');
+    let key = Bytes::from(key);
+    let create = |value| TxnRequest {
+        compare: vec![Compare {
+            key: key.clone(),
+            result: CompareResult::Equal as i32,
+            target: CompareTarget::Mod as i32,
+            target_union: Some(TargetUnion::ModRevision(0)),
+            ..Default::default()
+        }],
+        success: vec![RequestOp {
+            request: Some(OpRequest::RequestPut(PutRequest {
+                key: key.clone(),
+                value,
+                ..Default::default()
+            })),
+        }],
+        failure: vec![],
+    };
+    let data = Bytes::from(vec![0x42; limit]);
+    let overhead = create(data.clone()).encoded_len() - limit;
+    let value = data.slice(..limit - overhead);
+    let request = create(value.clone());
+    assert_eq!(request.encoded_len(), limit);
+
+    let result = srv.txn(request).await.unwrap();
+    let stored = srv.get(&key, 0).await.unwrap().1.unwrap();
+
+    assert!(result.succeeded);
+    assert_eq!(stored.mod_revision, result.header.unwrap().revision);
+    assert_eq!(stored.value, value);
+    srv.shutdown().await;
 }
 
 #[tokio::test]

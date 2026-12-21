@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use bytes::Bytes;
+use kubefoundation_proto::Message;
 use kubefoundation_proto::etcdserverpb::compare::{CompareResult, CompareTarget, TargetUnion};
 use kubefoundation_proto::etcdserverpb::request_op::Request as OpRequest;
 use kubefoundation_proto::etcdserverpb::{
@@ -70,65 +71,94 @@ fn cas_request(key: &[u8], rev: i64) -> TxnRequest {
     }
 }
 
+fn span() -> KeySpan {
+    KeySpan::Range {
+        start: Bytes::from_static(b"a"),
+        end: Bytes::from_static(b"b"),
+    }
+}
+
 #[test]
-fn test_range_conversion() {
-    let q = to_query(&range(b"\x00", b"\x00")).unwrap();
-    assert!(matches!(
-        &q,
-        RangeQuery::List { span, revision: 0, keys_only: false }
-            if span == &KeySpan::From(Bytes::new())
-    ));
+fn test_range_point() {
+    for limit in [0, 1] {
+        let mut req = range(b"a", b"");
+        req.limit = limit;
+        req.revision = 5;
 
-    let q = to_query(&range(b"a", b"\x00")).unwrap();
-    assert!(matches!(
-        &q,
-        RangeQuery::List { span, .. } if span == &KeySpan::From(Bytes::from_static(b"a"))
-    ));
+        let query = to_query(&req).unwrap();
 
-    let mut point_req = range(b"a", b"");
-    point_req.limit = 1;
-    point_req.revision = 5;
-    let q = to_query(&point_req).unwrap();
-    assert!(matches!(
-        &q,
-        RangeQuery::Point { key, revision: 5 } if key == &Bytes::from_static(b"a")
-    ));
+        assert!(
+            matches!(query, RangeQuery::Point { key, revision: 5 } if key == b"a".as_slice()),
+            "limit {limit}"
+        );
+    }
+}
 
-    let q = to_query(&range(b"a", b"a")).unwrap();
-    assert!(matches!(
-        &q,
-        RangeQuery::List { span, .. }
-            if span == &KeySpan::Range {
+#[test]
+fn test_range_list() {
+    let cases = [
+        (range(b"\0", b"\0"), KeySpan::From(Bytes::new())),
+        (range(b"a", b"\0"), KeySpan::From(Bytes::from_static(b"a"))),
+        (
+            range(b"a", b"a"),
+            KeySpan::Range {
                 start: Bytes::from_static(b"a"),
                 end: Bytes::from_static(b"a"),
-            }
-    ));
+            },
+        ),
+    ];
+    for (req, expected) in cases {
+        let query = to_query(&req).unwrap();
 
+        assert!(
+            matches!(query, RangeQuery::List { span, revision: 0, keys_only: false } if span == expected),
+            "{req:?}"
+        );
+    }
+}
+
+#[test]
+fn test_range_ascending_keys() {
     let mut req = range(b"a", b"b");
     req.sort_order = range_request::SortOrder::Ascend as i32;
     req.sort_target = range_request::SortTarget::Key as i32;
-    assert!(to_query(&req).is_ok());
+    req.keys_only = true;
+    req.revision = 5;
 
+    let query = to_query(&req).unwrap();
+
+    assert!(
+        matches!(query, RangeQuery::List { span: keys, revision: 5, keys_only: true } if keys == span())
+    );
+}
+
+#[test]
+fn test_range_page() {
     let mut req = range(b"a", b"b");
     req.keys_only = true;
     req.limit = 3;
     req.revision = 7;
-    let q = to_query(&req).unwrap();
-    assert!(matches!(
-        q,
-        RangeQuery::Page {
-            revision: 7,
-            limit: 3,
-            keys_only: true,
-            ..
-        }
-    ));
 
-    let mut req = range(b"a", b"b");
-    req.count_only = true;
-    req.revision = 7;
-    let q = to_query(&req).unwrap();
-    assert!(matches!(q, RangeQuery::Count { revision: 7, .. }));
+    let query = to_query(&req).unwrap();
+
+    assert!(
+        matches!(query, RangeQuery::Page { span: keys, revision: 7, limit: 3, keys_only: true } if keys == span())
+    );
+}
+
+#[test]
+fn test_range_count() {
+    for rev in [0, 7] {
+        let mut req = range(b"a", b"b");
+        req.count_only = true;
+        req.revision = rev;
+
+        let query = to_query(&req).unwrap();
+
+        assert!(
+            matches!(query, RangeQuery::Count { span: keys, revision } if keys == span() && revision == rev)
+        );
+    }
 }
 
 #[test]
@@ -145,7 +175,13 @@ fn test_range_invalid() {
     for mutate in cases {
         let mut req = range(b"a", b"b");
         mutate(&mut req);
-        assert!(matches!(to_query(&req), Err(Error::Invalid(_))));
+
+        let result = to_query(&req);
+
+        assert!(
+            matches!(result, Err(Error::Invalid(_))),
+            "{req:?}: {result:?}"
+        );
     }
 }
 
@@ -182,61 +218,67 @@ fn test_range_unsupported() {
     for mutate in cases {
         let mut req = range(b"a", b"b");
         mutate(&mut req);
-        assert!(matches!(to_query(&req), Err(Error::Unsupported(_))));
+
+        let result = to_query(&req);
+
+        assert!(
+            matches!(result, Err(Error::Unsupported(_))),
+            "{req:?}: {result:?}"
+        );
     }
 }
 
 #[test]
-fn test_cas_supported() {
-    let cas = to_cas(&cas_request(b"k", 3), TEST_MAX_REQUEST_BYTES).unwrap();
-    assert_eq!(cas.key, Bytes::from_static(b"k"));
-    assert!(matches!(cas.compare, Compare::Mod(3)));
-    assert!(
-        matches!(&cas.then, Mutation::Put { value, lease: 0 } if value == &Bytes::from_static(b"v"))
-    );
-    assert!(!cas.get_on_failure);
+fn test_cas_put() {
+    for (revision, lease, get_on_failure) in [(3, 0, false), (0, 5, false), (7, 8, true)] {
+        let mut req = cas_request(b"k", revision);
+        let Some(OpRequest::RequestPut(put)) = &mut req.success[0].request else {
+            unreachable!()
+        };
+        put.lease = lease;
+        if get_on_failure {
+            req.failure.push(get_op(b"k"));
+        }
 
-    let mut req = cas_request(b"k", 0);
-    req.success[0].request = Some(OpRequest::RequestPut(PutRequest {
-        lease: 5,
-        key: Bytes::from_static(b"k"),
-        value: Bytes::from_static(b"v"),
-        ..PutRequest::default()
-    }));
-    assert!(matches!(
-        to_cas(&req, TEST_MAX_REQUEST_BYTES).unwrap().then,
-        Mutation::Put { lease: 5, .. }
-    ));
+        let cas = to_cas(&req, TEST_MAX_REQUEST_BYTES).unwrap();
 
-    let mut req = TxnRequest {
-        compare: vec![ProtoCompare {
-            target: CompareTarget::Version as i32,
-            target_union: Some(TargetUnion::Version(0)),
-            ..cmp_mod(b"k", 0)
-        }],
-        success: vec![RequestOp {
-            request: Some(OpRequest::RequestDeleteRange(DeleteRangeRequest {
-                key: Bytes::from_static(b"k"),
-                ..DeleteRangeRequest::default()
-            })),
-        }],
-        failure: vec![RequestOp {
-            request: Some(OpRequest::RequestRange(RangeRequest {
-                key: Bytes::from_static(b"k"),
-                limit: 1,
-                ..RangeRequest::default()
-            })),
-        }],
-    };
-    let cas = to_cas(&req, TEST_MAX_REQUEST_BYTES).unwrap();
-    assert!(matches!(cas.compare, Compare::Version(0)));
-    assert!(matches!(cas.then, Mutation::Delete));
-    assert!(cas.get_on_failure);
+        assert_eq!(cas.key, b"k".as_slice());
+        assert_eq!(cas.compare, Compare::Mod(revision));
+        assert!(
+            matches!(cas.then, Mutation::Put { value, lease: id } if value == b"v".as_slice() && id == lease)
+        );
+        assert_eq!(cas.get_on_failure, get_on_failure);
+    }
+}
 
-    req.compare.clear();
-    let cas = to_cas(&req, TEST_MAX_REQUEST_BYTES).unwrap();
-    assert_eq!(cas.compare, Compare::Always);
-    assert_eq!(cas.key, b"k".as_slice());
+#[test]
+fn test_cas_delete() {
+    for version in [Some(0), Some(5), None] {
+        let mut req = cas_request(b"k", 0);
+        req.compare = version
+            .into_iter()
+            .map(|v| ProtoCompare {
+                target: CompareTarget::Version as i32,
+                target_union: Some(TargetUnion::Version(v)),
+                ..cmp_mod(b"k", 0)
+            })
+            .collect();
+        req.success[0].request = Some(OpRequest::RequestDeleteRange(DeleteRangeRequest {
+            key: Bytes::from_static(b"k"),
+            ..Default::default()
+        }));
+        req.failure = vec![get_op_with(b"k", |r| r.limit = 1)];
+
+        let cas = to_cas(&req, TEST_MAX_REQUEST_BYTES).unwrap();
+
+        assert_eq!(cas.key, b"k".as_slice());
+        assert_eq!(
+            cas.compare,
+            version.map_or(Compare::Always, Compare::Version)
+        );
+        assert!(matches!(cas.then, Mutation::Delete));
+        assert!(cas.get_on_failure);
+    }
 }
 
 #[test]
@@ -253,10 +295,13 @@ fn test_cas_invalid() {
     for mutate in invalid_cases {
         let mut req = cas_request(b"k", 0);
         mutate(&mut req);
-        assert!(matches!(
-            to_cas(&req, TEST_MAX_REQUEST_BYTES),
-            Err(Error::Invalid(_))
-        ));
+
+        let result = to_cas(&req, TEST_MAX_REQUEST_BYTES);
+
+        assert!(
+            matches!(result, Err(Error::Invalid(_))),
+            "{req:?}: {result:?}"
+        );
     }
 }
 
@@ -345,43 +390,148 @@ fn test_cas_unsupported() {
     for mutate in unsupported_cases {
         let mut req = cas_request(b"k", 0);
         mutate(&mut req);
-        assert!(matches!(
-            to_cas(&req, TEST_MAX_REQUEST_BYTES),
-            Err(Error::Unsupported(_))
-        ));
+
+        let result = to_cas(&req, TEST_MAX_REQUEST_BYTES);
+
+        assert!(
+            matches!(result, Err(Error::Unsupported(_))),
+            "{req:?}: {result:?}"
+        );
     }
 }
 
 #[test]
-fn test_request_size_guardrails() {
-    let mut continue_max = vec![b'k'; MAX_KEY_BYTES];
-    continue_max.push(0);
-    let mut over_bound = continue_max.clone();
-    over_bound.push(b'x');
-    assert!(
-        to_watch(WatchCreateRequest {
-            key: Bytes::from(continue_max),
-            range_end: Bytes::from_static(b"\x00"),
-            ..Default::default()
-        })
-        .is_ok()
-    );
-    assert!(matches!(
-        to_watch(WatchCreateRequest {
-            key: Bytes::from(over_bound),
-            ..Default::default()
-        }),
-        Err(Error::Invalid("key is too large"))
-    ));
+fn test_txn_encoded_limit() {
+    let mut request = cas_request(b"k", 0);
+    request.success[0] = put_op(b"k", &vec![b'v'; 65_512]);
+    assert_eq!(request.encoded_len(), 65_536);
 
-    let mut big_put = cas_request(b"k", 0);
-    big_put.success[0] = put_op(b"k", &vec![b'v'; 1024]);
-    assert!(matches!(to_cas(&big_put, 512), Err(Error::RequestTooLarge)));
+    let exact = to_cas(&request, 65_536);
+    let over = to_cas(&request, 65_535);
 
-    let mut framed_over = cas_request(b"k", 0);
-    framed_over.success[0] = put_op(b"k", &vec![b'v'; 65_534]);
-    assert!(matches!(
-        to_cas(&framed_over, 65_536),
-        Err(Error::RequestTooLarge)
-    ));
+    assert!(exact.is_ok());
+    assert!(matches!(over, Err(Error::RequestTooLarge)));
+}
+
+#[test]
+fn test_watch_conversion() {
+    let cases = [
+        (
+            b"a".as_slice(),
+            b"".as_slice(),
+            KeySpan::Point(Bytes::from_static(b"a")),
+            0,
+            false,
+            false,
+        ),
+        (b"a", b"b", span(), 43, true, false),
+        (b"\0", b"\0", KeySpan::From(Bytes::new()), 7, false, true),
+        (
+            b"a",
+            b"\0",
+            KeySpan::From(Bytes::from_static(b"a")),
+            18,
+            true,
+            true,
+        ),
+    ];
+    for (key, end, expected, start_revision, prev_kv, progress_notify) in cases {
+        let request = WatchCreateRequest {
+            key: Bytes::copy_from_slice(key),
+            range_end: Bytes::copy_from_slice(end),
+            start_revision,
+            prev_kv,
+            progress_notify,
+            ..Default::default()
+        };
+
+        let watch = to_watch(request).unwrap();
+
+        assert_eq!(watch.filter.keys, expected);
+        assert_eq!(watch.filter.prev_kv, prev_kv);
+        assert_eq!(watch.start_revision, start_revision);
+        assert_eq!(watch.progress_notify, progress_notify);
+    }
+}
+
+#[test]
+fn test_watch_invalid() {
+    let empty = WatchCreateRequest::default();
+    let negative = WatchCreateRequest {
+        key: Bytes::from_static(b"a"),
+        start_revision: -1,
+        ..Default::default()
+    };
+    for (request, expected) in [
+        (empty, "key is not provided"),
+        (negative, "start revision must not be negative"),
+    ] {
+        let result = to_watch(request);
+
+        assert!(
+            matches!(result, Err(Error::Invalid(reason)) if reason == expected),
+            "{result:?}"
+        );
+    }
+}
+
+#[test]
+fn test_watch_unsupported() {
+    let base = WatchCreateRequest {
+        key: Bytes::from_static(b"a"),
+        ..Default::default()
+    };
+    let cases = [
+        WatchCreateRequest {
+            watch_id: 42,
+            ..base.clone()
+        },
+        WatchCreateRequest {
+            fragment: true,
+            ..base.clone()
+        },
+        WatchCreateRequest {
+            filters: vec![1],
+            ..base
+        },
+    ];
+    for request in cases {
+        let result = to_watch(request.clone());
+
+        assert!(
+            matches!(result, Err(Error::Unsupported(_))),
+            "{request:?}: {result:?}"
+        );
+    }
+}
+
+#[test]
+fn test_watch_cursor_bounds() {
+    for bound in ["key", "range_end"] {
+        let mut cursor = vec![b'k'; MAX_KEY_BYTES];
+        cursor.push(0);
+        let request = |cursor: &[u8]| {
+            let cursor = Bytes::copy_from_slice(cursor);
+            let (key, range_end) = if bound == "key" {
+                (cursor, Bytes::from_static(b"\0"))
+            } else {
+                (Bytes::from_static(b"a"), cursor)
+            };
+            WatchCreateRequest {
+                key,
+                range_end,
+                ..Default::default()
+            }
+        };
+
+        let exact = to_watch(request(&cursor));
+        cursor.push(b'x');
+        let over = to_watch(request(&cursor));
+
+        assert!(exact.is_ok(), "{bound}");
+        assert!(
+            matches!(over, Err(Error::Invalid("key is too large"))),
+            "{bound}"
+        );
+    }
 }

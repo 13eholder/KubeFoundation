@@ -23,33 +23,63 @@ fn change(key: &'static [u8], op: u8, previous: u8) -> ChangeRecord {
 #[test]
 fn test_reclaim_recreation_budget() {
     let key = b"a\0b";
-    let bound = storage_key_len_upper_bound(4);
-    let clear = Tx::cost_clear_range(bound, bound);
-    let latest = Tx::cost_read_conflict(bound) + Tx::cost_clear(bound);
-    let mut batch = ReclaimBatch::new(FDB_BATCH_TX_BYTES - clear - latest);
-    assert!(batch.try_add(commit(1), change(key, OP_PUT, 0)));
-    assert!(batch.try_add(commit(2), change(key, OP_DELETE, 1)));
-    assert!(batch.try_add(commit(3), change(key, OP_PUT, 0)));
-    assert!(batch.try_add(commit(4), change(key, OP_PUT, 3)));
-    assert!(batch.try_add(commit(5), change(key, OP_DELETE, 4)));
-    assert!(!batch.try_add(commit(6), change(b"b\0c", OP_PUT, 1)));
-    assert!(batch.try_add(commit(7), change(key, OP_PUT, 0)));
-    assert!(batch.try_add(commit(8), change(b"b\0c", OP_PUT, 1)));
+    for (recreated, expected) in [(false, false), (true, true)] {
+        let mut batch = ReclaimBatch::new(FDB_BATCH_TX_BYTES - 700);
+        for (rev, op, prev) in [
+            (1, OP_PUT, 0),
+            (2, OP_DELETE, 1),
+            (3, OP_PUT, 0),
+            (4, OP_PUT, 3),
+            (5, OP_DELETE, 4),
+        ] {
+            assert!(
+                batch.try_add(commit(rev), change(key, op, prev)),
+                "revision {rev}"
+            );
+        }
+        if recreated {
+            assert!(batch.try_add(commit(6), change(key, OP_PUT, 0)));
+        }
+
+        let fits = batch.try_add(commit(7), change(b"b\0c", OP_PUT, 1));
+
+        assert_eq!(fits, expected, "recreated {recreated}");
+    }
 }
 
 #[test]
 fn test_reclaim_budget_boundary() {
-    let bound = storage_key_len_upper_bound(1);
-    let clear = Tx::cost_clear_range(bound, bound);
-    let mut batch = ReclaimBatch::new(FDB_BATCH_TX_BYTES - 2 * clear);
-    assert!(batch.try_add(commit(2), change(b"a", OP_PUT, 1)));
-    for _ in 0..2 {
-        assert!(!batch.try_add(commit(3), change(b"a", OP_DELETE, 2)));
-    }
-    assert!(batch.try_add(commit(4), change(b"b", OP_PUT, 1)));
-    assert!(!batch.try_add(commit(5), change(b"c", OP_PUT, 1)));
+    for (remaining, expected) in [(520, true), (519, false)] {
+        let mut batch = ReclaimBatch::new(FDB_BATCH_TX_BYTES - remaining);
+        assert!(batch.try_add(commit(2), change(b"a", OP_PUT, 1)));
 
-    let mut first = ReclaimBatch::new(FDB_BATCH_TX_BYTES);
-    assert!(first.try_add(commit(2), change(b"a", OP_DELETE, 1)));
-    assert!(!first.try_add(commit(3), change(b"b", OP_DELETE, 1)));
+        let fits = batch.try_add(commit(3), change(b"b", OP_PUT, 1));
+
+        assert_eq!(fits, expected, "remaining {remaining}");
+    }
+}
+
+#[test]
+fn test_reclaim_rejected_change_preserves_budget() {
+    let mut batch = ReclaimBatch::new(FDB_BATCH_TX_BYTES - 520);
+    assert!(batch.try_add(commit(2), change(b"a", OP_PUT, 1)));
+
+    let deletion = batch.try_add(commit(3), change(b"a", OP_DELETE, 2));
+    let other = batch.try_add(commit(4), change(b"b", OP_PUT, 1));
+    let extra = batch.try_add(commit(5), change(b"c", OP_PUT, 1));
+
+    assert!(!deletion);
+    assert!(other);
+    assert!(!extra);
+}
+
+#[test]
+fn test_reclaim_oversized_first_change() {
+    let mut batch = ReclaimBatch::new(FDB_BATCH_TX_BYTES);
+
+    let first = batch.try_add(commit(2), change(b"a", OP_DELETE, 1));
+    let second = batch.try_add(commit(3), change(b"b", OP_DELETE, 1));
+
+    assert!(first);
+    assert!(!second);
 }

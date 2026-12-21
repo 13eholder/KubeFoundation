@@ -5,17 +5,27 @@ use super::LeaderFence;
 use crate::util::wait_flag;
 
 #[tokio::test]
-async fn test_leader_fence_wait_lost() {
+async fn test_leader_fence_loss_notification() {
     let fence = LeaderFence::new(1, [7; 16]);
     let mut rx = fence.subscribe();
-    let waiter = tokio::spawn(async move {
-        wait_flag(&mut rx).await;
-    });
-    drop(fence);
-    waiter.await.unwrap();
+    let mut waiting = std::pin::pin!(wait_flag(&mut rx));
+    assert!(futures::poll!(&mut waiting).is_pending());
 
-    let fence2 = LeaderFence::new(2, [8; 16]);
-    let mut rx2 = fence2.subscribe();
-    fence2.mark_lost();
-    wait_flag(&mut rx2).await;
+    fence.mark_lost();
+
+    assert!(futures::poll!(&mut waiting).is_ready());
+    assert!(fence.is_lost());
+    assert!(futures::poll!(std::pin::pin!(wait_flag(&mut fence.subscribe()))).is_ready());
+}
+
+#[tokio::test]
+async fn test_leader_fence_drop() {
+    let fence = LeaderFence::new(1, [7; 16]);
+    let mut rx = fence.subscribe();
+    let mut waiting = std::pin::pin!(wait_flag(&mut rx));
+    assert!(futures::poll!(&mut waiting).is_pending());
+
+    drop(fence);
+
+    assert!(futures::poll!(&mut waiting).is_ready());
 }

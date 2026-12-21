@@ -2,17 +2,39 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use bytes::Bytes;
-use foundationdb::tuple::Versionstamp;
+use foundationdb::tuple::{Subspace, Versionstamp};
 
 use super::{
     ChangeRecord, LATEST_RECORD_LEN, LEADER_STATE_ACTIVE, LEADER_STATE_VACANT, LatestRecord,
-    Layout, LeaderEpochRecord, LeaseRecord, MAX_KEY_BYTES, Meta, OP_DELETE, OP_PUT, ValueHeader,
+    Layout, LeaderEpochRecord, LeaseRecord, MAX_KEY_BYTES, OP_DELETE, OP_PUT, ValueHeader,
     WRITE_BARRIER_SLOTS, check_bound_len, check_key_len,
 };
 use crate::Error;
-use crate::command::{Event, EventType, KeyValue, estimated_event_bytes, event_bytes};
-
 use crate::rev::{CommitVersion, RevisionCodec};
+
+fn commit() -> CommitVersion {
+    CommitVersion::from_vs10(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 10])
+}
+
+fn header() -> ValueHeader {
+    ValueHeader {
+        chunks: 1,
+        raw_len: 5,
+        create_rev: 100,
+        version: 3,
+        lease: 99,
+    }
+}
+
+fn put_change() -> ChangeRecord {
+    ChangeRecord {
+        op: OP_PUT,
+        prev_commit: commit(),
+        value_len: 128,
+        prev_value_len: 64,
+        key: Bytes::from_static(b"k"),
+    }
+}
 
 #[test]
 fn test_lease_record_codec() {
@@ -32,140 +54,97 @@ fn test_lease_record_codec() {
 }
 
 #[test]
-fn test_leader_epoch_record_validation() {
+fn test_election_keys() {
     let layout = Layout::new(42);
-    assert_eq!(
-        layout.leader_epoch_key(),
-        layout.pack_meta_key(Meta::LeaderEpoch)
-    );
-    assert_eq!(
-        layout.leader_heartbeat_key(),
-        layout.pack_meta_key(Meta::LeaderHeartbeat)
-    );
-    let epoch_key = Meta::LeaderEpoch.name().as_bytes();
-    let epoch = LeaderEpochRecord {
+
+    let epoch = layout.leader_epoch_key();
+    let heartbeat = layout.leader_heartbeat_key();
+
+    assert_eq!(epoch, b"\x15*\x15\x05\x02leader_epoch\0");
+    assert_eq!(heartbeat, b"\x15*\x15\x05\x02leader_heartbeat\0");
+}
+
+fn leader(state: u8) -> LeaderEpochRecord {
+    LeaderEpochRecord {
         epoch: 0x0102_0304_0506_0708,
         owner: [7; 16],
         lease_ms: 6000,
-        state: LEADER_STATE_ACTIVE,
-    };
-    let encoded_epoch = epoch.encode();
-    assert_eq!(
-        LeaderEpochRecord::decode(&encoded_epoch, epoch_key).unwrap(),
-        epoch
-    );
-    let vacant = LeaderEpochRecord {
-        state: LEADER_STATE_VACANT,
-        ..epoch
-    };
-    assert_eq!(
-        LeaderEpochRecord::decode(&vacant.encode(), epoch_key).unwrap(),
-        vacant
-    );
-    assert!(matches!(
-        LeaderEpochRecord::decode(&encoded_epoch[..encoded_epoch.len() - 1], epoch_key),
-        Err(Error::DataLoss(_))
-    ));
-    let mut bad_state = encoded_epoch;
-    *bad_state.last_mut().unwrap() = 2;
-    assert!(matches!(
-        LeaderEpochRecord::decode(&bad_state, epoch_key),
-        Err(Error::DataLoss(_))
-    ));
+        state,
+    }
 }
 
 #[test]
-fn test_change_value_and_latest_codec() {
-    let layout = Layout::new(42);
-    let commit = CommitVersion::from_vs10(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+fn test_leader_epoch_record_codec() {
+    for (state, tag) in [(LEADER_STATE_ACTIVE, 1), (LEADER_STATE_VACANT, 0)] {
+        let epoch = leader(state);
+        let bytes = [
+            8, 7, 6, 5, 4, 3, 2, 1, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 0x70, 0x17, 0,
+            0, 0, 0, 0, 0, tag,
+        ];
 
-    let change = ChangeRecord {
-        op: OP_PUT,
-        prev_commit: commit,
-        value_len: 128,
-        prev_value_len: 64,
-        key: Bytes::from_static(b"/registry/pods/p1"),
-    };
-    let encoded_change = change.encode();
-    assert_eq!(encoded_change.len(), 27 + change.key.len());
-    assert_eq!(
-        ChangeRecord::decode(&encoded_change, b"chg").unwrap(),
-        change
-    );
-    let delete_change = ChangeRecord {
+        let encoded = epoch.encode();
+        let decoded = LeaderEpochRecord::decode(&bytes, b"leader_epoch").unwrap();
+
+        assert_eq!(encoded, bytes);
+        assert_eq!(decoded, epoch);
+    }
+}
+
+#[test]
+fn test_leader_epoch_record_invalid() {
+    let bad = leader(2).encode();
+    let truncated = leader(LEADER_STATE_ACTIVE).encode();
+    for bytes in [&truncated[..32], &bad] {
+        let result = LeaderEpochRecord::decode(bytes, b"leader_epoch");
+
+        assert!(matches!(result, Err(Error::DataLoss(_))), "{bytes:?}");
+    }
+}
+
+#[test]
+fn test_change_record_codec() {
+    let change = put_change();
+    let bytes = [
+        1, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 128, 0, 0, 0, 64, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, b'k',
+    ];
+
+    let encoded = change.encode();
+    let decoded = ChangeRecord::decode(&bytes, b"chg").unwrap();
+
+    assert_eq!(encoded, bytes);
+    assert_eq!(decoded, change);
+}
+
+#[test]
+fn test_change_previous_value() {
+    let delete = ChangeRecord {
         op: OP_DELETE,
-        prev_commit: commit,
         value_len: 0,
-        prev_value_len: 64,
-        key: Bytes::from_static(b"/registry/pods/p1"),
+        ..put_change()
     };
-    assert_eq!(
-        ChangeRecord::decode(&delete_change.encode(), b"chg").unwrap(),
-        delete_change
-    );
-    let empty_create_change = ChangeRecord {
-        op: OP_PUT,
+    let create = ChangeRecord {
         prev_commit: CommitVersion::ZERO,
         value_len: 0,
         prev_value_len: 0,
-        key: Bytes::from_static(b"/registry/pods/p1"),
+        ..put_change()
     };
-    assert_eq!(
-        ChangeRecord::decode(&empty_create_change.encode(), b"chg").unwrap(),
-        empty_create_change
-    );
-
-    let empty_prev_change = ChangeRecord {
-        prev_commit: commit,
-        ..empty_create_change.clone()
+    let update = ChangeRecord {
+        prev_commit: commit(),
+        ..create.clone()
     };
-    assert_eq!(empty_create_change.prev_value_len(), None);
-    assert_eq!(empty_prev_change.prev_value_len(), Some(0));
+    for (change, prev) in [(delete, Some(64)), (create, None), (update, Some(0))] {
+        let encoded = change.encode();
 
-    let event_cases = [
-        (&change, false),
-        (&change, true),
-        (&delete_change, false),
-        (&delete_change, true),
-        (&empty_create_change, false),
-        (&empty_create_change, true),
-        (&empty_prev_change, true),
-    ];
-    for (rec, need_prev) in event_cases {
-        let prev_kv = need_prev
-            .then(|| rec.prev_value_len())
-            .flatten()
-            .map(|len| KeyValue {
-                key: rec.key.clone(),
-                create_revision: 1,
-                mod_revision: 1,
-                version: 1,
-                value: Bytes::from(vec![b'p'; len]),
-                lease: 0,
-            });
-        let event = Event {
-            kind: if rec.op == OP_PUT {
-                EventType::Put
-            } else {
-                EventType::Delete
-            },
-            kv: KeyValue {
-                key: rec.key.clone(),
-                create_revision: 1,
-                mod_revision: 2,
-                version: 2,
-                value: Bytes::from(vec![b'v'; rec.value_len as usize]),
-                lease: 0,
-            },
-            prev_kv,
-        };
-        let prev = need_prev.then(|| rec.prev_value_len()).flatten();
-        assert_eq!(
-            estimated_event_bytes(rec.key.len(), rec.value_len as usize, prev),
-            event_bytes(&event)
-        );
+        let decoded = ChangeRecord::decode(&encoded, b"chg").unwrap();
+
+        assert_eq!(decoded, change);
+        assert_eq!(decoded.prev_value_len(), prev);
     }
+}
 
+#[test]
+fn test_change_record_invalid() {
+    let change = put_change();
     let bad_changes = [
         ChangeRecord {
             op: 0,
@@ -193,23 +172,25 @@ fn test_change_value_and_latest_codec() {
             ..change.clone()
         },
     ];
-    for bad in bad_changes {
-        assert!(matches!(
-            ChangeRecord::decode(&bad.encode(), b"chg"),
-            Err(Error::DataLoss(_))
-        ));
-    }
-    let mut trailing = encoded_change;
+    let mut cases: Vec<_> = bad_changes.iter().map(ChangeRecord::encode).collect();
+    let mut trailing = change.encode();
     trailing.push(0);
-    assert!(matches!(
-        ChangeRecord::decode(&trailing, b"chg"),
-        Err(Error::DataLoss(_))
-    ));
+    cases.push(trailing);
+    for bytes in cases {
+        let result = ChangeRecord::decode(&bytes, b"chg");
 
+        assert!(matches!(result, Err(Error::DataLoss(_))), "{bytes:?}");
+    }
+}
+
+#[test]
+fn test_value_key_chunk_order() {
+    let layout = Layout::new(42);
+    let commit = commit();
     let key = b"/registry/pods/p1".as_slice();
     let (begin, end) = layout.value_version_range(key, commit);
     let mut previous = end;
-    for chunk in [0, 1, 2, 255, 256, u16::MAX - 1] {
+    for chunk in [0, 1, 2, 255, 256, u16::MAX - 1, u16::MAX] {
         let packed = layout.pack_value_key(key, commit, chunk);
         assert!(begin < packed && packed < previous);
         assert_eq!(
@@ -218,35 +199,47 @@ fn test_change_value_and_latest_codec() {
         );
         previous = packed;
     }
-    for index in [1i64, i64::MIN, -65_536] {
-        let packed = layout
-            .value
-            .pack(&(key, Versionstamp::complete(*commit.as_vs10(), 0), index));
-        assert!(matches!(
-            layout.unpack_value_key(&packed),
-            Err(Error::DataLoss(_))
-        ));
+}
+
+#[test]
+fn test_value_key_invalid() {
+    let layout = Layout::new(42);
+    let root = Subspace::from(42u64);
+    for (index, user) in [(1i64, 0), (i64::MIN, 0), (-65_536, 0), (0, 1)] {
+        let stamp = Versionstamp::complete(*commit().as_vs10(), user);
+        let packed = root.pack(&(2i64, b"k".as_slice(), stamp, index));
+
+        let result = layout.unpack_value_key(&packed);
+
+        assert!(
+            matches!(result, Err(Error::DataLoss(_))),
+            "index {index}, user {user}"
+        );
     }
+}
 
-    let bad_val_key = layout.value.pack(&(
-        b"/registry/pods/p1".as_slice(),
-        Versionstamp::complete(*commit.as_vs10(), 1),
-        0i64,
-    ));
-    assert!(matches!(
-        layout.unpack_value_key(&bad_val_key),
-        Err(Error::DataLoss(_))
-    ));
-
-    let bad_lease_key =
-        layout
-            .lease
-            .pack(&(2i64, 1234i64, Versionstamp::complete(*commit.as_vs10(), 1)));
-    assert!(matches!(
-        layout.unpack_lease_expiry_key(&bad_lease_key),
-        Err(Error::DataLoss(_))
+#[test]
+fn test_lease_expiry_key() {
+    let layout = Layout::new(42);
+    let key = layout.pack_lease_expiry_key(1234, commit());
+    let bad = Subspace::from(42u64).pack(&(
+        6i64,
+        2i64,
+        1234i64,
+        Versionstamp::complete(*commit().as_vs10(), 1),
     ));
 
+    let valid = layout.unpack_lease_expiry_key(&key);
+    let invalid = layout.unpack_lease_expiry_key(&bad);
+
+    assert_eq!(valid.unwrap(), (1234, commit()));
+    assert!(matches!(invalid, Err(Error::DataLoss(_))));
+}
+
+#[test]
+fn test_lease_attachment_key() {
+    let layout = Layout::new(42);
+    let commit = commit();
     let valid_attach = layout.pack_lease_attachment_key(commit, b"/registry/pods/p1");
     assert_eq!(
         layout
@@ -263,101 +256,138 @@ fn test_change_value_and_latest_codec() {
         layout.unpack_lease_attachment_key(commit, b"corrupt-attachment-key"),
         Err(Error::DataLoss(_))
     ));
+}
 
-    let chg_key = layout
-        .change
-        .pack(&(Versionstamp::complete(*commit.as_vs10(), 7),));
-    assert_eq!(layout.unpack_change_key(&chg_key).unwrap(), (commit, 7));
-    assert!(matches!(
-        layout.unpack_change_key(b"corrupt-change-key"),
-        Err(Error::DataLoss(_))
-    ));
+#[test]
+fn test_change_key_sequence() {
+    let layout = Layout::new(42);
+    let stamp = Versionstamp::complete(*commit().as_vs10(), 7);
+    let key = Subspace::from(42u64).pack(&(3i64, stamp));
+
+    let valid = layout.unpack_change_key(&key);
+    let invalid = layout.unpack_change_key(b"corrupt-change-key");
+
+    assert_eq!(valid.unwrap(), (commit(), 7));
+    assert!(matches!(invalid, Err(Error::DataLoss(_))));
+}
+
+#[test]
+fn test_write_barrier_range() {
+    let layout = Layout::new(42);
     let (wb_begin, wb_end) = layout.write_barrier_range();
     for slot in [0, WRITE_BARRIER_SLOTS - 1] {
         let key = layout.pack_write_barrier_key(slot);
         assert!(key.as_slice() >= wb_begin.as_slice() && key.as_slice() < wb_end.as_slice());
     }
+}
 
-    let header = ValueHeader {
-        chunks: 1,
-        raw_len: 5,
-        create_rev: 100,
-        version: 3,
-        lease: 99,
-    };
-    let chunk0 = header.encode_chunk0(b"hello");
-    let (decoded_hdr, payload) = ValueHeader::decode_chunk0(&chunk0, b"vh").unwrap();
-    assert_eq!(decoded_hdr, header);
+#[test]
+fn test_value_header_payload() {
+    let header = header();
+    let bytes = [
+        1, 0, 5, 0, 0, 0, 100, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 99, 0, 0, 0, 0, 0, 0,
+        0, b'h', b'e', b'l', b'l', b'o',
+    ];
+
+    let encoded = header.encode_chunk0(b"hello");
+    let (decoded, payload) = ValueHeader::decode_chunk0(&bytes, b"vh").unwrap();
+
+    assert_eq!(encoded, bytes);
+    assert_eq!(decoded, header);
     assert_eq!(payload, b"hello");
-    assert!(matches!(
-        ValueHeader::decode_chunk0(&chunk0[..chunk0.len() - 6], b"vh"),
-        Err(Error::DataLoss(_))
-    ));
-    assert!(matches!(
-        ValueHeader::decode_chunk0(&chunk0[..chunk0.len() - 1], b"vh"),
-        Err(Error::DataLoss(_))
-    ));
+}
+
+#[test]
+fn test_value_chunk_invalid() {
+    let header = header();
+    let chunk = header.encode_chunk0(b"hello");
     let bad_tombstone = ValueHeader::tombstone().encode_chunk0(b"x");
-    assert!(matches!(
-        ValueHeader::decode_chunk0(&bad_tombstone, b"vh"),
-        Err(Error::DataLoss(_))
-    ));
     let bad_chunks = ValueHeader {
         chunks: 2,
-        raw_len: 5,
-        ..header.clone()
+        ..header
     }
     .encode_chunk0(b"hello");
-    assert!(matches!(
-        ValueHeader::decode_chunk0(&bad_chunks, b"vh"),
-        Err(Error::DataLoss(_))
-    ));
+    for bytes in [&chunk[..29], &chunk[..34], &bad_tombstone, &bad_chunks] {
+        let result = ValueHeader::decode_chunk0(bytes, b"vh");
 
-    let empty_live = ValueHeader {
+        assert!(matches!(result, Err(Error::DataLoss(_))), "{bytes:?}");
+    }
+}
+
+fn empty_live() -> ValueHeader {
+    ValueHeader {
         chunks: 0,
         raw_len: 0,
         create_rev: 0,
         version: 1,
         lease: 0,
-    };
-    let empty_chunk0 = empty_live.encode_chunk0(&[]);
-    assert_eq!(empty_chunk0.len(), 30);
-    let (decoded_empty, empty_payload) = ValueHeader::decode_chunk0(&empty_chunk0, b"vh").unwrap();
-    assert_eq!(decoded_empty, empty_live);
-    assert!(empty_payload.is_empty());
+    }
+}
 
-    let latest = LatestRecord {
-        mod_commit: commit,
-        header: header.clone(),
-    };
+#[test]
+fn test_empty_value_and_tombstone() {
+    for (header, present) in [(empty_live(), true), (ValueHeader::tombstone(), false)] {
+        let bytes = header.encode_chunk0(&[]);
+
+        let (decoded, payload) = ValueHeader::decode_chunk0(&bytes, b"vh").unwrap();
+
+        assert_eq!(bytes.len(), 30);
+        assert_eq!(decoded, header);
+        assert_eq!(decoded.view(commit(), 12).is_some(), present);
+        assert!(payload.is_empty());
+    }
+}
+
+#[test]
+fn test_latest_versionstamp() {
+    let header = header();
+    let expected = [
+        255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 1, 0, 5, 0, 0, 0, 100, 0, 0, 0, 0, 0, 0,
+        0, 3, 0, 0, 0, 0, 0, 0, 0, 99, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    ];
+    let mut stamped = expected[..40].to_vec();
+    stamped[..10].copy_from_slice(commit().as_vs10());
+
     let versionstamped = LatestRecord::encode_versionstamped(header.clone());
-    let offset_pos = versionstamped.len() - 4;
-    assert_eq!(offset_pos, 40);
-    let offset = u32::from_le_bytes(versionstamped[offset_pos..].try_into().unwrap()) as usize;
-    assert_eq!(offset, 0);
+    let decoded = LatestRecord::decode(&stamped, b"lat").unwrap();
+
+    assert_eq!(versionstamped, expected);
     assert_eq!(
-        &versionstamped[offset..offset + 10],
-        CommitVersion::PLACEHOLDER.as_vs10()
+        decoded,
+        LatestRecord {
+            mod_commit: commit(),
+            header
+        }
     );
-    let mut stamped = versionstamped[..offset_pos].to_vec();
-    stamped[offset..offset + 10].copy_from_slice(commit.as_vs10());
-    assert_eq!(LatestRecord::decode(&stamped, b"lat").unwrap(), latest);
-    assert!(matches!(
-        LatestRecord::decode(&stamped[..stamped.len() - 1], b"lat"),
-        Err(Error::DataLoss(_))
-    ));
-    assert!(matches!(
-        LatestRecord::decode(&[0u8; LATEST_RECORD_LEN], b"lat"),
-        Err(Error::DataLoss(_))
-    ));
-    let placeholder_latest = LatestRecord {
-        mod_commit: CommitVersion::PLACEHOLDER,
-        header: header.clone(),
+}
+
+#[test]
+fn test_latest_commit_invalid() {
+    let record = |mod_commit| {
+        LatestRecord {
+            mod_commit,
+            header: header(),
+        }
+        .encode()
     };
-    assert!(matches!(
-        LatestRecord::decode(&placeholder_latest.encode(), b"lat"),
-        Err(Error::DataLoss(_))
-    ));
+    let valid = record(commit());
+    for bytes in [
+        &valid[..39],
+        &[0u8; LATEST_RECORD_LEN],
+        &record(CommitVersion::ZERO),
+        &record(CommitVersion::PLACEHOLDER),
+    ] {
+        let result = LatestRecord::decode(bytes, b"lat");
+
+        assert!(matches!(result, Err(Error::DataLoss(_))), "{bytes:?}");
+    }
+}
+
+#[test]
+fn test_latest_header_invalid() {
+    let commit = commit();
+    let header = header();
+    let empty_live = empty_live();
     let corrupt_latest_cases = [
         ValueHeader {
             chunks: 1,
@@ -419,23 +449,45 @@ fn test_change_value_and_latest_codec() {
             mod_commit: commit,
             header: bad_header,
         };
-        assert!(matches!(
-            LatestRecord::decode(&bad_latest.encode(), b"lat"),
-            Err(Error::DataLoss(_))
-        ));
+
+        let result = LatestRecord::decode(&bad_latest.encode(), b"lat");
+
+        assert!(matches!(result, Err(Error::DataLoss(_))), "{bad_latest:?}");
+    }
+}
+
+#[test]
+fn test_revision_codec() {
+    let codec = RevisionCodec::new(1_000_000);
+    for (revision, bytes) in [
+        (0, [0, 0, 0, 0, 0, 0x0f, 0x42, 0x40, 0, 0]),
+        (65_535, [0, 0, 0, 0, 0, 0x0f, 0x42, 0x40, 255, 255]),
+        (65_536, [0, 0, 0, 0, 0, 0x0f, 0x42, 0x41, 0, 0]),
+        (70_196, [0, 0, 0, 0, 0, 0x0f, 0x42, 0x41, 0x12, 0x34]),
+    ] {
+        let stamp = CommitVersion::from_vs10(&bytes);
+
+        let encoded = codec.to_revision(stamp);
+        let decoded = codec.to_commit(revision);
+
+        assert_eq!(encoded, revision);
+        assert_eq!(decoded, stamp);
     }
 }
 
 #[test]
 fn test_revision_codec_bounds() {
-    let base = 1_000_000i64;
-    let codec = RevisionCodec::new(base);
-    let max_delta = (1i64 << 47) - 2;
-    let max_rev = codec.max_revision(base + max_delta);
-    assert!(max_rev > 0);
-    assert!(max_rev.checked_add(1).is_some());
-    let vs = codec.to_commit(max_rev);
-    assert_eq!(codec.to_revision(vs), max_rev);
+    let codec = RevisionCodec::new(1_000_000);
+    for (read_version, expected) in [
+        (1_000_000, 65_535),
+        (1_000_001, 131_071),
+        (140_737_489_355_326, 9_223_372_036_854_710_271),
+    ] {
+        let max = codec.max_revision(read_version);
+
+        assert_eq!(max, expected, "read version {read_version}");
+        assert_eq!(codec.to_revision(codec.to_commit(expected)), expected);
+    }
 }
 
 #[test]

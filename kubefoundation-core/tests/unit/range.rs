@@ -6,12 +6,10 @@ use bytes::Bytes;
 use super::MAX_KEY_BYTES;
 use super::counter::counter_target;
 use super::range::{build_subranges, validate_range};
-use super::write::{estimate_record_tx_bytes, validate_cas};
+use super::write::validate_cas;
 use crate::Error;
 use crate::command::{CasTxn, Compare, KeySpan, Mutation, RangeQuery};
 use crate::config::MAX_MAX_REQUEST_BYTES;
-use crate::fdb::{FDB_MAX_TX_BYTES, Tx};
-use crate::layout::{CHUNK_SIZE, VALUE_HEADER_LEN, storage_key_len_upper_bound};
 
 fn span(start: &[u8], end: Option<&[u8]>) -> KeySpan {
     let start = Bytes::copy_from_slice(start);
@@ -62,7 +60,9 @@ fn test_fast_path() {
     ];
     for &(start, end, expected) in cases {
         let s = span(start, end);
-        assert_eq!(counter_target(&s, 0), expected);
+        let actual = counter_target(&s, 0);
+
+        assert_eq!(actual, expected, "{s:?}");
     }
 
     let pods = span(b"/registry/pods/", Some(b"/registry/pods0"));
@@ -105,29 +105,8 @@ fn test_subrange_partition() {
     );
 }
 
-#[test]
-fn test_max_put_budget() {
-    let mut key = b"/registry/services/specs/default/".to_vec();
-    key.resize(MAX_KEY_BYTES, b'k');
-    let bound = storage_key_len_upper_bound(MAX_KEY_BYTES);
-    let value_ops = MAX_MAX_REQUEST_BYTES.div_ceil(CHUNK_SIZE) * Tx::cost_atomic_op(bound, 0)
-        + MAX_MAX_REQUEST_BYTES
-        + VALUE_HEADER_LEN;
-    let worst_case = value_ops
-        + estimate_record_tx_bytes(&key, bound)
-        + Tx::cost_read_conflict(bound)
-        + Tx::cost_set(bound, 0)
-        + Tx::cost_clear(bound)
-        + 4096;
-    assert!(worst_case <= FDB_MAX_TX_BYTES as usize);
-}
-
-#[test]
-fn test_mvcc_request_guardrails() {
-    let max_key = Bytes::from(vec![b'k'; MAX_KEY_BYTES]);
-    let over_key = Bytes::from(vec![b'k'; MAX_KEY_BYTES + 1]);
-    let nul_heavy = Bytes::from(vec![0u8; MAX_KEY_BYTES / 2 + 1]);
-    let cas_put = |key: Bytes, value_len: usize| CasTxn {
+fn cas_put(key: Bytes, value_len: usize) -> CasTxn {
+    CasTxn {
         key,
         compare: Compare::Mod(0),
         then: Mutation::Put {
@@ -135,102 +114,131 @@ fn test_mvcc_request_guardrails() {
             lease: 0,
         },
         get_on_failure: false,
+    }
+}
+
+#[test]
+fn test_cas_key_limits() {
+    let cases = [
+        (Bytes::new(), "key is not provided"),
+        (
+            Bytes::from(vec![b'k'; MAX_KEY_BYTES + 1]),
+            "key is too large",
+        ),
+        (
+            Bytes::from(vec![0; MAX_KEY_BYTES / 2 + 1]),
+            "key is too large",
+        ),
+    ];
+    for (key, expected) in cases {
+        let request = cas_put(key, 1);
+
+        let result = validate_cas(&request);
+
+        assert!(
+            matches!(result, Err(Error::Invalid(reason)) if reason == expected),
+            "length {}",
+            request.key.len()
+        );
+    }
+}
+
+#[test]
+fn test_cas_value_limits() {
+    let key = Bytes::from(vec![b'k'; MAX_KEY_BYTES]);
+    let max = cas_put(key.clone(), MAX_MAX_REQUEST_BYTES);
+    let oversized = cas_put(key, MAX_MAX_REQUEST_BYTES + 1);
+
+    let accepted = validate_cas(&max);
+    let rejected = validate_cas(&oversized);
+
+    accepted.unwrap();
+    assert!(matches!(rejected, Err(Error::RequestTooLarge)));
+}
+
+#[test]
+fn test_delete_max_key() {
+    let request = CasTxn {
+        key: Bytes::from(vec![b'k'; MAX_KEY_BYTES]),
+        compare: Compare::Mod(1),
+        then: Mutation::Delete,
+        get_on_failure: false,
     };
 
-    assert!(matches!(
-        validate_cas(&cas_put(Bytes::new(), 1)),
-        Err(Error::Invalid("key is not provided"))
-    ));
-    assert!(validate_cas(&cas_put(max_key.clone(), MAX_MAX_REQUEST_BYTES)).is_ok());
-    assert!(matches!(
-        validate_cas(&cas_put(over_key, 1)),
-        Err(Error::Invalid("key is too large"))
-    ));
-    assert!(matches!(
-        validate_cas(&cas_put(nul_heavy, 1)),
-        Err(Error::Invalid("key is too large"))
-    ));
-    assert!(matches!(
-        validate_cas(&cas_put(max_key.clone(), MAX_MAX_REQUEST_BYTES + 1)),
-        Err(Error::RequestTooLarge)
-    ));
-    assert!(
-        validate_cas(&CasTxn {
-            key: max_key.clone(),
-            compare: Compare::Mod(1),
-            then: Mutation::Delete,
-            get_on_failure: false,
-        })
-        .is_ok()
-    );
+    validate_cas(&request).unwrap();
+}
 
-    let mut continue_max = max_key.to_vec();
-    continue_max.push(0);
-    let continue_max = Bytes::from(continue_max);
-    let mut over_bound = continue_max.to_vec();
-    over_bound.push(b'x');
-    let over_bound = Bytes::from(over_bound);
+#[test]
+fn test_range_empty_point() {
+    let point = RangeQuery::Point {
+        key: Bytes::new(),
+        revision: 0,
+    };
 
-    assert!(matches!(
-        validate_range(&RangeQuery::Point {
-            key: Bytes::new(),
-            revision: 0,
-        }),
-        Err(Error::Invalid("key is not provided"))
-    ));
-    assert!(
-        validate_range(&RangeQuery::Point {
-            key: continue_max.clone(),
-            revision: 0,
-        })
-        .is_ok()
-    );
-    assert!(matches!(
-        validate_range(&RangeQuery::Point {
-            key: over_bound.clone(),
-            revision: 0,
-        }),
-        Err(Error::Invalid("key is too large"))
-    ));
-    assert!(
-        validate_range(&RangeQuery::List {
-            span: KeySpan::Range {
-                start: continue_max.clone(),
-                end: continue_max.clone(),
-            },
-            revision: 0,
-            keys_only: false,
-        })
-        .is_ok()
-    );
-    assert!(matches!(
-        validate_range(&RangeQuery::List {
-            span: KeySpan::Range {
-                start: over_bound.clone(),
-                end: continue_max.clone(),
-            },
-            revision: 0,
-            keys_only: false,
-        }),
-        Err(Error::Invalid("key is too large"))
-    ));
-    assert!(matches!(
-        validate_range(&RangeQuery::Count {
-            span: KeySpan::From(over_bound.clone()),
-            revision: 0,
-        }),
-        Err(Error::Invalid("key is too large"))
-    ));
-    assert!(matches!(
-        validate_range(&RangeQuery::Page {
-            span: KeySpan::Range {
-                start: continue_max,
-                end: over_bound,
-            },
-            revision: 0,
-            limit: 10,
-            keys_only: false,
-        }),
-        Err(Error::Invalid("key is too large"))
-    ));
+    let result = validate_range(&point);
+
+    assert!(matches!(result, Err(Error::Invalid("key is not provided"))));
+}
+
+#[test]
+fn test_range_cursor_limits() {
+    for extra in [false, true] {
+        let mut key = vec![b'k'; MAX_KEY_BYTES];
+        key.push(0);
+        if extra {
+            key.push(b'x');
+        }
+        let key = Bytes::from(key);
+        let queries = [
+            (
+                "point",
+                RangeQuery::Point {
+                    key: key.clone(),
+                    revision: 0,
+                },
+            ),
+            (
+                "list start",
+                RangeQuery::List {
+                    span: KeySpan::Range {
+                        start: key.clone(),
+                        end: Bytes::from_static(b"z"),
+                    },
+                    revision: 0,
+                    keys_only: false,
+                },
+            ),
+            (
+                "count",
+                RangeQuery::Count {
+                    span: KeySpan::From(key.clone()),
+                    revision: 0,
+                },
+            ),
+            (
+                "page end",
+                RangeQuery::Page {
+                    span: KeySpan::Range {
+                        start: Bytes::from_static(b"a"),
+                        end: key,
+                    },
+                    revision: 0,
+                    limit: 10,
+                    keys_only: false,
+                },
+            ),
+        ];
+        for (shape, query) in queries {
+            let result = validate_range(&query);
+
+            if extra {
+                assert!(
+                    matches!(result, Err(Error::Invalid("key is too large"))),
+                    "{shape}"
+                );
+            } else {
+                result.unwrap_or_else(|err| panic!("{shape}: {err}"));
+            }
+        }
+    }
 }

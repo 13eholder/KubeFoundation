@@ -35,86 +35,100 @@ fn page_at(rev: i64, events: Vec<Event>) -> ChangePage {
 #[test]
 fn test_page_ring_oversized_page() {
     let ring = PageRing::new(10, 256);
-    let (_rx, seq0, head0) = ring.subscribe();
-    assert_eq!(seq0, 0);
-    assert_eq!(head0, 10);
+    let (_, seq, _) = ring.subscribe();
 
     ring.push(page_at(20, vec![event_at(20, 1024)]));
-    assert_eq!(ring.head(), 20);
-    assert_eq!(ring.start_rev(), 11);
-    match ring.poll_seq(0) {
-        RingPoll::Page(page) => assert_eq!(page.revision, 20),
-        _ => panic!("oversized newest page must not self-evict"),
-    }
-    assert!(matches!(ring.poll_seq(1), RingPoll::CaughtUp));
-
+    let first = ring.poll_seq(seq);
     ring.push(page_at(30, vec![event_at(30, 1024)]));
-    assert_eq!(ring.head(), 30);
-    assert_eq!(ring.start_rev(), 21);
-    match ring.poll_seq(0) {
-        RingPoll::Evicted {
-            new_seq,
-            new_head,
-            ring_start_rev,
-        } => {
-            assert_eq!(new_seq, 2);
-            assert_eq!(new_head, 30);
-            assert_eq!(ring_start_rev, 21);
-        }
-        _ => panic!("expected first page to be evicted once second arrives"),
-    }
-    match ring.poll_seq(1) {
-        RingPoll::Page(page) => assert_eq!(page.revision, 30),
-        _ => panic!("second page must remain available"),
-    }
+
+    assert!(matches!(first, RingPoll::Page(page) if page.events == [event_at(20, 1024)]));
+    assert!(
+        matches!(ring.poll_seq(seq), RingPoll::Evicted {new_seq, new_head: 30, ring_start_rev: 21} if new_seq == seq + 2)
+    );
+    assert!(
+        matches!(ring.poll_seq(seq + 1), RingPoll::Page(page) if page.events == [event_at(30, 1024)])
+    );
+    assert!(matches!(ring.poll_seq(seq + 2), RingPoll::CaughtUp));
+}
+
+#[tokio::test]
+async fn test_page_ring_subscriber_notification() {
+    let ring = PageRing::new(10, 1024);
+    let (mut rx, seq, _) = ring.subscribe();
+    let mut changed = Box::pin(rx.changed());
+    assert!(futures::poll!(&mut changed).is_pending());
+
+    ring.push(page_at(20, vec![event_at(20, 10)]));
+
+    assert!(matches!(
+        futures::poll!(&mut changed),
+        std::task::Poll::Ready(Ok(()))
+    ));
+    drop(changed);
+    assert_eq!(*rx.borrow(), seq + 1);
+    assert!(matches!(ring.poll_seq(seq), RingPoll::Page(page) if page.revision == 20));
 }
 
 #[test]
 fn test_page_ring_replay() {
-    let ring = PageRing::new(100, 1024);
-    ring.push(page_at(110, vec![event_at(105, 100), event_at(110, 100)]));
-    ring.push(ChangePage {
-        events: Vec::new(),
-        revision: 110,
-        compact_revision: 0,
-        compacted: false,
-    });
+    let ring = PageRing::new(100, 4096);
+    let expected = vec![event_at(105, 100), event_at(110, 100)];
+    ring.push(page_at(110, expected.clone()));
+    ring.push(page_at(110, vec![]));
 
-    let seq = match ring.locate_replay(105, 110, 0) {
-        ReplayStart::FromSeq(seq) => seq,
-        other => panic!("expected FromSeq, got {other:?}"),
+    let ReplayStart::FromSeq(seq) = ring.locate_replay(105, 110, 0) else {
+        panic!("expected replay")
     };
-    assert_eq!(seq, 0);
-    match ring.poll_replay(seq, 105, 110, 0) {
-        ReplayStep::Page(page) => assert_eq!(page.revision, 110),
-        _ => panic!("expected replay page at 110"),
-    }
-    assert!(matches!(
-        ring.poll_replay(seq + 1, 111, 110, 0),
-        ReplayStep::Done
-    ));
+    let ReplayStep::Page(page) = ring.poll_replay(seq, 105, 110, 0) else {
+        panic!("missing event page")
+    };
+    let next = ring.poll_replay(seq + 1, 111, 110, 0);
+
+    assert_eq!(page.revision, 110);
+    assert_eq!(page.events, expected);
+    assert!(matches!(next, ReplayStep::Done));
+}
+
+#[test]
+fn test_page_ring_replay_eviction() {
+    let ring = PageRing::new(100, 1024);
+    ring.push(page_at(110, vec![event_at(105, 1024)]));
+    let ReplayStart::FromSeq(seq) = ring.locate_replay(105, 110, 0) else {
+        panic!("expected replay")
+    };
 
     ring.push(page_at(120, vec![event_at(115, 100)]));
+    let previous = ring.poll_replay(seq, 110, 120, 0);
+    let ReplayStart::FromSeq(tail) = ring.locate_replay(111, 120, 0) else {
+        panic!("expected tail")
+    };
+    let replay = ring.poll_replay(tail, 111, 120, 0);
+
     assert_eq!(ring.start_rev(), 111);
     assert_eq!(ring.locate_replay(110, 120, 0), ReplayStart::Miss);
-    assert!(matches!(
-        ring.poll_replay(0, 110, 120, 0),
-        ReplayStep::Evicted
-    ));
+    assert!(matches!(previous, ReplayStep::Evicted));
+    assert!(
+        matches!(replay, ReplayStep::Page(page) if page.revision == 120 && page.events == [event_at(115, 100)])
+    );
+}
 
-    let tail_seq = match ring.locate_replay(111, 120, 0) {
-        ReplayStart::FromSeq(seq) => seq,
-        other => panic!("expected tail FromSeq, got {other:?}"),
+#[test]
+fn test_page_ring_compaction_during_replay() {
+    let ring = PageRing::new(100, 1024);
+    ring.push(page_at(120, vec![event_at(115, 100)]));
+    let ReplayStart::FromSeq(seq) = ring.locate_replay(111, 120, 0) else {
+        panic!("expected replay")
     };
-    match ring.poll_replay(tail_seq, 111, 120, 0) {
-        ReplayStep::Page(page) => assert_eq!(page.revision, 120),
-        _ => panic!("expected tail replay page at 120"),
-    }
+
+    let stale = ring.poll_replay(seq, 111, 120, 115);
+    let boundary = ring.poll_replay(seq, 115, 120, 115);
 
     assert_eq!(
         ring.locate_replay(111, 120, 115),
         ReplayStart::Compacted(115)
     );
+    assert!(matches!(stale, ReplayStep::Compacted(115)));
+    assert!(matches!(boundary, ReplayStep::Page(page) if page.events == [event_at(115, 100)]));
 }
 
 #[test]

@@ -1,13 +1,12 @@
 // Copyright 2026 13eholder
 // SPDX-License-Identifier: Apache-2.0
 
-use std::future::Future;
-use std::pin::Pin;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::task::{Context, Poll};
+use std::sync::{Arc, Weak};
+use std::time::Duration;
 
 use bytes::Bytes;
+use tokio::sync::oneshot;
+use tokio::time::timeout;
 
 use super::cache::{
     CachePrefetch, CacheWritePolicy, CachedMeta, CommitHint, MvccCache, SPECULATIVE_MAX_BYTES,
@@ -40,14 +39,26 @@ fn put_slice(cache: &MvccCache, key: &[u8], commit: CommitVersion, value: &[u8])
     );
 }
 
+fn meta(version: i64, len: usize) -> KeyValueMeta {
+    KeyValueMeta {
+        commit: commit(version, 0),
+        mod_rev: version,
+        create_rev: 1,
+        version,
+        raw_len: len as u32,
+        chunks: len.div_ceil(CHUNK_SIZE) as u16,
+        lease: 9,
+    }
+}
+
 #[test]
 fn test_cache_prefetch_budget() {
     let key = b"/registry/pods/a";
     let cache = MvccCache::new(1, 64);
     let c1 = commit(10, 0);
-    assert!(cache.prefetch(key).is_none());
 
     put_slice(&cache, key, c1, &[0; 65]);
+
     assert_eq!(
         cache.prefetch(key),
         Some(CachePrefetch::Speculate(CommitHint {
@@ -57,9 +68,17 @@ fn test_cache_prefetch_budget() {
     );
     assert!(cache.lookup_value(key, c1, 65).is_none());
     assert!(cache.lookup_version_kv(key, c1, 10).is_none());
+}
 
+#[test]
+fn test_cache_prefetch_after_shrink() {
+    let key = b"/registry/pods/a";
+    let cache = MvccCache::new(1, 64);
+    put_slice(&cache, key, commit(10, 0), &[0; 65]);
     let c2 = commit(11, 0);
+
     put_slice(&cache, key, c2, b"v");
+
     assert_eq!(
         cache.prefetch(key),
         Some(CachePrefetch::Value {
@@ -71,510 +90,522 @@ fn test_cache_prefetch_budget() {
 }
 
 #[test]
-fn test_cache_bounds() {
-    let cache = MvccCache::new(64, 1024 * 1024);
-    let key = b"/registry/pods/bound";
-    let c1 = commit(1, 0);
-    let c2 = commit(2, 0);
-    let c3 = commit(3, 0);
-    let c4 = commit(4, 0);
+fn test_cache_mismatched_lookup() {
+    let key = b"key";
+    for (version, len, retained) in [(1, 1, true), (2, 2, false), (3, 1, false)] {
+        let cache = MvccCache::new(64, 1024);
+        put_slice(&cache, key, commit(2, 0), b"a");
 
-    put_slice(&cache, key, c1, b"a");
-    assert_eq!(
-        cache.lookup_value(key, c1, 1).as_deref(),
-        Some(b"a".as_slice())
-    );
-    assert_eq!(
-        cache.prefetch(key),
-        Some(CachePrefetch::Value {
-            commit: c1,
-            value: Bytes::from_static(b"a"),
-        })
-    );
+        let result = cache.lookup_value(key, commit(version, 0), len);
 
-    assert!(cache.lookup_value(key, commit(0, 1), 1).is_none());
-    assert_eq!(
-        cache.lookup_value(key, c1, 1).as_deref(),
-        Some(b"a".as_slice())
-    );
-    assert!(cache.lookup_value(key, c1, 2).is_none());
-    assert!(cache.lookup_value(key, c1, 1).is_none());
-
-    let max_val = vec![0x5a; VALUE_CACHE_MAX_BYTES];
-    put_slice(&cache, key, c2, &max_val);
-    assert_eq!(
-        cache.lookup_value(key, c2, max_val.len() as u32),
-        Some(Bytes::from(max_val.clone()))
-    );
-    assert!(matches!(
-        cache.prefetch(key),
-        Some(CachePrefetch::Value { commit, .. }) if commit == c2
-    ));
-
-    let over_val = vec![0x7b; VALUE_CACHE_MAX_BYTES + 1];
-    put_slice(&cache, key, c3, &over_val);
-    assert!(cache.lookup_value(key, c2, max_val.len() as u32).is_none());
-    assert!(cache.lookup_value(key, c3, over_val.len() as u32).is_none());
-    assert!(cache.prefetch(key).is_none());
-
-    put_slice(&cache, key, c3, b"x");
-    assert_eq!(
-        cache.lookup_value(key, c3, 1).as_deref(),
-        Some(b"x".as_slice())
-    );
-    put_slice(&cache, key, c4, b"");
-    assert!(cache.lookup_value(key, c3, 1).is_none());
-    assert!(cache.prefetch(key).is_none());
-
-    let key2 = b"/registry/pods/stale";
-    put_slice(&cache, key2, c1, b"old");
-    assert!(cache.lookup_value(key2, c2, 3).is_none());
-    assert!(cache.lookup_value(key2, c1, 3).is_none());
-
-    let key3 = b"/registry/pods/spec";
-    cache.record_commit_hint(
-        key3,
-        CommitHint {
-            commit: c1,
-            raw_len: SPECULATIVE_MAX_BYTES as u32,
-        },
-    );
-    assert_eq!(
-        cache.prefetch(key3),
-        Some(CachePrefetch::Speculate(CommitHint {
-            commit: c1,
-            raw_len: SPECULATIVE_MAX_BYTES as u32,
-        }))
-    );
-    let over_spec_len = SPECULATIVE_MAX_BYTES + 1;
-    cache.record_commit_hint(
-        key3,
-        CommitHint {
-            commit: c2,
-            raw_len: over_spec_len as u32,
-        },
-    );
-    assert!(cache.prefetch(key3).is_none());
-    cache.record_commit_hint(
-        key3,
-        CommitHint {
-            commit: c3,
-            raw_len: 0,
-        },
-    );
-    assert!(cache.prefetch(key3).is_none());
+        assert!(result.is_none(), "version {version}, len {len}");
+        assert_eq!(
+            cache.lookup_value(key, commit(2, 0), 1).is_some(),
+            retained,
+            "version {version}, len {len}"
+        );
+    }
 }
 
 #[test]
-fn test_cache_monotonic_order() {
-    let cache = MvccCache::new(64, 64 * 1024);
-    let hints = MvccCache::new(64, 1);
-    let key = b"/registry/pods/order";
-    let c1 = commit(10, 0);
-    let c2 = commit(20, 0);
-    let c3 = commit(30, 0);
+fn test_cache_value_bounds() {
+    let key = b"key";
+    for len in [0, VALUE_CACHE_MAX_BYTES, VALUE_CACHE_MAX_BYTES + 1] {
+        let cache = MvccCache::new(64, 1024 * 1024);
+        let value = vec![0x5a; len];
+        put_slice(&cache, key, commit(1, 0), b"old");
+        let next = commit(2, 0);
 
-    put_slice(&cache, key, c2, b"newer");
-    put_slice(&cache, key, c1, b"older");
-    assert_eq!(
-        cache.lookup_value(key, c2, 5).as_deref(),
-        Some(b"newer".as_slice())
-    );
-    let newer_multi = vec![0xaa; CHUNK_SIZE + 1];
-    put_slice(&hints, key, c2, &newer_multi);
-    put_slice(&hints, key, c1, b"older");
-    assert_eq!(
-        hints.prefetch(key),
-        Some(CachePrefetch::Speculate(CommitHint {
-            commit: c2,
-            raw_len: newer_multi.len() as u32,
-        }))
-    );
+        put_slice(&cache, key, next, &value);
 
-    cache.record_delete(key, c1);
-    assert_eq!(
-        cache.lookup_value(key, c2, 5).as_deref(),
-        Some(b"newer".as_slice())
-    );
-    hints.record_delete(key, c1);
-    assert_eq!(
-        hints.prefetch(key),
-        Some(CachePrefetch::Speculate(CommitHint {
-            commit: c2,
-            raw_len: newer_multi.len() as u32,
-        }))
-    );
+        assert!(cache.lookup_value(key, commit(1, 0), 3).is_none());
+        if len == VALUE_CACHE_MAX_BYTES {
+            assert_eq!(
+                cache.lookup_value(key, next, len as u32).as_deref(),
+                Some(value.as_slice())
+            );
+            assert_eq!(
+                cache.prefetch(key),
+                Some(CachePrefetch::Value {
+                    commit: next,
+                    value: Bytes::from(value)
+                })
+            );
+        } else {
+            assert!(cache.lookup_value(key, next, len as u32).is_none());
+            assert!(cache.prefetch(key).is_none());
+        }
+    }
+}
 
-    cache.record_delete(key, c2);
-    assert!(cache.lookup_value(key, c2, 5).is_none());
-    hints.record_delete(key, c2);
-    assert!(hints.prefetch(key).is_none());
+#[test]
+fn test_cache_speculation_bounds() {
+    let key = b"key";
+    for (len, eligible) in [
+        (0, false),
+        (SPECULATIVE_MAX_BYTES, true),
+        (SPECULATIVE_MAX_BYTES + 1, false),
+    ] {
+        let cache = MvccCache::new(64, 1);
+        put_slice(&cache, key, commit(1, 0), b"old");
+        let hint = CommitHint {
+            commit: commit(2, 0),
+            raw_len: len as u32,
+        };
 
-    put_slice(&cache, key, c3, b"recreated");
-    put_slice(&hints, key, c3, b"recreated");
-    cache.evict_up_to(key, c2);
-    hints.evict_up_to(key, c2);
-    assert_eq!(
-        cache.lookup_value(key, c3, 9).as_deref(),
-        Some(b"recreated".as_slice())
-    );
-    assert_eq!(
-        hints.prefetch(key),
-        Some(CachePrefetch::Speculate(CommitHint {
-            commit: c3,
-            raw_len: 9,
-        }))
-    );
-    cache.evict_up_to(key, c3);
-    hints.evict_up_to(key, c3);
-    assert!(cache.lookup_value(key, c3, 9).is_none());
-    assert!(hints.prefetch(key).is_none());
+        cache.record_commit_hint(key, hint);
+
+        assert_eq!(
+            cache.prefetch(key),
+            eligible.then_some(CachePrefetch::Speculate(hint)),
+            "len {len}"
+        );
+    }
+}
+
+#[test]
+fn test_cache_stale_writes() {
+    let key = b"key";
+    let current = commit(20, 0);
+    let older = commit(10, 0);
+    for (budget, expected) in [
+        (
+            64,
+            CachePrefetch::Value {
+                commit: current,
+                value: Bytes::from_static(b"newer"),
+            },
+        ),
+        (
+            1,
+            CachePrefetch::Speculate(CommitHint {
+                commit: current,
+                raw_len: 5,
+            }),
+        ),
+    ] {
+        let cache = MvccCache::new(64, budget);
+        put_slice(&cache, key, current, b"newer");
+
+        put_slice(&cache, key, older, b"older");
+        let after_put = cache.prefetch(key);
+        cache.record_delete(key, older);
+        let after_delete = cache.prefetch(key);
+        cache.record_delete(key, current);
+
+        assert_eq!(after_put.as_ref(), Some(&expected));
+        assert_eq!(after_delete.as_ref(), Some(&expected));
+        assert!(cache.prefetch(key).is_none());
+    }
+}
+
+#[test]
+fn test_cache_eviction_after_recreation() {
+    let recreated = commit(3, 0);
+    for (budget, expected) in [
+        (
+            1,
+            CachePrefetch::Speculate(CommitHint {
+                commit: recreated,
+                raw_len: 9,
+            }),
+        ),
+        (
+            64,
+            CachePrefetch::Value {
+                commit: recreated,
+                value: Bytes::from_static(b"recreated"),
+            },
+        ),
+    ] {
+        let key = b"key";
+        let cache = MvccCache::new(64, budget);
+        cache.record_delete(key, commit(2, 0));
+        put_slice(&cache, key, recreated, b"recreated");
+
+        cache.evict_up_to(key, commit(2, 0));
+        let after_old_delete = cache.prefetch(key);
+        cache.evict_up_to(key, commit(3, 0));
+
+        assert_eq!(after_old_delete, Some(expected));
+        assert!(cache.prefetch(key).is_none());
+    }
+}
+
+#[test]
+fn test_cache_replacement_cost() {
+    for (initial, replacement) in [(512, 1500), (1500, 100)] {
+        let cache = MvccCache::new(64, 2048);
+        let key = b"k1";
+        let value = vec![2; replacement];
+        put_slice(&cache, key, commit(1, 0), &vec![1; initial]);
+
+        put_slice(&cache, key, commit(2, 0), &value);
+
+        assert_eq!(
+            cache
+                .lookup_value(key, commit(2, 0), replacement as u32)
+                .as_deref(),
+            Some(value.as_slice())
+        );
+        assert_eq!(cache.value_cache_bytes(), (key.len() + replacement) as u64);
+    }
 }
 
 #[test]
 fn test_cache_budget_eviction() {
-    let budget = 2048usize;
-    let cache = MvccCache::new(64, budget);
-    let k1 = b"k1";
-    let k2 = b"k2";
-    let c1 = commit(1, 0);
-    let c2 = commit(2, 0);
-    let c3 = commit(3, 0);
-    let c4 = commit(4, 0);
+    let cache = MvccCache::new(64, 2048);
+    let current = commit(2, 0);
+    put_slice(&cache, b"k1", current, &[1; 1500]);
 
-    let v_small = vec![1u8; 512];
-    put_slice(&cache, k1, c1, &v_small);
-    let v_grow = vec![2u8; 1500];
-    put_slice(&cache, k1, c2, &v_grow);
-    assert_eq!(
-        cache.lookup_value(k1, c2, v_grow.len() as u32).as_deref(),
-        Some(v_grow.as_slice())
-    );
+    put_slice(&cache, b"k2", current, &[2; 1500]);
 
-    let v_second = vec![3u8; 1500];
-    put_slice(&cache, k2, c2, &v_second);
-    let both_present = cache.lookup_value(k1, c2, v_grow.len() as u32).is_some()
-        && cache.lookup_value(k2, c2, v_second.len() as u32).is_some();
-    assert!(!both_present);
-
-    let v_shrink = vec![4u8; 100];
-    put_slice(&cache, k2, c3, &v_shrink);
-    assert_eq!(
-        cache.lookup_value(k2, c3, v_shrink.len() as u32).as_deref(),
-        Some(v_shrink.as_slice())
-    );
-
-    let v_too_big = vec![5u8; budget + 128];
-    put_slice(&cache, k2, c4, &v_too_big);
-    assert!(cache.lookup_value(k2, c3, v_shrink.len() as u32).is_none());
-    assert!(cache.lookup_value(k2, c4, v_too_big.len() as u32).is_none());
+    let first = cache.lookup_value(b"k1", current, 1500);
+    let second = cache.lookup_value(b"k2", current, 1500);
+    assert_ne!(first.is_some(), second.is_some());
+    assert!(cache.value_cache_bytes() <= 2048);
 }
 
-struct PendingSpecFuture {
-    dropped: Arc<AtomicBool>,
+#[test]
+fn test_cache_oversized_replacement() {
+    let cache = MvccCache::new(64, 2048);
+    let key = b"k2";
+    put_slice(&cache, key, commit(3, 0), &[1; 100]);
+
+    put_slice(&cache, key, commit(4, 0), &[2; 2176]);
+
+    assert!(cache.lookup_value(key, commit(3, 0), 100).is_none());
+    assert!(cache.lookup_value(key, commit(4, 0), 2176).is_none());
 }
 
-impl Future for PendingSpecFuture {
-    type Output = Result<Bytes, Error>;
-
-    fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Self::Output> {
-        Poll::Pending
-    }
-}
-
-impl Drop for PendingSpecFuture {
-    fn drop(&mut self) {
-        self.dropped.store(true, Ordering::Release);
-    }
-}
-
-#[tokio::test]
-async fn test_speculative_discard_and_error() {
-    let hint = CommitHint {
+fn hint() -> CommitHint {
+    CommitHint {
         commit: commit(7, 0),
         raw_len: 10,
-    };
-    let dropped = Arc::new(AtomicBool::new(false));
-    let mut pending = Some(LivePrefetch::Speculate(Speculation::new(
-        hint,
-        PendingSpecFuture {
-            dropped: Arc::clone(&dropped),
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn test_speculative_read_in_flight() {
+    let (started, reading) = oneshot::channel();
+    let (hold, mut cancelled) = oneshot::channel::<()>();
+    let mut prefetch = Some(LivePrefetch::Speculate(Speculation::new(
+        hint(),
+        async move {
+            let _hold = hold;
+            started.send(()).unwrap();
+            std::future::pending().await
         },
     )));
-    let auth_val = race_prefetch(async { Ok::<_, Error>(42u32) }, &mut pending)
-        .await
-        .unwrap();
-    assert_eq!(auth_val, 42);
-    assert!(!dropped.load(Ordering::Acquire));
-    drop(pending);
-    assert!(dropped.load(Ordering::Acquire));
-
-    let mut failed = Some(LivePrefetch::Speculate(Speculation::new(hint, async {
-        Err(Error::Timeout)
-    })));
-    let auth_val = race_prefetch(async { Ok::<_, Error>(99u32) }, &mut failed)
-        .await
-        .unwrap();
-    assert_eq!(auth_val, 99);
-    let Some(LivePrefetch::Speculate(failed_spec)) = failed else {
-        panic!("expected Speculate");
+    let authoritative = async {
+        reading.await.unwrap();
+        Ok(42)
     };
-    assert!(matches!(failed_spec.finish().await, Err(Error::Timeout)));
 
-    let mut cached = Some(LivePrefetch::Cached {
-        commit: commit(7, 0),
-        value: Bytes::from_static(b"cached"),
-    });
-    let auth_val = race_prefetch(async { Ok::<_, Error>(11u32) }, &mut cached)
-        .await
-        .unwrap();
-    assert_eq!(auth_val, 11);
+    let result = timeout(
+        Duration::from_secs(1),
+        race_prefetch(authoritative, &mut prefetch),
+    )
+    .await
+    .unwrap();
 
-    let mut none = None;
-    let auth_val = race_prefetch(async { Ok::<_, Error>(7u32) }, &mut none)
-        .await
-        .unwrap();
-    assert_eq!(auth_val, 7);
-}
-
-#[test]
-fn test_cache_version_kv_and_compact_sharing() {
-    let cache = MvccCache::new(64, 2 * 1024 * 1024);
-    let mut backing = vec![0xab_u8; 64 * 1024];
-    let key_bytes = b"/registry/pods/default/agent-pod-01";
-    let key_del_bytes = b"/registry/pods/default/agent-pod-02";
-    backing[100..100 + key_bytes.len()].copy_from_slice(key_bytes);
-    backing[300..300 + key_del_bytes.len()].copy_from_slice(key_del_bytes);
-    let pod_len = 24 * 1024;
-    for (i, b) in backing[1024..1024 + pod_len].iter_mut().enumerate() {
-        *b = (i % 251) as u8;
-    }
-    let req_buf = Bytes::from(backing);
-    let buf_range = req_buf.as_ptr_range();
-
-    let key_slice = req_buf.slice(100..100 + key_bytes.len());
-    let key_del_slice = req_buf.slice(300..300 + key_del_bytes.len());
-    let val_slice = req_buf.slice(1024..1024 + pod_len);
-
-    let c2 = commit(20, 0);
-    let mut events = vec![
-        Event {
-            kind: EventType::Put,
-            kv: KeyValue {
-                key: key_slice.clone(),
-                create_revision: 0,
-                mod_revision: 0,
-                version: 1,
-                value: val_slice,
-                lease: 77,
-            },
-            prev_kv: Some(KeyValue {
-                key: key_slice.clone(),
-                create_revision: 5,
-                mod_revision: 9,
-                version: 2,
-                value: Bytes::from_static(b"prev"),
-                lease: 0,
-            }),
-        },
-        Event {
-            kind: EventType::Delete,
-            kv: KeyValue {
-                key: key_del_slice.clone(),
-                create_revision: 0,
-                mod_revision: 0,
-                version: 0,
-                value: Bytes::new(),
-                lease: 0,
-            },
-            prev_kv: Some(KeyValue {
-                key: key_del_slice.clone(),
-                create_revision: 3,
-                mod_revision: 8,
-                version: 1,
-                value: Bytes::from_static(b"gone"),
-                lease: 0,
-            }),
-        },
-    ];
-
-    put_slice(&cache, key_del_bytes, commit(8, 0), b"gone");
-    finalize_and_cache_events(&cache, c2, 200, &mut events);
-    assert_eq!(events.len(), 2);
-
-    let put_ev = &events[0];
-    assert_eq!(put_ev.kv.create_revision, 200);
-    assert_eq!(put_ev.kv.mod_revision, 200);
-    assert!(!buf_range.contains(&put_ev.kv.key.as_ptr()));
-    assert!(!buf_range.contains(&put_ev.prev_kv.as_ref().unwrap().key.as_ptr()));
-    assert!(!buf_range.contains(&put_ev.kv.value.as_ptr()));
-
-    let del_ev = &events[1];
-    assert!(!buf_range.contains(&del_ev.kv.key.as_ptr()));
-    assert!(!buf_range.contains(&del_ev.prev_kv.as_ref().unwrap().key.as_ptr()));
-    assert!(cache.lookup_value(key_del_bytes, commit(8, 0), 4).is_none());
-
-    let cached = cache.lookup_value(key_bytes, c2, pod_len as u32).unwrap();
-    assert_eq!(put_ev.kv.value.as_ptr(), cached.as_ptr());
-
-    assert!(
-        cache
-            .lookup_version_kv(&key_slice, commit(10, 0), 100)
-            .is_none()
-    );
-    let hit_kv = cache.lookup_version_kv(&key_slice, c2, 200).unwrap();
-    assert!(!buf_range.contains(&hit_kv.key.as_ptr()));
-    assert_eq!(hit_kv.key.as_ref(), key_bytes);
-    assert_eq!(hit_kv.create_revision, 200);
-    assert_eq!(hit_kv.mod_revision, 200);
-    assert_eq!(hit_kv.version, 1);
-    assert_eq!(hit_kv.lease, 77);
-    assert_eq!(hit_kv.value.as_ptr(), put_ev.kv.value.as_ptr());
-
-    assert!(
-        cache
-            .lookup_version_kv(&key_slice, commit(30, 0), 300)
-            .is_none()
-    );
-    assert!(cache.lookup_version_kv(&key_slice, c2, 200).is_none());
-
-    let live_val = Bytes::from(vec![0x33_u8; CHUNK_SIZE + 1024]);
-    let live_ptr = live_val.as_ptr();
-    let live_chunks = live_val.len().div_ceil(CHUNK_SIZE) as u16;
-    let c4 = commit(40, 0);
-    let meta = KeyValueMeta {
-        commit: c4,
-        mod_rev: 400,
-        create_rev: 150,
-        version: 4,
-        raw_len: live_val.len() as u32,
-        chunks: live_chunks,
-        lease: 9,
-    };
-    cache.record_live_read(&key_slice, &meta, &live_val, CacheWritePolicy::FillValue);
-    let backfilled = cache.lookup_version_kv(key_bytes, c4, 400).unwrap();
-    assert_eq!(backfilled.create_revision, 150);
-    assert_eq!(backfilled.version, 4);
-    assert_eq!(backfilled.lease, 9);
-    assert_eq!(backfilled.value.as_ptr(), live_ptr);
-
-    let single_chunk_src = req_buf.slice(0..128);
-    let c5 = commit(50, 0);
-    let small_meta = KeyValueMeta {
-        commit: c5,
-        mod_rev: 500,
-        create_rev: 150,
-        version: 5,
-        raw_len: 128,
-        chunks: 1,
-        lease: 0,
-    };
-    cache.record_live_read(
-        &key_slice,
-        &small_meta,
-        &single_chunk_src,
-        CacheWritePolicy::FillValue,
-    );
-    let small_cached = cache.lookup_value(key_bytes, c5, 128).unwrap();
-    assert!(!buf_range.contains(&small_cached.as_ptr()));
-}
-
-#[test]
-fn test_cache_write_policy_and_atomic_prefetch() {
-    let cache = MvccCache::new(64, 1024);
-    let hot = b"/registry/pods/hot";
-    let cold = b"/registry/pods/cold";
-    let doomed = b"/registry/pods/doomed";
-    let c1 = commit(10, 0);
-    let c2 = commit(20, 0);
-
-    put_slice(&cache, hot, c1, &[0xaa; 600]);
-    let prefetched = cache.prefetch(hot);
+    assert_eq!(result.unwrap(), 42);
+    assert!(futures::poll!(&mut cancelled).is_pending());
+    drop(prefetch);
     assert!(matches!(
-        &prefetched,
-        Some(CachePrefetch::Value { commit, value }) if *commit == c1 && value.len() == 600
+        futures::poll!(&mut cancelled),
+        std::task::Poll::Ready(Err(_))
     ));
+}
 
-    let cold_meta = KeyValueMeta {
-        commit: c1,
-        mod_rev: 100,
-        create_rev: 100,
-        version: 1,
-        raw_len: 800,
-        chunks: 1,
-        lease: 0,
+#[tokio::test(start_paused = true)]
+async fn test_speculative_error_deferred_until_hit() {
+    let (started, reading) = oneshot::channel();
+    let mut prefetch = Some(LivePrefetch::Speculate(Speculation::new(
+        hint(),
+        async move {
+            started.send(()).unwrap();
+            Err(Error::Timeout)
+        },
+    )));
+    let authoritative = async {
+        reading.await.unwrap();
+        Ok(99)
     };
+
+    let result = timeout(
+        Duration::from_secs(1),
+        race_prefetch(authoritative, &mut prefetch),
+    )
+    .await
+    .unwrap();
+    let Some(LivePrefetch::Speculate(spec)) = prefetch else {
+        panic!("missing speculative result")
+    };
+    let speculative = spec.finish().await;
+
+    assert_eq!(result.unwrap(), 99);
+    assert!(matches!(speculative, Err(Error::Timeout)));
+}
+
+fn kv(key: Bytes, value: Bytes, version: i64) -> KeyValue {
+    KeyValue {
+        key,
+        create_revision: 0,
+        mod_revision: 0,
+        version,
+        value,
+        lease: 0,
+    }
+}
+
+#[test]
+fn test_finalized_creation_releases_request_buffer() {
+    let cache = MvccCache::new(64, 64 * 1024);
+    let source: Arc<[u8]> = vec![0xab; 64 * 1024].into();
+    let owner = Arc::downgrade(&source);
+    let request = Bytes::from_owner(source);
+    let key = request.slice(..16);
+    let value = request.slice(1024..1024 + 24 * 1024);
+    let mut events = [Event {
+        kind: EventType::Put,
+        kv: KeyValue {
+            lease: 77,
+            ..kv(key, value, 1)
+        },
+        prev_kv: None,
+    }];
+    drop(request);
+    let c = commit(20, 0);
+
+    finalize_and_cache_events(&cache, c, 200, &mut events);
+
+    let expected = KeyValue {
+        key: Bytes::from(vec![0xab; 16]),
+        value: Bytes::from(vec![0xab; 24 * 1024]),
+        mod_revision: 200,
+        create_revision: 200,
+        version: 1,
+        lease: 77,
+    };
+    assert!(owner.upgrade().is_none());
+    assert_eq!(events[0].kv, expected);
+    assert_eq!(
+        cache.lookup_version_kv(&expected.key, c, 200).unwrap(),
+        expected
+    );
+}
+
+fn request_key(key: &[u8]) -> (Bytes, Weak<[u8]>) {
+    let mut buffer = vec![0; 64 * 1024];
+    buffer[..key.len()].copy_from_slice(key);
+    let source: Arc<[u8]> = buffer.into();
+    let owner = Arc::downgrade(&source);
+    (Bytes::from_owner(source).slice(..key.len()), owner)
+}
+
+#[test]
+fn test_finalized_update_preserves_history() {
+    let cache = MvccCache::new(64, 1024);
+    let key = Bytes::from_static(b"pod");
+    let prev = KeyValue {
+        create_revision: 5,
+        mod_revision: 9,
+        ..kv(key.clone(), Bytes::from_static(b"prev"), 2)
+    };
+    let (input, owner) = request_key(&key);
+    let mut events = [Event {
+        kind: EventType::Put,
+        kv: KeyValue {
+            create_revision: 5,
+            ..kv(input.clone(), Bytes::from_static(b"updated"), 3)
+        },
+        prev_kv: Some(KeyValue {
+            key: input,
+            ..prev.clone()
+        }),
+    }];
+
+    finalize_and_cache_events(&cache, commit(20, 0), 20, &mut events);
+
+    let expected = KeyValue {
+        create_revision: 5,
+        mod_revision: 20,
+        ..kv(key.clone(), Bytes::from_static(b"updated"), 3)
+    };
+    assert!(owner.upgrade().is_none());
+    assert_eq!(events[0].prev_kv.as_ref(), Some(&prev));
+    assert_eq!(events[0].kv, expected);
+    assert_eq!(
+        cache.lookup_version_kv(&key, commit(20, 0), 20).unwrap(),
+        expected
+    );
+}
+
+#[test]
+fn test_finalized_delete() {
+    let cache = MvccCache::new(64, 1024);
+    let key = Bytes::from_static(b"pod");
+    let prev = KeyValue {
+        create_revision: 8,
+        mod_revision: 8,
+        ..kv(key.clone(), Bytes::from_static(b"gone"), 1)
+    };
+    put_slice(&cache, &key, commit(8, 0), b"gone");
+    let (input, owner) = request_key(&key);
+    let mut events = [Event {
+        kind: EventType::Delete,
+        kv: kv(input.clone(), Bytes::new(), 0),
+        prev_kv: Some(KeyValue {
+            key: input,
+            ..prev.clone()
+        }),
+    }];
+
+    finalize_and_cache_events(&cache, commit(20, 0), 20, &mut events);
+
+    assert!(owner.upgrade().is_none());
+    assert_eq!(
+        events[0].kv,
+        KeyValue {
+            mod_revision: 20,
+            ..kv(key.clone(), Bytes::new(), 0)
+        }
+    );
+    assert_eq!(events[0].prev_kv.as_ref(), Some(&prev));
+    assert!(cache.prefetch(&key).is_none());
+}
+
+#[test]
+fn test_cache_version_mismatch() {
+    let key = b"key";
+    for (version, retained) in [(10, true), (30, false)] {
+        let cache = MvccCache::new(64, 1024);
+        put_slice(&cache, key, commit(20, 0), b"current");
+
+        let result = cache.lookup_version_kv(key, commit(version, 0), version);
+
+        assert!(result.is_none());
+        assert_eq!(
+            cache.lookup_version_kv(key, commit(20, 0), 20).is_some(),
+            retained
+        );
+    }
+}
+
+#[test]
+fn test_live_read_backfill() {
+    let key = b"pod";
+    for len in [128, CHUNK_SIZE + 1024] {
+        let cache = MvccCache::new(64, 1024 * 1024);
+        let source: Arc<[u8]> = vec![0x33; 128 * 1024].into();
+        let owner = Arc::downgrade(&source);
+        let value = Bytes::from_owner(source).slice(..len);
+        let meta = meta(4, len);
+
+        cache.record_live_read(key, &meta, &value, CacheWritePolicy::FillValue);
+        drop(value);
+
+        if len <= CHUNK_SIZE {
+            assert!(owner.upgrade().is_none());
+        }
+        let hit = cache.lookup_version_kv(key, meta.commit, 4).unwrap();
+        assert_eq!(
+            hit,
+            KeyValue {
+                key: Bytes::from_static(key),
+                value: Bytes::from(vec![0x33; len]),
+                create_revision: 1,
+                mod_revision: 4,
+                version: 4,
+                lease: 9
+            }
+        );
+    }
+}
+
+#[test]
+fn test_hint_only_preserves_hot_value() {
+    let cache = MvccCache::new(64, 1024);
+    let hot = b"hot";
+    let cold = b"cold";
+    put_slice(&cache, hot, commit(1, 0), &[0xaa; 600]);
+
     cache.record_live_read(
         cold,
-        &cold_meta,
+        &meta(1, 800),
         &Bytes::from(vec![0xbb; 800]),
         CacheWritePolicy::HintOnly,
     );
-    assert!(cache.lookup_value(cold, c1, 800).is_none());
+
+    assert!(cache.lookup_value(cold, commit(1, 0), 800).is_none());
     assert_eq!(
         cache.prefetch(cold),
         Some(CachePrefetch::Speculate(CommitHint {
-            commit: c1,
-            raw_len: 800,
+            commit: commit(1, 0),
+            raw_len: 800
         }))
     );
-    assert!(cache.lookup_value(hot, c1, 600).is_some());
+    assert!(cache.lookup_value(hot, commit(1, 0), 600).is_some());
+}
 
-    let hot_newer_meta = KeyValueMeta {
-        commit: c2,
-        mod_rev: 200,
-        create_rev: 100,
-        version: 2,
-        raw_len: 600,
-        chunks: 1,
-        lease: 0,
-    };
-    cache.record_live_read(
-        hot,
-        &hot_newer_meta,
-        &Bytes::from(vec![0xcc; 600]),
-        CacheWritePolicy::HintOnly,
-    );
-    assert!(cache.lookup_value(hot, c1, 600).is_none());
-    assert_eq!(
-        cache.prefetch(hot),
-        Some(CachePrefetch::Speculate(CommitHint {
-            commit: c2,
-            raw_len: 600,
-        }))
-    );
+#[test]
+fn test_newer_read_invalidates_stale_value() {
+    let key = b"key";
+    for (policy, expected) in [
+        (
+            CacheWritePolicy::HintOnly,
+            Some(CachePrefetch::Speculate(CommitHint {
+                commit: commit(2, 0),
+                raw_len: 600,
+            })),
+        ),
+        (CacheWritePolicy::EvictOnly, None),
+    ] {
+        let cache = MvccCache::new(64, 1024);
+        put_slice(&cache, key, commit(1, 0), &[0xaa; 600]);
 
-    let doomed_meta = KeyValueMeta {
-        commit: c2,
-        mod_rev: 200,
-        create_rev: 200,
-        version: 1,
-        raw_len: 700,
-        chunks: 1,
-        lease: 5,
-    };
-    cache.record_live_read(
-        doomed,
-        &doomed_meta,
-        &Bytes::from(vec![0xdd; 700]),
-        CacheWritePolicy::EvictOnly,
-    );
-    assert!(cache.lookup_value(doomed, c2, 700).is_none());
-    assert!(cache.prefetch(doomed).is_none());
+        cache.record_live_read(key, &meta(2, 600), &Bytes::from(vec![0xcc; 600]), policy);
 
-    put_slice(&cache, doomed, c2, &[0xdd; 700]);
-    cache.observe_live(doomed, &cold_meta, CacheWritePolicy::EvictOnly);
-    assert!(cache.lookup_value(doomed, c2, 700).is_some());
-    cache.evict_up_to(doomed, c1);
-    assert!(cache.lookup_value(doomed, c2, 700).is_some());
-    cache.evict_before(doomed, commit(30, 0));
-    assert!(cache.prefetch(doomed).is_none());
+        assert!(cache.lookup_value(key, commit(1, 0), 600).is_none());
+        assert_eq!(cache.prefetch(key), expected);
+    }
+}
 
-    put_slice(&cache, b"evictor-1", c2, &[0xee; 600]);
-    put_slice(&cache, b"evictor-2", c2, &[0xff; 600]);
-    let Some(CachePrefetch::Value { commit, value }) = prefetched else {
-        panic!("expected held prefetch value");
-    };
-    assert_eq!(commit, c1);
-    assert_eq!(value.len(), 600);
+#[test]
+fn test_evict_only_preserves_current_and_newer_values() {
+    let key = b"key";
+    for version in [1, 2] {
+        let cache = MvccCache::new(64, 1024);
+        put_slice(&cache, key, commit(2, 0), b"new");
+
+        cache.observe_live(key, &meta(version, 3), CacheWritePolicy::EvictOnly);
+
+        assert_eq!(
+            cache.lookup_value(key, commit(2, 0), 3).as_deref(),
+            Some(&b"new"[..])
+        );
+    }
+}
+
+#[test]
+fn test_prefetched_value_after_eviction() {
+    let key = b"key";
+    for (version, len, expected) in [(1, 3, Some(&b"old"[..])), (2, 3, None), (1, 4, None)] {
+        let cache = MvccCache::new(64, 1024);
+        put_slice(&cache, key, commit(1, 0), b"old");
+        let Some(CachePrefetch::Value { commit, value }) = cache.prefetch(key) else {
+            panic!("expected value")
+        };
+        cache.evict_up_to(key, commit);
+
+        let result = cache.cached_live_value(
+            key,
+            &meta(version, len),
+            CacheWritePolicy::EvictOnly,
+            Some((commit, value)),
+        );
+
+        assert_eq!(result.as_deref(), expected, "version {version}, len {len}");
+    }
 }

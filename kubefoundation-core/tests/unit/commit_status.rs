@@ -31,6 +31,32 @@ fn make_batch(revision: i64, events_bytes_hint: usize, prev_bytes: usize) -> Com
     )
 }
 
+#[tokio::test]
+async fn test_commit_tracker_wakes_publisher() {
+    for action in ["publish", "release", "unknown", "progress"] {
+        let tracker = Arc::new(CommitTracker::new(5, 4096));
+        let guard = tracker.register_inflight(6, 1);
+        if action == "release" {
+            tracker
+                .register_inflight(7, 2)
+                .complete(make_batch(7, 16, 0));
+            assert!(futures::poll!(std::pin::pin!(tracker.notify().notified())).is_ready());
+        }
+        let mut notified = std::pin::pin!(tracker.notify().notified());
+        assert!(futures::poll!(&mut notified).is_pending());
+
+        match action {
+            "publish" => guard.complete(make_batch(6, 16, 0)),
+            "release" => guard.release(),
+            "unknown" => drop(guard),
+            "progress" => tracker.request_progress(6),
+            _ => unreachable!(),
+        }
+
+        assert!(futures::poll!(&mut notified).is_ready(), "{action}");
+    }
+}
+
 #[test]
 fn test_commit_tracker_dirty_priority() {
     let tracker = Arc::new(CommitTracker::new(10, 300));
@@ -110,37 +136,36 @@ async fn test_commit_tracker_stall_recovery() {
     let slow_clean = clean.register_inflight(6, 1);
     let fast_clean = clean.register_inflight(7, 2);
     fast_clean.complete(make_batch(10, 16, 0));
+    let deadline = Instant::now() + Duration::from_millis(50);
 
-    assert!(matches!(
-        clean.poll_action(1024, Duration::from_millis(50)),
-        CommitAction::WaitUntil(_)
-    ));
+    tokio::time::advance(Duration::from_millis(49)).await;
+    let before = clean.poll_action(1024, Duration::from_millis(50));
+    tokio::time::advance(Duration::from_millis(1)).await;
+    let at_deadline = clean.poll_action(1024, Duration::from_millis(50));
+    clean.finish_recovery(8, 8);
+    let after = clean.poll_action(1024, Duration::from_millis(50));
+    slow_clean.release();
+    let released = clean.poll_action(1024, Duration::from_millis(50));
 
-    tokio::time::advance(Duration::from_millis(60)).await;
+    assert!(matches!(before, CommitAction::WaitUntil(at) if at == deadline));
     assert!(matches!(
-        clean.poll_action(1024, Duration::from_millis(50)),
+        at_deadline,
         CommitAction::Recover {
             reason: DirtyReason::Stall,
             from_head: 5,
-            barrier_slots: 0,
+            barrier_slots: 0
         }
     ));
+    assert!(
+        matches!(after, CommitAction::WaitUntil(at) if at == deadline + Duration::from_millis(50))
+    );
+    assert!(
+        matches!(released, CommitAction::Publish { batches } if batches.len() == 1 && batches[0].revision == 10)
+    );
+}
 
-    clean.finish_recovery(8, 8);
-    assert!(matches!(
-        clean.poll_action(1024, Duration::from_millis(50)),
-        CommitAction::WaitUntil(_)
-    ));
-    slow_clean.release();
-    match clean.poll_action(1024, Duration::from_millis(50)) {
-        CommitAction::Publish { batches } => {
-            assert_eq!(batches.len(), 1);
-            assert_eq!(batches[0].revision, 10);
-            clean.advance_head(10);
-        }
-        _ => panic!("expected buffered rev 10 after slow guard release"),
-    }
-
+#[tokio::test(start_paused = true)]
+async fn test_commit_tracker_unknown_during_recovery() {
     let dirty = Arc::new(CommitTracker::new(5, 1024 * 1024));
     let slow_dirty = dirty.register_inflight(6, 1 << 7);
     let fast_dirty = dirty.register_inflight(7, 1 << 2);
@@ -202,45 +227,44 @@ fn test_commit_tracker_prev_bytes_budget() {
         g.complete(make_batch(rev, 32, 1024 * 1024));
     }
 
-    match tracker.poll_action(1024 * 1024, Duration::from_millis(50)) {
-        CommitAction::Publish { batches } => {
-            assert_eq!(batches.len(), 1);
-            assert_eq!(batches[0].revision, 1);
-            assert!(batches[0].resident_bytes() >= 1024 * 1024);
-            let (total_bytes, _) = tracker.metrics_snapshot();
-            assert!(total_bytes > batches[0].resident_bytes());
-            tracker.advance_head(1);
-        }
-        _ => panic!("expected single prev-kv budgeted batch"),
-    }
+    let pending_bytes = tracker.metrics_snapshot().0;
 
-    let tight = Arc::new(CommitTracker::new(0, 600));
-    for rev in 1..=2i64 {
-        let g = tight.register_inflight(rev, 1);
-        g.complete(make_batch(rev, 40, 204));
-    }
-    assert_eq!(tight.metrics_snapshot().0, 0);
-    assert!(matches!(
-        tight.poll_action(600, Duration::from_millis(50)),
-        CommitAction::Recover {
-            reason: DirtyReason::BufferOffload,
-            from_head: 0,
-            barrier_slots: 0,
-        }
-    ));
+    let result = tracker.poll_action(1024 * 1024, Duration::from_millis(50));
 
-    let huge_prev = Arc::new(CommitTracker::new(0, 600));
-    let g = huge_prev.register_inflight(1, 1);
-    g.complete(make_batch(1, 40, 804));
-    assert_eq!(huge_prev.metrics_snapshot().0, 0);
-    assert!(matches!(
-        huge_prev.poll_action(600, Duration::from_millis(50)),
-        CommitAction::Recover {
-            reason: DirtyReason::BufferOffload,
-            from_head: 0,
-            barrier_slots: 0,
+    let CommitAction::Publish { batches } = result else {
+        panic!("expected publication")
+    };
+    assert_eq!(batches.len(), 1);
+    assert_eq!(batches[0].revision, 1);
+    assert!(pending_bytes >= 5 * 1024 * 1024);
+    assert_eq!(tracker.metrics_snapshot().0, pending_bytes);
+}
+
+#[test]
+fn test_commit_tracker_previous_value_offload() {
+    for (count, len) in [(2, 204), (1, 804)] {
+        let tracker = Arc::new(CommitTracker::new(0, 600));
+
+        for rev in 1..=count {
+            tracker
+                .register_inflight(rev, 1)
+                .complete(make_batch(rev, 40, len));
         }
-    ));
+        let action = tracker.poll_action(600, Duration::from_millis(50));
+
+        assert_eq!(tracker.metrics_snapshot().0, 0);
+        assert!(
+            matches!(
+                action,
+                CommitAction::Recover {
+                    reason: DirtyReason::BufferOffload,
+                    from_head: 0,
+                    barrier_slots: 0
+                }
+            ),
+            "len {len}"
+        );
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -289,7 +313,7 @@ async fn test_commit_tracker_out_of_order_lag() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn test_commit_tracker_draining_lag_and_recovery() {
+async fn test_commit_tracker_draining_lag() {
     let tracker = Arc::new(CommitTracker::new(5, 1024 * 1024));
 
     let g1 = tracker.register_inflight(6, 1);
@@ -299,23 +323,21 @@ async fn test_commit_tracker_draining_lag_and_recovery() {
     assert!(bytes > 0);
     assert_eq!(lag, Duration::from_millis(12));
 
-    let drained_bytes = match tracker.poll_action(4096, Duration::from_millis(50)) {
-        CommitAction::Publish { batches } => {
-            assert_eq!(batches.len(), 1);
-            batches[0].resident_bytes()
-        }
-        _ => panic!("expected Publish"),
-    };
-
+    let published = tracker.poll_action(4096, Duration::from_millis(50));
     tokio::time::advance(Duration::from_millis(33)).await;
-    let (during_bytes, during_lag) = tracker.metrics_snapshot();
-    assert_eq!(during_bytes, drained_bytes);
-    assert_eq!(during_lag, Duration::from_millis(45));
-
+    let during = tracker.metrics_snapshot();
     tracker.advance_head(6);
-    tokio::time::advance(Duration::from_millis(15)).await;
-    assert_eq!(tracker.metrics_snapshot(), (0, Duration::ZERO));
 
+    assert!(
+        matches!(published, CommitAction::Publish { batches } if batches.len() == 1 && batches[0].revision == 6)
+    );
+    assert_eq!(during, (bytes, Duration::from_millis(45)));
+    assert_eq!(tracker.metrics_snapshot(), (0, Duration::ZERO));
+}
+
+#[test]
+fn test_commit_tracker_recovery_prunes_swept_revisions() {
+    let tracker = Arc::new(CommitTracker::new(6, 1024 * 1024));
     let g2 = tracker.register_inflight(7, 1);
     g2.complete(make_batch(8, 32, 0));
     let g3 = tracker.register_inflight(9, 2);
@@ -345,40 +367,43 @@ async fn test_commit_tracker_draining_lag_and_recovery() {
 
 #[test]
 fn test_commit_tracker_advance_head() {
-    let tracker = Arc::new(CommitTracker::new(5, 1024 * 1024));
-    let g_bad = tracker.register_inflight(6, 1 << 11);
-    drop(g_bad);
-    tracker
-        .register_inflight(7, 1)
-        .complete(make_batch(8, 32, 0));
-    tracker
-        .register_inflight(9, 2)
-        .complete(make_batch(12, 32, 0));
+    let tracker = Arc::new(CommitTracker::new(5, 4096));
+    for rev in [8, 12] {
+        tracker
+            .register_inflight(rev, 1)
+            .complete(make_batch(rev, 32, 0));
+    }
 
     tracker.advance_head(8);
+    let action = tracker.poll_action(4096, Duration::from_millis(50));
 
-    assert!(matches!(
-        tracker.poll_action(4096, Duration::from_millis(50)),
-        CommitAction::Recover {
-            reason: DirtyReason::UnknownCommit,
-            from_head: 8,
-            barrier_slots,
-        } if barrier_slots == (1 << 11)
-    ));
-    tracker.finish_recovery(8, 8);
-    match tracker.poll_action(4096, Duration::from_millis(50)) {
-        CommitAction::Publish { batches } => {
-            assert_eq!(batches.len(), 1);
-            assert_eq!(batches[0].revision, 12);
-            tracker.advance_head(12);
-        }
-        _ => panic!("expected rev 12 after advance_head pruned rev 8"),
-    }
-    assert_eq!(tracker.metrics_snapshot().0, 0);
+    let CommitAction::Publish { batches } = action else {
+        panic!("expected publication")
+    };
+    assert_eq!(
+        batches
+            .iter()
+            .map(|batch| batch.revision)
+            .collect::<Vec<_>>(),
+        [12]
+    );
 }
 
 #[test]
-fn test_commit_tracker_late_registration() {
+fn test_commit_tracker_advance_preserves_unknown() {
+    let tracker = Arc::new(CommitTracker::new(5, 4096));
+    drop(tracker.register_inflight(6, 1 << 11));
+
+    tracker.advance_head(8);
+    let action = tracker.poll_action(4096, Duration::from_millis(50));
+
+    assert!(matches!(action, CommitAction::Recover {
+        reason: DirtyReason::UnknownCommit, from_head: 8, barrier_slots,
+    } if barrier_slots == 1 << 11));
+}
+
+#[tokio::test(start_paused = true)]
+async fn test_commit_tracker_late_registration() {
     let tracker = Arc::new(CommitTracker::new(5, 4096));
     let slow = tracker.register_inflight(6, 1);
     tracker
