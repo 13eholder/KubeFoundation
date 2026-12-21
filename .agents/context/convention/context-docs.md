@@ -18,7 +18,8 @@
 | [AGENTS.md](../../../AGENTS.md) | 项目定位、全局禁令、导航表与维护入口 | 规则细则、命令列表或实现细节 |
 | [arch/architecture.md](../arch/architecture.md) | Workspace 三层依赖、各模块一句话职责、高层数据流主干 | 私有函数名、局部数据结构、函数级调用链或算法参数 |
 | [arch/overview.md](../arch/overview.md) | etcd API 支持/拒绝矩阵、Revision 映射、FDB 子空间 Schema、TOML 配置分段与边界 | 与 `architecture.md` 重复的数据流长段落 |
-| [convention/code-style.md](./code-style.md) | 注释与版权头约束、工具链/格式化/静态检查、并发与资源规范、命名约定 | 完整测试命令清单或 Git 提交规范 |
+| [convention/code-style.md](./code-style.md) | 版权头约束、工具链/格式化/静态检查、并发与资源规范、命名约定 | 完整测试命令清单、开源文档/注释细则或 Git 提交规范 |
+| [convention/docs-and-comments.md](./docs-and-comments.md) | 开源文档（`README*` / `docs/`）双语布局与职责边界、源码三层英文注释规范、触发护栏与反面清单 | 具体测试/doc 门控命令、上下文文档维护规范或业务实现细节 |
 | [convention/interfaces.md](./interfaces.md) | Crate 边界、公开门面、内部模块允许/禁止依赖矩阵 | 模块功能复述、内部实现机制或单测文件清单 |
 | [convention/error-handling.md](./error-handling.md) | 领域错误与 gRPC 映射、事务预算/重试/未知提交协议、日志/Panic 与存储校验边界 | 选主或存储模块的内部实现细节 |
 | [convention/testing.md](./testing.md) | 测试分层规则、测试命名、提交前门控与执行命令（全仓唯一命令源）、AGY 测试环境注意事项 | 写死的白盒单测文件枚举列表 |

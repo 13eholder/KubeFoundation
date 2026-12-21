@@ -1,8 +1,8 @@
 # 编程、命名与工程规范
 
-## 1. 注释、版权头与文档
+## 1. 版权头与文档注释
 
-- 禁止 AGENT 新增代码注释或文档，除非用户主动要求（含测试代码）。
+- 开源文档与源码注释规则（含日常触发护栏、三层英文注释规范与反面清单）见 [docs-and-comments.md](./docs-and-comments.md)。
 - 全部 `.rs` 源码与测试文件必须包含 [licenserc.toml](../../../licenserc.toml) 定义的 Apache-2.0 SPDX 版权头；新增 `.rs` 文件使用 `hawkeye format` 自动补齐，提交前通过 `hawkeye check` 校验，不手工编写版权头。
 
 ## 2. 工具链、格式化与静态检查

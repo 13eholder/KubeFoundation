@@ -2,7 +2,7 @@
 
 ## 1. 边界与分层
 
-- 当前阶段不做注入测试与冒烟测试；测试代码同受规则约束，不新增注释。
+- 当前阶段不做注入测试与冒烟测试；测试代码注释约束见 [docs-and-comments.md](./docs-and-comments.md#31-触发护栏与生产流程)。
 - 禁止在生产逻辑中加入 `#[cfg(test)]` 测试分支、埋点或注入钩子；仅为测试开放内部入口时须使用独立的 `#[cfg(test)] impl ...` 块并控制在最小范围。
 - 缺 FDB 后端时直接失败而非 skip（fail-fast）；`fdb-tests` 门控下的测试不在默认构建中，提交前检查必须显式覆盖该 feature。
 
@@ -60,13 +60,14 @@ Rust 测试函数统一命名为 `test_<场景>_<行为>`：
 
 ## 4. 提交前门控与执行命令
 
-提交与合入前**必须**全部通过：版权头检查、格式化、默认与 `fdb-tests` 两套 clippy、以及纯逻辑单测 + 存储契约 + 黑盒 FDB 集成全量测试。
+提交与合入前**必须**全部通过：版权头检查、格式化、Rustdoc 校验、默认与 `fdb-tests` 两套 clippy、以及纯逻辑单测 + 存储契约 + 黑盒 FDB 集成全量测试。
 
 - **工作目录**：仓库根目录。
 - **FDB 测试前置**：宿主机需安装兼容 `fdb-7_3` 的 `libfdb_c`，并通过 [scripts/start-fdb.sh](../../../scripts/start-fdb.sh) 启动单节点 `fdbserver`（监听 `127.0.0.1:14500`，生成 `var/fdb.cluster`）。
 - **参考命令**：
   - 版权头：`hawkeye format` / `hawkeye check`
   - 格式化：`cargo fmt --all`（检查：`cargo fmt --all -- --check`）
+  - Rustdoc：`RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --workspace --document-private-items`
   - Clippy（默认）：`cargo clippy --workspace --all-targets -- -D warnings`
   - Clippy（含 FDB 测试）：`cargo clippy -p kubefoundation-core --features fdb-tests --all-targets -- -D warnings`
   - 纯逻辑单元测试：`cargo test --workspace`
