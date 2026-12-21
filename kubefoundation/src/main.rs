@@ -1,6 +1,9 @@
 // Copyright 2026 13eholder
 // SPDX-License-Identifier: Apache-2.0
 
+//! `kubefoundation` daemon entrypoint: CLI loading, JSON logging, Admin HTTP, active-standby
+//! election, tonic gRPC serving, and graceful vs leadership-loss shutdown.
+
 mod admin;
 
 use std::fmt::Display;
@@ -265,6 +268,8 @@ where
     let result = match failure {
         Some(result) => result,
         None => {
+            // Graceful shutdown: close Watch streams while keeping `publisher` and `renewer` alive
+            // so in-flight unary RPCs can drain for up to `GRACEFUL_DRAIN_TIMEOUT` (5s).
             backend.start_drain();
             tokio::select! {
                 biased;
@@ -273,6 +278,7 @@ where
             }
         }
     };
+    // Leadership loss or worker failure: shed traffic quickly within `LOSS_DRAIN_TIMEOUT` (250ms).
     let drained = drain_server(server, LOSS_DRAIN_TIMEOUT).await;
     combine(
         result.map_err(|e| format!("background error: {e}")),

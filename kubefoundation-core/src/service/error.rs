@@ -28,6 +28,7 @@ pub(super) fn status_code_label(code: Code) -> &'static str {
     }
 }
 
+/// Maps domain [`Error`] values to etcd v3.6.5-compatible `tonic::Status` codes and messages.
 pub(super) fn into_status(error: Error) -> Status {
     match &error {
         Error::Compacted | Error::FutureRevision | Error::LeaseTtlTooLarge => {

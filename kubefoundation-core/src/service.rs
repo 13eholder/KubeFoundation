@@ -1,6 +1,11 @@
 // Copyright 2026 13eholder
 // SPDX-License-Identifier: Apache-2.0
 
+//! tonic gRPC protocol adapters for etcd v3.6.5 `KV`, `Lease`, `Watch`, and `Maintenance`.
+//!
+//! Sole layer depending on `kubefoundation-proto` and `tonic`; validates request shapes,
+//! converts to internal domain commands, and maps [`Error`] to etcd-compatible gRPC statuses.
+
 mod error;
 mod kv;
 mod lease;

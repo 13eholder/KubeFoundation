@@ -15,6 +15,9 @@ use super::{HeaderCtx, into_status, unary};
 use crate::Error;
 use crate::lessor::Lessor;
 
+/// tonic gRPC implementation of `etcdserverpb.Lease`.
+///
+/// Supports auto-ID `LeaseGrant` (`id == 0`) only; rejects revoke, keep-alive, TTL, and list RPCs.
 pub struct LeaseService {
     lessor: Arc<Lessor>,
     header: HeaderCtx,

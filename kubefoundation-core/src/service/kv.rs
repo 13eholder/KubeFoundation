@@ -23,6 +23,10 @@ use crate::compactor::Compactor;
 use crate::metrics::record_txn_cas;
 use crate::mvcc::Mvcc;
 
+/// tonic gRPC implementation of `etcdserverpb.KV`.
+///
+/// Supports linearizable `Range`, single-key CAS `Txn`, and `Compact`; rejects standalone
+/// `Put` and `DeleteRange` with `Unimplemented`.
 pub struct KvService {
     mvcc: Arc<Mvcc>,
     compactor: Arc<Compactor>,

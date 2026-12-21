@@ -1,6 +1,8 @@
 // Copyright 2026 13eholder
 // SPDX-License-Identifier: Apache-2.0
 
+//! Top-level cluster session, active leader assembly, admin probing, and worker supervision.
+
 use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
@@ -30,16 +32,19 @@ struct BackendConfig {
     max_request_bytes: usize,
 }
 
+/// Lightweight FDB liveness and client-metrics handle usable before leader election completes.
 #[derive(Clone)]
 pub struct AdminProbe {
     db: Fdb,
 }
 
 impl AdminProbe {
+    /// Performs a FoundationDB no-op health check across all database handles.
     pub async fn health_check(&self) -> Result<(), Error> {
         self.db.health_check().await.map_err(Error::from)
     }
 
+    /// Samples maximum FDB client main-thread busyness into Prometheus metrics.
     pub async fn sample_client_metrics(&self) {
         if let Ok(busyness) = self.db.main_thread_busyness().await {
             record_main_thread_busyness(busyness);
@@ -47,6 +52,7 @@ impl AdminProbe {
     }
 }
 
+/// Bootstrapped FDB cluster session ready to participate in active-standby leader election.
 pub struct ClusterSession {
     cluster: ClusterDb,
     cluster_id: u64,
@@ -54,12 +60,14 @@ pub struct ClusterSession {
 }
 
 impl ClusterSession {
+    /// Returns an [`AdminProbe`] sharing the session's FDB handles.
     pub fn admin_probe(&self) -> AdminProbe {
         AdminProbe {
             db: self.cluster.db.clone(),
         }
     }
 
+    /// Validates `config`, boots the FDB network singleton, and verifies cluster metadata.
     pub async fn open(config: &Config) -> Result<Self, Error> {
         config.validate()?;
         let databases = fdb::start(&config.fdb)?;
@@ -78,6 +86,8 @@ impl ClusterSession {
         })
     }
 
+    /// Campaigns until acquiring leadership and confirming the first heartbeat, returning `Ok(None)`
+    /// if `stop` fires first. Steps down if cancelled or if startup confirmation fails after winning.
     pub async fn campaign(self, mut stop: watch::Receiver<bool>) -> Result<Option<Backend>, Error> {
         let Some(leadership) = election::campaign_until_leader(
             &self.cluster.db,
@@ -181,11 +191,14 @@ impl TaskGroup {
 
 impl Drop for TaskGroup {
     fn drop(&mut self) {
+        // Fallback cancellation if `Backend::shutdown` was not awaited.
         self.request_stop();
         self.tasks.abort_all();
     }
 }
 
+/// Active leader backend exposing gRPC services and supervising the four background loops
+/// (`publisher`, `reaper`, `compactor`, and `renewer`).
 pub struct Backend {
     mvcc: Arc<Mvcc>,
     lessor: Arc<Lessor>,
@@ -306,19 +319,23 @@ impl Backend {
         MaintenanceService::new(Arc::clone(&self.mvcc), self.header)
     }
 
+    /// Disconnects active Watch streams while keeping `publisher` and `renewer` alive to drain unary RPCs.
     pub fn start_drain(&self) {
         self.tasks.start_drain();
     }
 
+    /// Signals all background workers and Watch streams to stop without awaiting termination.
     pub fn request_shutdown(&self) {
         self.tasks.request_stop();
     }
 
+    /// Waits until leadership is lost or any background worker exits unexpectedly.
     pub async fn wait(&mut self) -> Result<(), Error> {
         let mut lost = self.leadership.fence.subscribe();
         self.tasks.wait(&mut lost).await
     }
 
+    /// Stops all background workers and writes `LEADER_STATE_VACANT` if leadership was not already lost.
     pub async fn shutdown(mut self) -> Result<(), Error> {
         let tasks = self.tasks.shutdown().await;
         let step_down = if !self.leadership.fence.is_lost() {

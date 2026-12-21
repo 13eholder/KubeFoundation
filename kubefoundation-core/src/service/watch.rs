@@ -18,6 +18,10 @@ use crate::mvcc::check_bound_len;
 use crate::util::wait_flag;
 use crate::watcher::{SessionError, StreamCmd, StreamMsg, Watcher};
 
+/// tonic gRPC implementation of `etcdserverpb.Watch`.
+///
+/// Supports create, cancel, and manual/periodic progress streams; rejects custom `watch_id`,
+/// `fragment`, and `filters`, and returns `Unavailable("etcdserver: no leader")` while draining.
 pub struct WatchService {
     watcher: Arc<Watcher>,
     header: HeaderCtx,

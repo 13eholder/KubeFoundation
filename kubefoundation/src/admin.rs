@@ -1,6 +1,8 @@
 // Copyright 2026 13eholder
 // SPDX-License-Identifier: Apache-2.0
 
+//! Admin HTTP/1 server (`/healthz`, `/readyz`, `/metrics`) and periodic FDB metrics sampler.
+
 use std::convert::Infallible;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};

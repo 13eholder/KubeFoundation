@@ -15,6 +15,10 @@ use super::{HeaderCtx, into_status, unary};
 use crate::Error;
 use crate::mvcc::Mvcc;
 
+/// tonic gRPC implementation of `etcdserverpb.Maintenance`.
+///
+/// Supports `Status` only (reporting version `"3.6.5"` and FDB estimated subspace size);
+/// rejects all other maintenance RPCs with `Unimplemented`.
 pub struct MaintenanceService {
     mvcc: Arc<Mvcc>,
     header: HeaderCtx,
