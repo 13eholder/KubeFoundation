@@ -77,7 +77,7 @@ Kubernetes 不直接调用裸 `KV.Put` / `KV.DeleteRange`，全部变更均通�
   - **`/registry/leases/*`（`coordination.k8s.io/v1`）**：完全不使用 etcd 租约（`lease = 0`），是普通 KV 对象，由客户端经 CAS Txn 周期更新 `spec.renewTime`。
 - `apiserver/pkg/storage/etcd3/lease_manager.go` 通过 `LeaseManager` 复用租约以减少 `LeaseGrant` 调用：
   - 默认单租约最多复用 **`MaxObjectCount = 1000`** 个对象，并结合 `ReuseDurationSeconds`（默认 60s）窗口复用。
-  - **关键特征**：当单个租约到期时，其下可能集中挂载近 **1000 个对象**同时需要回收删除并产生 Watch `DELETE` 事件（在 KubeFoundation 中由 `LeaseRecord` 非快照读与持久化 `revoking` 标记之间的 FDB 原生 OCC 保护并发写，并由 `Lessor` 经 `Mvcc::revoke_lease_step` 分批删除，同一事务的事件共享一个 revision）。
+  - **关键特征**：当单个租约到期时，其下可能集中挂载近 **1000 个对象**同时需要回收删除并产生 Watch `DELETE` 事件（同一事务删除的多个键共享同一 `mod_revision`）。
   - Kubernetes 仅使用 `LeaseGrant`（自动分配 ID），常规路径不依赖 `LeaseKeepAlive` / `LeaseRevoke` / `LeaseTimeToLive` / `LeaseLeases`。
 
 ## 5. 压缩（Compaction）行为
@@ -103,7 +103,7 @@ Kubernetes 控制面（`kube-apiserver` + 控制器）建立在**乐观并发控
 1. **区分“协议正确性红线”与“体验增强型兜底”**：
    - 凡是**只要不盲目重放、直接返回 `Unavailable`/`Timeout` 就完全合法**的外部请求路径（如 `KV.Txn`、`Lease.LeaseGrant`），存储层不必为了隐藏极罕见的 `commit_unknown_result` 而强制背负高复杂度或热路径写放大；
    - 反之，**不能交给客户端自己重试收敛的路径**必须守住内部自闭环（例如活跃 Leader 选主抢占、`Watch` 并发提交因果序与迟到提交扫平兜底、防止带租约写产生孤儿键）。
-2. **禁止在服务端对 `maybe_committed` 盲目重试**：只要某类非幂等写选择了“去掉服务端查证收据”，遇到 `maybe_committed` 或无法确认是否已提交的错误时，唯一合法的动作是**立刻放弃重试并返回 `Error::Timeout`（`Status::unavailable`）**。
+2. **禁止在服务端对 `maybe_committed` 盲目重试**：只要某类非幂等写未维护服务端查证收据，遇到 `maybe_committed` 或无法确认是否已提交的错误时，唯一合法的动作是**立刻放弃重试并返回超时/`Unavailable` 错误**。
 
 ## 7. 部署与探针语义
 
