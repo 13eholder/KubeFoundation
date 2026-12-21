@@ -40,7 +40,7 @@ fn watchers_from(entries: &[(i64, i64, i64)]) -> HashMap<i64, WatcherEntry> {
 }
 
 #[test]
-fn test_progress_manual_broadcast_and_future_boundary() {
+fn test_manual_progress_broadcast_scope() {
     let run_manual = |target: i64, entries: &[(i64, i64, i64)]| -> Option<Vec<(i64, i64)>> {
         let mut tracker = ProgressTracker::new();
         let watchers = watchers_from(entries);
@@ -85,7 +85,7 @@ fn test_progress_manual_broadcast_and_future_boundary() {
 }
 
 #[test]
-fn test_progress_manual_queue() {
+fn test_manual_progress_queue() {
     let mut tracker = ProgressTracker::new();
     let mut watchers = watchers_from(&[(1, 20, 90)]);
     for target in [100, 120, 110] {
@@ -111,7 +111,7 @@ fn test_progress_manual_queue() {
 }
 
 #[test]
-fn test_progress_coalesces_ready_requests() {
+fn test_manual_progress_coalescing() {
     let mut tracker = ProgressTracker::new();
     let watchers = watchers_from(&[(1, 20, 125)]);
     tracker.request_manual(100);

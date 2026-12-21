@@ -319,7 +319,7 @@ async fn test_speculative_read_in_flight() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn test_speculative_error_deferred_until_hit() {
+async fn test_speculative_read_error_isolation() {
     let (started, reading) = oneshot::channel();
     let mut prefetch = Some(LivePrefetch::Speculate(Speculation::new(
         hint(),
@@ -360,7 +360,7 @@ fn kv(key: Bytes, value: Bytes, version: i64) -> KeyValue {
 }
 
 #[test]
-fn test_finalized_creation_releases_request_buffer() {
+fn test_create_event_buffer_ownership() {
     let cache = MvccCache::new(64, 64 * 1024);
     let source: Arc<[u8]> = vec![0xab; 64 * 1024].into();
     let owner = Arc::downgrade(&source);
@@ -405,7 +405,7 @@ fn request_key(key: &[u8]) -> (Bytes, Weak<[u8]>) {
 }
 
 #[test]
-fn test_finalized_update_preserves_history() {
+fn test_update_event_prev_kv() {
     let cache = MvccCache::new(64, 1024);
     let key = Bytes::from_static(b"pod");
     let prev = KeyValue {
@@ -443,7 +443,7 @@ fn test_finalized_update_preserves_history() {
 }
 
 #[test]
-fn test_finalized_delete() {
+fn test_delete_event_cache_eviction() {
     let cache = MvccCache::new(64, 1024);
     let key = Bytes::from_static(b"pod");
     let prev = KeyValue {
@@ -525,7 +525,7 @@ fn test_live_read_backfill() {
 }
 
 #[test]
-fn test_hint_only_preserves_hot_value() {
+fn test_hint_only_cache_pressure() {
     let cache = MvccCache::new(64, 1024);
     let hot = b"hot";
     let cold = b"cold";
@@ -550,7 +550,7 @@ fn test_hint_only_preserves_hot_value() {
 }
 
 #[test]
-fn test_newer_read_invalidates_stale_value() {
+fn test_cache_invalidation_on_newer_read() {
     let key = b"key";
     for (policy, expected) in [
         (
@@ -573,7 +573,7 @@ fn test_newer_read_invalidates_stale_value() {
 }
 
 #[test]
-fn test_evict_only_preserves_current_and_newer_values() {
+fn test_eviction_revision_boundary() {
     let key = b"key";
     for version in [1, 2] {
         let cache = MvccCache::new(64, 1024);

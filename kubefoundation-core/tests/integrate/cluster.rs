@@ -71,7 +71,7 @@ fn election_config() -> kubefoundation_core::Config {
 }
 
 #[tokio::test]
-async fn test_two_instances_failover() {
+async fn test_standby_takeover() {
     let cfg = election_config();
 
     let first = TestServer::start_with_config(cfg.clone()).await;
@@ -161,7 +161,7 @@ async fn assert_fenced(old: TestServer, current: TestServer, error: Status) {
 }
 
 #[tokio::test]
-async fn test_deposed_range() {
+async fn test_deposed_leader_range() {
     let (old, current, _, _) = takeover().await;
 
     let error = old.get(KEY, 0).await.unwrap_err();
@@ -170,7 +170,7 @@ async fn test_deposed_range() {
 }
 
 #[tokio::test]
-async fn test_deposed_status() {
+async fn test_deposed_leader_status() {
     let (old, current, _, _) = takeover().await;
 
     let error = old.status().await.unwrap_err();
@@ -179,7 +179,7 @@ async fn test_deposed_status() {
 }
 
 #[tokio::test]
-async fn test_deposed_cas() {
+async fn test_deposed_leader_cas() {
     let (old, current, _, _) = takeover().await;
     let key = b"/registry/pods/f2";
 
@@ -190,7 +190,7 @@ async fn test_deposed_cas() {
 }
 
 #[tokio::test]
-async fn test_deposed_compact() {
+async fn test_deposed_leader_compact() {
     let (old, current, original, revision) = takeover().await;
 
     let error = old.compact(revision, false).await.unwrap_err();
@@ -203,7 +203,7 @@ async fn test_deposed_compact() {
 }
 
 #[tokio::test]
-async fn test_deposed_grant() {
+async fn test_deposed_leader_lease_grant() {
     let (old, current, _, _) = takeover().await;
 
     let error = old.grant(5).await.unwrap_err();
@@ -212,7 +212,7 @@ async fn test_deposed_grant() {
 }
 
 #[tokio::test]
-async fn test_deposed_watch_drain() {
+async fn test_deposed_leader_watch_drain() {
     let (old, current, _, _) = takeover().await;
 
     let error = old.try_watch(old.channel.clone()).await.unwrap_err();
@@ -224,7 +224,7 @@ async fn test_deposed_watch_drain() {
 }
 
 #[tokio::test]
-async fn test_admin_probe() {
+async fn test_admin_health_before_election() {
     let cfg = test_config(random_cluster());
     let session = bounded("probe open", ClusterSession::open(&cfg))
         .await

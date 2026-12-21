@@ -60,7 +60,7 @@ fn test_reclaim_budget_boundary() {
 }
 
 #[test]
-fn test_reclaim_rejected_change_preserves_budget() {
+fn test_reclaim_budget_after_rejection() {
     let mut batch = ReclaimBatch::new(FDB_BATCH_TX_BYTES - 520);
     assert!(batch.try_add(commit(2), change(b"a", OP_PUT, 1)));
 

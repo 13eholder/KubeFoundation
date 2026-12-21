@@ -53,7 +53,7 @@ async fn test_explicit_lease_id() {
 }
 
 #[tokio::test]
-async fn test_missing_lease_attachment() {
+async fn test_invalid_lease_reference() {
     let srv = TestServer::start().await;
     let key = b"/registry/events/missing";
     for lease in [999_999_999, -1] {

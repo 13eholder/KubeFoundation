@@ -115,7 +115,7 @@ async fn test_version_compare() {
 }
 
 #[tokio::test]
-async fn test_delete_and_recreate() {
+async fn test_tombstone_recreate() {
     let srv = TestServer::start().await;
     let key = b"/registry/pods/reborn";
     let initial = srv.cas_create(key, b"v1").await.unwrap();
@@ -175,14 +175,14 @@ async fn assert_cas_race(srv: &TestServer, previous: Option<KeyValue>) {
 }
 
 #[tokio::test]
-async fn test_concurrent_create() {
+async fn test_cas_create_race() {
     let srv = TestServer::start().await;
     assert_cas_race(&srv, None).await;
     srv.shutdown().await;
 }
 
 #[tokio::test]
-async fn test_concurrent_update() {
+async fn test_cas_update_race() {
     let srv = TestServer::start().await;
     let key = b"/registry/pods/default/race";
     let first = srv.cas_create(key, b"initial").await.unwrap();
@@ -191,7 +191,7 @@ async fn test_concurrent_update() {
 }
 
 #[tokio::test]
-async fn test_commit_hint_chunk_boundaries() {
+async fn test_cas_at_chunk_boundaries() {
     let mut cfg = test_config(random_cluster());
     cfg.mvcc.commit_cache_entries = 1;
     cfg.mvcc.value_cache_bytes = 1;
@@ -230,7 +230,7 @@ async fn test_commit_hint_chunk_boundaries() {
 }
 
 #[tokio::test]
-async fn test_large_value_chunking() {
+async fn test_large_value_history() {
     let srv = TestServer::start().await;
     let key = b"/registry/configmaps/default/big";
 
@@ -427,7 +427,7 @@ async fn test_range_snapshot_before_delete() {
 }
 
 #[tokio::test]
-async fn test_range_page_buffered_tail() {
+async fn test_page_count_after_deletion() {
     let mut cfg = test_config(random_cluster());
     cfg.mvcc.scan_batch = 4;
     let srv = TestServer::start_with_config(cfg).await;
@@ -507,7 +507,7 @@ async fn collect_pages(
 }
 
 #[tokio::test]
-async fn test_page_snapshot_compact() {
+async fn test_pagination_across_compaction() {
     let mut cfg = test_config(random_cluster());
     cfg.mvcc.scan_batch = 4;
     let srv = TestServer::start_with_config(cfg).await;
@@ -618,7 +618,7 @@ async fn test_page_leading_tombstones() {
 }
 
 #[tokio::test]
-async fn test_range_count_fast_path() {
+async fn test_prefix_counts() {
     let srv = TestServer::start().await;
 
     let keys: [&[u8]; 7] = [
@@ -765,7 +765,7 @@ async fn assert_split_pages(srv: &TestServer, req: &RangeRequest, expected: &[Ke
 }
 
 #[tokio::test]
-async fn test_historical_split_scan() {
+async fn test_large_historical_range() {
     let mut cfg = test_config(random_cluster());
     cfg.mvcc.scan_batch = 32;
     cfg.mvcc.scan_concurrency = 16;
@@ -992,7 +992,7 @@ async fn assert_window_history(
 }
 
 #[tokio::test]
-async fn test_range_window_snapshot() {
+async fn test_range_snapshot_during_writes() {
     let mut cfg = test_config(random_cluster());
     cfg.mvcc.scan_batch = 16;
     cfg.mvcc.scan_concurrency = 4;

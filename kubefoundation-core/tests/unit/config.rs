@@ -10,7 +10,7 @@ fn config(identity: &str, extra: &str) -> String {
 }
 
 #[test]
-fn test_config_load() {
+fn test_minimal_config() {
     let text = config("cluster_id = 42", "");
 
     let minimal = Config::load(&text).unwrap();
@@ -138,7 +138,7 @@ fn test_config_inclusive_limits() {
 }
 
 #[tokio::test]
-async fn test_cluster_session_open_invalid_config() {
+async fn test_session_invalid_cluster_id() {
     let mut cfg = Config::load(&config("cluster_id = 42", "")).unwrap();
     cfg.cluster_id = 0;
 

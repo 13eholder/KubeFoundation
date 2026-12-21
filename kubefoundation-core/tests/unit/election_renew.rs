@@ -18,7 +18,7 @@ fn leadership() -> Leadership {
 }
 
 #[tokio::test(start_paused = true)]
-async fn test_renew_lease_anchor() {
+async fn test_renew_retry_budget() {
     let current = leadership();
     let anchor = current.lease_anchor;
     let timeout = Duration::from_millis(100);
@@ -38,7 +38,7 @@ async fn test_renew_lease_anchor() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn test_renew_at_previous_deadline() {
+async fn test_renew_success_at_previous_deadline() {
     let current = leadership();
     let timeout = Duration::from_millis(100);
     advance(Duration::from_millis(60)).await;

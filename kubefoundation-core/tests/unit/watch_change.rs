@@ -131,7 +131,7 @@ async fn test_change_log_singleflight_after_cancellation() {
 }
 
 #[test]
-fn test_change_log_compaction_preserves_overlapping_segment() {
+fn test_change_log_partial_compaction() {
     let cache = ChangeLogCache::new(0);
     let LogAccess::Load(guard) = cache.acquire(10, 100) else {
         panic!("expected leader")
@@ -147,7 +147,7 @@ fn test_change_log_compaction_preserves_overlapping_segment() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn test_change_log_disjoint_overlapping_grants() {
+async fn test_change_log_overlapping_requests() {
     let cache = ChangeLogCache::new(0);
     let LogAccess::Load(tail) = cache.acquire(50, 100) else {
         panic!("expected tail")

@@ -181,7 +181,7 @@ async fn test_watch_invalid_create() {
 }
 
 #[tokio::test]
-async fn test_watch_list_handoff_and_order() {
+async fn test_list_watch_handoff() {
     let srv = TestServer::start().await;
     let prefix = b"/registry/pods/handoff/";
     let end = prefix_end(prefix);
@@ -354,7 +354,7 @@ async fn test_watch_periodic_progress() {
 }
 
 #[tokio::test]
-async fn test_watch_manual_broadcast() {
+async fn test_watch_manual_progress_broadcast() {
     let srv = TestServer::start().await;
     let (tx, mut rx) = srv.watch_stream().await;
     let key = b"/registry/pods/broadcast";
@@ -526,7 +526,7 @@ async fn test_watch_half_close_empty() {
 }
 
 #[tokio::test]
-async fn test_watch_lagged_compacted() {
+async fn test_watch_slow_consumer_compaction() {
     let mut cfg = test_config(random_cluster());
     cfg.watch.event_queue = 1;
     cfg.watch.recent_bytes = 64;
@@ -742,7 +742,7 @@ async fn test_watch_drain() {
 }
 
 #[tokio::test]
-async fn test_watch_recreate_after_compact() {
+async fn test_watch_replay_from_recreation() {
     let cfg = test_config(random_cluster());
     let srv = TestServer::start_with_config(cfg.clone()).await;
     let key = b"/registry/pods/recreate";
@@ -953,7 +953,7 @@ async fn assert_replay_cancel(cached: bool) {
 }
 
 #[tokio::test]
-async fn test_watch_cancel_during_replay() {
+async fn test_watch_cancel_during_cached_replay() {
     assert_replay_cancel(true).await;
 }
 

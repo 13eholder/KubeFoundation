@@ -32,7 +32,7 @@ fn make_batch(revision: i64, events_bytes_hint: usize, prev_bytes: usize) -> Com
 }
 
 #[tokio::test]
-async fn test_commit_tracker_wakes_publisher() {
+async fn test_publisher_wakeup() {
     for action in ["publish", "release", "unknown", "progress"] {
         let tracker = Arc::new(CommitTracker::new(5, 4096));
         let guard = tracker.register_inflight(6, 1);
@@ -58,7 +58,7 @@ async fn test_commit_tracker_wakes_publisher() {
 }
 
 #[test]
-fn test_commit_tracker_dirty_priority() {
+fn test_unknown_commit_recovery_priority() {
     let tracker = Arc::new(CommitTracker::new(10, 300));
     let unknown1 = tracker.register_inflight(15, 1 << 3);
     drop(unknown1);
@@ -83,7 +83,7 @@ fn test_commit_tracker_dirty_priority() {
 }
 
 #[test]
-fn test_commit_tracker_failed_attempt() {
+fn test_publication_after_failed_commit() {
     let tracker = Arc::new(CommitTracker::new(5, 1024 * 1024));
     let failed = tracker.register_inflight(6, 1);
     let ready = tracker.register_inflight(7, 2);
@@ -107,7 +107,7 @@ fn test_commit_tracker_failed_attempt() {
 }
 
 #[test]
-fn test_commit_tracker_buffer_offload() {
+fn test_commit_buffer_offload() {
     let tracker = Arc::new(CommitTracker::new(0, 500));
     let g1 = tracker.register_inflight(1, 1);
     g1.complete(make_batch(10, 64, 0));
@@ -131,7 +131,7 @@ fn test_commit_tracker_buffer_offload() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn test_commit_tracker_stall_recovery() {
+async fn test_publication_stall_recovery() {
     let clean = Arc::new(CommitTracker::new(5, 1024 * 1024));
     let slow_clean = clean.register_inflight(6, 1);
     let fast_clean = clean.register_inflight(7, 2);
@@ -165,7 +165,7 @@ async fn test_commit_tracker_stall_recovery() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn test_commit_tracker_unknown_during_recovery() {
+async fn test_unknown_commit_during_recovery() {
     let dirty = Arc::new(CommitTracker::new(5, 1024 * 1024));
     let slow_dirty = dirty.register_inflight(6, 1 << 7);
     let fast_dirty = dirty.register_inflight(7, 1 << 2);
@@ -203,7 +203,7 @@ async fn test_commit_tracker_unknown_during_recovery() {
 }
 
 #[test]
-fn test_commit_tracker_spare_capacity() {
+fn test_commit_buffer_spare_capacity() {
     let mut events = Vec::with_capacity(16);
     events.extend(make_batch(1, 32, 0).events);
     let tracker = Arc::new(CommitTracker::new(0, 1024));
@@ -220,7 +220,7 @@ fn test_commit_tracker_spare_capacity() {
 }
 
 #[test]
-fn test_commit_tracker_prev_bytes_budget() {
+fn test_prev_kv_page_budget() {
     let tracker = Arc::new(CommitTracker::new(0, 128 * 1024 * 1024));
     for rev in 1..=5i64 {
         let g = tracker.register_inflight(rev, 1);
@@ -241,7 +241,7 @@ fn test_commit_tracker_prev_bytes_budget() {
 }
 
 #[test]
-fn test_commit_tracker_previous_value_offload() {
+fn test_prev_kv_buffer_offload() {
     for (count, len) in [(2, 204), (1, 804)] {
         let tracker = Arc::new(CommitTracker::new(0, 600));
 
@@ -268,7 +268,7 @@ fn test_commit_tracker_previous_value_offload() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn test_commit_tracker_progress() {
+async fn test_publication_progress() {
     let tracker = Arc::new(CommitTracker::new(10, 1024 * 1024));
     tracker.request_progress(10);
     assert!(matches!(
@@ -297,7 +297,7 @@ async fn test_commit_tracker_progress() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn test_commit_tracker_out_of_order_lag() {
+async fn test_out_of_order_commit_lag() {
     let tracker = Arc::new(CommitTracker::new(5, 4096));
     let first = tracker.register_inflight(6, 1);
     let second = tracker.register_inflight(6, 2);
@@ -313,7 +313,7 @@ async fn test_commit_tracker_out_of_order_lag() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn test_commit_tracker_draining_lag() {
+async fn test_publication_lag_before_head_advance() {
     let tracker = Arc::new(CommitTracker::new(5, 1024 * 1024));
 
     let g1 = tracker.register_inflight(6, 1);
@@ -336,7 +336,7 @@ async fn test_commit_tracker_draining_lag() {
 }
 
 #[test]
-fn test_commit_tracker_recovery_prunes_swept_revisions() {
+fn test_publication_after_partial_recovery() {
     let tracker = Arc::new(CommitTracker::new(6, 1024 * 1024));
     let g2 = tracker.register_inflight(7, 1);
     g2.complete(make_batch(8, 32, 0));
@@ -366,7 +366,7 @@ fn test_commit_tracker_recovery_prunes_swept_revisions() {
 }
 
 #[test]
-fn test_commit_tracker_advance_head() {
+fn test_publication_after_head_advance() {
     let tracker = Arc::new(CommitTracker::new(5, 4096));
     for rev in [8, 12] {
         tracker
@@ -390,7 +390,7 @@ fn test_commit_tracker_advance_head() {
 }
 
 #[test]
-fn test_commit_tracker_advance_preserves_unknown() {
+fn test_unknown_commit_after_head_advance() {
     let tracker = Arc::new(CommitTracker::new(5, 4096));
     drop(tracker.register_inflight(6, 1 << 11));
 
@@ -403,7 +403,7 @@ fn test_commit_tracker_advance_preserves_unknown() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn test_commit_tracker_late_registration() {
+async fn test_late_commit_registration() {
     let tracker = Arc::new(CommitTracker::new(5, 4096));
     let slow = tracker.register_inflight(6, 1);
     tracker
@@ -433,7 +433,7 @@ async fn test_commit_tracker_late_registration() {
 }
 
 #[test]
-fn test_commit_tracker_page_budget() {
+fn test_publication_page_budget() {
     let tracker = Arc::new(CommitTracker::new(0, 8192));
     let mut events = Vec::with_capacity(16);
     events.extend(make_batch(1, 32, 0).events);

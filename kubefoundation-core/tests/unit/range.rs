@@ -25,7 +25,7 @@ fn span(start: &[u8], end: Option<&[u8]>) -> KeySpan {
 type FastPathCase<'a> = (&'a [u8], Option<&'a [u8]>, Option<&'a [u8]>);
 
 #[test]
-fn test_fast_path() {
+fn test_prefix_counter_eligibility() {
     let cases: &[FastPathCase<'_>] = &[
         (b"/registry/", Some(b"/registry0"), Some(b"/")),
         (

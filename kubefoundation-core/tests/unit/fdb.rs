@@ -10,7 +10,7 @@ use crate::Error;
 use crate::config::FdbConfig;
 
 #[test]
-fn test_start_single_thread_options() {
+fn test_single_thread_client_invalid_paths() {
     let missing = concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml/missing");
     for (field, library, tmp_dir) in [
         ("external_client_library", Some(missing.into()), None),
@@ -33,7 +33,7 @@ fn test_start_single_thread_options() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn test_run_at_success_deadline() {
+async fn test_successful_operation_deadline() {
     for (elapsed, expected) in [(4, Some(7)), (5, None), (6, None)] {
         let deadline = Instant::now() + Duration::from_secs(5);
 
@@ -51,7 +51,7 @@ async fn test_run_at_success_deadline() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn test_run_at_deadline_error_fidelity() {
+async fn test_leadership_loss_at_deadline() {
     let deadline = Instant::now() + Duration::from_secs(5);
 
     let result = run_at(deadline, async {
@@ -64,7 +64,7 @@ async fn test_run_at_deadline_error_fidelity() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn test_run_at_late_data_loss() {
+async fn test_data_loss_after_deadline() {
     let deadline = Instant::now() + Duration::from_secs(5);
 
     let result = run_at(deadline, async {
@@ -77,7 +77,7 @@ async fn test_run_at_late_data_loss() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn test_run_at_pending_timeout() {
+async fn test_pending_operation_timeout() {
     let deadline = Instant::now() + Duration::from_secs(5);
 
     let result = run_at(deadline, std::future::pending::<Result<(), Error>>()).await;

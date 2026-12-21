@@ -492,14 +492,14 @@ fn test_revision_codec_bounds() {
 
 #[test]
 #[should_panic(expected = "revision must be non-negative")]
-fn test_revision_codec_negative() {
+fn test_negative_revision() {
     let codec = RevisionCodec::new(1_000_000);
     let _ = codec.to_commit(-1);
 }
 
 #[test]
 #[should_panic(expected = "revision codec version space exhausted")]
-fn test_revision_codec_exhausted() {
+fn test_revision_exhaustion() {
     let base = 1_000_000i64;
     let codec = RevisionCodec::new(base);
     let _ = codec.max_revision(base + (1i64 << 47) - 1);
@@ -507,7 +507,7 @@ fn test_revision_codec_exhausted() {
 
 #[test]
 #[should_panic(expected = "revision codec version space exhausted")]
-fn test_revision_codec_precedes_base() {
+fn test_read_version_before_base() {
     let codec = RevisionCodec::new(1_000_000);
     let _ = codec.max_revision(999_999);
 }

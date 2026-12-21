@@ -12,7 +12,7 @@ use crate::{Error, util};
 const WAIT: Duration = Duration::from_secs(1);
 
 #[tokio::test(start_paused = true)]
-async fn test_backend_drain_keeps_workers_running() {
+async fn test_workers_during_drain() {
     let (stop, mut stopped) = watch::channel(false);
     let (drain, mut draining) = watch::channel(false);
     let (ack, received) = oneshot::channel();
@@ -32,7 +32,7 @@ async fn test_backend_drain_keeps_workers_running() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn test_backend_failure_during_drain() {
+async fn test_worker_failure_during_drain() {
     let (stop, mut stopped) = watch::channel(false);
     let observer = stopped.clone();
     let (_leader, mut lost) = watch::channel(false);
@@ -52,7 +52,7 @@ async fn test_backend_failure_during_drain() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn test_backend_loss_preserves_task_error() {
+async fn test_worker_error_on_leadership_loss() {
     let mut tasks = TaskGroup::new(watch::channel(false).0, watch::channel(false).0);
     let (leader, mut lost) = watch::channel(false);
     tasks.spawn("renewer", async move {

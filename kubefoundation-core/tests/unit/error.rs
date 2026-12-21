@@ -72,7 +72,7 @@ fn test_fdb_error_status() {
 }
 
 #[test]
-fn test_data_loss_redacts_key() {
+fn test_data_loss_key_redaction() {
     let err = Error::data_loss("bad record", b"/registry/pods/secret-name");
 
     let status = into_status(err);

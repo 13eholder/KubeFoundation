@@ -33,7 +33,7 @@ fn stream(
 }
 
 #[tokio::test(start_paused = true)]
-async fn test_cancelled_recv_preserves_terminal_error() {
+async fn test_terminal_error_after_cancelled_receive() {
     let (close, closing) = oneshot::channel();
     let (sender, mut receiver) = stream(async move {
         closing.await.unwrap();
@@ -60,7 +60,7 @@ async fn test_cancelled_recv_preserves_terminal_error() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn test_receiver_drop_aborts_session() {
+async fn test_session_shutdown_on_receiver_drop() {
     let (running, started) = oneshot::channel();
     let (lifetime, stopped) = oneshot::channel::<()>();
     let queue = OutQueue::new(1);
@@ -84,7 +84,7 @@ async fn test_receiver_drop_aborts_session() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn test_session_error_discards_queued_messages() {
+async fn test_queued_messages_on_session_error() {
     let (sender, mut receiver) = stream(async { Err(SessionError::Core(Error::Timeout)) });
     assert!(matches!(sender.try_push(progress(0, 1)), TryPush::Pushed));
 
@@ -97,7 +97,7 @@ async fn test_session_error_discards_queued_messages() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn test_sender_drop_drains_in_order() {
+async fn test_ordered_drain_on_sender_drop() {
     let (sender, mut receiver) = stream(async { Ok(()) });
     assert!(matches!(sender.try_push(progress(1, 10)), TryPush::Pushed));
     assert!(matches!(sender.try_push(progress(2, 20)), TryPush::Pushed));
@@ -125,7 +125,7 @@ async fn test_sender_drop_drains_in_order() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn test_full_queue_resumes_after_receive() {
+async fn test_queue_backpressure_recovery() {
     let (sender, mut receiver) = stream(async { Ok(()) });
     assert!(matches!(sender.try_push(progress(1, 10)), TryPush::Pushed));
     assert!(matches!(sender.try_push(progress(2, 20)), TryPush::Pushed));
@@ -161,7 +161,7 @@ impl Wake for FlagWaker {
 }
 
 #[tokio::test(start_paused = true)]
-async fn test_blocked_recv_wakes_on_session_error() {
+async fn test_blocked_receive_on_session_error() {
     let (fail, failed) = oneshot::channel();
     let (sender, mut receiver) = stream(async move {
         failed.await.unwrap();

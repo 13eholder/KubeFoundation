@@ -338,7 +338,7 @@ async fn test_missing_value_chunk() {
 }
 
 #[tokio::test]
-async fn test_historical_metadata_without_value() {
+async fn test_historical_reads_with_missing_chunk() {
     let store = chunk_store().await;
     let payload = vec![0x55u8; CHUNK_SIZE * 2 + 17];
 
@@ -386,7 +386,7 @@ async fn test_historical_metadata_without_value() {
 }
 
 #[tokio::test]
-async fn test_tombstone_ignores_orphan_chunk() {
+async fn test_tombstone_with_orphan_chunk() {
     let store = bootstrap_store(MvccConfig::default()).await;
 
     let tomb_key = b"/registry/pods/default/tomb";
@@ -500,7 +500,7 @@ async fn test_split_page_counter_drift() {
 }
 
 #[tokio::test]
-async fn test_page_validation_stops_at_limit() {
+async fn test_corruption_beyond_page_limit() {
     let store = bootstrap_store(MvccConfig::default()).await;
 
     cas_put(&store, b"/registry/page/a", 0, b"a", 0).await;
@@ -607,7 +607,7 @@ async fn test_invalid_change_record() {
 }
 
 #[tokio::test]
-async fn test_failed_startup_releases_leader() {
+async fn test_leadership_after_failed_startup() {
     let db = open_fdb();
     let broken_cluster = random_cluster();
     let cfg_text = format!(
@@ -641,7 +641,7 @@ async fn test_failed_startup_releases_leader() {
 }
 
 #[tokio::test]
-async fn test_deposed_compact_read() {
+async fn test_deposed_leader_compact_revision() {
     let old = bootstrap_store(MvccConfig::default()).await;
     let revision = cas_put(&old, b"/registry/pods/fenced", 0, b"v", 0).await;
     let next = change_term(&old).await;
@@ -656,7 +656,7 @@ async fn test_deposed_compact_read() {
 }
 
 #[tokio::test]
-async fn test_deposed_lease_scan() {
+async fn test_deposed_leader_lease_scan() {
     let old = bootstrap_store(MvccConfig::default()).await;
     let next = change_term(&old).await;
     let expiry = now_ms() - 1;
@@ -673,7 +673,7 @@ async fn test_deposed_lease_scan() {
 }
 
 #[tokio::test]
-async fn test_deposed_lease_grant_index() {
+async fn test_deposed_leader_lease_index() {
     let old = bootstrap_store(MvccConfig::default()).await;
     let next = change_term(&old).await;
 
@@ -687,7 +687,7 @@ async fn test_deposed_lease_grant_index() {
 }
 
 #[tokio::test]
-async fn test_inflight_write_across_term() {
+async fn test_inflight_write_during_takeover() {
     let old = bootstrap_store(MvccConfig::default()).await;
     let key = b"/registry/pods/fenced";
     let pending = prepared_create(&old, key, 0).await;
@@ -883,7 +883,7 @@ async fn test_physical_compact_waiters() {
 }
 
 #[tokio::test]
-async fn test_physical_compact_reclaims_fdb_bytes() {
+async fn test_physical_compact_retention() {
     let store = Arc::new(
         bootstrap_store(MvccConfig {
             value_cache_bytes: 1,
@@ -1158,7 +1158,7 @@ async fn test_lease_expiry_index() {
 }
 
 #[tokio::test]
-async fn test_lease_revoke_windows() {
+async fn test_lease_revoke_batch_boundaries() {
     let store = Arc::new(bootstrap_store(MvccConfig::default()).await);
     for count in [32usize, 33, 1000] {
         let expiry = now_ms() - 1000;
@@ -1211,7 +1211,7 @@ async fn test_lease_revoke_windows() {
 }
 
 #[tokio::test]
-async fn test_lease_revoke_processed_prefix() {
+async fn test_lease_revoke_page_budget() {
     let store = bootstrap_store(MvccConfig::default()).await;
     let expiry = now_ms() - 1000;
     let id = store.put_lease(expiry).await.unwrap();
@@ -1363,7 +1363,7 @@ async fn test_lease_rebind_conflict() {
 }
 
 #[tokio::test]
-async fn test_stale_lease_attachment_preserved() {
+async fn test_stale_lease_attachment_cleanup() {
     let store = bootstrap_store(MvccConfig::default()).await;
     let expiry = now_ms() - 1000;
     let lease_id = store.put_lease(expiry).await.unwrap();
@@ -1531,7 +1531,7 @@ async fn test_multi_slot_revoke_barrier() {
 }
 
 #[tokio::test]
-async fn test_fdb_invalid_system_key_error() {
+async fn test_invalid_system_key_retryability() {
     let db = open_fdb();
     let err = db
         .read(TxOp::Range, TxBudget::Op, &(), |tx, _| {
@@ -1756,7 +1756,7 @@ async fn assert_multi_window_list(store: &Mvcc, span: KeySpan, expected: &[KeyVa
 }
 
 #[tokio::test]
-async fn test_range_multi_window_split() {
+async fn test_range_snapshot_across_windows() {
     let store = Arc::new(
         bootstrap_store(MvccConfig {
             scan_batch: 16,
@@ -1909,7 +1909,7 @@ async fn test_orphan_attachment_tx_budget() {
 }
 
 #[tokio::test]
-async fn test_revoke_across_read_windows() {
+async fn test_lease_revoke_single_batch() {
     let store = bootstrap_store(MvccConfig::default()).await;
     let multi_win_expire = now_ms() - 1000;
     let multi_win_lease = store.put_lease(multi_win_expire).await.unwrap();
@@ -2131,7 +2131,7 @@ async fn test_reclaim_tx_budget() {
 }
 
 #[tokio::test]
-async fn test_watch_version_reads() {
+async fn test_watch_version_read_budget() {
     let store = bootstrap_store(MvccConfig {
         value_cache_bytes: 1,
         ..Default::default()
