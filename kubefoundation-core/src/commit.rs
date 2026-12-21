@@ -1,6 +1,12 @@
 // Copyright 2026 13eholder
 // SPDX-License-Identifier: Apache-2.0
 
+//! Ordered commit bridge between concurrent MVCC writers and the serial Watch publisher.
+//!
+//! Writers register an inflight lower bound via [`CommitTracker::register_inflight`] before
+//! committing; the publisher drains buffered batches strictly up to the minimum inflight lower
+//! bound minus one, or recovers from `SUB_CHANGE` on stalls, buffer offload, or unknown commits.
+
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -10,6 +16,10 @@ use tokio::time::Instant;
 
 use crate::command::{BATCH_OVERHEAD_BYTES, Event, event_bytes};
 
+/// Cause of a Watch recovery sweep from `SUB_CHANGE`.
+///
+/// `UnknownCommit` takes precedence over `Stall` and `BufferOffload` because it requires a
+/// write-conflict barrier transaction rather than a read-only snapshot bound.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DirtyReason {
     UnknownCommit,
@@ -119,11 +129,13 @@ impl Inner {
     }
 
     fn mark_dirty(&mut self, reason: DirtyReason) {
+        // Never downgrade a pending `UnknownCommit` that requires a write-conflict barrier.
         if !matches!(self.pending_dirty, Some(DirtyReason::UnknownCommit)) {
             self.pending_dirty = Some(reason);
         }
     }
 
+    // Highest revision guaranteed unreachable by any currently inflight write transaction.
     fn safe_rev(&self) -> i64 {
         self.inflight
             .values()
@@ -263,6 +275,7 @@ impl Inner {
         debug_assert!(swept_to >= barrier_target);
         self.advance_head(swept_to, dropped);
         let next_floor = barrier_target + 1;
+        // Raise `barrier_floor` and lift older inflight slots so already-swept revisions cannot re-stall publishing.
         self.barrier_floor = self.barrier_floor.max(next_floor);
         for slot in self.inflight.values_mut() {
             if slot.min_rev <= barrier_target {
@@ -289,6 +302,11 @@ pub(crate) enum CommitAction {
     Wait,
 }
 
+/// In-memory ordering bridge tracking inflight commits, ready batches, and recovery state.
+///
+/// # Concurrency
+/// Uses a synchronous `std::sync::Mutex` for fast in-memory transitions; the lock is never held
+/// across `.await` and evicted batches are dropped outside the critical section.
 pub(crate) struct CommitTracker {
     inner: Mutex<Inner>,
     notify: Notify,
@@ -317,6 +335,9 @@ impl CommitTracker {
         }
     }
 
+    /// Registers an inflight event-producing commit before FDB `commit()`.
+    ///
+    /// Clamps the lower bound to `max(raw_min_rev, local_committed_max + 1, barrier_floor)`.
     pub(crate) fn register_inflight(
         self: &Arc<Self>,
         raw_min_rev: i64,
@@ -412,6 +433,11 @@ impl CommitTracker {
     }
 }
 
+/// RAII guard for an inflight event-producing commit registered in [`CommitTracker`].
+///
+/// Call [`CommitGuard::complete`] on commit success or [`CommitGuard::release`] when definitely
+/// not committed. Dropping an active guard (for example on `commit_unknown_result` or task
+/// cancellation) marks [`DirtyReason::UnknownCommit`] with its dirty `WriteBarrier` slots.
 pub(crate) struct CommitGuard {
     tracker: Arc<CommitTracker>,
     id: u64,

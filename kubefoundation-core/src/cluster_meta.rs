@@ -1,11 +1,14 @@
 // Copyright 2026 13eholder
 // SPDX-License-Identifier: Apache-2.0
 
+//! Idempotent cluster metadata bootstrap (`Base`, `Schema`, `CompactRevision`) and shared handles.
+
 use crate::Error;
 use crate::fdb::{Fdb, TxBudget, TxOp, WritePolicy, WriteStep};
 use crate::layout::{Layout, Meta, SCHEMA_VERSION, decode_i64, decode_u64, encode_i64, encode_u64};
 use crate::rev::RevisionCodec;
 
+/// Cluster-scoped bundle combining the FDB pool, key-space [`Layout`], and [`RevisionCodec`].
 #[derive(Clone)]
 pub(crate) struct ClusterDb {
     pub(crate) db: Fdb,
@@ -14,6 +17,11 @@ pub(crate) struct ClusterDb {
 }
 
 impl ClusterDb {
+    /// Initializes cluster metadata on first boot or verifies [`SCHEMA_VERSION`] on existing clusters.
+    ///
+    /// # Errors
+    /// Returns [`Error::Internal`] on schema mismatch and [`Error::DataLoss`] if `Meta::Base`
+    /// exists without a valid `Meta::Schema`.
     pub(crate) async fn open(db: Fdb, cluster_id: u64) -> Result<Self, Error> {
         let layout = Layout::new(cluster_id);
         let base = ensure_cluster_meta(&db, &layout).await?;
