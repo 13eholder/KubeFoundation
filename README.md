@@ -1,5 +1,9 @@
 # KubeFoundation
 
+[![CI](https://github.com/13eholder/KubeFoundation/actions/workflows/ci.yml/badge.svg)](https://github.com/13eholder/KubeFoundation/actions/workflows/ci.yml)
+[![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
+[![Rust](https://img.shields.io/badge/rust-1.96.1-orange.svg)](rust-toolchain.toml)
+
 English | [简体中文](README.zh-CN.md)
 
 A Rust implementation of the **etcd v3.6.5** protocol subset required by **Kubernetes v1.35.5**, backed by **FoundationDB 7.3** as its sole persistence and linearizable coordination layer.
@@ -29,7 +33,7 @@ KubeFoundation is scoped to the API subset actually used by Kubernetes `etcd3` a
 
 ## Architecture
 
-![KubeFoundation System Architecture](docs/assets/system-architecture.svg)
+![KubeFoundation System Architecture](docs/assets/en/system-architecture.svg)
 
 The workspace consists of three crates in a strict one-way dependency DAG:
 

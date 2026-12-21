@@ -1,5 +1,9 @@
 # KubeFoundation
 
+[![CI](https://github.com/13eholder/KubeFoundation/actions/workflows/ci.yml/badge.svg)](https://github.com/13eholder/KubeFoundation/actions/workflows/ci.yml)
+[![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
+[![Rust](https://img.shields.io/badge/rust-1.96.1-orange.svg)](rust-toolchain.toml)
+
 [English](README.md) | 简体中文
 
 面向 **Kubernetes v1.35.5** 的 **etcd v3.6.5** 协议子集实现，以 **FoundationDB 7.3** 作为唯一持久化与线性一致协调底座，使用 Rust 编写。

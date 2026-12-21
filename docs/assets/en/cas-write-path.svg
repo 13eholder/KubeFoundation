@@ -1,0 +1,140 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="100%" viewBox="0 0 680 808" role="img" aria-labelledby="title desc">
+  <title id="title">KubeFoundation KV.Txn Single-Key CAS Write Path</title>
+  <desc id="desc">Single-key CAS runs inside one FoundationDB read-write transaction with concurrent non-snapshot reads of read_version, leader_epoch, target key, and optional lease. Failed compares or missing deletes skip commit. Successful writes atomically mutate multiple subspaces, add WriteBarrier read conflicts, and register an inflight CommitGuard before committing.</desc>
+  <defs>
+    <style><![CDATA[
+      svg { color-scheme: light; }
+      .t, .th, .ts {
+        font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      }
+      .t { font-size: 14px; font-weight: 400; fill: #1F2937; }
+      .th { font-size: 14px; font-weight: 600; fill: #1F2937; }
+      .ts { font-size: 12px; font-weight: 400; fill: #4B5563; }
+      .bg { fill: #FFFFFF; }
+      .arr { fill: none; stroke: #6B7280; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
+      .node rect, .ctn rect { stroke-width: 0.8; }
+      .c-purple > rect { fill: #EEEDFE; stroke: #534AB7; }
+      .c-purple > .th { fill: #3C3489; }
+      .c-purple > .ts { fill: #534AB7; }
+      .c-teal > rect { fill: #E1F5EE; stroke: #0F6E56; }
+      .c-teal > .th { fill: #085041; }
+      .c-teal > .ts { fill: #0F6E56; }
+      .c-coral > rect { fill: #FAECE7; stroke: #993C1D; }
+      .c-coral > .th { fill: #712B13; }
+      .c-coral > .ts { fill: #993C1D; }
+      .c-gray > rect { fill: #F8F7F3; stroke: #5F5E5A; }
+      .c-gray > .th { fill: #444441; }
+      .c-gray > .ts { fill: #5F5E5A; }
+      @media (max-width: 520px) {
+        .th { font-size: 16px; }
+        .ts { font-size: 14px; }
+      }
+    ]]></style>
+    <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M2 1L8 5L2 9" fill="none" stroke="context-stroke" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+    </marker>
+  </defs>
+
+  <rect class="bg" x="0" y="0" width="680" height="808"/>
+
+  <text class="th" x="340" y="24" text-anchor="middle" dominant-baseline="central">KV.Txn Single-Key CAS Write Path</text>
+  <text class="ts" x="340" y="44" text-anchor="middle" dominant-baseline="central">Concurrent validation · Atomic writes · Commit outcomes and Watch handoff</text>
+
+  <g class="node c-purple">
+    <rect x="190" y="64" width="300" height="48" rx="8"/>
+    <text class="th" x="340" y="88" text-anchor="middle" dominant-baseline="central">Create · Optimistic Update · Delete</text>
+  </g>
+  <line x1="340" y1="112" x2="340" y2="140" class="arr" marker-end="url(#arrow)"/>
+
+  <g class="ctn c-gray">
+    <rect x="40" y="148" width="600" height="404" rx="14"/>
+    <text class="th" x="60" y="174" dominant-baseline="central">Single FoundationDB Read-Write Transaction</text>
+    <text class="ts" x="620" y="174" text-anchor="end" dominant-baseline="central">Concurrent reads · AtMostOnce</text>
+  </g>
+
+  <g class="node c-teal">
+    <rect x="60" y="200" width="132" height="56" rx="6"/>
+    <text class="th" x="126" y="217" text-anchor="middle" dominant-baseline="central">Read Version</text>
+    <text class="ts" x="126" y="239" text-anchor="middle" dominant-baseline="central">Min rev bound</text>
+  </g>
+  <g class="node c-teal">
+    <rect x="203" y="200" width="132" height="56" rx="6"/>
+    <text class="th" x="269" y="217" text-anchor="middle" dominant-baseline="central">Leader Epoch</text>
+    <text class="ts" x="269" y="239" text-anchor="middle" dominant-baseline="central">Strong fence</text>
+  </g>
+  <g class="node c-teal">
+    <rect x="346" y="200" width="132" height="56" rx="6"/>
+    <text class="th" x="412" y="217" text-anchor="middle" dominant-baseline="central">Target Key</text>
+    <text class="ts" x="412" y="239" text-anchor="middle" dominant-baseline="central">Read latest</text>
+  </g>
+  <g class="node c-teal">
+    <rect x="488" y="200" width="132" height="56" rx="6"/>
+    <text class="th" x="554" y="217" text-anchor="middle" dominant-baseline="central">Leased Put</text>
+    <text class="ts" x="554" y="239" text-anchor="middle" dominant-baseline="central">OCC lease check</text>
+  </g>
+
+  <path d="M126 256 V272 H554 V256 M269 256 V272 M412 256 V272" fill="none" class="arr"/>
+  <path d="M340 272 V288 H195 V304" fill="none" class="arr" marker-end="url(#arrow)"/>
+  <path d="M340 288 H485 V304" fill="none" class="arr" marker-end="url(#arrow)"/>
+
+  <g class="node c-teal">
+    <rect x="60" y="312" width="270" height="56" rx="8"/>
+    <text class="th" x="195" y="329" text-anchor="middle" dominant-baseline="central">Compare Matched &amp; Mutating</text>
+    <text class="ts" x="195" y="351" text-anchor="middle" dominant-baseline="central">Stage value, latest, and change log</text>
+  </g>
+  <g class="node c-gray">
+    <rect x="350" y="312" width="270" height="56" rx="8"/>
+    <text class="th" x="485" y="329" text-anchor="middle" dominant-baseline="central">Compare Failed / Missing Delete</text>
+    <text class="ts" x="485" y="351" text-anchor="middle" dominant-baseline="central">Skip commit; optional else-get</text>
+  </g>
+
+  <path d="M195 368 V384 H340 V400" fill="none" class="arr" marker-end="url(#arrow)"/>
+  <g class="node c-teal">
+    <rect x="170" y="408" width="340" height="56" rx="8"/>
+    <text class="th" x="340" y="425" text-anchor="middle" dominant-baseline="central">Stage Multi-Subspace Writes</text>
+    <text class="ts" x="340" y="447" text-anchor="middle" dominant-baseline="central">WriteBarrier read conflict · Register CommitGuard</text>
+  </g>
+
+  <line x1="340" y1="464" x2="340" y2="480" class="arr" marker-end="url(#arrow)"/>
+  <g class="node c-teal">
+    <rect x="170" y="488" width="340" height="44" rx="8"/>
+    <text class="th" x="340" y="510" text-anchor="middle" dominant-baseline="central">FoundationDB Atomic Commit</text>
+  </g>
+
+  <line x1="340" y1="532" x2="340" y2="584" class="arr" marker-end="url(#arrow)"/>
+  <path d="M340 568 H134 V584" fill="none" class="arr" marker-end="url(#arrow)"/>
+  <path d="M340 568 H546 V584" fill="none" class="arr" marker-end="url(#arrow)"/>
+
+  <g class="node c-gray">
+    <rect x="40" y="592" width="188" height="56" rx="8"/>
+    <text class="th" x="134" y="609" text-anchor="middle" dominant-baseline="central">Not Committed</text>
+    <text class="ts" x="134" y="631" text-anchor="middle" dominant-baseline="central">Release guard, retry/fail</text>
+  </g>
+  <g class="node c-teal">
+    <rect x="246" y="592" width="188" height="56" rx="8"/>
+    <text class="th" x="340" y="609" text-anchor="middle" dominant-baseline="central">Committed</text>
+    <text class="ts" x="340" y="631" text-anchor="middle" dominant-baseline="central">Finalize events &amp; cache</text>
+  </g>
+  <g class="node c-coral">
+    <rect x="452" y="592" width="188" height="56" rx="8"/>
+    <text class="th" x="546" y="609" text-anchor="middle" dominant-baseline="central">Unknown Outcome</text>
+    <text class="ts" x="546" y="631" text-anchor="middle" dominant-baseline="central">Dirty slots, never replay</text>
+  </g>
+
+  <path d="M308 648 V670 H180 V692" fill="none" class="arr" marker-end="url(#arrow)"/>
+  <path d="M372 648 V670 H454 V692" fill="none" class="arr" stroke-dasharray="4 4" marker-end="url(#arrow)"/>
+  <line x1="546" y1="648" x2="546" y2="692" class="arr" marker-end="url(#arrow)"/>
+
+  <g class="node c-teal">
+    <rect x="40" y="700" width="280" height="56" rx="8"/>
+    <text class="th" x="180" y="717" text-anchor="middle" dominant-baseline="central">Return Immediately to Client</text>
+    <text class="ts" x="180" y="739" text-anchor="middle" dominant-baseline="central">New revision; no wait on Watch fanout</text>
+  </g>
+  <g class="node c-purple">
+    <rect x="360" y="700" width="280" height="56" rx="8"/>
+    <text class="th" x="500" y="717" text-anchor="middle" dominant-baseline="central">Watch Publish &amp; Recovery</text>
+    <text class="ts" x="500" y="739" text-anchor="middle" dominant-baseline="central">Ordered publish · Barrier-bounded replay</text>
+  </g>
+
+  <text class="ts" x="340" y="782" text-anchor="middle" dominant-baseline="central">On unknown outcome, clients receive Unavailable while Watch converges via write barrier and log replay</text>
+</svg>
