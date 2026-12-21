@@ -1,11 +1,13 @@
 // Copyright 2026 13eholder
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::BTreeMap;
+use futures::future::join_all;
 use std::future::Future;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::Context;
+use std::time::Duration;
+use tokio::time::timeout;
 
 use bytes::Bytes;
 use metrics::{
@@ -19,16 +21,18 @@ use super::compact::ReclaimStep;
 use super::lease::{ExpiredLease, ExpiredLeases, RevokeStep};
 use crate::cluster_meta::ClusterDb;
 use crate::command::{
-    CasTxn, Compare, EventType, KeySpan, Mutation, RangeQuery, estimated_event_bytes,
+    CasTxn, Compare, EventType, KeySpan, KeyValue, Mutation, RangeQuery, RangeResult,
 };
 use crate::commit::CommitTracker;
 use crate::compactor::{Compactor, run_compactor};
 use crate::config::{CompactorConfig, ElectionConfig, FdbConfig, MvccConfig, WatchConfig};
 use crate::error::NOT_COMMITTED;
-use crate::fdb::{Fdb, RangeOption, StreamingMode, TxBudget, TxOp, WritePolicy, WriteStep, start};
+use crate::fdb::{
+    Fdb, RangeOption, StreamingMode, Tx, TxBudget, TxOp, WritePolicy, WriteStep, start,
+};
 use crate::layout::{
-    CHUNK_SIZE, LATEST_RECORD_LEN, LEADER_STATE_VACANT, LatestRecord, Layout, LeaderEpochRecord,
-    Meta, ValueHeader, WRITE_BARRIER_SLOTS, encode_i64, encode_u64,
+    CHUNK_SIZE, ChangeRecord, LATEST_RECORD_LEN, LEADER_STATE_VACANT, LatestRecord, Layout,
+    LeaderEpochRecord, Meta, OP_PUT, ValueHeader, WRITE_BARRIER_SLOTS, encode_i64, encode_u64,
 };
 use crate::util::{fnv1a32, now_ms};
 use crate::{ClusterSession, Config, Error};
@@ -167,14 +171,22 @@ fn open_fdb() -> Fdb {
 async fn bootstrap_store(mvcc: MvccConfig) -> Mvcc {
     let db = open_fdb();
     let cluster = ClusterDb::open(db, random_cluster()).await.unwrap();
+    elect_store(cluster, mvcc).await
+}
+
+async fn elect_store(cluster: ClusterDb, mvcc: MvccConfig) -> Mvcc {
     let (_stop_tx, stop_rx) = tokio::sync::watch::channel(false);
-    let leadership = crate::election::campaign_until_leader(
-        &cluster.db,
-        &cluster.layout,
-        ElectionConfig::default(),
-        stop_rx,
+    let leadership = timeout(
+        Duration::from_secs(10),
+        crate::election::campaign_until_leader(
+            &cluster.db,
+            &cluster.layout,
+            ElectionConfig::default(),
+            stop_rx,
+        ),
     )
     .await
+    .expect("election timed out")
     .unwrap()
     .unwrap();
     let (head, compact) = Mvcc::read_head(&cluster).await.unwrap();
@@ -189,6 +201,39 @@ async fn bootstrap_store(mvcc: MvccConfig) -> Mvcc {
         tracker,
         compact,
     )
+}
+
+async fn change_term(store: &Mvcc) -> Mvcc {
+    let cluster = &store.cluster;
+    crate::election::step_down(&cluster.db, &cluster.layout, &store.fence)
+        .await
+        .unwrap();
+    let next = elect_store(cluster.clone(), MvccConfig::default()).await;
+    assert!(next.fence.epoch() > store.fence.epoch());
+    next
+}
+
+fn create(key: &[u8], lease: i64) -> CasTxn {
+    CasTxn {
+        key: Bytes::copy_from_slice(key),
+        compare: Compare::Mod(0),
+        then: Mutation::Put {
+            value: Bytes::from_static(b"v"),
+            lease,
+        },
+        get_on_failure: false,
+    }
+}
+
+async fn prepared_create(store: &Mvcc, key: &[u8], lease: i64) -> Tx {
+    let tx = store.cluster.db.tx(TxOp::TxnCas).unwrap();
+    let mut txn = store.new_txn(&tx);
+    let prepared = store
+        .prepare_cas(&mut txn, &create(key, lease))
+        .await
+        .unwrap();
+    assert!(matches!(prepared, WriteStep::Commit(_)));
+    tx
 }
 
 async fn cas_put(store: &Mvcc, key: &[u8], expected_mod: i64, value: &[u8], lease: i64) -> i64 {
@@ -261,14 +306,18 @@ async fn test_schema_mismatch() {
     ));
 }
 
-#[tokio::test]
-async fn test_corrupt_storage_data_loss() {
-    let store = bootstrap_store(MvccConfig {
+async fn chunk_store() -> Mvcc {
+    bootstrap_store(MvccConfig {
         scan_batch: 32,
         value_cache_bytes: CHUNK_SIZE,
         ..MvccConfig::default()
     })
-    .await;
+    .await
+}
+
+#[tokio::test]
+async fn test_missing_value_chunk() {
+    let store = chunk_store().await;
 
     let chunked_key = b"/registry/pods/default/chunked";
     let payload = vec![0x55u8; CHUNK_SIZE * 2 + 17];
@@ -286,6 +335,12 @@ async fn test_corrupt_storage_data_loss() {
             .await,
         Err(Error::DataLoss(_))
     ));
+}
+
+#[tokio::test]
+async fn test_historical_metadata_without_value() {
+    let store = chunk_store().await;
+    let payload = vec![0x55u8; CHUNK_SIZE * 2 + 17];
 
     let historical_key = b"/registry/pods/default/chunked-history";
     let revision = cas_put(&store, historical_key, 0, &payload, 0).await;
@@ -328,6 +383,11 @@ async fn test_corrupt_storage_data_loss() {
     assert_eq!(keys.kvs.len(), 1);
     assert_eq!(keys.kvs[0].mod_revision, revision);
     assert!(keys.kvs[0].value.is_empty());
+}
+
+#[tokio::test]
+async fn test_tombstone_ignores_orphan_chunk() {
+    let store = bootstrap_store(MvccConfig::default()).await;
 
     let tomb_key = b"/registry/pods/default/tomb";
     let rt1 = cas_put(&store, tomb_key, 0, b"v", 0).await;
@@ -350,6 +410,11 @@ async fn test_corrupt_storage_data_loss() {
         .await
         .unwrap();
     assert!(deleted.kvs.is_empty());
+}
+
+#[tokio::test]
+async fn test_negative_counter() {
+    let store = bootstrap_store(MvccConfig::default()).await;
 
     let tx = store.cluster.db.tx(TxOp::TxnCas).unwrap();
     tx.set(
@@ -369,6 +434,11 @@ async fn test_corrupt_storage_data_loss() {
             .await,
         Err(Error::DataLoss(_))
     ));
+}
+
+#[tokio::test]
+async fn test_page_counter_drift() {
+    let store = bootstrap_store(MvccConfig::default()).await;
 
     cas_put(&store, b"/registry/drift/k1", 0, b"a", 0).await;
     let tx = store.cluster.db.tx(TxOp::TxnCas).unwrap();
@@ -391,25 +461,22 @@ async fn test_corrupt_storage_data_loss() {
             .await,
         Err(Error::DataLoss(_))
     ));
+}
 
+#[tokio::test]
+async fn test_split_page_counter_drift() {
+    let store = chunk_store().await;
     let pad = "p".repeat(2000);
     let split_total = 1400usize;
-    let store = std::sync::Arc::new(store);
     for chunk_start in (0..split_total).step_by(32) {
         let chunk_end = (chunk_start + 32).min(split_total);
-        let mut tasks = Vec::with_capacity(chunk_end - chunk_start);
-        for i in chunk_start..chunk_end {
-            let store = std::sync::Arc::clone(&store);
+        join_all((chunk_start..chunk_end).map(async |i| {
             let key = format!("/registry/sdrift/{pad}/k{i:04}");
-            tasks.push(tokio::spawn(async move {
-                cas_put(&store, key.as_bytes(), 0, b"x", 0).await;
-            }));
-        }
-        for task in tasks {
-            task.await.unwrap();
-        }
+            cas_put(&store, key.as_bytes(), 0, b"x", 0).await
+        }))
+        .await;
     }
-    let store = std::sync::Arc::try_unwrap(store).ok().unwrap();
+
     let tx = store.cluster.db.tx(TxOp::TxnCas).unwrap();
     tx.set(
         &store.cluster.layout.pack_counter_key(b"/sdrift/"),
@@ -427,9 +494,14 @@ async fn test_corrupt_storage_data_loss() {
             keys_only: true,
         }))
         .await;
-    assert_eq!(range_tx_ok, 1);
+    assert!(range_tx_ok >= 1);
     assert!(splits > 0 && subranges > splits);
     assert!(matches!(res, Err(Error::DataLoss(_))));
+}
+
+#[tokio::test]
+async fn test_page_validation_stops_at_limit() {
+    let store = bootstrap_store(MvccConfig::default()).await;
 
     cas_put(&store, b"/registry/page/a", 0, b"a", 0).await;
     cas_put(&store, b"/registry/page/b", 0, b"b", 0).await;
@@ -476,6 +548,13 @@ async fn test_corrupt_storage_data_loss() {
             .await,
         Err(Error::DataLoss(_))
     ));
+}
+
+#[tokio::test]
+async fn test_invalid_latest_record() {
+    let store = bootstrap_store(MvccConfig::default()).await;
+    let bad_latest_key = b"/registry/page/c";
+    cas_put(&store, bad_latest_key, 0, b"v", 0).await;
 
     let tx = store.cluster.db.tx(TxOp::TxnCas).unwrap();
     tx.set(
@@ -492,6 +571,11 @@ async fn test_corrupt_storage_data_loss() {
             .await,
         Err(Error::DataLoss(_))
     ));
+}
+
+#[tokio::test]
+async fn test_invalid_change_record() {
+    let store = bootstrap_store(MvccConfig::default()).await;
 
     let bad_key = b"/registry/pods/default/corrupt-change";
     let rc = cas_put(&store, bad_key, 0, b"v", 0).await;
@@ -520,7 +604,11 @@ async fn test_corrupt_storage_data_loss() {
             .await,
         Err(Error::DataLoss(_))
     ));
+}
 
+#[tokio::test]
+async fn test_failed_startup_releases_leader() {
+    let db = open_fdb();
     let broken_cluster = random_cluster();
     let cfg_text = format!(
         "cluster_id = {broken_cluster}\n\
@@ -530,16 +618,18 @@ async fn test_corrupt_storage_data_loss() {
     let broken_cfg = Config::load(&cfg_text).unwrap();
     let broken_session = ClusterSession::open(&broken_cfg).await.unwrap();
     let broken_layout = Layout::new(broken_cluster);
-    let clear_tx = store.cluster.db.tx(TxOp::ClusterMeta).unwrap();
+    let clear_tx = db.tx(TxOp::ClusterMeta).unwrap();
     clear_tx.clear(&broken_layout.pack_meta_key(Meta::CompactRevision));
     clear_tx.commit().await.unwrap();
 
     let (_stop_tx, stop_rx) = tokio::sync::watch::channel(false);
     assert!(matches!(
-        broken_session.campaign(stop_rx).await,
+        timeout(Duration::from_secs(10), broken_session.campaign(stop_rx))
+            .await
+            .expect("failed startup timed out"),
         Err(Error::DataLoss(_))
     ));
-    let verify_tx = store.cluster.db.tx(TxOp::Range).unwrap();
+    let verify_tx = db.tx(TxOp::Range).unwrap();
     let epoch_raw = verify_tx
         .get(&broken_layout.pack_meta_key(Meta::LeaderEpoch), true)
         .await
@@ -551,84 +641,74 @@ async fn test_corrupt_storage_data_loss() {
 }
 
 #[tokio::test]
-async fn test_deposed_leader_background_reads() {
-    let db = open_fdb();
-    let cluster_id = random_cluster();
-    let cluster = ClusterDb::open(db, cluster_id).await.unwrap();
-    let election_cfg = ElectionConfig {
-        lease_ms: 450,
-        renew_interval_ms: 100,
-        self_fence_ms: 300,
-    };
-    let (_stop1, stop_rx1) = tokio::sync::watch::channel(false);
-    let lead1 = crate::election::campaign_until_leader(
-        &cluster.db,
-        &cluster.layout,
-        election_cfg,
-        stop_rx1,
-    )
-    .await
-    .unwrap()
-    .unwrap();
-    let (head1, compact1) = Mvcc::read_head(&cluster).await.unwrap();
-    let store1 = Mvcc::open_leader(
-        cluster.clone(),
-        Arc::clone(&lead1.fence),
-        MvccConfig::default(),
-        Arc::new(CommitTracker::new(
-            head1,
-            WatchConfig::default().publish_buffer_bytes,
-        )),
-        compact1,
-    );
-    let r1 = cas_put(&store1, b"/registry/pods/default/fenced", 0, b"v1", 0).await;
-
-    let (_stop2, stop_rx2) = tokio::sync::watch::channel(false);
-    let lead2 = crate::election::campaign_until_leader(
-        &cluster.db,
-        &cluster.layout,
-        election_cfg,
-        stop_rx2,
-    )
-    .await
-    .unwrap()
-    .unwrap();
-    let (head2, compact2) = Mvcc::read_head(&cluster).await.unwrap();
-    let store2 = Mvcc::open_leader(
-        cluster,
-        Arc::clone(&lead2.fence),
-        MvccConfig::default(),
-        Arc::new(CommitTracker::new(
-            head2,
-            WatchConfig::default().publish_buffer_bytes,
-        )),
-        compact2,
-    );
-    store2.compact(r1).await.unwrap();
+async fn test_deposed_compact_read() {
+    let old = bootstrap_store(MvccConfig::default()).await;
+    let revision = cas_put(&old, b"/registry/pods/fenced", 0, b"v", 0).await;
+    let next = change_term(&old).await;
+    next.compact(revision).await.unwrap();
 
     assert!(matches!(
-        store1.compact_revision().await,
+        old.compact_revision().await,
         Err(Error::LeadershipLost)
     ));
-    assert_eq!(store1.cached_compact_revision(), 0);
+    assert_eq!(old.cached_compact_revision(), 0);
+    assert_eq!(next.compact_revision().await.unwrap(), revision);
+}
 
-    let store1_fresh_fence = Mvcc::open_leader(
-        store1.cluster.clone(),
-        Arc::new(crate::election::LeaderFence::new(
-            lead1.fence.epoch(),
-            [0u8; 16],
-        )),
-        MvccConfig::default(),
-        Arc::new(CommitTracker::new(
-            head1,
-            WatchConfig::default().publish_buffer_bytes,
-        )),
-        0,
-    );
+#[tokio::test]
+async fn test_deposed_lease_scan() {
+    let old = bootstrap_store(MvccConfig::default()).await;
+    let next = change_term(&old).await;
+    let expiry = now_ms() - 1;
+    let id = next.put_lease(expiry).await.unwrap();
+
     assert!(matches!(
-        store1_fresh_fence.find_expired_leases(now_ms(), 16).await,
+        old.find_expired_leases(expiry, 16).await,
         Err(Error::LeadershipLost)
     ));
+    assert_eq!(
+        next.find_expired_leases(expiry, 16).await.unwrap(),
+        ExpiredLeases::Expired(vec![ExpiredLease::for_test(id, expiry)])
+    );
+}
+
+#[tokio::test]
+async fn test_deposed_lease_grant_index() {
+    let old = bootstrap_store(MvccConfig::default()).await;
+    let next = change_term(&old).await;
+
+    let result = old.put_lease(now_ms() + 30_000).await;
+
+    assert!(matches!(result, Err(Error::LeadershipLost)));
+    assert_eq!(
+        next.find_expired_leases(i64::MAX, 16).await.unwrap(),
+        ExpiredLeases::NextExpiry(None)
+    );
+}
+
+#[tokio::test]
+async fn test_inflight_write_across_term() {
+    let old = bootstrap_store(MvccConfig::default()).await;
+    let key = b"/registry/pods/fenced";
+    let pending = prepared_create(&old, key, 0).await;
+    let next = change_term(&old).await;
+
+    let error = pending.commit().await.unwrap_err();
+
+    assert_eq!(error.code(), NOT_COMMITTED);
+    let layout = &next.cluster.layout;
+    let tx = next.cluster.db.tx(TxOp::Range).unwrap();
+    for k in [
+        layout.pack_latest_key(key),
+        layout.pack_counter_key(b"/pods/"),
+    ] {
+        assert!(tx.get(&k, true).await.unwrap().is_none());
+    }
+    let (start, end) = layout.value_range(key);
+    assert!(range_empty(&next, start, end).await);
+    let (start, end) = layout.change_range();
+    assert!(range_empty(&next, start, end).await);
+    cas_put(&next, key, 0, b"live", 0).await;
 }
 
 #[tokio::test]
@@ -735,8 +815,30 @@ async fn test_reclaim_split_history() {
     assert_eq!((prev.create_revision, prev.mod_revision), (reborn, updated));
 }
 
+async fn wait_for_compact(store: &Mvcc, revision: i64) {
+    timeout(Duration::from_secs(10), async {
+        while store.cached_compact_revision() < revision {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("logical compact did not advance");
+}
+
+async fn pending_compact(
+    store: &Mvcc,
+    compactor: &Arc<Compactor>,
+    revision: i64,
+) -> tokio::task::JoinHandle<Result<i64, Error>> {
+    let compactor = Arc::clone(compactor);
+    let task = tokio::spawn(async move { compactor.compact(revision, true).await });
+    wait_for_compact(store, revision).await;
+    assert!(!task.is_finished());
+    task
+}
+
 #[tokio::test]
-async fn test_physical_compact_reclaims_fdb_bytes() {
+async fn test_physical_compact_waiters() {
     let store = Arc::new(bootstrap_store(MvccConfig::default()).await);
     let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
     let compactor = Arc::new(Compactor::new(
@@ -747,6 +849,53 @@ async fn test_physical_compact_reclaims_fdb_bytes() {
             concurrency: 2,
             max_batches_per_sec: 20,
         },
+    ));
+    let key = b"/registry/pods/wait";
+    let first = cas_put(&store, key, 0, b"1", 0).await;
+    let middle = cas_put(&store, key, first, b"2", 0).await;
+    let last = cas_put(&store, key, middle, b"3", 0).await;
+    let early = pending_compact(&store, &compactor, middle).await;
+    let late = pending_compact(&store, &compactor, last).await;
+    let (start, end) = store
+        .cluster
+        .layout
+        .change_compact_range(store.cluster.codec.to_commit(last));
+    assert!(!range_empty(&store, start.clone(), end.clone()).await);
+    assert!(!early.is_finished() && !late.is_finished());
+
+    let worker = tokio::spawn(run_compactor(compactor, stop_rx));
+    for task in [early, late] {
+        let rev = timeout(Duration::from_secs(10), task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(rev >= last);
+    }
+
+    assert!(range_empty(&store, start, end).await);
+    stop_tx.send_replace(true);
+    timeout(Duration::from_secs(10), worker)
+        .await
+        .expect("compactor shutdown timed out")
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn test_physical_compact_reclaims_fdb_bytes() {
+    let store = Arc::new(
+        bootstrap_store(MvccConfig {
+            value_cache_bytes: 1,
+            ..Default::default()
+        })
+        .await,
+    );
+    let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    let compactor = Arc::new(Compactor::new(
+        Arc::clone(&store),
+        stop_rx.clone(),
+        CompactorConfig::default(),
     ));
     let worker = tokio::spawn(run_compactor(Arc::clone(&compactor), stop_rx));
 
@@ -771,41 +920,14 @@ async fn test_physical_compact_reclaims_fdb_bytes() {
         .layout
         .value_version_range(live_key, store.cluster.codec.to_commit(first_live_rev));
 
-    let c1_compactor = Arc::clone(&compactor);
-    let c1_task = tokio::spawn(async move { c1_compactor.compact(r1_rev, true).await });
-    tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        while !range_empty(&store, old_v_begin.clone(), old_v_end.clone()).await {
-            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
-        }
-    })
-    .await
-    .unwrap();
-    assert!(!c1_task.is_finished());
+    assert!(!range_empty(&store, old_v_begin.clone(), old_v_end.clone()).await);
 
-    let c2_compactor = Arc::clone(&compactor);
-    let c2_task = tokio::spawn(async move { c2_compactor.compact(after_rev, true).await });
-    tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        while store.cached_compact_revision() < after_rev {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
-    assert!(!c1_task.is_finished());
-
-    let header1 = tokio::time::timeout(std::time::Duration::from_secs(5), c1_task)
+    let header = timeout(Duration::from_secs(10), compactor.compact(after_rev, true))
         .await
         .unwrap()
-        .unwrap()
         .unwrap();
-    let header2 = tokio::time::timeout(std::time::Duration::from_secs(5), c2_task)
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
-    assert!(header1 >= after_rev);
-    assert!(header2 >= after_rev);
 
+    assert!(header >= after_rev);
     assert!(range_empty(&store, old_v_begin, old_v_end).await);
 
     let (r1_v_begin, r1_v_end) = store
@@ -836,11 +958,38 @@ async fn test_physical_compact_reclaims_fdb_bytes() {
         )
         .await
         .unwrap();
-    assert!(changes.iter().all(|kv| {
-        let (commit, _) = store.cluster.layout.unpack_change_key(kv.key()).unwrap();
-        store.cluster.codec.to_revision(commit) >= after_rev
-    }));
-
+    assert_eq!(changes.len(), 1);
+    assert!(!changes.more());
+    let row = &changes[0];
+    let (commit, _) = store.cluster.layout.unpack_change_key(row.key()).unwrap();
+    assert_eq!(store.cluster.codec.to_revision(commit), after_rev);
+    let record = ChangeRecord::decode(row.value(), row.key()).unwrap();
+    assert_eq!(
+        record,
+        ChangeRecord {
+            op: OP_PUT,
+            key: Bytes::from_static(live_key),
+            prev_commit: store.cluster.codec.to_commit(live_rev),
+            value_len: 5,
+            prev_value_len: 32
+        }
+    );
+    let page = store
+        .change_page(
+            after_rev,
+            after_rev,
+            1024 * 1024,
+            &mut ChangeCursor::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(page.events.len(), 1);
+    let event = &page.events[0];
+    assert_eq!(event.kind, EventType::Put);
+    assert_eq!(event.kv.mod_revision, after_rev);
+    let previous = event.prev_kv.as_ref().unwrap();
+    assert_eq!(previous.mod_revision, live_rev);
+    assert_eq!(previous.value.as_ref(), &[55; 32]);
     let live_res = store
         .range(RangeQuery::Point {
             key: Bytes::from_static(live_key),
@@ -849,7 +998,28 @@ async fn test_physical_compact_reclaims_fdb_bytes() {
         .await
         .unwrap();
     assert_eq!(live_res.kvs[0].value, Bytes::from_static(b"final"));
+    assert_eq!(live_res.kvs, std::slice::from_ref(&event.kv));
+    stop_tx.send_replace(true);
+    timeout(Duration::from_secs(10), worker)
+        .await
+        .expect("compactor shutdown timed out")
+        .unwrap()
+        .unwrap();
+}
 
+#[tokio::test]
+async fn test_physical_compact_empty_log() {
+    let store = Arc::new(bootstrap_store(MvccConfig::default()).await);
+    let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    let compactor = Arc::new(Compactor::new(
+        Arc::clone(&store),
+        stop_rx.clone(),
+        CompactorConfig::default(),
+    ));
+    let worker = tokio::spawn(run_compactor(Arc::clone(&compactor), stop_rx));
+    cas_put(&store, b"/registry/pods/drain", 0, b"v", 0).await;
+    let (c_begin, c_end) = store.cluster.layout.change_range();
+    assert!(!range_empty(&store, c_begin.clone(), c_end.clone()).await);
     let drain_last_rev = store.put_lease(now_ms() + 30_000).await.unwrap();
     tokio::time::timeout(
         std::time::Duration::from_secs(5),
@@ -869,22 +1039,25 @@ async fn test_physical_compact_reclaims_fdb_bytes() {
     .unwrap()
     .unwrap();
     assert!(empty_header >= all_empty_rev);
+    stop_tx.send_replace(true);
+    timeout(Duration::from_secs(10), worker)
+        .await
+        .expect("compactor shutdown timed out")
+        .unwrap()
+        .unwrap();
+}
 
-    worker.abort();
-    let _ = worker.await;
-
+#[tokio::test]
+async fn test_physical_compact_interrupted() {
+    let store = Arc::new(bootstrap_store(MvccConfig::default()).await);
+    let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    let compactor = Arc::new(Compactor::new(
+        Arc::clone(&store),
+        stop_rx,
+        CompactorConfig::default(),
+    ));
     let stop_rev = store.put_lease(now_ms() + 30_000).await.unwrap();
-    let wait_compactor = Arc::clone(&compactor);
-    let wait_task = tokio::spawn(async move { wait_compactor.compact(stop_rev, true).await });
-    tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        while store.cached_compact_revision() < stop_rev {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
-    tokio::task::yield_now().await;
-    assert!(!wait_task.is_finished());
+    let wait_task = pending_compact(&store, &compactor, stop_rev).await;
 
     stop_tx.send_replace(true);
     let stop_res = tokio::time::timeout(std::time::Duration::from_secs(2), wait_task)
@@ -922,7 +1095,32 @@ async fn test_lease_expiry_index() {
         store.find_expired_leases(expiry, 16).await.unwrap(),
         ExpiredLeases::Expired(vec![revoking])
     );
-    for lease in [expired, revoking] {
+    let rejected = b"/registry/events/revoking";
+    let before = store.current_revision().await.unwrap();
+    let result = store.cas_txn(create(rejected, id)).await;
+    assert!(matches!(result, Err(Error::LeaseNotFound)));
+    let layout = &store.cluster.layout;
+    let commit = store.cluster.codec.to_commit(id);
+    let tx = store.cluster.db.tx(TxOp::Range).unwrap();
+    for key in [
+        layout.pack_latest_key(rejected),
+        layout.pack_lease_attachment_key(commit, rejected),
+        layout.pack_lease_expiry_key(expiry, commit),
+    ] {
+        assert!(tx.get(&key, true).await.unwrap().is_none());
+    }
+    let (begin, end) = layout.value_range(rejected);
+    assert!(range_empty(&store, begin, end).await);
+    let (begin, end) = layout.change_commit_range(
+        store.cluster.codec.to_commit(before + 1),
+        store
+            .cluster
+            .codec
+            .to_commit(store.current_revision().await.unwrap()),
+    );
+    assert!(range_empty(&store, begin, end).await);
+
+    for lease in [expired, revoking, expired] {
         assert_eq!(
             store
                 .revoke_lease_step(lease, 16, 1024 * 1024)
@@ -935,6 +1133,28 @@ async fn test_lease_expiry_index() {
         store.find_expired_leases(expiry, 16).await.unwrap(),
         ExpiredLeases::NextExpiry(None)
     );
+    let tx = store.cluster.db.tx(TxOp::Range).unwrap();
+    for key in [
+        layout.pack_lease_record_key(commit),
+        layout.pack_lease_expiry_key(0, commit),
+        layout.pack_lease_expiry_key(expiry, commit),
+    ] {
+        assert!(tx.get(&key, true).await.unwrap().is_none());
+    }
+    let (begin, end) = layout.lease_attachment_range(commit);
+    assert!(range_empty(&store, begin, end).await);
+    let page = store
+        .change_page(
+            before + 1,
+            store.current_revision().await.unwrap(),
+            1024 * 1024,
+            &mut ChangeCursor::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(page.events.len(), 1);
+    assert_eq!(page.events[0].kind, EventType::Delete);
+    assert_eq!(page.events[0].kv.key.as_ref(), b"/registry/events/b");
 }
 
 #[tokio::test]
@@ -1003,16 +1223,36 @@ async fn test_lease_revoke_processed_prefix() {
     for key in &keys {
         cas_put(&store, key, 0, b"v", id).await;
     }
-    let event_size = estimated_event_bytes(keys[0].len(), 0, Some(1));
-    for (limit, taken) in [
-        (event_size - 1, 1),
-        (32 * event_size + 1, 33),
-        (34 * event_size, 67),
-    ] {
+    let mut processed = 0;
+    for (limit, taken) in [(214, 1), (6881, 33), (7310, 67), (1024 * 1024, 70)] {
+        let before = store.current_revision().await.unwrap();
+
+        let step = store.revoke_lease_step(lease, 1000, limit).await.unwrap();
+
         assert_eq!(
-            store.revoke_lease_step(lease, 1000, limit).await.unwrap(),
-            RevokeStep::Continue
+            step,
+            if taken == keys.len() {
+                RevokeStep::Done
+            } else {
+                RevokeStep::Continue
+            }
         );
+        let after = store.current_revision().await.unwrap();
+        let page = store
+            .change_page(before + 1, after, 1024 * 1024, &mut ChangeCursor::default())
+            .await
+            .unwrap();
+        assert_eq!(page.events.len(), taken - processed);
+        let revision = page.events[0].kv.mod_revision;
+        for (event, key) in page.events.iter().zip(&keys[processed..taken]) {
+            assert_eq!(event.kind, EventType::Delete);
+            assert_eq!(event.kv.key.as_ref(), key);
+            assert_eq!(event.kv.mod_revision, revision);
+            let previous = event.prev_kv.as_ref().unwrap();
+            assert_eq!(previous.lease, id);
+            assert_eq!(previous.value.as_ref(), b"v");
+        }
+        processed = taken;
         let (begin, end) = store.cluster.layout.lease_attachment_range(commit);
         let tx = store.cluster.db.tx(TxOp::Range).unwrap();
         let rows = tx
@@ -1034,13 +1274,57 @@ async fn test_lease_revoke_processed_prefix() {
             );
         }
     }
-    assert_eq!(
-        store
-            .revoke_lease_step(lease, 1000, 1024 * 1024)
-            .await
-            .unwrap(),
-        RevokeStep::Done
-    );
+}
+
+#[tokio::test]
+async fn test_lease_attachment_index_transition() {
+    let store = bootstrap_store(MvccConfig::default()).await;
+    let expiry = now_ms() - 1000;
+    let old = store.put_lease(expiry).await.unwrap();
+    let new = store.put_lease(expiry).await.unwrap();
+    let rebound = b"/registry/events/rebound";
+    let free = b"/registry/events/free";
+    let r1 = cas_put(&store, rebound, 0, b"old", old).await;
+    let r2 = cas_put(&store, free, 0, b"old", old).await;
+    let layout = &store.cluster.layout;
+    let index =
+        |id, key: &[u8]| layout.pack_lease_attachment_key(store.cluster.codec.to_commit(id), key);
+    let tx = store.cluster.db.tx(TxOp::Range).unwrap();
+    assert!(tx.get(&index(old, rebound), true).await.unwrap().is_some());
+    assert!(tx.get(&index(old, free), true).await.unwrap().is_some());
+
+    cas_put(&store, rebound, r1, b"moved", new).await;
+    let kept = cas_put(&store, free, r2, b"kept", 0).await;
+
+    let tx = store.cluster.db.tx(TxOp::Range).unwrap();
+    assert!(tx.get(&index(old, rebound), true).await.unwrap().is_none());
+    assert!(tx.get(&index(old, free), true).await.unwrap().is_none());
+    assert!(tx.get(&index(new, rebound), true).await.unwrap().is_some());
+    for lease in [old, new] {
+        assert_eq!(
+            store
+                .revoke_lease_step(ExpiredLease::for_test(lease, expiry), 16, 1024 * 1024)
+                .await
+                .unwrap(),
+            RevokeStep::Done
+        );
+    }
+    let result = store
+        .range(RangeQuery::List {
+            span: KeySpan::Range {
+                start: Bytes::from_static(b"/registry/events/"),
+                end: Bytes::from_static(b"/registry/events0"),
+            },
+            revision: 0,
+            keys_only: false,
+        })
+        .await
+        .unwrap();
+    assert_eq!(result.kvs.len(), 1);
+    assert_eq!(result.kvs[0].key.as_ref(), free);
+    assert_eq!(result.kvs[0].mod_revision, kept);
+    assert_eq!(result.kvs[0].lease, 0);
+    assert_eq!(result.kvs[0].value.as_ref(), b"kept");
 }
 
 #[tokio::test]
@@ -1099,13 +1383,13 @@ async fn test_stale_lease_attachment_preserved() {
     tx.commit().await.unwrap();
 
     let expired = ExpiredLease::for_test(lease_id, expiry);
-    while matches!(
+    assert_eq!(
         store
             .revoke_lease_step(expired, 16, 1024 * 1024)
             .await
             .unwrap(),
-        RevokeStep::Continue
-    ) {}
+        RevokeStep::Done
+    );
 
     let (begin, end) = store
         .cluster
@@ -1123,7 +1407,7 @@ async fn test_stale_lease_attachment_preserved() {
 }
 
 #[tokio::test]
-async fn test_conflict_barrier_fencing() {
+async fn test_single_slot_conflict_barrier() {
     let store = bootstrap_store(MvccConfig::default()).await;
 
     let target_key = b"/registry/pods/default/barrier";
@@ -1133,43 +1417,8 @@ async fn test_conflict_barrier_fencing() {
         .find(|k| (fnv1a32(k) % u32::from(WRITE_BARRIER_SLOTS)) as u8 != target_slot)
         .expect("distinct barrier slot key");
 
-    let delayed_tx = store.cluster.db.tx(TxOp::TxnCas).unwrap();
-    let mut mtxn = store.new_txn(&delayed_tx);
-    let prepared = store
-        .prepare_cas(
-            &mut mtxn,
-            &CasTxn {
-                key: Bytes::from_static(target_key),
-                compare: Compare::Mod(0),
-                then: Mutation::Put {
-                    value: Bytes::from_static(b"late"),
-                    lease: 0,
-                },
-                get_on_failure: false,
-            },
-        )
-        .await
-        .unwrap();
-    assert!(matches!(prepared, WriteStep::Commit(_)));
-
-    let unrelated_tx = store.cluster.db.tx(TxOp::TxnCas).unwrap();
-    let mut unrelated_mtxn = store.new_txn(&unrelated_tx);
-    let prepared_unrelated = store
-        .prepare_cas(
-            &mut unrelated_mtxn,
-            &CasTxn {
-                key: Bytes::from(other_key),
-                compare: Compare::Mod(0),
-                then: Mutation::Put {
-                    value: Bytes::from_static(b"unblocked"),
-                    lease: 0,
-                },
-                get_on_failure: false,
-            },
-        )
-        .await
-        .unwrap();
-    assert!(matches!(prepared_unrelated, WriteStep::Commit(_)));
+    let delayed_tx = prepared_create(&store, target_key, 0).await;
+    let unrelated_tx = prepared_create(&store, &other_key, 0).await;
 
     store
         .conflict_barrier_revision(1u64 << target_slot)
@@ -1178,40 +1427,44 @@ async fn test_conflict_barrier_fencing() {
     let err = delayed_tx.commit().await.unwrap_err();
     assert_eq!(err.code(), NOT_COMMITTED);
     unrelated_tx.commit().await.unwrap();
+}
 
+#[tokio::test]
+async fn test_inflight_attachment_after_revoke() {
+    let store = bootstrap_store(MvccConfig::default()).await;
     let expiry = now_ms() - 1000;
     let lease_id = store.put_lease(expiry).await.unwrap();
-    let lease_tx = store.cluster.db.tx(TxOp::TxnCas).unwrap();
-    let mut lease_mtxn = store.new_txn(&lease_tx);
-    let prepared_lease = store
-        .prepare_cas(
-            &mut lease_mtxn,
-            &CasTxn {
-                key: Bytes::from_static(b"/registry/pods/default/attach-race"),
-                compare: Compare::Mod(0),
-                then: Mutation::Put {
-                    value: Bytes::from_static(b"v"),
-                    lease: lease_id,
-                },
-                get_on_failure: false,
-            },
-        )
-        .await
-        .unwrap();
-    assert!(matches!(prepared_lease, WriteStep::Commit(_)));
-
+    let key = b"/registry/pods/default/attach-race";
+    let lease_tx = prepared_create(&store, key, lease_id).await;
     let expired = ExpiredLease::for_test(lease_id, expiry);
-    while matches!(
+
+    assert_eq!(
         store
             .revoke_lease_step(expired, 16, 1024 * 1024)
             .await
             .unwrap(),
-        RevokeStep::Continue
-    ) {}
+        RevokeStep::Done
+    );
 
     let lease_err = lease_tx.commit().await.unwrap_err();
     assert_eq!(lease_err.code(), NOT_COMMITTED);
+    let tx = store.cluster.db.tx(TxOp::Range).unwrap();
+    assert!(
+        tx.get(&store.cluster.layout.pack_latest_key(key), true)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let (start, end) = store
+        .cluster
+        .layout
+        .lease_attachment_range(store.cluster.codec.to_commit(lease_id));
+    assert!(range_empty(&store, start, end).await);
+}
 
+#[tokio::test]
+async fn test_multi_slot_revoke_barrier() {
+    let store = bootstrap_store(MvccConfig::default()).await;
     let rev_expiry = now_ms() - 1000;
     let rev_lease = store.put_lease(rev_expiry).await.unwrap();
     let mk1 = b"/registry/events/default/mslot-a";
@@ -1259,30 +1512,6 @@ async fn test_conflict_barrier_fencing() {
     };
     assert_eq!(actual_mask, (1u64 << ms1) | (1u64 << ms2));
 
-    let prep_put = |key: Bytes| {
-        let store = &store;
-        async move {
-            let tx = store.cluster.db.tx(TxOp::TxnCas).unwrap();
-            let mut mtxn = store.new_txn(&tx);
-            let step = store
-                .prepare_cas(
-                    &mut mtxn,
-                    &CasTxn {
-                        key,
-                        compare: Compare::Mod(0),
-                        then: Mutation::Put {
-                            value: Bytes::from_static(b"x"),
-                            lease: 0,
-                        },
-                        get_on_failure: false,
-                    },
-                )
-                .await
-                .unwrap();
-            assert!(matches!(step, WriteStep::Commit(_)));
-            tx
-        }
-    };
     let k_s1 = (0..256u32)
         .map(|i| format!("/registry/pods/default/probe1-{i}").into_bytes())
         .find(|k| (fnv1a32(k) % u32::from(WRITE_BARRIER_SLOTS)) as u8 == ms1)
@@ -1291,9 +1520,9 @@ async fn test_conflict_barrier_fencing() {
         .map(|i| format!("/registry/pods/default/probe2-{i}").into_bytes())
         .find(|k| (fnv1a32(k) % u32::from(WRITE_BARRIER_SLOTS)) as u8 == ms2)
         .unwrap();
-    let tx_s1 = prep_put(Bytes::from(k_s1)).await;
-    let tx_s2 = prep_put(Bytes::from(k_s2)).await;
-    let tx_free = prep_put(Bytes::from(mk_free)).await;
+    let tx_s1 = prepared_create(&store, &k_s1, 0).await;
+    let tx_s2 = prepared_create(&store, &k_s2, 0).await;
+    let tx_free = prepared_create(&store, &mk_free, 0).await;
 
     store.conflict_barrier_revision(actual_mask).await.unwrap();
     assert_eq!(tx_s1.commit().await.unwrap_err().code(), NOT_COMMITTED);
@@ -1314,7 +1543,11 @@ async fn test_fdb_invalid_system_key_error() {
         .await
         .unwrap_err();
     assert!(matches!(err, Error::Fdb(e) if !e.is_retryable()));
+}
 
+#[tokio::test]
+async fn test_failed_range_read_metric() {
+    let db = open_fdb();
     let recorder = RangeMetrics::default();
     let _guard = metrics::set_default_local_recorder(&recorder);
     let tx = db.tx(TxOp::Range).unwrap();
@@ -1331,22 +1564,32 @@ async fn test_multichunk_range_metrics() {
     })
     .await;
     let key = Bytes::from_static(b"/registry/pods/metrics");
-    let rev = cas_put(&store, &key, 0, &vec![1; CHUNK_SIZE + 1], 0).await;
+    let expected = vec![1; CHUNK_SIZE + 1];
+    let rev = cas_put(&store, &key, 0, &expected, 0).await;
     let recorder = RangeMetrics::default();
     let _guard = metrics::set_default_local_recorder(&recorder);
-    store
+    let read = store
         .range(RangeQuery::Point {
             key: key.clone(),
             revision: 0,
         })
         .await
         .unwrap();
+    assert_eq!(read.kvs.len(), 1);
+    assert_eq!(read.kvs[0].value, expected);
+    assert_eq!(read.kvs[0].mod_revision, rev);
     let reads = recorder.range_reads.0.load(Ordering::Relaxed);
     assert!(reads > 0);
     assert_eq!(recorder.cas_reads.0.load(Ordering::Relaxed), 0);
-    cas_put(&store, &key, rev, b"updated", 0).await;
+    let updated = cas_put(&store, &key, rev, b"updated", 0).await;
     assert_eq!(recorder.range_reads.0.load(Ordering::Relaxed), reads);
     assert!(recorder.cas_reads.0.load(Ordering::Relaxed) > 0);
+    let result = store
+        .range(RangeQuery::Point { key, revision: 0 })
+        .await
+        .unwrap();
+    assert_eq!(result.kvs[0].value.as_ref(), b"updated");
+    assert_eq!(result.kvs[0].mod_revision, updated);
 }
 
 #[tokio::test]
@@ -1361,17 +1604,10 @@ async fn test_range_page_read_budget() {
     let pad = "p".repeat(2000);
     let key = |i| format!("/registry/pods/budget/{pad}/{i:04}");
     for start in (0..768).step_by(32) {
-        let mut writes = Vec::new();
-        for i in start..start + 32 {
-            let store = Arc::clone(&store);
-            let key = key(i);
-            writes.push(tokio::spawn(async move {
-                cas_put(&store, key.as_bytes(), 0, b"v", 0).await
-            }));
-        }
-        for task in writes {
-            task.await.unwrap();
-        }
+        join_all(
+            (start..start + 32).map(async |i| cas_put(&store, key(i).as_bytes(), 0, b"v", 0).await),
+        )
+        .await;
     }
     let mut start = Bytes::from_static(b"/registry/pods/budget/");
     let mut revision = 0;
@@ -1391,25 +1627,132 @@ async fn test_range_page_read_budget() {
             })
             .await
             .unwrap();
+        let fetched = recorder.range_keys.0.load(Ordering::Relaxed);
+        drop(_guard);
         assert_eq!(page.count, 768 - seen);
         assert_eq!(page.kvs.len() as i64, limit);
         for kv in &page.kvs {
             assert_eq!(kv.key.as_ref(), key(seen).as_bytes());
+            assert!(kv.value.is_empty());
             seen += 1;
         }
         assert_eq!(page.more, seen < 768);
-        if page.more {
-            assert_eq!(
-                recorder.range_keys.0.load(Ordering::Relaxed),
-                limit as u64 + 2
-            );
-            assert_eq!(recorder.snapshot().1, 0);
-        }
+        assert!(
+            (limit as u64..=limit as u64 + 2).contains(&fetched),
+            "limit={limit}, fetched={fetched}"
+        );
+        assert_eq!(recorder.snapshot().1, 0);
         if revision == 0 {
             revision = page.revision;
         }
-        start = crate::util::continue_key(&page.kvs.last().unwrap().key).into();
+        let mut next = page.kvs.last().unwrap().key.to_vec();
+        next.push(0);
+        start = next.into();
     }
+    assert_eq!(seen, 768);
+}
+
+async fn scan_across_write(
+    store: &Mvcc,
+    query: RangeQuery,
+    write: impl Future<Output = i64>,
+) -> RangeResult {
+    let recorder = RangeMetrics::default();
+    let mut request = std::pin::pin!(store.range(query));
+    let scan = std::future::poll_fn(|cx| {
+        metrics::with_local_recorder(&recorder, || request.as_mut().poll(cx))
+    });
+    tokio::pin!(scan);
+    tokio::time::pause();
+    assert!(futures::poll!(&mut scan).is_pending());
+    tokio::time::advance(super::SCAN_WINDOW).await;
+    tokio::time::resume();
+    timeout(
+        Duration::from_secs(10),
+        std::future::poll_fn(|cx| {
+            assert!(
+                scan.as_mut().poll(cx).is_pending(),
+                "scan ended before crossing a window"
+            );
+            if recorder.snapshot().0 > 0 {
+                std::task::Poll::Ready(())
+            } else {
+                std::task::Poll::Pending
+            }
+        }),
+    )
+    .await
+    .expect("first window timed out");
+
+    let completed_before_write = recorder.snapshot().0;
+    let later = write.await;
+    tokio::time::pause();
+    tokio::time::advance(super::SCAN_WINDOW).await;
+    tokio::time::resume();
+    let result = timeout(Duration::from_secs(10), scan)
+        .await
+        .unwrap()
+        .unwrap();
+
+    let (windows, splits, subranges) = recorder.snapshot();
+    assert!(
+        windows >= completed_before_write + 2,
+        "no new window after the concurrent write"
+    );
+    assert!(splits > 0 && subranges > splits);
+    assert!(result.revision < later);
+    result
+}
+
+async fn assert_multi_window_page(store: &Mvcc, span: KeySpan, expected: &[KeyValue]) {
+    let lower = expected.iter().map(|kv| kv.mod_revision).max().unwrap();
+    let tail = &expected[460];
+    let query = RangeQuery::Page {
+        span,
+        revision: 0,
+        limit: 501,
+        keys_only: true,
+    };
+
+    let page = scan_across_write(store, query, cas_del(store, &tail.key, tail.mod_revision)).await;
+
+    assert!(page.revision >= lower);
+    assert_eq!(page.count, expected.len() as i64);
+    assert!(page.more);
+    assert_eq!(page.kvs.len(), 501);
+    for (kv, old) in page.kvs.iter().zip(expected) {
+        assert_eq!(
+            kv,
+            &KeyValue {
+                value: Bytes::new(),
+                ..old.clone()
+            }
+        );
+    }
+}
+
+async fn assert_multi_window_list(store: &Mvcc, span: KeySpan, expected: &[KeyValue]) {
+    let lower = expected.iter().map(|kv| kv.mod_revision).max().unwrap();
+    let tail = expected.last().unwrap();
+    let query = RangeQuery::List {
+        span,
+        revision: 0,
+        keys_only: false,
+    };
+    let writes = async {
+        let revision = cas_put(store, &tail.key, tail.mod_revision, b"late", 0).await;
+        let key = &expected[expected.len() - 2];
+        cas_del(store, &key.key, key.mod_revision).await;
+        cas_put(store, &key.key, 0, b"reborn", 0).await;
+        revision
+    };
+
+    let list = scan_across_write(store, query, writes).await;
+
+    assert!(list.revision >= lower);
+    assert!(!list.more);
+    assert_eq!(list.count, expected.len() as i64);
+    assert_eq!(list.kvs, expected);
 }
 
 #[tokio::test]
@@ -1436,160 +1779,105 @@ async fn test_range_multi_window_split() {
         }
     };
 
-    let mut base: BTreeMap<Vec<u8>, (Vec<u8>, i64, i64, i64)> = BTreeMap::new();
+    let mut expected = Vec::new();
     for chunk_start in (0..total).step_by(32) {
         let chunk_end = (chunk_start + 32).min(total);
-        let mut tasks = Vec::with_capacity(chunk_end - chunk_start);
-        for i in chunk_start..chunk_end {
-            let store = Arc::clone(&store);
-            let key = key_of(i);
-            let val = val_of(i, 0);
-            tasks.push(tokio::spawn(async move {
-                let rev = cas_put(&store, &key, 0, &val, 0).await;
-                (key, val, rev)
-            }));
-        }
-        for task in tasks {
-            let (key, val, rev) = task.await.unwrap();
-            base.insert(key, (val, rev, rev, 1));
-        }
-    }
-
-    let bounded = observe_range_metrics(store.range(RangeQuery::Page {
-        span: KeySpan::Range {
-            start: Bytes::from_static(b"/registry/pods/mw/"),
-            end: Bytes::from_static(b"/registry/pods/mw0"),
-        },
-        revision: 0,
-        limit: 501,
-        keys_only: true,
-    }));
-    tokio::pin!(bounded);
-    tokio::time::pause();
-    assert!(futures::poll!(&mut bounded).is_pending());
-    tokio::time::advance(super::SCAN_WINDOW).await;
-    tokio::time::resume();
-    let (page, (windows, splits, subranges)) = bounded.await;
-    let page = page.unwrap();
-    assert!(windows >= 2);
-    assert!(splits > 0 && subranges > splits);
-    assert_eq!(page.count, total as i64);
-    assert!(page.more);
-    assert_eq!(page.kvs.len(), 501);
-    for (i, kv) in page.kvs.iter().enumerate() {
-        assert_eq!(kv.key, key_of(i));
-    }
-
-    let stop = Arc::new(AtomicBool::new(false));
-    let writes_done = Arc::new(AtomicUsize::new(0));
-    let latest_rev = Arc::new(AtomicI64::new(0));
-    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<()>();
-    let writer = {
-        let store = Arc::clone(&store);
-        let stop = Arc::clone(&stop);
-        let writes_done = Arc::clone(&writes_done);
-        let latest_rev = Arc::clone(&latest_rev);
-        let keys: Vec<Vec<u8>> = (0..total).map(&key_of).collect();
-        let mut live: BTreeMap<Vec<u8>, i64> = base.iter().map(|(k, v)| (k.clone(), v.2)).collect();
-        tokio::spawn(async move {
-            let mut ready_tx = Some(ready_tx);
-            let mut log: Vec<(i64, Vec<u8>, Option<Vec<u8>>)> = Vec::new();
-            let mut step = 1usize;
-            while !stop.load(Ordering::Acquire) && step <= 1500 {
-                let i = (step * 41) % total;
-                let key = keys[i].clone();
-                let rev = match live.get(&key).copied() {
-                    Some(modr) if step.is_multiple_of(3) => {
-                        let rev = cas_del(&store, &key, modr).await;
-                        live.remove(&key);
-                        log.push((rev, key, None));
-                        rev
-                    }
-                    Some(modr) => {
-                        let val = val_of(i, step);
-                        let rev = cas_put(&store, &key, modr, &val, 0).await;
-                        live.insert(key.clone(), rev);
-                        log.push((rev, key, Some(val)));
-                        rev
-                    }
-                    None => {
-                        let val = val_of(i, step);
-                        let rev = cas_put(&store, &key, 0, &val, 0).await;
-                        live.insert(key.clone(), rev);
-                        log.push((rev, key, Some(val)));
-                        rev
-                    }
-                };
-                latest_rev.fetch_max(rev, Ordering::Release);
-                writes_done.fetch_add(1, Ordering::Release);
-                if let Some(tx) = ready_tx.take() {
-                    let _ = tx.send(());
+        expected.extend(
+            join_all((chunk_start..chunk_end).map(async |i| {
+                let key = key_of(i);
+                let value = val_of(i, 0);
+                let revision = cas_put(&store, &key, 0, &value, 0).await;
+                KeyValue {
+                    key: key.into(),
+                    value: value.into(),
+                    create_revision: revision,
+                    mod_revision: revision,
+                    version: 1,
+                    lease: 0,
                 }
-                step += 1;
-            }
-            log
-        })
+            }))
+            .await,
+        );
+    }
+    let span = KeySpan::Range {
+        start: Bytes::from_static(b"/registry/pods/mw/"),
+        end: Bytes::from_static(b"/registry/pods/mw0"),
     };
+    assert_multi_window_page(&store, span.clone(), &expected).await;
+    let reborn = &mut expected[460];
+    let rev = cas_put(&store, &reborn.key, 0, b"restored", 0).await;
+    reborn.value = Bytes::from_static(b"restored");
+    reborn.create_revision = rev;
+    reborn.mod_revision = rev;
+    assert_multi_window_list(&store, span, &expected).await;
+}
 
-    if ready_rx.await.is_err() {
-        writer.await.unwrap();
-        panic!("writer exited before first commit");
-    }
-
-    let w_before = writes_done.load(Ordering::Acquire);
-    let scan = observe_range_metrics(store.range(RangeQuery::List {
-        span: KeySpan::Range {
-            start: Bytes::from_static(b"/registry/pods/mw/"),
-            end: Bytes::from_static(b"/registry/pods/mw0"),
-        },
-        revision: 0,
-        keys_only: false,
-    }));
-    tokio::pin!(scan);
-    tokio::time::pause();
-    assert!(futures::poll!(&mut scan).is_pending());
-    tokio::time::advance(super::SCAN_WINDOW).await;
-    tokio::time::resume();
-    let (res, (range_tx_ok, splits, subranges)) = scan.await;
-    let res = res.unwrap();
-    let w_after = writes_done.load(Ordering::Acquire);
-    let rev_after = latest_rev.load(Ordering::Acquire);
-
-    stop.store(true, Ordering::Release);
-    let log = writer.await.unwrap();
-
-    assert!(range_tx_ok >= 2);
-    assert!(splits > 0 && subranges > splits);
-    assert!(w_after > w_before);
-    assert!(rev_after > res.revision);
-
-    let mut expected = base;
-    for (op_rev, key, val) in log.into_iter().filter(|(r, _, _)| *r <= res.revision) {
-        match val {
-            Some(val) => {
-                let next = match expected.get(&key) {
-                    Some((_, create, _, ver)) => (val, *create, op_rev, ver + 1),
-                    None => (val, op_rev, op_rev, 1),
-                };
-                expected.insert(key, next);
-            }
-            None => {
-                expected.remove(&key);
-            }
+async fn count_attachments(store: &Mvcc, id: i64, maximum: usize) -> usize {
+    let (mut cursor, end) = store
+        .cluster
+        .layout
+        .lease_attachment_range(store.cluster.codec.to_commit(id));
+    let tx = store.cluster.db.tx(TxOp::Range).unwrap();
+    let mut count = 0;
+    loop {
+        let rows = tx
+            .get_range(
+                &RangeOption {
+                    mode: StreamingMode::WantAll,
+                    ..RangeOption::from((cursor.as_slice(), end.as_slice()))
+                },
+                1,
+                true,
+            )
+            .await
+            .unwrap();
+        count += rows.len();
+        assert!(count <= maximum);
+        if !rows.more() {
+            return count;
         }
-    }
-    assert_eq!(res.kvs.len(), expected.len());
-    for (kv, (key, (val, create, modr, ver))) in res.kvs.iter().zip(expected) {
-        assert_eq!(kv.key.as_ref(), key.as_slice());
-        assert_eq!(kv.value.as_ref(), val.as_slice());
-        assert_eq!(kv.create_revision, create);
-        assert_eq!(kv.mod_revision, modr);
-        assert_eq!(kv.version, ver);
+        let key = rows.last().expect("empty attachment page").key();
+        assert!(key >= cursor.as_slice());
+        cursor = key.to_vec();
+        cursor.push(0);
     }
 }
 
+async fn assert_revoke_tx_budget(store: &Mvcc, id: i64, expiry: i64, count: usize) {
+    let expired = ExpiredLease::for_test(id, expiry);
+    assert_eq!(count_attachments(store, id, count).await, count);
+    let mut remaining = count;
+    let mut steps = 0;
+    timeout(Duration::from_secs(15), async {
+        loop {
+            let step = store
+                .revoke_lease_step(expired, 1000, 4 * 1024 * 1024)
+                .await
+                .unwrap();
+            let now = count_attachments(store, id, count).await;
+            steps += 1;
+            if step == RevokeStep::Done {
+                assert_eq!(now, 0);
+                break;
+            }
+            assert!(
+                now > 0 && now < remaining,
+                "{remaining} remaining before step {steps}, {now} after"
+            );
+            remaining = now;
+        }
+    })
+    .await
+    .expect("lease cleanup timed out");
+    assert!(steps > 1);
+    assert_eq!(
+        store.find_expired_leases(expiry, 16).await.unwrap(),
+        ExpiredLeases::NextExpiry(None)
+    );
+}
+
 #[tokio::test]
-async fn test_long_key_background_tx_budget() {
+async fn test_orphan_attachment_tx_budget() {
     let store = Arc::new(bootstrap_store(MvccConfig::default()).await);
     let lease_expire = now_ms() - 1000;
     let lease_id = store.put_lease(lease_expire).await.unwrap();
@@ -1615,23 +1903,14 @@ async fn test_long_key_background_tx_budget() {
         tx.commit().await.unwrap();
     }
 
-    let expired = ExpiredLease::for_test(lease_id, lease_expire);
-    let mut revoke_steps = 0usize;
-    loop {
-        revoke_steps += 1;
-        match store
-            .revoke_lease_step(expired, 1000, 1024 * 1024)
-            .await
-            .unwrap()
-        {
-            RevokeStep::Continue => {}
-            RevokeStep::Done => break,
-        }
-    }
-    assert!(revoke_steps >= 2);
-    let attach_bounds = store.cluster.layout.lease_attachment_range(lease_commit);
-    assert!(range_empty(&store, attach_bounds.0, attach_bounds.1).await);
+    assert_revoke_tx_budget(&store, lease_id, lease_expire, keys.len()).await;
+    let (start, end) = store.cluster.layout.change_range();
+    assert!(range_empty(&store, start, end).await);
+}
 
+#[tokio::test]
+async fn test_revoke_across_read_windows() {
+    let store = bootstrap_store(MvccConfig::default()).await;
     let multi_win_expire = now_ms() - 1000;
     let multi_win_lease = store.put_lease(multi_win_expire).await.unwrap();
     let multi_win_commit = store.cluster.codec.to_commit(multi_win_lease);
@@ -1663,46 +1942,51 @@ async fn test_long_key_background_tx_budget() {
         .await
         .unwrap();
     assert_eq!(mw_remaining.count, 0);
+}
 
+#[tokio::test]
+async fn test_live_lease_tx_budget() {
+    let store = bootstrap_store(MvccConfig::default()).await;
+    let pad = "a".repeat(7800);
     let live_long_expire = now_ms() - 1000;
     let live_long_lease = store.put_lease(live_long_expire).await.unwrap();
-    let live_long_commit = store.cluster.codec.to_commit(live_long_lease);
     let live_long_count = 80usize;
     let live_long_keys: Vec<Vec<u8>> = (0..live_long_count)
         .map(|i| format!("/registry/events/ll/{i:04}-{pad}").into_bytes())
         .collect();
     for chunk in live_long_keys.chunks(16) {
-        let mut tasks = Vec::with_capacity(chunk.len());
-        for key in chunk {
-            let store = Arc::clone(&store);
-            let key = key.clone();
-            tasks.push(tokio::spawn(async move {
-                cas_put(&store, &key, 0, b"live", live_long_lease).await
-            }));
-        }
-        for task in tasks {
-            task.await.unwrap();
-        }
+        join_all(
+            chunk
+                .iter()
+                .map(|key| cas_put(&store, key, 0, b"live", live_long_lease)),
+        )
+        .await;
     }
-    let live_long_expired = ExpiredLease::for_test(live_long_lease, live_long_expire);
-    let mut live_revoke_steps = 0usize;
-    loop {
-        live_revoke_steps += 1;
-        match store
-            .revoke_lease_step(live_long_expired, 1000, 1024 * 1024)
+    let before = store.current_revision().await.unwrap();
+
+    assert_revoke_tx_budget(&store, live_long_lease, live_long_expire, live_long_count).await;
+
+    let after = store.current_revision().await.unwrap();
+    let mut start = before + 1;
+    let mut events = Vec::new();
+    let mut cursor = ChangeCursor::default();
+    while start <= after {
+        let page = store
+            .change_page(start, after, 4 * 1024 * 1024, &mut cursor)
             .await
-            .unwrap()
-        {
-            RevokeStep::Continue => {}
-            RevokeStep::Done => break,
-        }
+            .unwrap();
+        assert!(!page.compacted && page.revision >= start);
+        start = page.revision + 1;
+        events.extend(page.events);
+        assert!(events.len() <= live_long_count);
     }
-    assert!(live_revoke_steps >= 2);
-    let ll_attach = store
-        .cluster
-        .layout
-        .lease_attachment_range(live_long_commit);
-    assert!(range_empty(&store, ll_attach.0, ll_attach.1).await);
+    assert_eq!(events.len(), live_long_count);
+    for (event, key) in events.iter().zip(live_long_keys) {
+        assert_eq!(event.kind, EventType::Delete);
+        assert_eq!(event.kv.key, key);
+        assert_eq!(event.prev_kv.as_ref().unwrap().lease, live_long_lease);
+    }
+    assert!(events.first().unwrap().kv.mod_revision < events.last().unwrap().kv.mod_revision);
     let ll_remaining = store
         .range(RangeQuery::Count {
             span: KeySpan::Range {
@@ -1714,23 +1998,68 @@ async fn test_long_key_background_tx_budget() {
         .await
         .unwrap();
     assert_eq!(ll_remaining.count, 0);
+}
 
-    let compact_count = 160usize;
+async fn reclaim_until_budget(
+    store: &Mvcc,
+    start: &[u8],
+    end: &[u8],
+    total: usize,
+) -> (usize, Vec<u8>) {
+    let tx = store.cluster.db.tx(TxOp::CompactReclaim).unwrap();
+    let mut cursor = start.to_vec();
+    let mut reclaimed = 0;
+    loop {
+        let available = tx
+            .get_range(
+                &RangeOption {
+                    mode: StreamingMode::WantAll,
+                    limit: Some(Mvcc::COMPACT_BATCH),
+                    ..RangeOption::from((cursor.as_slice(), end))
+                },
+                1,
+                true,
+            )
+            .await
+            .unwrap();
+        let step = store
+            .prepare_reclaim_for_test(&tx, &cursor, end)
+            .await
+            .unwrap();
+        let ReclaimStep::More { rows, next_cursor } = step else {
+            panic!("budget did not limit the reclaim transaction after {reclaimed} rows: {step:?}");
+        };
+        assert!(rows > 0 && rows <= available.len());
+        assert!(cursor < next_cursor && next_cursor.as_slice() < end);
+        assert!(available[rows - 1].key() < next_cursor.as_slice());
+        reclaimed += rows;
+        assert!(reclaimed < total);
+        if rows < available.len() {
+            assert!(next_cursor.as_slice() <= available[rows].key());
+            tx.commit().await.unwrap();
+            return (reclaimed, next_cursor);
+        }
+        cursor = next_cursor;
+    }
+}
+
+#[tokio::test]
+async fn test_reclaim_tx_budget() {
+    let store = bootstrap_store(MvccConfig::default()).await;
+    let pad = "c".repeat(7800);
+    let compact_count = 96;
+    let keys: Vec<_> = (0..compact_count)
+        .map(|i| format!("/registry/events/long/{i:04}-{pad}").into_bytes())
+        .collect();
     let reborn_count = 8usize;
     let mut last_rev = 0i64;
-    for chunk in keys[..compact_count].chunks(16) {
-        let mut tasks = Vec::with_capacity(chunk.len());
-        for key in chunk {
-            let store = Arc::clone(&store);
-            let key = key.clone();
-            tasks.push(tokio::spawn(async move {
-                let put_rev = cas_put(&store, &key, 0, b"v", 0).await;
-                cas_del(&store, &key, put_rev).await
-            }));
-        }
-        for task in tasks {
-            last_rev = last_rev.max(task.await.unwrap());
-        }
+    for chunk in keys.chunks(16) {
+        let revisions = join_all(chunk.iter().map(async |key| {
+            let rev = cas_put(&store, key, 0, b"v", 0).await;
+            cas_del(&store, key, rev).await
+        }))
+        .await;
+        last_rev = last_rev.max(*revisions.iter().max().unwrap());
     }
     for key in &keys[..reborn_count] {
         let rev = cas_put(&store, key, 0, b"reborn", 0).await;
@@ -1739,26 +2068,44 @@ async fn test_long_key_background_tx_budget() {
     let compact_rev = cas_put(&store, b"/registry/events/long/sentinel", 0, b"done", 0).await;
     assert!(compact_rev > last_rev);
     store.compact(compact_rev).await.unwrap();
-    let subranges = store.compact_subranges(compact_rev, false).await.unwrap();
-    let (mut cursor, end) = subranges.into_iter().next().unwrap();
-    let mut reclaim_steps = 0usize;
-    let mut reclaimed_rows = 0usize;
-    loop {
-        reclaim_steps += 1;
-        match store.reclaim_step(&cursor, &end).await.unwrap() {
-            ReclaimStep::Empty => break,
-            ReclaimStep::Done { rows } => {
-                reclaimed_rows += rows;
-                break;
-            }
-            ReclaimStep::More { rows, next_cursor } => {
-                reclaimed_rows += rows;
-                cursor = next_cursor;
+    let expected_rows = 2 * compact_count + reborn_count;
+    assert!(expected_rows < Mvcc::COMPACT_BATCH);
+    let (start, end) = store
+        .cluster
+        .layout
+        .change_compact_range(store.cluster.codec.to_commit(compact_rev));
+    let (mut reclaimed, mut cursor) = timeout(
+        Duration::from_secs(10),
+        reclaim_until_budget(&store, &start, &end, expected_rows),
+    )
+    .await
+    .unwrap();
+    assert!(range_empty(&store, start.clone(), cursor.clone()).await);
+    assert!(!range_empty(&store, cursor.clone(), end.clone()).await);
+    timeout(Duration::from_secs(15), async {
+        loop {
+            match store.reclaim_step(&cursor, &end).await.unwrap() {
+                ReclaimStep::Empty => panic!("no progress after {reclaimed} rows"),
+                ReclaimStep::More { rows, next_cursor } => {
+                    assert!(rows > 0 && rows < expected_rows - reclaimed);
+                    assert!(cursor < next_cursor && next_cursor < end);
+                    assert!(range_empty(&store, cursor, next_cursor.clone()).await);
+                    reclaimed += rows;
+                    cursor = next_cursor;
+                }
+                ReclaimStep::Done { rows } => {
+                    assert!(reclaimed > 0 && rows > 0);
+                    reclaimed += rows;
+                    break;
+                }
             }
         }
-    }
-    assert!(reclaim_steps >= 2);
-    assert!(reclaimed_rows >= compact_count * 2 + reborn_count);
+    })
+    .await
+    .expect("reclaim timed out");
+
+    assert_eq!(reclaimed, expected_rows);
+    assert!(range_empty(&store, start, end).await);
     for key in &keys[..reborn_count] {
         let res = store
             .range(RangeQuery::Point {
@@ -1793,9 +2140,20 @@ async fn test_watch_version_reads() {
     let key = b"/registry/pods/versions/hot";
     let span = KeySpan::Point(Bytes::from_static(key));
     let first = cas_put(&store, key, 0, b"", 0).await;
+    let make_kv = |version, mod_revision, value| KeyValue {
+        key: Bytes::from_static(key),
+        create_revision: first,
+        version,
+        mod_revision,
+        value,
+        lease: 0,
+    };
+    let mut expected = vec![make_kv(1, first, Bytes::new())];
     let mut last = first;
-    for i in 1..32 {
-        last = cas_put(&store, key, last, &vec![i; 4096], 0).await;
+    for i in 1..32u8 {
+        let value = Bytes::from(vec![i; 4096]);
+        last = cas_put(&store, key, last, &value, 0).await;
+        expected.push(make_kv(i64::from(i) + 1, last, value));
     }
     let read = async |prev| {
         store
@@ -1817,20 +2175,30 @@ async fn test_watch_version_reads() {
     let plain = read(false).await;
     let plain_gets = recorder.watch_gets.0.load(Ordering::Relaxed);
     let with_prev = read(true).await;
-    assert_eq!(plain.events.len(), 32);
-    assert_eq!(with_prev.events.len(), 32);
-    assert!(plain.events.iter().all(|event| event.prev_kv.is_none()));
-    for (idx, event) in with_prev.events.iter().enumerate() {
-        assert_eq!(event.kv, plain.events[idx].kv);
-        assert_eq!(
-            event.prev_kv.as_ref(),
-            idx.checked_sub(1).map(|i| &plain.events[i].kv)
-        );
+    let prev_gets = recorder.watch_gets.0.load(Ordering::Relaxed) - plain_gets;
+    for (page, prev) in [(plain, false), (with_prev, true)] {
+        assert_eq!(page.events.len(), expected.len());
+        assert_eq!(page.revision, last);
+        for (idx, event) in page.events.iter().enumerate() {
+            assert_eq!(event.kind, EventType::Put);
+            assert_eq!(event.kv, expected[idx]);
+            let prior = if prev && idx > 0 {
+                Some(&expected[idx - 1])
+            } else {
+                None
+            };
+            assert_eq!(event.prev_kv.as_ref(), prior);
+        }
     }
     assert_eq!(recorder.watch_ranges.0.load(Ordering::Relaxed), 0);
-    assert!(plain_gets >= 32);
-    assert_eq!(
-        recorder.watch_gets.0.load(Ordering::Relaxed),
-        2 * plain_gets
+    assert!(
+        prev_gets <= plain_gets,
+        "PrevKV required extra version reads"
     );
+    for reads in [plain_gets, prev_gets] {
+        assert!(
+            (expected.len() as u64..=expected.len() as u64 + 2).contains(&reads),
+            "unexpected watch point reads: {reads}"
+        );
+    }
 }

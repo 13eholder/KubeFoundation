@@ -9,12 +9,20 @@ use kubefoundation_proto::etcdserverpb::{RangeRequest, WatchCreateRequest, Watch
 use tonic::Code;
 
 use crate::{
-    TestServer, prefix_end, random_cluster, recv_watch, test_config, watch_cancel, watch_create,
-    watch_create_with_progress, watch_progress,
+    Control, TestServer, WatchRx, assert_progress, created_kv, delete_event,
+    events_through_progress, prefix_end, put_event, random_cluster, recv_watch, test_config,
+    watch_cancel, watch_create, watch_create_with_progress, watch_id, watch_progress,
 };
+use kubefoundation_proto::mvccpb::{Event, KeyValue};
+
+fn assert_cancel(msg: &kubefoundation_proto::etcdserverpb::WatchResponse, id: i64, compact: i64) {
+    assert!(msg.canceled);
+    assert_eq!(msg.watch_id, id);
+    assert_eq!(msg.compact_revision, compact);
+}
 
 #[tokio::test]
-async fn test_watch_crud_filters_and_invalid_create() {
+async fn test_watch_point_and_prefix() {
     let srv = TestServer::start().await;
     let (tx, mut rx) = srv.watch_stream().await;
 
@@ -46,71 +54,116 @@ async fn test_watch_crud_filters_and_invalid_create() {
         .header
         .unwrap()
         .revision;
+    let other = b"/registry/pods/b";
+    let r3 = srv.cas_create(other, b"other").await.unwrap();
+    let initial = created_kv(b"/registry/pods/a", b"v1", r1);
+    let updated = KeyValue {
+        create_revision: r1,
+        version: 2,
+        ..created_kv(b"/registry/pods/a", b"v2", r2)
+    };
+    tx.send(watch_progress()).await.unwrap();
 
-    let mut got_a_prev = false;
-    let mut got_prefix_no_prev = false;
-    while !(got_a_prev && got_prefix_no_prev) {
-        let msg = recv_watch(&mut rx).await;
-        for ev in msg.events {
-            let kv = ev.kv.unwrap();
-            if kv.mod_revision == r2 {
-                if msg.watch_id == id_a {
-                    assert_eq!(ev.prev_kv.unwrap().value, b"v1".as_slice());
-                    got_a_prev = true;
-                } else if msg.watch_id == id_prefix {
-                    assert!(ev.prev_kv.is_none());
-                    got_prefix_no_prev = true;
-                }
-            }
-        }
-    }
-
-    tx.send(watch_cancel(id_a)).await.unwrap();
-    let canceled = recv_watch(&mut rx).await;
-    assert!(canceled.canceled);
-    assert_eq!(canceled.watch_id, id_a);
-
-    tx.send(watch_cancel(id_a)).await.unwrap();
-    let r3 = srv
-        .cas_update(b"/registry/pods/a", r2, b"v3", 0)
-        .await
-        .unwrap()
-        .header
-        .unwrap()
-        .revision;
+    let mut point = Vec::new();
+    let mut prefix = Vec::new();
     loop {
         let msg = recv_watch(&mut rx).await;
-        assert_ne!(msg.watch_id, id_a);
-        if msg
-            .events
-            .iter()
-            .any(|ev| ev.kv.as_ref().unwrap().mod_revision == r3)
-        {
-            assert_eq!(msg.watch_id, id_prefix);
+        if msg.events.is_empty() {
+            assert_progress(&msg, -1, r3);
             break;
         }
+        if msg.watch_id == id_a {
+            point.extend(msg.events)
+        } else {
+            assert_eq!(msg.watch_id, id_prefix);
+            prefix.extend(msg.events);
+        }
     }
+    assert_eq!(
+        point,
+        [
+            put_event(initial.clone(), None),
+            put_event(updated.clone(), Some(initial.clone()))
+        ]
+    );
+    assert_eq!(
+        prefix,
+        [
+            put_event(initial, None),
+            put_event(updated, None),
+            put_event(created_kv(other, b"other", r3), None)
+        ]
+    );
+    srv.shutdown().await;
+}
 
-    for bad_req in [
-        WatchCreateRequest {
-            key: Bytes::new(),
-            ..Default::default()
-        },
-        WatchCreateRequest {
-            key: Bytes::from_static(b"/k"),
-            start_revision: -1,
-            ..Default::default()
-        },
-        WatchCreateRequest {
-            key: Bytes::from_static(b"/k"),
-            fragment: true,
-            ..Default::default()
-        },
-        WatchCreateRequest {
-            key: Bytes::from_static(b"/k"),
-            filters: vec![1],
-            ..Default::default()
-        },
+#[tokio::test]
+async fn test_watch_repeated_cancel() {
+    let srv = TestServer::start().await;
+    let key = b"/registry/pods/cancel";
+    let (tx, mut rx) = srv.watch_stream().await;
+    tx.send(watch_create(key, b"", 0, false)).await.unwrap();
+    let canceled = watch_id(&mut rx).await;
+    tx.send(watch_create(key, b"", 0, false)).await.unwrap();
+    let active = watch_id(&mut rx).await;
+    assert_ne!(active, canceled);
+
+    tx.send(watch_cancel(canceled)).await.unwrap();
+    assert_cancel(&recv_watch(&mut rx).await, canceled, 0);
+    tx.send(watch_cancel(canceled)).await.unwrap();
+    let r = srv.cas_create(key, b"active").await.unwrap();
+
+    let events = events_through_progress(&tx, &mut rx, active, r).await;
+    assert_eq!(events, [put_event(created_kv(key, b"active", r), None)]);
+    srv.shutdown().await;
+}
+
+#[tokio::test]
+async fn test_watch_invalid_create() {
+    let srv = TestServer::start().await;
+    let valid = WatchCreateRequest {
+        key: Bytes::from_static(b"/k"),
+        ..Default::default()
+    };
+    let unsupported = "etcdserver: unsupported request: custom watch IDs, filters and fragmentation are not supported";
+    for (bad_req, code, message) in [
+        (
+            WatchCreateRequest::default(),
+            Code::InvalidArgument,
+            "etcdserver: invalid request: key is not provided",
+        ),
+        (
+            WatchCreateRequest {
+                start_revision: -1,
+                ..valid.clone()
+            },
+            Code::InvalidArgument,
+            "etcdserver: invalid request: start revision must not be negative",
+        ),
+        (
+            WatchCreateRequest {
+                watch_id: 5,
+                ..valid.clone()
+            },
+            Code::Unimplemented,
+            unsupported,
+        ),
+        (
+            WatchCreateRequest {
+                fragment: true,
+                ..valid.clone()
+            },
+            Code::Unimplemented,
+            unsupported,
+        ),
+        (
+            WatchCreateRequest {
+                filters: vec![1],
+                ..valid
+            },
+            Code::Unimplemented,
+            unsupported,
+        ),
     ] {
         let (bad_tx, mut bad_rx) = srv.watch_stream().await;
         bad_tx
@@ -119,14 +172,9 @@ async fn test_watch_crud_filters_and_invalid_create() {
             })
             .await
             .unwrap();
-        let err = tokio::time::timeout(Duration::from_secs(5), bad_rx.message())
-            .await
-            .unwrap()
-            .unwrap_err();
-        assert!(matches!(
-            err.code(),
-            Code::InvalidArgument | Code::Unimplemented
-        ));
+        let err = bad_rx.message().await.unwrap_err();
+        assert_eq!(err.code(), code);
+        assert_eq!(err.message(), message);
     }
 
     srv.shutdown().await;
@@ -165,35 +213,31 @@ async fn test_watch_list_handoff_and_order() {
     tx.send(watch_create(prefix, &end, list_rev + 1, false))
         .await
         .unwrap();
-    let created = recv_watch(&mut rx).await;
-    assert!(created.created);
-
-    let mut seen_revs = Vec::new();
-    while seen_revs.len() < expected_revs.len() {
-        let msg = recv_watch(&mut rx).await;
-        for ev in msg.events {
-            seen_revs.push(ev.kv.unwrap().mod_revision);
-        }
-    }
-    assert_eq!(seen_revs, expected_revs);
+    let id = watch_id(&mut rx).await;
+    let events = events_through_progress(&tx, &mut rx, id, *expected_revs.last().unwrap()).await;
+    let seen: Vec<_> = events
+        .iter()
+        .map(|ev| ev.kv.as_ref().unwrap().mod_revision)
+        .collect();
+    assert_eq!(seen, expected_revs);
 
     let r_live = srv
         .cas_create(b"/registry/pods/handoff/live", b"now")
         .await
         .unwrap();
-    loop {
-        let msg = recv_watch(&mut rx).await;
-        if let Some(ev) = msg.events.into_iter().next() {
-            assert_eq!(ev.kv.unwrap().mod_revision, r_live);
-            break;
-        }
-    }
-
+    let live = events_through_progress(&tx, &mut rx, id, r_live).await;
+    assert_eq!(
+        live,
+        [put_event(
+            created_kv(b"/registry/pods/handoff/live", b"now", r_live),
+            None
+        )]
+    );
     srv.shutdown().await;
 }
 
 #[tokio::test]
-async fn test_watch_compact_boundary_and_idle() {
+async fn test_watch_compact_boundary() {
     let srv = TestServer::start().await;
     let prefix = b"/registry/pods/cmp/";
     let end = prefix_end(prefix);
@@ -211,14 +255,6 @@ async fn test_watch_compact_boundary_and_idle() {
         .await
         .unwrap();
 
-    let (idle_tx, mut idle_rx) = srv.watch_stream().await;
-    idle_tx
-        .send(watch_create(prefix, &end, 0, false))
-        .await
-        .unwrap();
-    let idle_created = recv_watch(&mut idle_rx).await;
-    assert!(idle_created.created);
-
     srv.compact(r2, false).await.unwrap();
 
     let (tx, mut rx) = srv.watch_stream().await;
@@ -227,42 +263,56 @@ async fn test_watch_compact_boundary_and_idle() {
         .unwrap();
     let created_old = recv_watch(&mut rx).await;
     assert!(created_old.created);
-    let canceled = recv_watch(&mut rx).await;
-    assert!(canceled.canceled);
-    assert_eq!(canceled.compact_revision, r2);
-
+    assert_cancel(&recv_watch(&mut rx).await, created_old.watch_id, r2);
     tx.send(watch_create(prefix, &end, r2, false))
         .await
         .unwrap();
-    let ok_at_compact = recv_watch(&mut rx).await;
-    assert!(ok_at_compact.created);
-    let mut revs = Vec::new();
-    while revs.len() < 2 {
-        let msg = recv_watch(&mut rx).await;
-        for ev in msg.events {
-            revs.push(ev.kv.unwrap().mod_revision);
-        }
-    }
-    assert_eq!(revs, vec![r2, r3]);
-
-    let r4 = srv
-        .cas_create(b"/registry/pods/cmp/k4", b"v4")
-        .await
-        .unwrap();
-    loop {
-        let msg = recv_watch(&mut idle_rx).await;
-        assert!(!msg.canceled);
-        if let Some(ev) = msg.events.into_iter().next() {
-            assert_eq!(ev.kv.unwrap().mod_revision, r4);
-            break;
-        }
-    }
-
+    let id = watch_id(&mut rx).await;
+    let events = events_through_progress(&tx, &mut rx, id, r3).await;
+    assert_eq!(
+        events,
+        [
+            put_event(created_kv(b"/registry/pods/cmp/k2", b"v2", r2), None),
+            put_event(created_kv(b"/registry/pods/cmp/k3", b"v3", r3), None)
+        ]
+    );
     srv.shutdown().await;
 }
 
 #[tokio::test]
-async fn test_watch_progress() {
+async fn test_watch_idle_during_compact() {
+    let srv = TestServer::start().await;
+    let prefix = b"/registry/pods/cmp/";
+    let end = prefix_end(prefix);
+    let revision = srv
+        .cas_create(b"/registry/pods/cmp/existing", b"old")
+        .await
+        .unwrap();
+    let (idle_tx, mut idle_rx) = srv.watch_stream().await;
+    idle_tx
+        .send(watch_create(prefix, &end, 0, false))
+        .await
+        .unwrap();
+    let idle_created = recv_watch(&mut idle_rx).await;
+    assert!(idle_created.created);
+    srv.compact(revision, false).await.unwrap();
+    let r4 = srv
+        .cas_create(b"/registry/pods/cmp/k4", b"v4")
+        .await
+        .unwrap();
+    let events = events_through_progress(&idle_tx, &mut idle_rx, idle_created.watch_id, r4).await;
+    assert_eq!(
+        events,
+        [put_event(
+            created_kv(b"/registry/pods/cmp/k4", b"v4", r4),
+            None
+        )]
+    );
+    srv.shutdown().await;
+}
+
+#[tokio::test]
+async fn test_watch_periodic_progress() {
     let mut cfg = test_config(random_cluster());
     cfg.watch.progress_interval_ms = 100;
     cfg.watch.recent_bytes = 256;
@@ -271,76 +321,83 @@ async fn test_watch_progress() {
     let end = prefix_end(prefix);
 
     let (tx, mut rx) = srv.watch_stream().await;
-    tx.send(watch_create_with_progress(prefix, &end, 0, false, true))
-        .await
-        .unwrap();
-    let created = recv_watch(&mut rx).await;
-    assert!(created.created);
-
-    let periodic1 = recv_watch(&mut rx).await;
-    assert!(periodic1.events.is_empty());
-    let p1_rev = periodic1.header.unwrap().revision;
-    assert!(p1_rev >= created.header.unwrap().revision);
-
-    let periodic2 = recv_watch(&mut rx).await;
-    assert!(periodic2.events.is_empty());
-    assert!(periodic2.header.unwrap().revision >= p1_rev);
-
-    let future_start = i64::MAX / 2;
     tx.send(watch_create_with_progress(
-        b"/registry/pods/future/",
-        &prefix_end(b"/registry/pods/future/"),
-        future_start,
+        b"/future",
+        b"",
+        i64::MAX / 2,
         false,
         true,
     ))
     .await
     .unwrap();
-    let future_created = recv_watch(&mut rx).await;
-    assert!(future_created.created);
-
+    let future = watch_id(&mut rx).await;
+    tx.send(watch_create_with_progress(prefix, &end, 0, false, true))
+        .await
+        .unwrap();
+    let created = recv_watch(&mut rx).await;
+    assert!(created.created);
+    assert_ne!(created.watch_id, future);
+    let mut last = created.header.unwrap().revision;
+    for _ in 0..2 {
+        last = assert_progress(&recv_watch(&mut rx).await, created.watch_id, last);
+    }
     let payload = vec![b'z'; 512];
     let mut noise_rev = 0;
     for i in 0..6usize {
         let key = format!("/registry/pods/noise/k{i}");
         noise_rev = srv.cas_create(key.as_bytes(), &payload).await.unwrap();
     }
-    loop {
-        let msg = recv_watch(&mut rx).await;
-        assert!(msg.events.is_empty());
-        assert_eq!(msg.watch_id, created.watch_id);
-        if msg.header.unwrap().revision >= noise_rev {
-            break;
-        }
+    while last < noise_rev {
+        last = assert_progress(&recv_watch(&mut rx).await, created.watch_id, last);
+    }
+    srv.shutdown().await;
+}
+
+#[tokio::test]
+async fn test_watch_manual_broadcast() {
+    let srv = TestServer::start().await;
+    let (tx, mut rx) = srv.watch_stream().await;
+    let key = b"/registry/pods/broadcast";
+    let mut waiting = std::collections::HashSet::new();
+    for _ in 0..2 {
+        tx.send(watch_create(key, b"", 0, false)).await.unwrap();
+        assert!(waiting.insert(watch_id(&mut rx).await));
     }
 
-    let r1 = srv
-        .cas_create(b"/registry/pods/prog/k1", b"v1")
-        .await
-        .unwrap();
+    let rev = srv.cas_create(key, b"v").await.unwrap();
     tx.send(watch_progress()).await.unwrap();
 
-    let mut saw_event = false;
-    loop {
+    while !waiting.is_empty() {
         let msg = recv_watch(&mut rx).await;
-        if !msg.events.is_empty() {
-            if msg
-                .events
-                .iter()
-                .any(|ev| ev.kv.as_ref().unwrap().mod_revision == r1)
-            {
-                saw_event = true;
-            }
-            continue;
-        }
-        let rev = msg.header.unwrap().revision;
-        if rev >= r1 {
-            assert!(saw_event);
-            assert_eq!(msg.watch_id, created.watch_id);
-            break;
-        }
+        assert!(waiting.remove(&msg.watch_id));
+        assert_eq!(msg.events, [put_event(created_kv(key, b"v", rev), None)]);
     }
+    assert_progress(&recv_watch(&mut rx).await, -1, rev);
+    srv.shutdown().await;
+}
 
+#[tokio::test]
+async fn test_watch_manual_progress_with_future_start() {
+    let srv = TestServer::start().await;
+    let key = b"/registry/pods/progress";
+    let (tx, mut rx) = srv.watch_stream().await;
+    tx.send(watch_create(key, b"", 0, false)).await.unwrap();
+    let active = watch_id(&mut rx).await;
+    tx.send(watch_create(key, b"", i64::MAX / 2, false))
+        .await
+        .unwrap();
+    let future = watch_id(&mut rx).await;
+    assert_ne!(active, future);
+
+    let rev = srv.cas_create(key, b"v").await.unwrap();
+    tx.send(watch_progress()).await.unwrap();
+
+    let msg = recv_watch(&mut rx).await;
+    assert_eq!(msg.watch_id, active);
+    assert_eq!(msg.events, [put_event(created_kv(key, b"v", rev), None)]);
+    assert_progress(&recv_watch(&mut rx).await, active, rev);
+    tx.send(watch_cancel(future)).await.unwrap();
+    assert_cancel(&recv_watch(&mut rx).await, future, 0);
     srv.shutdown().await;
 }
 
@@ -416,60 +473,55 @@ async fn test_watch_shared_history_progress() {
 }
 
 #[tokio::test]
-async fn test_watch_backpressure_lagged_and_half_close() {
+async fn test_watch_slow_consumer_replay() {
     let mut cfg = test_config(random_cluster());
     cfg.watch.event_queue = 2;
-    cfg.watch.recent_bytes = 256;
+    cfg.watch.recent_bytes = 0;
     let srv = TestServer::start_with_config(cfg).await;
     let prefix = b"/registry/pods/lag/";
     let end = prefix_end(prefix);
 
-    let (tx, mut rx) = srv.watch_stream().await;
+    let (tx, mut rx) = srv.slow_watch_stream().await;
     tx.send(watch_create(prefix, &end, 0, false)).await.unwrap();
     let created = recv_watch(&mut rx).await;
     assert!(created.created);
 
     let mut expected = Vec::new();
-    let payload = vec![b'x'; 512];
+    let payload = vec![b'x'; 32 * 1024];
     for i in 0..20usize {
         let key = format!("/registry/pods/lag/k{i:02}");
         let rev = srv.cas_create(key.as_bytes(), &payload).await.unwrap();
-        expected.push(rev);
+        expected.push(put_event(created_kv(key.as_bytes(), &payload, rev), None));
     }
+    let last = expected.last().unwrap().kv.as_ref().unwrap().mod_revision;
+    let events = events_through_progress(&tx, &mut rx, created.watch_id, last).await;
+    assert_eq!(events, expected);
+    srv.shutdown().await;
+}
 
-    let mut got = Vec::new();
-    while got.len() < expected.len() {
-        let msg = recv_watch(&mut rx).await;
-        assert!(!msg.canceled);
-        for ev in msg.events {
-            got.push(ev.kv.unwrap().mod_revision);
-        }
-    }
-    assert_eq!(got, expected);
+#[tokio::test]
+async fn test_watch_half_close_active() {
+    let srv = TestServer::start().await;
+    let key = b"/registry/pods/lag/after";
+    let (tx, mut rx) = srv.watch_stream().await;
+    tx.send(watch_create(key, b"", 0, false)).await.unwrap();
+    let id = watch_id(&mut rx).await;
 
     drop(tx);
-    let r_after = srv
-        .cas_create(b"/registry/pods/lag/after", b"ok")
-        .await
-        .unwrap();
-    loop {
-        let msg = recv_watch(&mut rx).await;
-        if let Some(ev) = msg.events.into_iter().next() {
-            assert_eq!(ev.kv.unwrap().mod_revision, r_after);
-            break;
-        }
-    }
+    let rev = srv.cas_create(key, b"ok").await.unwrap();
 
+    let msg = recv_watch(&mut rx).await;
+    assert_eq!(msg.watch_id, id);
+    assert_eq!(msg.events, [put_event(created_kv(key, b"ok", rev), None)]);
+    srv.shutdown().await;
+}
+
+#[tokio::test]
+async fn test_watch_half_close_empty() {
+    let srv = TestServer::start().await;
     let (empty_tx, mut empty_rx) = srv.watch_stream().await;
     drop(empty_tx);
-    assert!(
-        tokio::time::timeout(Duration::from_secs(5), empty_rx.message())
-            .await
-            .unwrap()
-            .unwrap()
-            .is_none()
-    );
-
+    assert!(empty_rx.message().await.unwrap().is_none());
     srv.shutdown().await;
 }
 
@@ -482,44 +534,38 @@ async fn test_watch_lagged_compacted() {
     let prefix = b"/registry/pods/lagcmp/";
     let end = prefix_end(prefix);
 
-    let slow_channel = tonic::transport::Endpoint::from_shared(srv.endpoint.clone())
-        .unwrap()
-        .http2_adaptive_window(false)
-        .initial_stream_window_size(16 * 1024)
-        .initial_connection_window_size(16 * 1024)
-        .connect()
+    let (tx, mut rx) = srv.slow_watch_stream().await;
+    let (sync_tx, mut sync_rx) = srv.watch_stream().await;
+    sync_tx
+        .send(watch_create(b"/outside", b"", 0, false))
         .await
         .unwrap();
-    let mut client =
-        kubefoundation_proto::etcdserverpb::watch_client::WatchClient::new(slow_channel);
-    let (tx, in_rx) = tokio::sync::mpsc::channel(4);
-    let input = futures::stream::unfold(in_rx, |mut rx| async {
-        rx.recv().await.map(|msg| (msg, rx))
-    });
-    let mut req = tonic::Request::new(input);
-    req.metadata_mut()
-        .insert("hasleader", "true".parse().unwrap());
-    let mut rx = client.watch(req).await.unwrap().into_inner();
-
+    let sync_id = watch_id(&mut sync_rx).await;
     tx.send(watch_create(prefix, &end, 0, false)).await.unwrap();
     let created = recv_watch(&mut rx).await;
     assert!(created.created);
 
-    let payload = vec![b'y'; 16 * 1024];
+    let payload = vec![b'y'; 32 * 1024];
     let mut last_rev = 0;
-    for i in 0..16usize {
+    for i in 0..32usize {
         let key = format!("/registry/pods/lagcmp/k{i:02}");
         last_rev = srv.cas_create(key.as_bytes(), &payload).await.unwrap();
-        tokio::time::sleep(Duration::from_millis(5)).await;
     }
+    assert!(
+        events_through_progress(&sync_tx, &mut sync_rx, sync_id, last_rev)
+            .await
+            .is_empty()
+    );
     srv.compact(last_rev, false).await.unwrap();
 
     loop {
         let msg = recv_watch(&mut rx).await;
+        assert_eq!(msg.watch_id, created.watch_id);
         if msg.canceled {
-            assert_eq!(msg.compact_revision, last_rev);
+            assert_cancel(&msg, created.watch_id, last_rev);
             break;
         }
+        assert!(!msg.events.is_empty());
     }
 
     srv.shutdown().await;
@@ -564,7 +610,7 @@ async fn test_watch_session_capacity() {
 }
 
 #[tokio::test]
-async fn test_watch_failover_recovery() {
+async fn test_watch_history_after_restart() {
     let mut cfg = test_config(random_cluster());
     cfg.mvcc.scan_batch = 1;
     let prefix = b"/registry/pods/fo/";
@@ -583,22 +629,88 @@ async fn test_watch_failover_recovery() {
     tx.send(watch_create(prefix, &end, expected[0], false))
         .await
         .unwrap();
-    let created = recv_watch(&mut rx).await;
-    assert!(created.created);
-
-    let mut revs = Vec::new();
-    while revs.len() < expected.len() {
-        let msg = recv_watch(&mut rx).await;
-        assert_eq!(msg.watch_id, created.watch_id);
-        assert!(!msg.events.is_empty());
-        for ev in msg.events {
-            revs.push(ev.kv.unwrap().mod_revision);
-        }
-    }
+    let id = watch_id(&mut rx).await;
+    let events = events_through_progress(&tx, &mut rx, id, *expected.last().unwrap()).await;
+    let revs: Vec<_> = events
+        .into_iter()
+        .map(|ev| ev.kv.unwrap().mod_revision)
+        .collect();
     assert_eq!(revs, expected);
     drop(tx);
 
     second.shutdown().await;
+}
+
+async fn assert_no_leader(rx: &mut WatchRx) {
+    let error = rx.message().await.unwrap_err();
+    assert_eq!(error.code(), Code::Unavailable);
+    assert_eq!(error.message(), "etcdserver: no leader");
+}
+
+async fn assert_resume_after_failover(from_progress: bool) {
+    let mut cfg = test_config(random_cluster());
+    cfg.watch.recent_bytes = 0;
+    let first = TestServer::start_with_config(cfg.clone()).await;
+    let key = b"/registry/pods/resume";
+    let (tx, mut rx) = first.watch_stream().await;
+    tx.send(watch_create(key, b"", 0, true)).await.unwrap();
+    let id = watch_id(&mut rx).await;
+    let rev = first.cas_create(key, b"initial").await.unwrap();
+    let initial = created_kv(key, b"initial", rev);
+    let ack = recv_watch(&mut rx).await;
+    assert_eq!(ack.watch_id, id);
+    assert_eq!(ack.events, [put_event(initial.clone(), None)]);
+    let confirmed = if from_progress {
+        let noise = first.cas_create(b"/other", b"noise").await.unwrap();
+        tx.send(watch_progress()).await.unwrap();
+        assert_progress(&recv_watch(&mut rx).await, -1, noise)
+    } else {
+        ack.events[0].kv.as_ref().unwrap().mod_revision
+    };
+    first.shutdown().await;
+    assert_no_leader(&mut rx).await;
+
+    let second = TestServer::start_with_config(cfg).await;
+    let update = second.cas_update(key, rev, b"gap", 0).await.unwrap();
+    assert!(update.succeeded);
+    let gap = update.header.unwrap().revision;
+    assert!(gap > confirmed);
+    let deleted = second.cas_delete(key, gap).await.unwrap();
+    assert!(deleted.succeeded);
+    let end = deleted.header.unwrap().revision;
+    let (tx, mut rx) = second.watch_stream().await;
+    tx.send(watch_create(key, b"", confirmed + 1, true))
+        .await
+        .unwrap();
+    let id = watch_id(&mut rx).await;
+
+    let history = events_through_progress(&tx, &mut rx, id, end).await;
+    let updated = KeyValue {
+        version: 2,
+        create_revision: rev,
+        ..created_kv(key, b"gap", gap)
+    };
+    assert_eq!(
+        history,
+        [
+            put_event(updated.clone(), Some(initial)),
+            delete_event(key, end, Some(updated))
+        ]
+    );
+    let live = second.cas_create(key, b"live").await.unwrap();
+    let events = events_through_progress(&tx, &mut rx, id, live).await;
+    assert_eq!(events, [put_event(created_kv(key, b"live", live), None)]);
+    second.shutdown().await;
+}
+
+#[tokio::test]
+async fn test_watch_resume_from_event() {
+    assert_resume_after_failover(false).await;
+}
+
+#[tokio::test]
+async fn test_watch_resume_from_progress() {
+    assert_resume_after_failover(true).await;
 }
 
 #[tokio::test]
@@ -611,13 +723,12 @@ async fn test_watch_drain() {
     let created = recv_watch(&mut rx).await;
     assert!(created.created);
 
-    srv.control.send(crate::Control::Drain).unwrap();
+    srv.command(Control::Drain).await;
 
-    let err = tokio::time::timeout(Duration::from_secs(5), rx.message())
-        .await
-        .unwrap()
-        .unwrap_err();
-    assert_eq!(err.code(), Code::Unavailable);
+    assert_no_leader(&mut rx).await;
+    let error = srv.try_watch(srv.channel.clone()).await.unwrap_err();
+    assert_eq!(error.code(), Code::Unavailable);
+    assert_eq!(error.message(), "etcdserver: no leader");
 
     let rev = srv
         .cas_create(b"/registry/pods/d1", b"still-writable")
@@ -638,12 +749,8 @@ async fn test_watch_recreate_after_compact() {
     let first = srv.cas_create(key, b"old").await.unwrap();
     assert!(srv.cas_delete(key, first).await.unwrap().succeeded);
     let recreated = srv.cas_create(key, b"").await.unwrap();
-    assert!(
-        srv.cas_update(key, recreated, b"new", 0)
-            .await
-            .unwrap()
-            .succeeded
-    );
+    let update = srv.cas_update(key, recreated, b"new", 0).await.unwrap();
+    assert!(update.succeeded);
     srv.compact(recreated, true).await.unwrap();
     srv.shutdown().await;
 
@@ -652,24 +759,22 @@ async fn test_watch_recreate_after_compact() {
     tx.send(watch_create(key, b"", recreated, true))
         .await
         .unwrap();
-    assert!(recv_watch(&mut rx).await.created);
-    let mut events = Vec::new();
-    while events.len() < 2 {
-        let msg = recv_watch(&mut rx).await;
-        assert!(!msg.canceled);
-        events.extend(msg.events);
-    }
-    let created = events[0].kv.as_ref().unwrap();
-    assert!(events[0].prev_kv.is_none());
-    assert_eq!(created.version, 1);
-    assert_eq!(created.create_revision, recreated);
-    assert_eq!(created.mod_revision, recreated);
-    assert!(created.value.is_empty());
-    assert_eq!(events[1].prev_kv.as_ref(), Some(created));
-    let updated = events[1].kv.as_ref().unwrap();
-    assert_eq!(updated.version, 2);
-    assert_eq!(updated.create_revision, recreated);
-    assert_eq!(updated.value, b"new".as_slice());
+    let id = watch_id(&mut rx).await;
+    let last = update.header.unwrap().revision;
+    let events = events_through_progress(&tx, &mut rx, id, last).await;
+    let created = created_kv(key, b"", recreated);
+    let updated = KeyValue {
+        version: 2,
+        create_revision: recreated,
+        ..created_kv(key, b"new", last)
+    };
+    assert_eq!(
+        events,
+        [
+            put_event(created.clone(), None),
+            put_event(updated, Some(created))
+        ]
+    );
     srv.shutdown().await;
 }
 
@@ -706,8 +811,13 @@ async fn test_watch_physical_compact_prev_kv() {
 
     let msg = recv_watch(&mut rx).await;
     assert!(!msg.canceled);
+    assert_eq!(msg.watch_id, created.watch_id);
     assert_eq!(msg.events.len(), 1);
     let ev = &msg.events[0];
+    assert_eq!(
+        ev.r#type,
+        kubefoundation_proto::mvccpb::event::EventType::Put as i32
+    );
     let kv = ev.kv.as_ref().unwrap();
     let prev = ev.prev_kv.as_ref().unwrap();
     assert_eq!(kv.mod_revision, pr2);
@@ -718,110 +828,138 @@ async fn test_watch_physical_compact_prev_kv() {
     srv.shutdown().await;
 }
 
+const BUSY: &[u8] = b"/registry/pods/busy/";
+
+async fn fill_backlog(srv: &TestServer, size: usize) -> Vec<Event> {
+    let payload = vec![b'x'; size];
+    let mut expected = Vec::new();
+    for idx in 0..80 {
+        let key = format!("/registry/pods/busy/k{idx:04}");
+        let rev = srv.cas_create(key.as_bytes(), &payload).await.unwrap();
+        expected.push(put_event(created_kv(key.as_bytes(), &payload, rev), None));
+    }
+    expected
+}
+
 #[tokio::test]
-async fn test_watch_backlog_cancel_fairness() {
+async fn test_watch_cancel_during_live_backlog() {
     let mut cfg = test_config(random_cluster());
     cfg.watch.event_queue = 2;
     let srv = TestServer::start_with_config(cfg).await;
 
-    let slow_channel = tonic::transport::Endpoint::from_shared(srv.endpoint.clone())
-        .unwrap()
-        .http2_adaptive_window(false)
-        .initial_stream_window_size(16 * 1024)
-        .initial_connection_window_size(16 * 1024)
-        .connect()
+    let (tx, mut rx) = srv.slow_watch_stream().await;
+    tx.send(watch_create(BUSY, &prefix_end(BUSY), 0, false))
         .await
         .unwrap();
-    let mut client =
-        kubefoundation_proto::etcdserverpb::watch_client::WatchClient::new(slow_channel);
-    let (tx, in_rx) = tokio::sync::mpsc::channel(8);
-    let input = futures::stream::unfold(in_rx, |mut rx| async {
-        rx.recv().await.map(|msg| (msg, rx))
-    });
-    let mut req = tonic::Request::new(input);
-    req.metadata_mut()
-        .insert("hasleader", "true".parse().unwrap());
-    let mut rx = client.watch(req).await.unwrap().into_inner();
-
-    let busy_prefix = b"/registry/pods/busy/";
-    let busy_end = prefix_end(busy_prefix);
-    tx.send(watch_create(busy_prefix, &busy_end, 0, false))
+    let busy = watch_id(&mut rx).await;
+    tx.send(watch_create(b"/target", b"", 0, false))
         .await
         .unwrap();
-    let busy_watch = recv_watch(&mut rx).await;
-    assert!(busy_watch.created);
+    let target = watch_id(&mut rx).await;
+    let expected = fill_backlog(&srv, 16 * 1024).await;
+    let first = recv_watch(&mut rx).await;
+    assert_eq!(first.watch_id, busy);
+    assert!(!first.events.is_empty());
+    let mut events = first.events;
 
-    tx.send(watch_create(b"/registry/pods/idle/target", b"", 0, false))
-        .await
-        .unwrap();
-    let target_watch = recv_watch(&mut rx).await;
-    assert!(target_watch.created);
+    tx.send(watch_cancel(target)).await.unwrap();
 
-    let total_pages = 80usize;
-    let payload = vec![b'x'; 8 * 1024];
-    let mut first_rev = 0;
-    for idx in 0..total_pages {
-        let key = format!("/registry/pods/busy/k{idx:04}");
-        let rev = srv.cas_create(key.as_bytes(), &payload).await.unwrap();
-        if idx == 0 {
-            first_rev = rev;
-        }
-    }
-
-    tx.send(watch_cancel(target_watch.watch_id)).await.unwrap();
-    tx.send(watch_progress()).await.unwrap();
-
-    let mut busy_events = 0usize;
-    let mut busy_before_cancel = None;
-    let mut saw_canceled = false;
-    let mut saw_progress = false;
-    while busy_events < total_pages || !saw_canceled || !saw_progress {
+    loop {
         let msg = recv_watch(&mut rx).await;
-        if msg.watch_id == target_watch.watch_id && msg.canceled {
-            saw_canceled = true;
-            busy_before_cancel = Some(busy_events);
-        } else if msg.watch_id == -1 && msg.events.is_empty() && !msg.created && !msg.canceled {
-            saw_progress = true;
-        } else if msg.watch_id == busy_watch.watch_id {
-            busy_events += msg.events.len();
+        if msg.canceled {
+            assert_cancel(&msg, target, 0);
+            assert!(
+                events.len() * 5 < expected.len(),
+                "cancel after {} live events",
+                events.len()
+            );
+            break;
         }
+        assert_eq!(msg.watch_id, busy);
+        assert!(!msg.events.is_empty());
+        events.extend(msg.events);
     }
-
-    assert!(busy_before_cancel.unwrap() < 16);
-    assert_eq!(busy_events, total_pages);
-
-    tx.send(watch_create(b"/registry/pods/idle/target2", b"", 0, false))
-        .await
-        .unwrap();
-    let idle_watch = recv_watch(&mut rx).await;
-    assert!(idle_watch.created);
-
-    tx.send(watch_create(busy_prefix, &busy_end, first_rev, false))
-        .await
-        .unwrap();
-    let replay_watch = recv_watch(&mut rx).await;
-    assert!(replay_watch.created);
-
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    tx.send(watch_cancel(idle_watch.watch_id)).await.unwrap();
-    tx.send(watch_cancel(replay_watch.watch_id)).await.unwrap();
-
-    let mut replay_events = 0usize;
-    let mut saw_idle_canceled = false;
-    let mut saw_replay_canceled = false;
-    while !(saw_idle_canceled && saw_replay_canceled) {
-        let msg = recv_watch(&mut rx).await;
-        if msg.watch_id == idle_watch.watch_id && msg.canceled {
-            saw_idle_canceled = true;
-        } else if msg.watch_id == replay_watch.watch_id && msg.canceled {
-            saw_replay_canceled = true;
-        } else if msg.watch_id == replay_watch.watch_id {
-            replay_events += msg.events.len();
-        }
-    }
-    assert!(replay_events < 16);
-
+    let rev = srv.cas_create(b"/target", b"late").await.unwrap();
+    events.extend(events_through_progress(&tx, &mut rx, busy, rev).await);
+    assert_eq!(events, expected);
     srv.shutdown().await;
+}
+
+async fn assert_replay_cancel(cached: bool) {
+    let mut cfg = test_config(random_cluster());
+    cfg.watch.event_queue = 2;
+    if !cached {
+        cfg.watch.recent_bytes = 0;
+    }
+    cfg.mvcc.scan_batch = 2;
+    let srv = TestServer::start_with_config(cfg).await;
+    let expected = fill_backlog(&srv, if cached { 16 * 1024 } else { 128 * 1024 }).await;
+    let last = expected.last().unwrap().kv.as_ref().unwrap().mod_revision;
+    let (sync_tx, mut sync_rx) = srv.watch_stream().await;
+    sync_tx
+        .send(watch_create(b"/outside", b"", 0, false))
+        .await
+        .unwrap();
+    let id = watch_id(&mut sync_rx).await;
+    assert!(
+        events_through_progress(&sync_tx, &mut sync_rx, id, last)
+            .await
+            .is_empty()
+    );
+    let (tx, mut rx) = srv.slow_watch_stream().await;
+    tx.send(watch_create(b"/idle", b"", 0, false))
+        .await
+        .unwrap();
+    let idle = watch_id(&mut rx).await;
+    let start = expected[0].kv.as_ref().unwrap().mod_revision;
+    tx.send(watch_create(BUSY, &prefix_end(BUSY), start, false))
+        .await
+        .unwrap();
+    let replay = watch_id(&mut rx).await;
+    let first = recv_watch(&mut rx).await;
+    assert_eq!(first.watch_id, replay);
+    assert!(!first.events.is_empty());
+    let mut events = first.events;
+
+    tx.send(watch_cancel(idle)).await.unwrap();
+    tx.send(watch_cancel(replay)).await.unwrap();
+
+    for id in [idle, replay] {
+        loop {
+            let msg = recv_watch(&mut rx).await;
+            if msg.canceled {
+                assert_cancel(&msg, id, 0);
+                break;
+            }
+            assert_eq!(msg.watch_id, replay);
+            assert!(!msg.events.is_empty());
+            events.extend(msg.events);
+        }
+    }
+    let factor = if cached { 5 } else { 2 };
+    assert!(
+        events.len() * factor < expected.len(),
+        "cancel after {} replay events",
+        events.len()
+    );
+    assert_eq!(events, expected[..events.len()]);
+    let late = srv
+        .cas_create(b"/registry/pods/busy/late", b"late")
+        .await
+        .unwrap();
+    tx.send(watch_progress()).await.unwrap();
+    assert_progress(&recv_watch(&mut rx).await, -1, late);
+    srv.shutdown().await;
+}
+
+#[tokio::test]
+async fn test_watch_cancel_during_replay() {
+    assert_replay_cancel(true).await;
+}
+
+#[tokio::test]
+async fn test_watch_cancel_during_storage_replay() {
+    assert_replay_cancel(false).await;
 }
 
 #[tokio::test]
@@ -853,31 +991,21 @@ async fn test_watch_history_projection() {
     for prev in [false, true] {
         let (tx, mut rx) = srv.watch_stream().await;
         tx.send(watch_create(key, b"", start, prev)).await.unwrap();
-        assert!(recv_watch(&mut rx).await.created);
-        tx.send(watch_progress()).await.unwrap();
-        let mut events = Vec::new();
-        loop {
-            let msg = recv_watch(&mut rx).await;
-            assert!(!msg.canceled);
-            if msg.events.is_empty() {
-                assert!(msg.header.unwrap().revision >= deleted);
-                break;
-            }
-            events.extend(msg.events);
-        }
-        assert_eq!(events.len(), 2);
-        for (event, revision, old) in [
-            (&events[0], updated, initial),
-            (&events[1], deleted, updated),
-        ] {
-            let kv = event.kv.as_ref().unwrap();
-            assert_eq!(kv.key.as_ref(), key);
-            assert_eq!(kv.mod_revision, revision);
-            assert_eq!(
-                event.prev_kv.as_ref().map(|kv| kv.mod_revision),
-                prev.then_some(old)
-            );
-        }
+        let id = watch_id(&mut rx).await;
+        let events = events_through_progress(&tx, &mut rx, id, deleted).await;
+        let original = created_kv(key, b"old", initial);
+        let next = KeyValue {
+            version: 2,
+            create_revision: initial,
+            ..created_kv(key, b"new", updated)
+        };
+        assert_eq!(
+            events,
+            [
+                put_event(next.clone(), prev.then_some(original)),
+                delete_event(key, deleted, prev.then_some(next))
+            ]
+        );
     }
     srv.shutdown().await;
 }
@@ -922,27 +1050,18 @@ async fn test_watch_interleaved_history() {
     ))
     .await
     .unwrap();
-    assert!(recv_watch(&mut rx).await.created);
-    tx.send(watch_progress()).await.unwrap();
-    let mut previous = [None, None];
-    let mut expected = expected.into_iter();
-    loop {
-        let msg = recv_watch(&mut rx).await;
-        assert!(!msg.canceled);
-        if msg.events.is_empty() {
-            assert!(msg.header.unwrap().revision >= last[1]);
-            break;
+    let id = watch_id(&mut rx).await;
+    let events = events_through_progress(&tx, &mut rx, id, last[1]).await;
+    let mut previous: [Option<KeyValue>; 2] = [None, None];
+    assert_eq!(events.len(), expected.len());
+    for (event, (idx, revision, value)) in events.into_iter().zip(expected) {
+        let mut kv = created_kv(keys[idx], &value, revision);
+        if let Some(old) = &previous[idx] {
+            kv.create_revision = old.create_revision;
+            kv.version = old.version + 1;
         }
-        for event in msg.events {
-            let (idx, revision, value) = expected.next().expect("unexpected event");
-            let kv = event.kv.unwrap();
-            assert_eq!(kv.key.as_ref(), keys[idx]);
-            assert_eq!(kv.mod_revision, revision);
-            assert_eq!(kv.value, value);
-            assert_eq!(event.prev_kv, previous[idx]);
-            previous[idx] = Some(kv);
-        }
+        assert_eq!(event, put_event(kv.clone(), previous[idx].take()));
+        previous[idx] = Some(kv);
     }
-    assert!(expected.next().is_none());
     srv.shutdown().await;
 }

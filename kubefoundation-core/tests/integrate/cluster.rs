@@ -1,13 +1,13 @@
 // Copyright 2026 13eholder
 // SPDX-License-Identifier: Apache-2.0
 
+use futures::future::join_all;
+use kubefoundation_core::ClusterSession;
 use std::time::Duration;
-
-use kubefoundation_core::{ClusterSession, Error};
 use tokio::sync::watch;
-use tonic::Code;
+use tonic::{Code, Status};
 
-use crate::{TestServer, random_cluster, recv_watch, test_config, watch_create};
+use crate::{Control, TestServer, bounded, random_cluster, test_config};
 
 #[tokio::test]
 async fn test_cluster_isolation() {
@@ -32,57 +32,47 @@ async fn test_cluster_isolation() {
 
 #[tokio::test]
 async fn test_bootstrap_concurrent() {
-    let cluster_id = random_cluster();
-    let cfg = test_config(cluster_id);
+    let cfg = test_config(random_cluster());
+    let sessions = bounded(
+        "concurrent bootstrap",
+        join_all((0..3).map(|_| ClusterSession::open(&cfg))),
+    )
+    .await;
     let (stop_tx, stop_rx) = watch::channel(false);
-
-    let mut handles = Vec::new();
-    for _ in 0..3 {
-        let c = cfg.clone();
-        let rx = stop_rx.clone();
-        handles.push(tokio::spawn(async move {
-            let session = ClusterSession::open(&c).await.unwrap();
-            session.campaign(rx).await
-        }));
-    }
-
-    let (idx, winner) = tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            for (i, h) in handles.iter_mut().enumerate() {
-                if h.is_finished() {
-                    let res = h.await.unwrap().unwrap().unwrap();
-                    return (i, res);
-                }
+    let campaigns = sessions.into_iter().map(|session| {
+        let mut pending = Box::pin(session.unwrap().campaign(stop_rx.clone()));
+        let stop = &stop_tx;
+        async move {
+            assert!(futures::poll!(&mut pending).is_pending());
+            let result = pending.await.unwrap();
+            if result.is_some() {
+                stop.send_replace(true);
             }
-            tokio::time::sleep(Duration::from_millis(10)).await;
+            result
         }
-    })
-    .await
-    .unwrap();
+    });
 
-    tokio::time::sleep(Duration::from_millis(80)).await;
-    for (i, h) in handles.iter().enumerate() {
-        if i != idx {
-            assert!(!h.is_finished());
-        }
-    }
+    let results = bounded("bootstrap election", join_all(campaigns)).await;
 
-    let _ = stop_tx.send(true);
-    for (i, h) in handles.into_iter().enumerate() {
-        if i != idx {
-            assert!(h.await.unwrap().unwrap().is_none());
-        }
-    }
-    winner.shutdown().await.unwrap();
+    let mut leaders = results.into_iter().flatten();
+    let winner = leaders.next().expect("no leader");
+    assert!(leaders.next().is_none());
+    let server = TestServer::from_backend(winner, &cfg).await;
+    assert_eq!(server.status().await.unwrap().raft_term, 1);
+    server.shutdown().await;
+}
+
+fn election_config() -> kubefoundation_core::Config {
+    let mut cfg = test_config(random_cluster());
+    cfg.election.lease_ms = 1500;
+    cfg.election.renew_interval_ms = 300;
+    cfg.election.self_fence_ms = 1200;
+    cfg
 }
 
 #[tokio::test]
 async fn test_two_instances_failover() {
-    let cluster_id = random_cluster();
-    let mut cfg = test_config(cluster_id);
-    cfg.election.lease_ms = 600;
-    cfg.election.renew_interval_ms = 150;
-    cfg.election.self_fence_ms = 450;
+    let cfg = election_config();
 
     let first = TestServer::start_with_config(cfg.clone()).await;
     let first_status = first.status().await.unwrap();
@@ -95,21 +85,32 @@ async fn test_two_instances_failover() {
     let r1 = first.cas_create(b"/registry/pods/p1", b"v1").await.unwrap();
 
     let (_stop_tx, stop_rx) = watch::channel(false);
-    let second_session = ClusterSession::open(&cfg).await.unwrap();
-    let standby = tokio::spawn(async move { second_session.campaign(stop_rx).await });
-
-    tokio::time::sleep(Duration::from_millis(80)).await;
-    assert!(!standby.is_finished());
+    let second_session = bounded("standby open", ClusterSession::open(&cfg))
+        .await
+        .unwrap();
+    let mut standby = Box::pin(second_session.campaign(stop_rx));
+    assert!(futures::poll!(&mut standby).is_pending());
+    let renewals = async {
+        let mut ticks =
+            tokio::time::interval(Duration::from_millis(cfg.election.renew_interval_ms));
+        for _ in 0..=(cfg.election.lease_ms / cfg.election.renew_interval_ms) + 1 {
+            ticks.tick().await;
+            assert_eq!(first.status().await.unwrap().raft_term, first_term);
+        }
+        first
+            .cas_create(b"/registry/pods/renewed", b"v")
+            .await
+            .unwrap();
+    };
+    tokio::select! {
+        biased;
+        _ = &mut standby => panic!("standby took over during active renewals"),
+        () = bounded("renewals",renewals) => (),
+    }
 
     first.shutdown().await;
-
-    let second_backend = tokio::time::timeout(Duration::from_secs(5), standby)
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap()
-        .unwrap();
-    let second = TestServer::from_backend(second_backend).await;
+    let second_backend = bounded("standby takeover", standby).await.unwrap().unwrap();
+    let second = TestServer::from_backend(second_backend, &cfg).await;
     let second_status = second.status().await.unwrap();
     let second_term = second_status.header.unwrap().raft_term;
     assert!(second_term > first_term);
@@ -118,169 +119,140 @@ async fn test_two_instances_failover() {
     let kv = kv.unwrap();
     assert_eq!(kv.value, b"v1".as_slice());
     assert_eq!(kv.mod_revision, r1);
+    assert_eq!(
+        second
+            .get(b"/registry/pods/renewed", 0)
+            .await
+            .unwrap()
+            .1
+            .unwrap()
+            .value,
+        b"v".as_slice()
+    );
 
     second.shutdown().await;
 }
 
-#[tokio::test]
-async fn test_election_lease_expiry_and_fencing() {
-    let cluster_id = random_cluster();
-    let mut cfg = test_config(cluster_id);
-    cfg.election.lease_ms = 450;
-    cfg.election.renew_interval_ms = 100;
-    cfg.election.self_fence_ms = 300;
+const KEY: &[u8] = b"/registry/pods/f1";
 
-    let first_session = ClusterSession::open(&cfg).await.unwrap();
-    let (_stop1, stop_rx1) = watch::channel(false);
-    let first_backend = first_session.campaign(stop_rx1).await.unwrap().unwrap();
-    let first = TestServer::from_backend(first_backend).await;
-    let r1 = first.cas_create(b"/registry/pods/f1", b"v1").await.unwrap();
+async fn takeover() -> (TestServer, TestServer, i64, i64) {
+    let cfg = election_config();
+    let old = TestServer::start_with_config(cfg.clone()).await;
+    let original = old.cas_create(KEY, b"v1").await.unwrap();
+    old.command(Control::StopBackend).await;
+    let current = TestServer::start_with_config(cfg).await;
+    assert!(current.status().await.unwrap().raft_term > 1);
+    let live = current.cas_update(KEY, original, b"live", 0).await.unwrap();
+    assert!(live.succeeded);
+    let revision = live.header.unwrap().revision;
+    assert!(revision > original);
+    (old, current, original, revision)
+}
 
-    let (_stop2, stop_rx2) = watch::channel(false);
-    let second_session = ClusterSession::open(&cfg).await.unwrap();
-    let first_backend_ref = first;
-    let old_kv = first_backend_ref.kv();
-    let old_lease = first_backend_ref.lease();
-    let old_endpoint = first_backend_ref.endpoint.clone();
-
-    first_backend_ref
-        .control
-        .send(crate::Control::StopBackend)
-        .unwrap();
-
-    let second_backend =
-        tokio::time::timeout(Duration::from_secs(5), second_session.campaign(stop_rx2))
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
-    let second = TestServer::from_backend(second_backend).await;
-
-    let mut old_kv_client = old_kv;
-    let range_err = old_kv_client
-        .range(kubefoundation_proto::etcdserverpb::RangeRequest {
-            key: bytes::Bytes::from_static(b"/registry/pods/f1"),
-            ..Default::default()
-        })
-        .await
-        .unwrap_err();
-    assert_eq!(range_err.code(), Code::Unavailable);
-
-    let status_err = first_backend_ref.status().await.unwrap_err();
-    assert_eq!(status_err.code(), Code::Unavailable);
-
-    let cas_err = old_kv_client
-        .txn(kubefoundation_proto::etcdserverpb::TxnRequest {
-            compare: vec![kubefoundation_proto::etcdserverpb::Compare {
-                result: kubefoundation_proto::etcdserverpb::compare::CompareResult::Equal as i32,
-                target: kubefoundation_proto::etcdserverpb::compare::CompareTarget::Mod as i32,
-                key: bytes::Bytes::from_static(b"/registry/pods/f2"),
-                target_union: Some(
-                    kubefoundation_proto::etcdserverpb::compare::TargetUnion::ModRevision(0),
-                ),
-                range_end: bytes::Bytes::new(),
-            }],
-            success: vec![kubefoundation_proto::etcdserverpb::RequestOp {
-                request: Some(
-                    kubefoundation_proto::etcdserverpb::request_op::Request::RequestPut(
-                        kubefoundation_proto::etcdserverpb::PutRequest {
-                            key: bytes::Bytes::from_static(b"/registry/pods/f2"),
-                            value: bytes::Bytes::from_static(b"stale"),
-                            ..Default::default()
-                        },
-                    ),
-                ),
-            }],
-            failure: vec![],
-        })
-        .await
-        .unwrap_err();
-    assert_eq!(cas_err.code(), Code::Unavailable);
-
-    let compact_err = old_kv_client
-        .compact(kubefoundation_proto::etcdserverpb::CompactionRequest {
-            revision: r1,
-            physical: false,
-        })
-        .await
-        .unwrap_err();
-    assert_eq!(compact_err.code(), Code::Unavailable);
-
-    let mut old_lease_client = old_lease;
-    let grant_err = old_lease_client
-        .lease_grant(kubefoundation_proto::etcdserverpb::LeaseGrantRequest { ttl: 5, id: 0 })
-        .await
-        .unwrap_err();
-    assert_eq!(grant_err.code(), Code::Unavailable);
-
-    let mut old_watch =
-        kubefoundation_proto::etcdserverpb::watch_client::WatchClient::connect(old_endpoint)
-            .await
-            .unwrap();
-    let (wtx, wrx) = tokio::sync::mpsc::channel(4);
-    let input = futures::stream::unfold(wrx, |mut rx| async { rx.recv().await.map(|m| (m, rx)) });
-    let mut req = tonic::Request::new(input);
-    req.metadata_mut()
-        .insert("hasleader", "true".parse().unwrap());
-    let watch_err = match old_watch.watch(req).await {
-        Err(status) => status,
-        Ok(resp) => {
-            let mut stream = resp.into_inner();
-            wtx.send(watch_create(
-                b"/registry/pods/",
-                b"/registry/pods0",
-                0,
-                false,
-            ))
-            .await
-            .unwrap();
-            tokio::time::timeout(Duration::from_secs(5), stream.message())
-                .await
-                .unwrap()
-                .unwrap_err()
-        }
-    };
-    assert_eq!(watch_err.code(), Code::Unavailable);
-
-    let second_rev = second
-        .cas_create(b"/registry/pods/f2", b"live")
-        .await
-        .unwrap();
-    assert!(second_rev > r1);
-    let (_, kv) = second.get(b"/registry/pods/f2", 0).await.unwrap();
-    assert_eq!(kv.unwrap().value, b"live".as_slice());
-
-    first_backend_ref.shutdown().await;
-    second.shutdown().await;
+async fn assert_fenced(old: TestServer, current: TestServer, error: Status) {
+    assert_eq!(error.code(), Code::Unavailable);
+    assert_eq!(error.message(), "etcdserver: leader changed");
+    assert_eq!(
+        current.get(KEY, 0).await.unwrap().1.unwrap().value,
+        b"live".as_slice()
+    );
+    old.shutdown().await;
+    current.shutdown().await;
 }
 
 #[tokio::test]
-async fn test_backend_restart_and_admin_probe() {
+async fn test_deposed_range() {
+    let (old, current, _, _) = takeover().await;
+
+    let error = old.get(KEY, 0).await.unwrap_err();
+
+    assert_fenced(old, current, error).await;
+}
+
+#[tokio::test]
+async fn test_deposed_status() {
+    let (old, current, _, _) = takeover().await;
+
+    let error = old.status().await.unwrap_err();
+
+    assert_fenced(old, current, error).await;
+}
+
+#[tokio::test]
+async fn test_deposed_cas() {
+    let (old, current, _, _) = takeover().await;
+    let key = b"/registry/pods/f2";
+
+    let error = old.cas_create(key, b"stale").await.unwrap_err();
+
+    assert!(current.get(key, 0).await.unwrap().1.is_none());
+    assert_fenced(old, current, error).await;
+}
+
+#[tokio::test]
+async fn test_deposed_compact() {
+    let (old, current, original, revision) = takeover().await;
+
+    let error = old.compact(revision, false).await.unwrap_err();
+
+    assert_eq!(
+        current.get(KEY, original).await.unwrap().1.unwrap().value,
+        b"v1".as_slice()
+    );
+    assert_fenced(old, current, error).await;
+}
+
+#[tokio::test]
+async fn test_deposed_grant() {
+    let (old, current, _, _) = takeover().await;
+
+    let error = old.grant(5).await.unwrap_err();
+
+    assert_fenced(old, current, error).await;
+}
+
+#[tokio::test]
+async fn test_deposed_watch_drain() {
+    let (old, current, _, _) = takeover().await;
+
+    let error = old.try_watch(old.channel.clone()).await.unwrap_err();
+
+    assert_eq!(error.code(), Code::Unavailable);
+    assert_eq!(error.message(), "etcdserver: no leader");
+    old.shutdown().await;
+    current.shutdown().await;
+}
+
+#[tokio::test]
+async fn test_admin_probe() {
+    let cfg = test_config(random_cluster());
+    let session = bounded("probe open", ClusterSession::open(&cfg))
+        .await
+        .unwrap();
+    let probe = session.admin_probe();
+
+    bounded("health check", probe.health_check()).await.unwrap();
+}
+
+#[tokio::test]
+async fn test_backend_restart() {
     let cluster_id = random_cluster();
     let cfg = test_config(cluster_id);
-
-    let session = ClusterSession::open(&cfg).await.unwrap();
-    let probe = session.admin_probe();
-    probe.health_check().await.unwrap();
-
-    let (_stop_tx, stop_rx) = watch::channel(false);
-    let backend = session.campaign(stop_rx).await.unwrap().unwrap();
-    let server = TestServer::from_backend(backend).await;
-
-    let status = server.status().await.unwrap();
-    assert_eq!(status.header.unwrap().cluster_id, cluster_id);
-    assert!(status.db_size >= 0);
-
+    let server = TestServer::start_with_config(cfg.clone()).await;
     let r1 = server
         .cas_create(b"/registry/pods/persist", b"v1")
         .await
         .unwrap();
-    let (wtx, mut wrx) = server.watch_stream().await;
-    wtx.send(watch_create(b"/registry/pods/persist", b"", 0, false))
-        .await
-        .unwrap();
-    let created = recv_watch(&mut wrx).await;
-    assert!(created.created);
+    let status = server.status().await.unwrap();
+    let header = status.header.unwrap();
+    assert_eq!(header.cluster_id, cluster_id);
+    assert!(header.revision >= r1);
+    assert_eq!(status.version, "3.6.5");
+    assert!(status.errors.is_empty());
+    assert!(status.db_size >= 0);
+    assert_eq!(status.raft_index, header.revision as u64);
+    assert_eq!(status.raft_term, header.raft_term);
+    assert_eq!(status.leader, header.member_id);
 
     server.shutdown().await;
 
@@ -291,16 +263,10 @@ async fn test_backend_restart_and_admin_probe() {
     assert_eq!(kv.mod_revision, r1);
 
     let status2 = restarted.status().await.unwrap();
-    assert!(status2.header.unwrap().raft_term >= 2);
-    assert!(matches!(
-        ClusterSession::open(&{
-            let mut bad = test_config(cluster_id);
-            bad.cluster_id = 0;
-            bad
-        })
-        .await,
-        Err(Error::Invalid(_))
-    ));
+    let next = status2.header.unwrap();
+    assert_eq!(next.cluster_id, cluster_id);
+    assert!(next.raft_term > header.raft_term);
+    assert!(next.revision >= header.revision);
 
     restarted.shutdown().await;
 }
