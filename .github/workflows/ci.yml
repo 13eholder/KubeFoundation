@@ -8,42 +8,68 @@ on:
   workflow_dispatch:
 
 concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
-permissions:
-  contents: read
+permissions: {}
 
 env:
   FDB_VERSION: "7.3.79"
+  FDB_CLIENTS_SHA256: "52cc22565c42e7eb60c08f395a0626483735c311be0d80b7c035ac8e328e2fff"
+  FDB_SERVER_SHA256: "f85a4126a76919a4dd6194e69bc29200d0d4fa3d7b5261e7eb91c090b7fdba55"
+  HAWKEYE_VERSION: "7.3.0"
+  HAWKEYE_SHA256: "b7739ef867152872bbc62ee460991f6d152a7cecdad892c16a6a5e6877b41d7a"
+  CARGO_INCREMENTAL: "0"
   CARGO_TERM_COLOR: always
 
 jobs:
   check-and-test:
     runs-on: ubuntu-24.04
     timeout-minutes: 25
+    permissions:
+      contents: read
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Install FoundationDB ${{ env.FDB_VERSION }}
         run: |
+          tmpdir="$(mktemp -d)"
+          trap 'rm -rf "$tmpdir"' EXIT
           base="https://github.com/apple/foundationdb/releases/download/${FDB_VERSION}"
-          curl -fsSL "${base}/foundationdb-clients_${FDB_VERSION}-1_amd64.deb" -o /tmp/fdb-clients.deb
-          curl -fsSL "${base}/foundationdb-server_${FDB_VERSION}-1_amd64.deb" -o /tmp/fdb-server.deb
-          sudo dpkg -i /tmp/fdb-clients.deb /tmp/fdb-server.deb
+          clients="foundationdb-clients_${FDB_VERSION}-1_amd64.deb"
+          server="foundationdb-server_${FDB_VERSION}-1_amd64.deb"
+          curl -fsSL --retry 3 "${base}/${clients}" -o "${tmpdir}/${clients}"
+          curl -fsSL --retry 3 "${base}/${server}" -o "${tmpdir}/${server}"
+          printf '%s  %s\n%s  %s\n' \
+            "${FDB_CLIENTS_SHA256}" "${tmpdir}/${clients}" \
+            "${FDB_SERVER_SHA256}" "${tmpdir}/${server}" | sha256sum -c -
+          sudo dpkg -i "${tmpdir}/${clients}" "${tmpdir}/${server}"
           sudo systemctl stop foundationdb || true
-          rm -f /tmp/fdb-clients.deb /tmp/fdb-server.deb
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@master
+        run: |
+          rustc --version --verbose
+          cargo --version
 
       - name: Cache Cargo artifacts
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
-      - name: Install hawkeye
-        uses: taiki-e/install-action@v2
-        with:
-          tool: hawkeye
+      - name: Install hawkeye ${{ env.HAWKEYE_VERSION }}
+        run: |
+          tmpdir="$(mktemp -d)"
+          trap 'rm -rf "$tmpdir"' EXIT
+          archive="hawkeye-x86_64-unknown-linux-musl.tar.xz"
+          curl -fsSL --retry 3 \
+            "https://github.com/fast/hawkeye/releases/download/v${HAWKEYE_VERSION}/${archive}" \
+            -o "${tmpdir}/${archive}"
+          printf '%s  %s\n' "${HAWKEYE_SHA256}" "${tmpdir}/${archive}" | sha256sum -c -
+          mkdir -p "${RUNNER_TEMP}/bin"
+          tar -xJf "${tmpdir}/${archive}" -C "${RUNNER_TEMP}/bin" --strip-components=1 \
+            "hawkeye-x86_64-unknown-linux-musl/hawkeye"
+          echo "${RUNNER_TEMP}/bin" >> "${GITHUB_PATH}"
 
       - name: Check license headers
         run: hawkeye check
@@ -54,21 +80,19 @@ jobs:
       - name: Check Rustdoc
         env:
           RUSTDOCFLAGS: "-D warnings"
-        run: cargo doc --no-deps --workspace --document-private-items
+        run: cargo doc --locked --no-deps --workspace --document-private-items
 
       - name: Clippy (default)
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
 
       - name: Clippy (fdb-tests)
-        run: cargo clippy -p kubefoundation-core --features fdb-tests --all-targets -- -D warnings
+        run: cargo clippy --locked -p kubefoundation-core --features fdb-tests --all-targets -- -D warnings
 
       - name: Unit tests
-        run: cargo test --workspace
+        run: cargo test --locked --workspace
 
       - name: FoundationDB storage and integration tests
         run: |
+          trap './scripts/down-fdb.sh || true' EXIT
           ./scripts/start-fdb.sh
-          status=0
-          cargo test -p kubefoundation-core --features fdb-tests || status=$?
-          ./scripts/down-fdb.sh || true
-          exit "$status"
+          cargo test --locked -p kubefoundation-core --features fdb-tests
