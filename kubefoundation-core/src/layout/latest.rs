@@ -33,6 +33,10 @@ impl Layout {
     }
 }
 
+/// Fixed 40-byte pointer stored in `SUB_LATEST` for a key's newest state.
+///
+/// A `header.version == 0` record is a tombstone. `mod_commit` sits at byte offset 0 so FDB
+/// `SetVersionstampedValue` fills it atomically on commit.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct LatestRecord {
     pub(crate) mod_commit: CommitVersion,
@@ -48,6 +52,7 @@ impl LatestRecord {
         encode_fixed(self)
     }
 
+    /// Encodes a 44-byte `SetVersionstampedValue` payload with the 4-byte little-endian offset (`0`) appended.
     pub(crate) fn encode_versionstamped(header: ValueHeader) -> [u8; LATEST_RECORD_LEN + 4] {
         let record = Self {
             mod_commit: CommitVersion::PLACEHOLDER,

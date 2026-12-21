@@ -12,6 +12,7 @@ use crate::rev::CommitVersion;
 const LEASE_KEY_RECORD: i64 = 1;
 const LEASE_KEY_EXPIRY: i64 = 2;
 const LEASE_KEY_ATTACHMENT: i64 = 3;
+/// Sentinel `expiry_ms` (`0`) that pins revoking leases to the front of the expiry index across failovers.
 pub(crate) const LEASE_REVOKING_EXPIRY_MS: i64 = 0;
 const LEASE_RECORD_LEN: usize = 1;
 
@@ -111,6 +112,7 @@ impl Layout {
     }
 }
 
+/// Fixed 1-byte lease state in `SUB_LEASE`; `revoking == true` blocks new key attachments via FDB OCC.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct LeaseRecord {
     pub(crate) revoking: bool,

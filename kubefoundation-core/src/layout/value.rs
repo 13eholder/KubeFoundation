@@ -15,6 +15,10 @@ pub(crate) const VALUE_HEADER_LEN: usize = 30;
 pub(crate) const CHUNK_SIZE: usize = 65_024;
 
 impl Layout {
+    /// Packs an incomplete versionstamped `SUB_VALUE` key `(key, vs, -chunk)`.
+    ///
+    /// Negating `chunk` orders chunk `0` (which carries [`ValueHeader`]) last within a version
+    /// so reverse scans for historical reads land on chunk `0` directly.
     pub(crate) fn pack_value_versionstamped_key(&self, key: &[u8], chunk: u16) -> Vec<u8> {
         self.value.pack_with_versionstamp(&(
             key,
@@ -67,6 +71,14 @@ impl Layout {
     }
 }
 
+/// Fixed 30-byte metadata header stored in [`super::LatestRecord`] and prepended to `SUB_VALUE` chunk `0`.
+///
+/// # Invariants
+/// - Tombstone: `version == 0` requires `chunks == 0`, `raw_len == 0`, `create_rev == 0`, and `lease == 0`.
+/// - First live version: `version == 1` stores `create_rev == 0` on disk because the commit revision
+///   is unknown before FDB stamps the transaction; [`ValueHeader::view`] resolves it to `mod_rev`.
+/// - Subsequent versions: `version > 1` requires `create_rev > 0`.
+/// - Chunking: `chunks == 0` iff `raw_len == 0`; otherwise `chunks == raw_len.div_ceil(CHUNK_SIZE)`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct ValueHeader {
     pub(crate) chunks: u16,

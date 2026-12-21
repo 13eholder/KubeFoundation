@@ -6,7 +6,9 @@ use serde::{Deserialize, Serialize};
 use super::{Layout, decode_fixed, encode_fixed};
 use crate::Error;
 
+/// On-disk layout schema version verified at cluster bootstrap; bump on any breaking key or record change.
 pub(crate) const SCHEMA_VERSION: u64 = 22;
+/// Number of `SUB_META` write-barrier slots hashed by `fnv1a32(key) % 64` to fence unknown commits.
 pub(crate) const WRITE_BARRIER_SLOTS: u8 = 64;
 const WRITE_BARRIER_PREFIX: &str = "write_barrier";
 
@@ -37,6 +39,10 @@ impl Meta {
     }
 }
 
+/// Fixed 33-byte active-standby leadership record stored at [`Meta::LeaderEpoch`].
+///
+/// Writers read this key non-snapshot to fence stale leaders via FDB read conflicts;
+/// readers verify it with a zero-conflict snapshot read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct LeaderEpochRecord {
     pub(crate) epoch: u64,

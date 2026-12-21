@@ -46,6 +46,15 @@ impl Layout {
     }
 }
 
+/// Global ordered change-log entry stored in `SUB_CHANGE` at `(Versionstamp,)`.
+///
+/// The versionstamp's `user_version` (`0..=u16::MAX`) orders multiple events within a
+/// single transaction.
+///
+/// # Invariants
+/// - `op` is [`OP_PUT`] or [`OP_DELETE`] and `key` is non-empty.
+/// - [`OP_DELETE`] requires `value_len == 0` and `prev_commit != CommitVersion::ZERO`.
+/// - `prev_commit == CommitVersion::ZERO` requires `prev_value_len == 0`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct ChangeRecord {
     pub(crate) op: u8,
@@ -56,6 +65,7 @@ pub(crate) struct ChangeRecord {
 }
 
 impl ChangeRecord {
+    // Fixed bincode overhead excluding `key` bytes (1 op + 10 prev_commit + 4 value_len + 4 prev_value_len + 8 key len).
     pub(crate) const FIXED_BYTES: usize = 27;
 
     pub(crate) fn encode(&self) -> Vec<u8> {

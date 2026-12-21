@@ -1,6 +1,13 @@
 // Copyright 2026 13eholder
 // SPDX-License-Identifier: Apache-2.0
 
+//! FoundationDB key-space layout and fixed-width record codecs.
+//!
+//! All persistent keys live under `Subspace::from(cluster_id)` and are partitioned
+//! into six integer-tagged subspaces (`latest`, `value`, `change`, `counter`, `meta`,
+//! and `lease`). This module is pure encoding and validation with no FDB I/O; any
+//! breaking key or record change must bump [`SCHEMA_VERSION`].
+
 mod change;
 mod counter;
 mod latest;
@@ -33,13 +40,18 @@ const SUB_LEASE: i64 = 6;
 
 const VERSIONSTAMP_USER_VERSION: u16 = 0;
 pub(crate) const MAX_KEY_BYTES: usize = 8192;
+// Range upper bounds allow +2 bytes over `MAX_KEY_BYTES` for `prefix_end` / `continue_key` cursors.
 const MAX_BOUND_BYTES: usize = MAX_KEY_BYTES + 2;
+// Upper-bound overhead for subspace prefix, tuple tags, and versionstamp/chunk suffixes in tx-size estimates.
 pub(crate) const STORAGE_KEY_OVERHEAD: usize = 48;
 
 pub(crate) fn storage_key_len_upper_bound(encoded_len: usize) -> usize {
     encoded_len.saturating_add(STORAGE_KEY_OVERHEAD)
 }
 
+/// Returns the FDB tuple byte-string length of `bytes` excluding type and terminator tags.
+///
+/// FDB tuple encoding escapes each embedded `0x00` as `0x00 0xFF`, doubling NUL bytes.
 pub(crate) fn encoded_key_len(bytes: &[u8]) -> usize {
     let nul_bytes = bytes.iter().filter(|&&b| b == 0).count();
     bytes.len().saturating_add(nul_bytes)
@@ -120,6 +132,7 @@ pub(crate) fn decode_u64(bytes: &[u8], key: &[u8]) -> Result<u64, Error> {
     Ok(u64::from_le_bytes(raw))
 }
 
+/// Cluster-scoped FDB subspace layout rooted at `cluster_id`.
 #[derive(Debug, Clone)]
 pub(crate) struct Layout {
     root: Subspace,
@@ -162,6 +175,7 @@ impl Layout {
     }
 }
 
+/// Decoded metadata for a live MVCC key version, with `version == 1` `create_rev` resolved to `mod_rev`.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct KeyValueMeta {
     pub(crate) commit: CommitVersion,
