@@ -1,0 +1,74 @@
+name: CI
+
+on:
+  push:
+    branches: [master, main]
+  pull_request:
+    branches: [master, main]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  FDB_VERSION: "7.3.79"
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check-and-test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install FoundationDB ${{ env.FDB_VERSION }}
+        run: |
+          base="https://github.com/apple/foundationdb/releases/download/${FDB_VERSION}"
+          curl -fsSL "${base}/foundationdb-clients_${FDB_VERSION}-1_amd64.deb" -o /tmp/fdb-clients.deb
+          curl -fsSL "${base}/foundationdb-server_${FDB_VERSION}-1_amd64.deb" -o /tmp/fdb-server.deb
+          sudo dpkg -i /tmp/fdb-clients.deb /tmp/fdb-server.deb
+          sudo systemctl stop foundationdb || true
+          rm -f /tmp/fdb-clients.deb /tmp/fdb-server.deb
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install hawkeye
+        uses: taiki-e/install-action@v2
+        with:
+          tool: hawkeye
+
+      - name: Check license headers
+        run: hawkeye check
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Check Rustdoc
+        env:
+          RUSTDOCFLAGS: "-D warnings"
+        run: cargo doc --no-deps --workspace --document-private-items
+
+      - name: Clippy (default)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Clippy (fdb-tests)
+        run: cargo clippy -p kubefoundation-core --features fdb-tests --all-targets -- -D warnings
+
+      - name: Unit tests
+        run: cargo test --workspace
+
+      - name: FoundationDB storage and integration tests
+        run: |
+          ./scripts/start-fdb.sh
+          status=0
+          cargo test -p kubefoundation-core --features fdb-tests || status=$?
+          ./scripts/down-fdb.sh || true
+          exit "$status"
