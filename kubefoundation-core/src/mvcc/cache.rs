@@ -16,6 +16,11 @@ const VALUE_CACHE_ESTIMATED_ENTRY_BYTES: usize = 32 * 1024;
 const VALUE_CACHE_MAX_SHARDS: usize = 64;
 const VALUE_CACHE_MIN_SHARD_BYTES: usize = VALUE_CACHE_MAX_BYTES * 2;
 
+/// Cache write policy separating hot point/write fills from bulk range scans.
+///
+/// - `FillValue`: updates both `commit_hints` and `value_cache` (point reads, commits, CAS else-get).
+/// - `HintOnly`: reads `value_cache` but only updates `commit_hints` on miss (list/page scans).
+/// - `EvictOnly`: never inserts; evicts stale entries observed during count or keys-only scans.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum CacheWritePolicy {
     FillValue,
@@ -82,6 +87,12 @@ impl Weighter<Bytes, CachedValue> for ValueWeighter {
     }
 }
 
+/// Two-tier leader-local cache: lightweight `commit_hints` for speculative prefetch and a
+/// byte-weighted `value_cache` for hot values.
+///
+/// # Invariants
+/// Every live value hit is validated against the current transaction's `SUB_LATEST` `(commit, raw_len)`
+/// so stale data is never returned; updates advance monotonically by [`CommitVersion`].
 pub(super) struct MvccCache {
     commit_hints: Cache<Bytes, CommitHint>,
     value_cache: Cache<Bytes, CachedValue, ValueWeighter>,
@@ -313,6 +324,7 @@ impl MvccCache {
         {
             return;
         }
+        // Compact single-chunk values so cached `Bytes` do not pin an entire FDB read buffer.
         let compact_value = if meta.chunks <= 1 {
             Bytes::copy_from_slice(value)
         } else {

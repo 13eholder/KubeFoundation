@@ -1,6 +1,12 @@
 // Copyright 2026 13eholder
 // SPDX-License-Identifier: Apache-2.0
 
+//! Pure MVCC storage engine over FoundationDB.
+//!
+//! Implements linearizable point/count/list/page reads, single-key CAS writes, two-tier
+//! leader-local caching, `/registry/` prefix counters, change-log hydration, lease
+//! persistence and revocation, and physical compaction reclamation.
+
 mod cache;
 mod change;
 mod change_log;
@@ -42,10 +48,12 @@ pub(crate) use crate::layout::check_bound_len;
 use crate::layout::{KeyValueMeta, Layout, Meta, decode_i64};
 use crate::metrics::record_storage_status;
 
+// Soft per-transaction scan window kept well below FDB's 5s `transaction_too_old` limit.
 const SCAN_WINDOW: Duration = Duration::from_secs(2);
 const BG_SCAN_CONCURRENCY: usize = 8;
 const PAGE_COUNT_CACHE_CAPACITY: usize = 1024;
 
+/// Side-channel future polled alongside a primary future to overlap FDB prefetch round-trips.
 pub(super) struct AuxFuture<'a, T> {
     fut: Option<Pin<Box<dyn Future<Output = T> + Send + 'a>>>,
     ready: Option<T>,
@@ -95,6 +103,7 @@ pub(super) async fn race_aux<M, A>(
     .await
 }
 
+/// Single-leader MVCC storage handle fenced by [`LeaderFence`] with leader-local caches.
 pub(crate) struct Mvcc {
     fence: Arc<LeaderFence>,
     cluster: ClusterDb,

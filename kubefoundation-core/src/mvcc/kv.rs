@@ -27,6 +27,11 @@ impl Mvcc {
         Ok(outcome)
     }
 
+    /// Prepares a single-key CAS transaction inside one FDB read-write attempt.
+    ///
+    /// Reads `read_version`, non-snapshot `LeaderFence`, `SUB_LATEST`, and (for positive-lease
+    /// puts) `SUB_LEASE` concurrently so lease revocation conflicts via FDB OCC. Skips commit on
+    /// failed compare or missing delete.
     pub(super) async fn prepare_cas(
         &self,
         txn: &mut MvccTxn<'_>,

@@ -95,6 +95,10 @@ pub(super) fn kv_from_meta(key: &Bytes, meta: &KeyValueMeta, value: Bytes) -> Ke
     }
 }
 
+/// Reads the latest version of `key` at or before `revision` via a single reverse scan.
+///
+/// Because `SUB_VALUE` stores `-chunk`, chunk `0` (carrying [`ValueHeader`]) sorts last within
+/// its version, allowing a `limit = 1` reverse scan to inspect the header directly.
 pub(super) async fn read_historical(
     tx: &Tx,
     layout: &Layout,
@@ -137,6 +141,7 @@ pub(super) async fn read_historical(
         let mut buffer =
             BytesMut::with_capacity((header.raw_len as usize).min(VALUE_CACHE_MAX_BYTES));
         buffer.extend_from_slice(payload);
+        // Release the `FdbValues` handle before further `.await` calls.
         drop(rows);
         let (_, value) = read_chunks(
             tx,
@@ -189,6 +194,7 @@ pub(super) async fn read_value(
     Ok(value)
 }
 
+// Reverse-scans `(key, commit, -chunk)` so chunks arrive in logical `0..chunks` order.
 async fn read_chunks(
     tx: &Tx,
     layout: &Layout,

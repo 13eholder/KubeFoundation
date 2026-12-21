@@ -8,11 +8,9 @@ use crate::layout::{Layout, decode_i64, encode_i64};
 
 const REGISTRY_ROOT: &[u8] = b"/registry";
 const REGISTRY_PREFIX: &[u8] = b"/registry/";
-// 除根 `/` 外最多维护 3 级子目录计数（`slashes <= 4`，单次写至多 4 次 Add）：
-// - `/registry/`（slashes = 1）
-// - `/registry/pods/`、`/registry/nodes/`（slashes = 2）
-// - `/registry/pods/<ns>/`（slashes = 3）
-// - `/registry/services/specs/<ns>/`、`/registry/<group>/<resource>/<ns>/`（slashes = 4，标准 K8s 最深命名空间前缀）
+// Maintain atomic counters for `/registry/` plus up to 3 subdirectory levels (`slashes <= 4`,
+// at most 4 atomic `Add` mutations per write), covering standard K8s namespaced prefixes such as
+// `/registry/pods/<ns>/` and `/registry/<group>/<resource>/<ns>/`.
 const MAX_COUNTER_DEPTH: usize = 3;
 
 pub(super) fn estimate_counter_tx_bytes(key: &[u8], key_len: usize) -> usize {
@@ -23,6 +21,7 @@ pub(super) fn estimate_counter_tx_bytes(key: &[u8], key_len: usize) -> usize {
     }
 }
 
+/// Returns the `SUB_COUNTER` suffix when `revision == 0` and `span` matches an O(1) prefix counter.
 pub(crate) fn counter_target(span: &KeySpan, revision: i64) -> Option<&[u8]> {
     if revision != 0 {
         return None;

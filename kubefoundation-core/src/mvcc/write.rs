@@ -127,6 +127,7 @@ pub(super) fn finalize_and_cache_events(
     bytes
 }
 
+/// Stages versionstamped MVCC mutations and tracks touched `WriteBarrier` slots for one write tx.
 pub(crate) struct MvccTxn<'a> {
     tx: &'a Tx,
     layout: &'a Layout,
@@ -292,6 +293,8 @@ impl<'a> MvccTxn<'a> {
         if self.events.is_empty() {
             self.events.reserve_exact(1);
         }
+        // Hash the key into one of 64 `WriteBarrier` slots and add a read conflict so Watch
+        // unknown-commit recovery can fence this transaction with a targeted write conflict.
         let slot = (fnv1a32(&change.key) % u32::from(WRITE_BARRIER_SLOTS)) as u8;
         let bit = 1u64 << slot;
         if self.barrier_slots & bit == 0 {
@@ -345,6 +348,10 @@ impl Mvcc {
         MvccTxn::new(tx, &self.cluster.layout, self.cluster.codec)
     }
 
+    /// Runs an `AtMostOnce` versionstamped event write wired into [`CommitTracker`].
+    ///
+    /// On commit, finalizes events with the assigned revision, backfills [`MvccCache`], and
+    /// notifies the commit bridge before returning so writes never wait on Watch fanout.
     pub(super) async fn write_events<C, T, P>(
         &self,
         op: TxOp,
