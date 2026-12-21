@@ -135,6 +135,7 @@ impl TxGuard {
 
 impl Drop for TxGuard {
     fn drop(&mut self) {
+        // Dropping before `ok()`/`fail()` means the caller future was cancelled mid-flight.
         let outcome = self.outcome.unwrap_or(TxOutcome::Cancelled);
         let report = self.metrics.get_metrics_data();
         let total = &report.total;
@@ -159,6 +160,7 @@ impl Drop for TxGuard {
     }
 }
 
+/// Sets [`TransactionOption::Timeout`] once at transaction creation (preserved across `on_error()`).
 pub(super) fn apply_tx_timeout(tx: &Transaction, deadline: Instant) -> Result<(), Error> {
     let remaining = deadline.saturating_duration_since(Instant::now());
     if remaining.is_zero() {
@@ -171,6 +173,10 @@ pub(super) fn apply_tx_timeout(tx: &Transaction, deadline: Instant) -> Result<()
 
 const TX_ENTRY_OVERHEAD: usize = 32;
 
+/// Instrumented FDB transaction wrapper enforcing ownership consumption and batch byte estimation.
+///
+/// Single-key write ops skip `estimated_bytes` tracking because they always query FDB's
+/// `get_approximate_size()` directly before commit.
 pub(crate) struct Tx {
     inner: Transaction,
     op: TxOp,

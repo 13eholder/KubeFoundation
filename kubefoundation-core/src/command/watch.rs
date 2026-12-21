@@ -26,6 +26,7 @@ impl Event {
         let mut bytes = self.kv.key.len() + self.kv.value.len();
         if let Some(prev) = &self.prev_kv {
             bytes += prev.value.len();
+            // Avoid double-counting when `prev_kv` shares the compacted `Bytes` key buffer.
             if prev.key.as_ptr() != self.kv.key.as_ptr() {
                 bytes += prev.key.len();
             }
@@ -91,6 +92,9 @@ pub(crate) fn estimated_event_bytes(
     kv.saturating_add(prev).saturating_add(EVENT_OVERHEAD_BYTES)
 }
 
+/// Complete-revision event page pushed through `PageRing` and storage replay.
+///
+/// When `compacted` is `true`, `events` is empty and the page marks a compaction watermark boundary.
 #[derive(Debug)]
 pub(crate) struct ChangePage {
     pub(crate) events: Vec<Event>,

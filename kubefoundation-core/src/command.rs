@@ -1,6 +1,10 @@
 // Copyright 2026 13eholder
 // SPDX-License-Identifier: Apache-2.0
 
+//! Protocol-independent domain models shared across `service`, `mvcc`, `commit`, and `watcher`.
+//!
+//! Types here carry no Protobuf, tonic, or FoundationDB dependencies.
+
 mod kv;
 mod watch;
 

@@ -13,6 +13,10 @@ pub(crate) enum KeySpan {
 }
 
 impl KeySpan {
+    /// Normalizes etcd `(key, range_end)` bounds into a [`KeySpan`].
+    ///
+    /// `range_end == b"\0"` denotes an unbounded upper end; `key == b"\0"` with `range_end == b"\0"`
+    /// normalizes to all keys (`From("")`).
     pub(crate) fn from_bounds(key: Bytes, range_end: Bytes) -> Self {
         if range_end.is_empty() {
             Self::Point(key)

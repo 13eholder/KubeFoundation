@@ -1,13 +1,15 @@
 // Copyright 2026 13eholder
 // SPDX-License-Identifier: Apache-2.0
 
+//! Lossless bidirectional mapping between FDB 10-byte [`CommitVersion`] and etcd 64-bit revisions.
+
 use serde::{Deserialize, Serialize};
 
 const COMMIT_VERSION_LEN: usize = 10;
 
-/// FoundationDB内置的时间戳和批量事务得到的复合时间戳
-/// 0..8 表示foundation commit version
-/// 8..10 表示foundation commit batch
+/// Composite 10-byte big-endian FoundationDB commit versionstamp.
+///
+/// Bytes `0..8` store the FDB commit version and bytes `8..10` store the intra-commit batch order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
 pub(crate) struct CommitVersion([u8; COMMIT_VERSION_LEN]);
@@ -33,9 +35,15 @@ impl CommitVersion {
     }
 }
 
-/// 实现CommitVersion和etcd Revision的相互转换
-/// 转换公式为 (CommitVersion.cv-base) << 16 | CommitVersion.batch
-/// base为系统第一次启动时获取的读时间戳
+/// Converts between [`CommitVersion`] and etcd 64-bit revisions anchored at cluster `base`.
+///
+/// Formula: `revision = (commit_version - base) << 16 | batch`, where `base` is the read version
+/// persisted at initial cluster bootstrap.
+///
+/// # Panics
+/// Encoding panics if a version precedes `base` or exhausts the 47-bit delta space
+/// (`0..(1 << 47) - 1`, reserving `+1` for exclusive end cursors); decoding panics on negative
+/// revisions.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct RevisionCodec {
     base: i64,
@@ -70,6 +78,7 @@ impl RevisionCodec {
         CommitVersion::from_vs10(&vs)
     }
 
+    /// Returns the upper-bound revision covering all batches at `read_version` (`low = 0xFFFF`).
     pub(crate) fn max_revision(&self, read_version: i64) -> i64 {
         self.shift(read_version, 0xFFFF)
     }

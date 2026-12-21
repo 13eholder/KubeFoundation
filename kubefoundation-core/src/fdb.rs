@@ -1,6 +1,12 @@
 // Copyright 2026 13eholder
 // SPDX-License-Identifier: Apache-2.0
 
+//! FoundationDB client bootstrap, connection pooling, transaction primitives, and retry driver.
+//!
+//! This module is the sole owner of the FDB network lifecycle and `Database`/`Transaction`
+//! handles, enforcing bounded retry budgets and [`WritePolicy::AtMostOnce`] vs
+//! [`WritePolicy::ReplaySafe`] commit semantics.
+
 mod error;
 mod tx;
 
@@ -32,9 +38,14 @@ pub(crate) const SINGLE_OP_TIMEOUT: Duration = Duration::from_secs(5);
 pub(crate) const BATCH_OP_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_ATTEMPTS: u32 = 6;
 const VERSIONSTAMP_TIMEOUT: Duration = Duration::from_secs(1);
+// Safety margin below FDB's 10 MiB hard transaction size limit.
 pub(crate) const FDB_MAX_TX_BYTES: i64 = 9_500_000;
+// Soft per-transaction byte budget for batched background writes.
 pub(crate) const FDB_BATCH_TX_BYTES: usize = 4 * 1024 * 1024;
 
+/// Wall-clock retry budget for a logical FDB operation (`Op` = 5s, `batch_op()` = 10s).
+///
+/// The derived deadline is applied to FDB once at transaction creation and preserved across `on_error()`.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TxBudget {
     Op,
@@ -54,6 +65,10 @@ impl TxBudget {
     }
 }
 
+/// Commit-error retry policy for FDB write transactions.
+///
+/// - `AtMostOnce`: forbids replay on `is_maybe_committed()` and returns [`Error::Timeout`].
+/// - `ReplaySafe`: retries all `is_retryable()` commit errors; the write closure must be idempotent.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum WritePolicy {
     AtMostOnce,
@@ -143,6 +158,7 @@ impl<T> WriteMode<T> for StampedMode {
         deadline: Instant,
         value: T,
     ) -> Result<CommitOutcome<Self::Output>, Error> {
+        // Must register the versionstamp future before `tx.commit()` consumes the transaction.
         let versionstamp = tx.get_versionstamp();
         match commit_with_deadline(tx, op, deadline).await? {
             Ok(_committed) => match timeout(VERSIONSTAMP_TIMEOUT, versionstamp).await {
@@ -156,6 +172,7 @@ impl<T> WriteMode<T> for StampedMode {
                         commit: CommitVersion::from_vs10(&vs10),
                     }))
                 }
+                // Treat a missing or timed-out stamp after commit as an unknown commit outcome.
                 Ok(Err(_)) | Err(_) => Err(Error::Timeout),
             },
             Err(error) => Ok(CommitOutcome::Failed(error)),
@@ -163,6 +180,10 @@ impl<T> WriteMode<T> for StampedMode {
     }
 }
 
+/// Lifecycle hook invoked around an FDB commit attempt.
+///
+/// `on_before_commit` runs after size and budget checks immediately before `commit()`;
+/// `on_not_committed` runs only when `!is_maybe_committed()`, before any `on_error()` backoff.
 pub(crate) trait CommitHook<T> {
     fn on_before_commit(&mut self, value: &T);
     fn on_not_committed(&mut self);
@@ -292,6 +313,11 @@ struct FdbNetworkKey {
     client_tmp_dir: Option<String>,
 }
 
+/// Boots the process-wide FDB network singleton and opens `client_threads` database handles.
+///
+/// `NetworkAutoStop` is kept in a process `static` because dropping it aborts on stop failure.
+/// When `client_threads > 1` or `external_client_library` is set, the local client is disabled
+/// and `libfdb_c` is loaded as an external client with `ClientThreadsPerVersion`.
 pub(crate) fn start(config: &FdbConfig) -> Result<Vec<Database>, Error> {
     static NET: Mutex<Option<(FdbNetworkKey, NetworkAutoStop)>> = Mutex::new(None);
     if let Some(tmp_dir) = config.client_tmp_dir.as_deref()
@@ -345,6 +371,7 @@ pub(crate) fn start(config: &FdbConfig) -> Result<Vec<Database>, Error> {
     Ok(databases)
 }
 
+/// Round-robin pool of FoundationDB [`Database`] handles with bounded retry execution.
 #[derive(Clone)]
 pub(crate) struct Fdb {
     dbs: Arc<[Database]>,
@@ -399,6 +426,7 @@ impl Fdb {
         Ok((Tx::new(inner, op), guard, deadline))
     }
 
+    /// Executes a read-only FDB transaction, retrying `is_retryable()` errors within `budget`.
     pub(crate) async fn read<C, T, F>(
         &self,
         op: TxOp,
@@ -471,6 +499,7 @@ impl Fdb {
             .await
     }
 
+    /// Executes a versionstamped write transaction governed by `policy`, `budget`, and `hook`.
     pub(crate) async fn write_stamped_with_hook<C, T, H, F>(
         &self,
         op: TxOp,
@@ -559,6 +588,7 @@ impl Fdb {
                     return Ok(out);
                 }
                 CommitOutcome::Failed(error) => {
+                    // Release inflight state before retry backoff so backoff does not stall publishing.
                     if !error.is_maybe_committed() {
                         hook.on_not_committed();
                     }
@@ -567,6 +597,7 @@ impl Fdb {
                         WritePolicy::ReplaySafe => error.is_retryable(),
                     };
                     if !can_retry {
+                        // Never call `on_error()` on `AtMostOnce` unknown commits; leave the hook dirty.
                         if spec.policy == WritePolicy::AtMostOnce && error.is_maybe_committed() {
                             guard.fail(&Error::Timeout);
                             return Err(Error::Timeout);
