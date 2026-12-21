@@ -39,6 +39,8 @@ struct ChangeLogInner {
     compact: i64,
 }
 
+/// Bounded (64 MiB / 4096 segments) ordered cache of raw `SUB_CHANGE` segments with range-based
+/// singleflight coalescing for concurrent lagging Watch streams.
 pub(super) struct ChangeLogCache {
     inner: Arc<Mutex<ChangeLogInner>>,
 }
@@ -114,6 +116,7 @@ impl FlightGuard {
 
 impl Drop for FlightGuard {
     fn drop(&mut self) {
+        // Clear any unfinished reservation on error or cancellation so waiters can retry.
         if self.start <= self.end {
             self.inner
                 .lock()

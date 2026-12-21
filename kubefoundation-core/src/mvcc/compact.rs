@@ -68,6 +68,8 @@ impl ReclaimBatch {
             Entry::Vacant(_) => None,
         };
         let delete_latest = change.op == OP_DELETE;
+        // Deletes reclaim through their own commit (and check tombstone cleanup); puts reclaim
+        // only through `prev_commit` so the newer live version remains intact.
         let through = if delete_latest {
             commit
         } else {
@@ -267,6 +269,7 @@ impl Mvcc {
         stream::iter(deletes)
             .map(|(key, delete_commit)| async move {
                 let latest_key = layout.pack_latest_key(&key);
+                // Non-snapshot check ensures a key recreated after `compact_revision` is never cleared.
                 if let Some(raw) = tx.get(&latest_key, false).await? {
                     let latest = LatestRecord::decode(&raw, &key)?;
                     if latest.is_tombstone() && latest.mod_commit == delete_commit {

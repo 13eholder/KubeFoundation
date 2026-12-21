@@ -228,6 +228,8 @@ enum FeedNext<'a> {
     Done,
 }
 
+/// Adaptive `SUB_LATEST` row stream that switches to 512 KiB / 12-way parallel split scans
+/// for large list and page ranges while preserving key order.
 struct RowFeed<'a> {
     mvcc: &'a Mvcc,
     tx: &'a Tx,
@@ -718,6 +720,7 @@ impl Mvcc {
         };
 
         let more = count > taken;
+        // Cache remaining count for the next page cursor so consecutive pages skip tail scans.
         if more && let Some(last) = out.rows.last() {
             self.record_page_count(
                 continue_key(&last.key).into(),
@@ -811,6 +814,7 @@ impl Mvcc {
             let rest = match window.end {
                 WindowEnd::Continue(next) => {
                     cursor = next;
+                    // Pin the logical snapshot across 2s soft-window transaction rollovers.
                     source = SnapshotSource::Fixed(window.snapshot);
                     continue;
                 }

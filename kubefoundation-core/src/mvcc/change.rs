@@ -66,6 +66,8 @@ fn append_event(
     Ok(())
 }
 
+// Selects complete revision groups fitting within `page_bytes` and `WATCH_EVENT_CONCURRENCY`,
+// always taking at least the first group so a single revision is never split across pages.
 fn select_hydration_window(
     groups: &[RevisionGroup],
     need_prev_kv: bool,
@@ -105,6 +107,7 @@ fn select_hydration_window(
     count
 }
 
+/// Reusable cursor caching already-scanned `SUB_CHANGE` revision groups across Watch replay pages.
 #[derive(Clone, Default)]
 pub(crate) struct ChangeCursor {
     start_floor: i64,

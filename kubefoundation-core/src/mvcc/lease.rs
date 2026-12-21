@@ -256,6 +256,10 @@ impl Mvcc {
         Ok(step)
     }
 
+    /// Revokes one budgeted batch of lease attachments within `page_bytes` and `FDB_BATCH_TX_BYTES`.
+    ///
+    /// If attachments remain, marks `revoking = true` and pins the expiry index to
+    /// [`LEASE_REVOKING_EXPIRY_MS`] (`0`) so new attachments conflict via OCC and failovers resume.
     async fn prepare_revoke_lease_step(
         &self,
         txn: &mut MvccTxn<'_>,

@@ -41,6 +41,11 @@ impl Mvcc {
         Ok((self.cluster.codec.max_revision(rv), compact))
     }
 
+    /// Commits a `ReplaySafe` write-conflict barrier over dirty `WriteBarrier` slots.
+    ///
+    /// Because every event write adds a read conflict on its hashed slot, once this barrier
+    /// commits any earlier unknown-result write has either persisted at or before the returned
+    /// revision or will abort on conflict. `slots == 0` or `u64::MAX` fences all 64 slots.
     pub(crate) async fn conflict_barrier_revision(&self, barrier_slots: u64) -> Result<i64, Error> {
         let res = self
             .cluster
