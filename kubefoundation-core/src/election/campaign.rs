@@ -128,6 +128,9 @@ async fn try_campaign(
     }))
 }
 
+/// `ReplaySafe` CAS incrementing `epoch` to `prev_epoch + 1` with `LEADER_STATE_ACTIVE` and `seq = 1`.
+///
+/// Recognizes an already-committed `ACTIVE` record matching `(target_epoch, owner)` as idempotent success.
 async fn prepare_campaign(
     tx: &Tx,
     layout: &Layout,

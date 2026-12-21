@@ -8,6 +8,10 @@ use crate::fdb::Tx;
 use crate::layout::{LEADER_STATE_ACTIVE, Layout, LeaderEpochRecord, Meta};
 use crate::metrics::{LeaderTransition, record_leader_state, record_leader_transition};
 
+/// Active leadership fence enforcing epoch/owner checks and broadcasting loss via `watch`.
+///
+/// Writers use [`LeaderFence::check`] (non-snapshot read conflict) to abort stale commits;
+/// readers use [`LeaderFence::check_read`] (zero-conflict snapshot read).
 pub(crate) struct LeaderFence {
     epoch: u64,
     owner: [u8; 16],
@@ -48,10 +52,12 @@ impl LeaderFence {
         self.lost.subscribe()
     }
 
+    /// Non-snapshot fence check for write transactions; adds `leader_epoch` to the read conflict set.
     pub(crate) async fn check(&self, tx: &Tx, layout: &Layout) -> Result<(), Error> {
         self.check_inner(tx, layout, false).await
     }
 
+    /// Zero-conflict snapshot fence check for linearizable read transactions.
     pub(crate) async fn check_read(&self, tx: &Tx, layout: &Layout) -> Result<(), Error> {
         self.check_inner(tx, layout, true).await
     }

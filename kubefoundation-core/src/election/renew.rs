@@ -14,6 +14,7 @@ use crate::layout::{Layout, LeaderHeartbeatRecord, Meta};
 use crate::metrics::{RenewOutcome, record_leader_renew};
 use crate::util::{BG_RETRY_BACKOFF, run_until_stop, wait_flag};
 
+/// Performs the mandatory first heartbeat renewal within `self_fence` before opening gRPC.
 pub(crate) async fn confirm_leader(
     db: &Fdb,
     layout: &Layout,
@@ -90,6 +91,7 @@ async fn renew_loop(
 
         match classify_renew(renew_res, attempt_started, last_ok, self_fence, &leadership)? {
             None => {
+                // Anchor to `attempt_started` (not completion time) so slow FDB RTTs never overstate headroom.
                 last_ok = attempt_started;
                 next_renew = last_ok + renew_interval;
             }

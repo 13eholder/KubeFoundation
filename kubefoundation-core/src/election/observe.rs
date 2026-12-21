@@ -57,6 +57,10 @@ pub(super) enum ObserveOutcome<W> {
     },
 }
 
+/// Observes `leader_epoch` and `leader_heartbeat`, returning `Campaign` when vacant, absent,
+/// owned by this process, or stalled past `max(cfg.lease_ms, record.lease_ms)`.
+///
+/// Otherwise registers FDB watches on both metadata keys until a change or lease deadline.
 pub(super) async fn observe_and_watch(
     db: &Fdb,
     layout: &Layout,

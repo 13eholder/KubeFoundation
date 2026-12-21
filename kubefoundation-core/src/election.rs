@@ -1,6 +1,10 @@
 // Copyright 2026 13eholder
 // SPDX-License-Identifier: Apache-2.0
 
+//! Single-cluster active-standby leader election, renewal, dual fencing, and graceful step-down.
+//!
+//! All coordination state lives in FDB `SUB_META` (`leader_epoch` and `leader_heartbeat`).
+
 mod campaign;
 mod fence;
 mod observe;
@@ -33,6 +37,8 @@ impl Leadership {
 
 const STEP_DOWN_TIMEOUT: Duration = Duration::from_secs(1);
 
+/// Marks `leader_epoch` as [`LEADER_STATE_VACANT`] if `fence` still holds leadership,
+/// allowing standbys to take over immediately without waiting for `lease_ms`.
 pub(crate) async fn step_down(db: &Fdb, layout: &Layout, fence: &LeaderFence) -> Result<(), Error> {
     let stepped_down = db
         .write(

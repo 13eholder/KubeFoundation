@@ -1,6 +1,8 @@
 // Copyright 2026 13eholder
 // SPDX-License-Identifier: Apache-2.0
 
+//! Logical compaction advancement and paced concurrent physical reclamation scheduler.
+
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -36,6 +38,7 @@ impl Compactor {
         }
     }
 
+    /// Advances persistent `CompactRevision`, optionally blocking until physical reclamation catches up.
     pub(crate) async fn compact(&self, revision: i64, physical: bool) -> Result<i64, Error> {
         let rev = self.mvcc.compact(revision).await?;
         if physical {
@@ -135,6 +138,7 @@ async fn compact_loop(compactor: &Compactor) -> Result<(), Error> {
             .await
             {
                 Ok(()) => {
+                    // Bypass pacing on the next cycle if reclamation took over half of `interval_ms`.
                     bypass_pacer = !lag_threshold.is_zero() && started.elapsed() > lag_threshold;
                     record_compactor_pacer_bypass(bypass_pacer);
                     last_reclaimed = target_compact;

@@ -23,6 +23,7 @@ pub(crate) async fn run_reaper(
 
 async fn reap_loop(lessor: &Lessor) -> Result<(), Error> {
     loop {
+        // Arm `notified` before scanning FDB so a concurrent `Lessor::grant` wakeup is never missed.
         let notified = lessor.wake.notified();
         tokio::pin!(notified);
         notified.as_mut().enable();

@@ -1,6 +1,8 @@
 // Copyright 2026 13eholder
 // SPDX-License-Identifier: Apache-2.0
 
+//! Stateless-table lease scheduler backed by FDB `SUB_LEASE` expiry indexes.
+
 mod reaper;
 
 use std::sync::Arc;
@@ -31,6 +33,10 @@ impl Lessor {
         }
     }
 
+    /// Grants a lease with an auto-assigned versionstamp ID and wakes the background reaper.
+    ///
+    /// Clamps `ttl < 5` up to `5s`; rejects `ttl > 9_000_000_000s` or millisecond overflow with
+    /// [`Error::LeaseTtlTooLarge`].
     pub(crate) async fn grant(&self, ttl: i64) -> Result<(i64, i64), Error> {
         if ttl > MAX_LEASE_TTL_SECS {
             return Err(Error::LeaseTtlTooLarge);
