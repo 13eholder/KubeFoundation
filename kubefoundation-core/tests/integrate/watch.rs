@@ -377,6 +377,32 @@ async fn test_watch_manual_progress_broadcast() {
 }
 
 #[tokio::test]
+async fn test_watch_manual_progress_without_matching_history() {
+    let mut cfg = test_config(random_cluster());
+    cfg.watch.recent_bytes = 0;
+    cfg.mvcc.scan_batch = 2;
+    let srv = TestServer::start_with_config(cfg).await;
+    let backlog = fill_backlog(&srv, 1).await;
+    let start = backlog[0].kv.as_ref().unwrap().mod_revision;
+    let prefix = b"/registry/pods/idle/";
+
+    let (tx, mut rx) = srv.watch_stream().await;
+    tx.send(watch_create(prefix, &prefix_end(prefix), start, false))
+        .await
+        .unwrap();
+    tx.send(watch_progress()).await.unwrap();
+
+    let created = recv_watch(&mut rx).await;
+    assert!(created.created);
+    let current = created.header.unwrap().revision;
+    assert!(current >= backlog.last().unwrap().kv.as_ref().unwrap().mod_revision);
+    // If only matching events release deferred progress, an idle watch waits forever.
+    // https://github.com/etcd-io/etcd/issues/17507
+    assert_progress(&recv_watch(&mut rx).await, -1, current);
+    srv.shutdown().await;
+}
+
+#[tokio::test]
 async fn test_watch_manual_progress_with_future_start() {
     let srv = TestServer::start().await;
     let key = b"/registry/pods/progress";
@@ -457,6 +483,8 @@ async fn test_watch_shared_history_progress() {
             assert!(msg.header.unwrap().revision >= latest);
             for (&id, &next) in &watchers {
                 if msg.watch_id == -1 || id == msg.watch_id {
+                    // A separate control queue can let manual progress overtake watch events.
+                    // https://github.com/etcd-io/etcd/issues/15220
                     assert_eq!(next, expected.len());
                     confirmed.insert(id);
                 }
