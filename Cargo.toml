@@ -5,7 +5,13 @@ resolver = "3"
 
 [workspace.package]
 edition = "2024"
+rust-version = "1.96.1"
 license = "Apache-2.0"
+repository = "https://github.com/13eholder/KubeFoundation"
+homepage = "https://github.com/13eholder/KubeFoundation"
+readme = "README.md"
+keywords = ["kubernetes", "etcd", "foundationdb", "mvcc", "storage"]
+categories = ["database-implementations", "network-programming"]
 
 
 [workspace.dependencies]

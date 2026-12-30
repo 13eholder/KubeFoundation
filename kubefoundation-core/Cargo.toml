@@ -1,8 +1,15 @@
 [package]
 name = "kubefoundation-core"
 version = "0.1.0"
+description = "Core MVCC storage engine, Watch fan-out, election fencing, and etcd v3.6.5 gRPC services for KubeFoundation"
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
 publish = false
 
 [dependencies]

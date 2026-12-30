@@ -1,8 +1,15 @@
 [package]
 name = "kubefoundation"
 version = "0.1.0"
+description = "FoundationDB-backed etcd-compatible storage backend for large-scale Kubernetes control planes"
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
 publish = false
 
 [dependencies]
