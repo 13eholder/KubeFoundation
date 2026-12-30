@@ -10,7 +10,7 @@ A Rust implementation of the **etcd v3.6.5** protocol subset required by **Kuber
 
 KubeFoundation maps Kubernetes `apiserver`'s `etcd3` storage semantics directly onto FoundationDB distributed transactions, MVCC key spaces, and atomic versionstamps. FoundationDB handles multi-replica durability and horizontal scaling, while KubeFoundation stays a lean, active-standby stateless compute tier.
 
-> **Design & Engineering Column**: For project motivation, architectural trade-offs, and implementation deep dives, see the author's [Zhihu Column (Chinese)](https://www.zhihu.com/column/c_2112127246655923862).
+> **Design & Engineering Column**: For project motivation, architectural trade-offs, implementation deep dives, and benchmarks, see the author's [Zhihu Column (Chinese)](https://www.zhihu.com/column/c_2112127246655923862) and [Personal Blog (Chinese)](https://13eholder.github.io/).
 
 ---
 
@@ -30,6 +30,36 @@ KubeFoundation is scoped to the API subset actually used by Kubernetes `etcd3` a
 - **No standalone KV write RPCs**: Rejects `KV.Put` and `KV.DeleteRange`; all mutations go through `KV.Txn` (matching Kubernetes `etcd3` behavior).
 - **No full Lease / Maintenance / Auth / Cluster management APIs**: Lease supports only auto-ID `LeaseGrant` (no `LeaseRevoke` / `LeaseKeepAlive`), and Maintenance supports only `Maintenance.Status`.
 - **No inter-instance Raft replication**: Durability and consensus are delegated to FoundationDB; KubeFoundation instances coordinate solely via single-leader active-standby election.
+
+---
+
+## Benchmarks
+
+### Kubernetes Cluster Scale
+
+On the same 3-node local NVMe storage hardware, a **single KubeFoundation instance + 3-node FoundationDB** was compared against a **3-node upstream etcd v3.6.5** cluster. Tests ran the upstream Kubernetes v1.35.5 control plane with KWOK simulating large-scale nodes and Pods (20 Pods per node), executing full **large-scale scale-up** followed by **concurrent rolling updates** (pass criteria aligned with Kubernetes SLOs: non-LIST API P99 `< 1s`, LIST P99 `< 30s`, zero `5xx`/`429` errors):
+
+| Pod Object Size | Upstream etcd v3.6.5 Limit | KubeFoundation Verified Limit | Key KubeFoundation Readings |
+| --- | --- | --- | --- |
+| **~6.6 KiB** (4 KiB payload) | 2,000 nodes / 40k Pods | **50,000 nodes / 1M Pods (25x)** | Peak write/delete API P99 `496 ms`, avg `5.6` CPU cores |
+| **~22.6 KiB** (20 KiB payload) | `< 2,000` nodes (rollout failed) | **40,000 nodes / 800k Pods (> 20x)** | Peak write/delete API P99 `613 ms`, avg `6.1` CPU cores |
+
+![Maximum Verified Kubernetes Cluster Scale](docs/assets/benchmark-k8s-scale-en.png)
+
+At these scales, the storage tier still has substantial headroom; the scaling bottleneck has shifted to Kubernetes control-plane components and network bandwidth.
+
+### Raw KV Mixed Read/Write Throughput
+
+On the same 3-node local NVMe hardware, `etcd benchmark` compared raw KV performance (20% linearizable reads + 80% transactional writes, value sizes from `256 B` to `32 KiB`, up to 4,000 concurrent clients):
+
+| Metric | Upstream etcd v3.6.5 | KubeFoundation |
+| --- | --- | --- |
+| **High-Concurrency Reliability** | Rejects writes under load (`4.25%` error rate) | **0 errors across ~100M requests** |
+| **Zero-Error Peak Throughput** | `5.9k–29.4k QPS` | **`6.6k–34.6k QPS`** (`18%–31%` higher on small values; equal or higher across all sizes) |
+
+![Zero-Error Peak QPS Comparison](docs/assets/benchmark-kv-peak-qps-en.png)
+
+For full methodology, latency breakdowns, and cache ablation studies, see [Benchmarks & Cache Ablation](docs/en/benchmarks.md).
 
 ---
 
@@ -109,7 +139,8 @@ etcdctl --endpoints=127.0.0.1:2379 get /registry/ --prefix --count-only
 
 - [Architecture & Core Mechanisms](docs/en/architecture.md): Layered design, revision mapping, 6-subspace FDB layout, election fencing, caching, retry semantics, and Read/Write/Watch/Reclaim pipelines
 - [Protocol Compatibility & Boundaries](docs/en/protocol.md): etcd v3.6.5 API support/rejection matrix, Kubernetes `etcd3` semantic alignment, and known differences from upstream etcd
-- [Deployment, Configuration & Observability](docs/en/operations.md): Full TOML reference, Admin HTTP probes, failover and graceful shutdown, and Prometheus metrics
+- [Deployment, Configuration & Observability](docs/en/operations.md): Full TOML reference, Admin HTTP probes, failover and graceful shutdown, Prometheus metrics, and capacity planning
+- [Benchmarks & Cache Ablation](docs/en/benchmarks.md): Raw KV comparison, large-scale Kubernetes control-plane tests, latency breakdown, and frontend/backend cache ablation
 
 ---
 

@@ -2,7 +2,7 @@
 
 English | [简体中文](../zh-CN/operations.md)
 
-This guide covers KubeFoundation prerequisites, Active-Standby deployment topology, the complete TOML configuration reference, Admin HTTP probes, shutdown semantics, logging, and Prometheus metrics.
+This guide covers KubeFoundation prerequisites, Active-Standby deployment topology, the complete TOML configuration reference, Admin HTTP probes, shutdown semantics, logging, Prometheus metrics, and capacity planning.
 
 ---
 
@@ -186,3 +186,31 @@ All metrics share the `kubefoundation_` prefix (duration histograms use buckets 
 - **FDB client saturation**: Alert if `kubefoundation_fdb_client_main_thread_busyness` stays above `0.8`; increase `[fdb].client_threads` (default `4`).
 - **Watch recovery pressure**: Alert on sustained increases in `kubefoundation_watch_barrier_total` (especially `unknown_commit` or `buffer_offload`) or rising `watch_buffer_lag_seconds`; investigate FDB commit latency or raise `watch.publish_buffer_bytes`.
 - **Compaction backlog**: Alert if `kubefoundation_compactor_lag_revisions` grows without converging; raise `compactor.max_batches_per_sec` or `compactor.concurrency`.
+
+---
+
+## 5. Capacity Planning and Cache Tuning
+
+Based on large-scale Kubernetes benchmarks and cache ablation studies (see [Benchmarks & Cache Ablation](benchmarks.md#4-cache-ablation-studies)), **allocate memory first to KubeFoundation's frontend `value_cache` and resident `commit_hints`**, then right-size FoundationDB Storage Server `storage_cache` for write hot pages.
+
+### 5.1 Active Working Set Estimation
+
+Given target node count $N_{\text{node}}$, total Pod count $N_{\text{pod}}$, and per-object persisted size (base Pod Protobuf metadata is ~`2.6 KiB` plus annotations/spec extensions; each Node plus its Lease is $S_{\text{node}} \approx 8\text{ KiB}$), the core active working set is:
+
+$$W_{\text{active}} \approx N_{\text{pod}} \times S_{\text{pod}} + N_{\text{node}} \times S_{\text{node}}$$
+
+### 5.2 Frontend and Backend Cache Sizing Rules
+
+| Setting | Recommended Sizing | Notes and Safety Floors |
+| --- | --- | --- |
+| `[mvcc].value_cache_bytes` | **`1.3x–1.5x` $W_{\text{active}}$** | Reserves headroom for rolling-update `maxSurge` overlap plus Endpoints / ReplicaSet / Deployment objects, keeping LIST and CAS prev-value hit rates at `99.9%+` and eliminating 97%+ of network reads to FDB. Under tight memory, `0.15x–0.4x` $W_{\text{active}}$ still intercepts hot prev-value reads (41%–60% FDB read reduction). |
+| `[mvcc].commit_cache_entries` | **`1.5x–2x`** live key count | Only tens of bytes per entry (1.5M–2M entries for 1M Pods uses ~100+ MiB), turning cold/miss index+value lookups into 1 RTT concurrent prefetches. Keep resident. |
+| FDB per-process `storage_cache` (Redwood) | **`1x–1.5x` $\frac{R \times W_{\text{active}}}{P}$** | Where $R$ is FDB replication factor and $P$ is total Storage Server processes. With reads absorbed by the frontend, backend cache only needs to cover 5s async flush hot pages and compaction, holding L1 write-commit hit rates at `93%–96%`. **Floor at `>= 1 GiB` (never `< 512 MiB`) when TLog and Storage share a disk** to prevent background random reads from starving TLog `fsync`. |
+| `[fdb].client_threads` | Default `4` | Under high-QPS small-object workloads, increase if `kubefoundation_fdb_client_main_thread_busyness` stays above `0.8`. |
+
+### 5.3 Reference Configurations
+
+| Target Cluster Scale | Est. $W_{\text{active}}$ | `value_cache_bytes` | `commit_cache_entries` | FDB Per-Process `storage_cache` ($R=2, P=6$) |
+| --- | --- | --- | --- | --- |
+| 6,000 nodes · 120k Pods (20 KiB payload) | ~2.6 GiB | `4 GiB` | `500,000` | `1–2 GiB` (6–12 GiB across 6 processes) |
+| 40,000 nodes · 800k Pods (20 KiB payload) | ~17.6 GiB | `24–28 GiB` | `1,600,000` | `6–8 GiB` (36–48 GiB across 6 processes) |

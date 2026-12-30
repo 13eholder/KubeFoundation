@@ -17,20 +17,21 @@
 ### 2.1 双语同步与目录布局
 
 - **先中后英**：所有开源文档先编写中文稿并经用户逐篇敲定，定稿后再统一翻译为对应英文版，保持章节结构与技术事实一致。
-- **对称目录（1 + 3 套件）**：
+- **对称目录（1 + 4 套件）**：
   - 根目录：`README.md`（英文主入口）与 `README.zh-CN.md`（中文入口），顶部互链。
-  - `docs/zh-CN/`：`architecture.md`、`protocol.md`、`operations.md`。
-  - `docs/en/`：`architecture.md`、`protocol.md`、`operations.md`。
-  - `docs/assets/`：配套 SVG 图表，沿用 [system-architecture.svg](../../../docs/assets/system-architecture.svg) 的视觉规范；每篇是否新增图表及图表语言在讨论该篇内容时由用户指定。
+  - `docs/zh-CN/`：`architecture.md`、`protocol.md`、`operations.md`、`benchmarks.md`。
+  - `docs/en/`：`architecture.md`、`protocol.md`、`operations.md`、`benchmarks.md`。
+  - `docs/assets/`：配套架构 SVG 图表（沿用 [system-architecture.svg](../../../docs/assets/system-architecture.svg) 的视觉规范）与性能压测实测图（PNG）；每篇是否新增图表及图表形式在讨论该篇内容时由用户指定。
 
 ### 2.2 各篇职责边界
 
 | 文档 | 唯一负责的内容 | 明确禁止放入 |
 | --- | --- | --- |
-| `README.md` / `README.zh-CN.md` | 项目定位、核心特性与明确非目标、嵌入系统架构图、快速构建与启动示例、`docs/` 导航 | 长篇协议矩阵、全量配置表或内部实现细节 |
+| `README.md` / `README.zh-CN.md` | 项目定位、核心特性与明确非目标、性能表现摘要、嵌入系统架构图、快速构建与启动示例、`docs/` 导航 | 长篇协议矩阵、全量配置表或内部实现细节 |
 | `architecture.md` | 三 crate 与六层模块分工、FDB 6 子空间与 `CommitVersion ↔ Revision` 映射、线性读写 / Watch 发布与恢复 / Active-Standby 围栏 / 租约与物理压缩机制 | 私有函数名、易变调优参数或变更流水账 |
 | `protocol.md` | etcd v3.6.5 API 支持与拒绝矩阵、针对 Kubernetes v1.35.5 `etcd3` 的语义对齐点与原生 etcd 已知差异 | 内部数据结构或 FDB 键布局复述 |
-| `operations.md` | TOML 配置分段与关键约束、Admin HTTP（`/healthz`、`/readyz`、`/metrics`）、主备切换与优雅停机、Prometheus 关键指标与部署排障要点 | 源码内部任务调度细节或开发态测试命令 |
+| `operations.md` | TOML 配置分段与关键约束、Admin HTTP（`/healthz`、`/readyz`、`/metrics`）、主备切换与优雅停机、Prometheus 关键指标、容量规划与缓存调优要点 | 源码内部任务调度细节或开发态测试命令 |
+| `benchmarks.md` | 裸 KV 基准、大规模 K8s 控制面压测结果、延迟拆解、瓶颈归因与缓存消融实验数据 | 博客式叙事、压测脚本调试流水账或重复运维配比公式 |
 
 ## 3. 源码注释规范
 

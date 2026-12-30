@@ -2,7 +2,7 @@
 
 [English](../en/operations.md) | 简体中文
 
-本文介绍 KubeFoundation 的运行前提、Active-Standby 部署拓扑、完整 TOML 配置参考、Admin HTTP 探针、优雅停机行为以及日志与 Prometheus 指标。
+本文介绍 KubeFoundation 的运行前提、Active-Standby 部署拓扑、完整 TOML 配置参考、Admin HTTP 探针、优雅停机行为、日志与 Prometheus 指标以及前后端容量规划。
 
 ---
 
@@ -186,3 +186,31 @@ max_request_bytes = 1572864
 - **FDB 客户端瓶颈告警**：`kubefoundation_fdb_client_main_thread_busyness` 持续高于 `0.8` 时，可适当增大 `[fdb].client_threads`（默认 `4`）。
 - **Watch 异常恢复告警**：`kubefoundation_watch_barrier_total` 持续增长（尤其是 `unknown_commit` 或 `buffer_offload`）或 `watch_buffer_lag_seconds` 飙升，说明 FDB 提交抖动或需要调大 `watch.publish_buffer_bytes`。
 - **物理压缩积压告警**：`kubefoundation_compactor_lag_revisions` 持续扩大且不收敛时，检查 `compactor.max_batches_per_sec` 与 `compactor.concurrency` 是否偏保守。
+
+---
+
+## 5. 容量规划与缓存调优
+
+基于大规模 K8s 压测与前后端缓存消融实验（详见[性能基准与缓存消融](benchmarks.md#4-缓存消融实验)），在内存预算分配上**优先满足前端 KubeFoundation 的 `value_cache` 并常驻 `commit_hints`**，再按写入热页为后端 FoundationDB Storage Server 配置 `storage_cache`。
+
+### 5.1 活跃工作集估算
+
+给定目标集群的节点数 $N_{\text{node}}$、Pod 总数 $N_{\text{pod}}$ 以及单对象落盘尺寸（单 Pod 基础 Protobuf 元数据约 `2.6 KiB` 加上注解与 Spec 扩展负载；单节点 Node 对象加 Lease 合计 $S_{\text{node}} \approx 8\text{ KiB}$），核心活跃工作集为：
+
+$$W_{\text{active}} \approx N_{\text{pod}} \times S_{\text{pod}} + N_{\text{node}} \times S_{\text{node}}$$
+
+### 5.2 前后端缓存配比规则
+
+| 配置项 | 推荐配比 | 说明与底线约束 |
+| --- | --- | --- |
+| `[mvcc].value_cache_bytes` | **`1.3x–1.5x` $W_{\text{active}}$** | 预留滚动更新 `maxSurge` 新旧副本短暂并存及 Endpoints / ReplicaSet / Deployment 等对象空间，可将 LIST 与 CAS 旧值读的命中率推至 `99.9%+`，消掉 97%+ 跨网络回源读。内存紧张时最低配 `0.15x–0.4x` $W_{\text{active}}$ 仍可拦截高频旧值读（减少 41%–60% 回源读）。 |
+| `[mvcc].commit_cache_entries` | 存活总键数的 **`1.5x–2x`** | 单条仅数十字节（百万 Pod 配 150 万–200 万条仅占百 MiB 级内存），在冷启动或值缓存未命中时将“查索引 + 读值”两跳合并为 1 RTT 并发预取，建议常驻。 |
+| FDB 单进程 `storage_cache`（Redwood） | **`1x–1.5x` $\frac{R \times W_{\text{active}}}{P}$** | 设 FDB 副本数为 $R$、Storage Server 总进程数为 $P$；前端兜住读流量后，后端只需覆盖 5s 异步落盘热页与历史回收窗口，可将 L1 写提交命中率稳在 `93%–96%`。**TLog 与 Storage 同盘部署时保底 `>= 1 GiB`（不低于 `512 MiB`）**，避免后台随机读盘放大争抢 TLog fsync。 |
+| `[fdb].client_threads` | 默认 `4` | 高 QPS 小对象场景下，若 `kubefoundation_fdb_client_main_thread_busyness` 持续高于 `0.8`，按需递增线程数以解除单事件循环 CPU 瓶颈。 |
+
+### 5.3 典型规模参考配比
+
+| 目标集群规模 | 估算 $W_{\text{active}}$ | `value_cache_bytes` | `commit_cache_entries` | FDB 单进程 `storage_cache`（$R=2, P=6$） |
+| --- | --- | --- | --- | --- |
+| 6,000 节点 · 12 万 Pod（20 KiB 负载） | ~2.6 GiB | `4 GiB` | `500,000` | `1–2 GiB`（6 进程合计 6–12 GiB） |
+| 40,000 节点 · 80 万 Pod（20 KiB 负载） | ~17.6 GiB | `24–28 GiB` | `1,600,000` | `6–8 GiB`（6 进程合计 36–48 GiB） |
