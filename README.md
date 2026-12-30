@@ -6,9 +6,9 @@
 
 English | [简体中文](README.zh-CN.md)
 
-A Rust implementation of the **etcd v3.6.5** protocol subset required by **Kubernetes v1.35.5**, backed by **FoundationDB 7.3** as its sole persistence and linearizable coordination layer.
+A Rust-based, **FoundationDB 7.3**-backed **etcd-compatible storage backend** (**etcd alternative**) for large-scale **Kubernetes (K8s)** control planes, implementing the **etcd v3.6.5** protocol subset required by **Kubernetes v1.35.5** (`kube-apiserver`).
 
-KubeFoundation maps Kubernetes `apiserver`'s `etcd3` storage semantics directly onto FoundationDB distributed transactions, MVCC key spaces, and atomic versionstamps. FoundationDB handles multi-replica durability and horizontal scaling, while KubeFoundation stays a lean, active-standby stateless compute tier.
+KubeFoundation maps `kube-apiserver`'s `etcd3` storage semantics directly onto FoundationDB distributed transactions, MVCC key spaces, and atomic versionstamps. FoundationDB handles multi-replica durability and horizontal scaling, while KubeFoundation stays a lean, active-standby stateless compute tier — verified up to **50,000 nodes / 1M Pods** on a 3-node local NVMe FoundationDB cluster.
 
 > **Design & Engineering Column**: For project motivation, architectural trade-offs, implementation deep dives, and benchmarks, see the author's [Zhihu Column (Chinese)](https://www.zhihu.com/column/c_2112127246655923862) and [Personal Blog (Chinese)](https://13eholder.github.io/).
 
@@ -16,9 +16,9 @@ KubeFoundation maps Kubernetes `apiserver`'s `etcd3` storage semantics directly 
 
 ## Key Features
 
-- **Linearizable KV and Single-Key CAS**: Implements `KV.Txn` and `KV.Range` (`Point` / `Count` / `List` / `Page`) over FoundationDB transactions with non-snapshot `LeaderFence` protection, plus an O(1) atomic prefix-counter fast path for `/registry/`.
+- **Linearizable KV and Single-Key CAS**: Implements `KV.Txn` and `KV.Range` (`Point` / `Count` / `List` / `Page`) over FoundationDB transactions with non-snapshot leader-fencing protection, plus an O(1) atomic prefix-counter fast path for `/registry/`.
 - **Lossless Revision Mapping**: Bidirectionally encodes FDB 10-byte `CommitVersion` values and etcd 64-bit `revision` numbers without a separate global sequence service.
-- **High-Throughput Watch with Storage Catch-Up**: Fans out live events through an in-memory ring buffer and replays lagging or reconnecting watchers from a globally ordered change log (`SUB_CHANGE`) with range-coalesced caching, supporting `prev_kv` and periodic/manual `ProgressRequest`.
+- **High-Throughput Watch with Storage Catch-Up**: Fans out live events through an in-memory ring buffer and replays lagging or reconnecting watchers from a globally ordered change log with range-coalesced caching, supporting `prev_kv` and periodic/manual `ProgressRequest`.
 - **Active-Standby Election and Fencing**: Uses FDB metadata keys for leader campaigning, heartbeat renewal, self-fencing, and graceful step-down to prevent split-brain and enable fast failover.
 - **Persistent Leases and Paced Physical Compaction**: Stores all lease expiry state in FDB (no in-memory lease table). `KV.Compact` supports both immediate logical advancement and blocking `physical = true` waits, with paced sharded background reclamation.
 - **Cloud-Native Observability**: Structured JSON logging, Admin HTTP (`/healthz`, `/readyz`, `/metrics`), and Prometheus metric export.
@@ -131,7 +131,7 @@ etcdctl --endpoints=127.0.0.1:2379 endpoint status -w table
 etcdctl --endpoints=127.0.0.1:2379 get /registry/ --prefix --count-only
 ```
 
-> Use `KV.Txn` (e.g., `etcdctl txn` or Kubernetes `apiserver`) for writes; direct `KV.Put` and `KV.DeleteRange` calls are rejected by design.
+> Use `KV.Txn` (e.g., `etcdctl txn` or `kube-apiserver`) for writes; direct `KV.Put` and `KV.DeleteRange` calls are rejected by design.
 
 ---
 

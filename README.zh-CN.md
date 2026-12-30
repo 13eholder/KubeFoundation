@@ -6,9 +6,9 @@
 
 [English](README.md) | 简体中文
 
-面向 **Kubernetes v1.35.5** 的 **etcd v3.6.5** 协议子集实现，以 **FoundationDB 7.3** 作为唯一持久化与线性一致协调底座，使用 Rust 编写。
+基于 **FoundationDB 7.3** 的 **Kubernetes（K8s）存储后端**与大规模控制面 **etcd 替代方案**，使用 Rust 实现 **Kubernetes v1.35.5**（`kube-apiserver`）所需的 **etcd v3.6.5** 协议子集。
 
-KubeFoundation 将 Kubernetes `apiserver` 的 `etcd3` 存储语义直接映射到 FoundationDB 的分布式事务、MVCC 键空间与原子版本号之上，由 FDB 承担多副本容灾与横向扩展，上层保持精简的 Active-Standby 无状态计算层。
+KubeFoundation 将 `kube-apiserver` 的 `etcd3` 存储语义直接映射到 FoundationDB 的分布式事务、MVCC 键空间与原子版本号之上，由 FDB 承担多副本容灾与横向扩展，上层保持精简的 Active-Standby 无状态计算层；在 3 节点本地 NVMe 硬件上，已验证可支撑 **50,000 节点 / 100 万 Pod** 的大规模集群扩容与滚动更新。
 
 > **设计与实践专栏**：项目动机、架构取舍、实现解析与性能压测见作者的[知乎专栏](https://www.zhihu.com/column/c_2112127246655923862)与[个人博客](https://13eholder.github.io/)。
 
@@ -16,9 +16,9 @@ KubeFoundation 将 Kubernetes `apiserver` 的 `etcd3` 存储语义直接映射�
 
 ## 核心特性
 
-- **线性一致 KV 与单键 CAS**：基于 FDB 事务与 `LeaderFence` 非快照围栏实现 `KV.Txn` 与 `KV.Range`（`Point` / `Count` / `List` / `Page`），对 `/registry/` 前缀计数提供 O(1) 原子计数快路径。
+- **线性一致 KV 与单键 CAS**：基于 FDB 事务与非快照选主围栏实现 `KV.Txn` 与 `KV.Range`（`Point` / `Count` / `List` / `Page`），对 `/registry/` 前缀计数提供 O(1) 原子计数快路径。
 - **无损 Revision 映射**：将 FDB 10 字节 `CommitVersion` 与 etcd 64 位 `revision` 无损双向编解码，无需额外部署全局发号器。
-- **高吞吐 Watch 与历史追赶**：正常路径经内存环形缓冲扇出，滞后或断连订阅者通过全局有序变更日志（`SUB_CHANGE`）与区间去重缓存回读追赶，支持 `prev_kv` 与周期/手动 `ProgressRequest`。
+- **高吞吐 Watch 与历史追赶**：正常路径经内存环形缓冲扇出，滞后或断连订阅者通过全局有序变更日志与区间去重缓存回读追赶，支持 `prev_kv` 与周期/手动 `ProgressRequest`。
 - **Active-Standby 选主与围栏**：基于 FDB 元数据键完成竞选、租约续期、自围栏与主动卸任，防脑裂并支持无缝故障切换。
 - **持久化租约与限速物理压缩**：租约到期索引完全持久化于 FDB（无内存状态表），`KV.Compact` 支持逻辑推进与 `physical = true` 阻塞等待，后台分片限速回收历史版本。
 - **云原生可观测性**：结构化 JSON 日志、Admin HTTP（`/healthz`、`/readyz`、`/metrics`）与 Prometheus 指标导出。
@@ -131,7 +131,7 @@ etcdctl --endpoints=127.0.0.1:2379 endpoint status -w table
 etcdctl --endpoints=127.0.0.1:2379 get /registry/ --prefix --count-only
 ```
 
-> 写入操作请使用 `KV.Txn`（例如 `etcdctl txn` 或 Kubernetes `apiserver`），直接调用 `KV.Put` / `KV.DeleteRange` 会按协议裁减规则被拒绝。
+> 写入操作请使用 `KV.Txn`（例如 `etcdctl txn` 或 `kube-apiserver`），直接调用 `KV.Put` / `KV.DeleteRange` 会按协议裁减规则被拒绝。
 
 ---
 
